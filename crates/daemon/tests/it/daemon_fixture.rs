@@ -59,6 +59,17 @@ pub(super) fn propagate_after_cleanup<T>(result: Result<T>, cleanup: Result<()>)
     }
 }
 
+pub(super) async fn advance_to_health_recovery(clock: &clock::FakeClock) -> Result<()> {
+    // The first scan records the failure, the second runs the scheduled retry.
+    clock
+        .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+        .await?;
+    clock
+        .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn wait_for_finished_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
     wait_for_jobs(paths, 1, |job| {
         job.id == id && job.status != JobStatus::Running

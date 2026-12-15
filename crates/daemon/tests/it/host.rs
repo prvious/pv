@@ -124,6 +124,22 @@ pub(crate) fn run_test_with_env(
     Ok(())
 }
 
+pub(crate) fn reconciliation_phase_events(paths: &PvPaths, job_id: &str) -> Result<Vec<Value>> {
+    Ok(daemon_log_events(paths)?
+        .into_iter()
+        .filter(|event| {
+            event["event"] == "reconciliation_phase_completed" && event["job_id"] == job_id
+        })
+        .collect())
+}
+
+pub(crate) fn daemon_log_events(paths: &PvPaths) -> Result<Vec<Value>> {
+    Ok(fs::read_to_string(&paths.daemon_log())?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 pub(crate) fn link_named_project(
     paths: &PvPaths,
     root: &Utf8Path,

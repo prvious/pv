@@ -2390,8 +2390,9 @@ mod tests {
     use crate::gateway::{ProjectGatewayReconciliationOutcome, reconcile_project_gateway_runtimes};
     use crate::managed_resources::{MailpitRuntimeAdapter, OFFLINE_MANIFEST_URL};
     use crate::test_host::{
-        RuntimeGuard, link_named_project, read_dotenv, reconcile_installed_gateway,
-        test_gateway_listeners, write_project_config,
+        RuntimeGuard, daemon_log_events, link_named_project, read_dotenv,
+        reconcile_installed_gateway, reconciliation_phase_events, test_gateway_listeners,
+        write_project_config,
     };
 
     use super::{
@@ -5716,25 +5717,6 @@ mod tests {
             expected.split_whitespace().collect::<Vec<_>>(),
             "{events:#?}"
         );
-    }
-
-    fn reconciliation_phase_events(
-        paths: &PvPaths,
-        job_id: &str,
-    ) -> anyhow::Result<Vec<serde_json::Value>> {
-        Ok(daemon_log_events(paths)?
-            .into_iter()
-            .filter(|event| {
-                event["event"] == "reconciliation_phase_completed" && event["job_id"] == job_id
-            })
-            .collect())
-    }
-
-    fn daemon_log_events(paths: &PvPaths) -> anyhow::Result<Vec<serde_json::Value>> {
-        Ok(state::fs::read_to_string(&paths.daemon_log())?
-            .lines()
-            .map(serde_json::from_str::<serde_json::Value>)
-            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Returns the job's recorded phases and whether the job itself succeeded, so a scenario

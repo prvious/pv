@@ -2506,7 +2506,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     for track in tracks {
         seed_fake_mysql(&paths, track)?;
     }
-    let gate = Arc::new(ReadinessWaveGate::with_gated_preparation("8.4"));
+    let gate = ReadinessWaveGate::new(Some("8.4"), tracks.len());
     let adapter = SqlFixture::gated(&gate);
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
     let plan = tracks.map(|track| (ResourceTrack::new("mysql", track), Vec::new()));
@@ -2515,28 +2515,23 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
         super::reconcile_resource_tracks(&paths, &mut database, &catalog, &project, &plan);
     tokio::pin!(reconciliation);
 
-    drive_until(&mut reconciliation, 5, || {
-        gate.started.load(Ordering::SeqCst) == 4
-    })
-    .await?;
-    assert_eq!(gate.preparation_started.load(Ordering::SeqCst), 0);
-    assert_eq!(gate.maximum_active.load(Ordering::SeqCst), 4);
+    drive_until(&mut reconciliation, &gate.probe.arrivals, 4).await?;
+    assert_eq!(gate.preparation.arrivals.available_permits(), 0);
+    assert_eq!(gate.probe.arrivals.available_permits(), 0);
+    gate.probe.resume.add_permits(1);
+    gate.result.resume.add_permits(1);
+    drive_until(&mut reconciliation, &gate.preparation.arrivals, 1).await?;
+    assert_eq!(gate.probe.arrivals.available_permits(), 0);
+    assert_eq!(gate.finished.available_permits(), 1);
 
-    gate.proceed.add_permits(1);
-    gate.finish.add_permits(1);
-    drive_until(&mut reconciliation, 5, || {
-        gate.preparation_started.load(Ordering::SeqCst) > 0
-    })
-    .await?;
-    assert_eq!(gate.started.load(Ordering::SeqCst), 4);
-
-    gate.preparation.add_permits(1);
-    drive_until(&mut reconciliation, 5, || {
-        gate.started.load(Ordering::SeqCst) >= tracks.len()
-    })
-    .await?;
-    gate.proceed.add_permits(tracks.len() - 1);
-    gate.finish.add_permits(tracks.len() - 1);
+    // While preparation of the fifth track is suspended, a sibling can still finish.
+    gate.probe.resume.add_permits(1);
+    gate.result.resume.add_permits(1);
+    drive_until(&mut reconciliation, &gate.finished, 2).await?;
+    gate.preparation.resume.add_permits(1);
+    drive_until(&mut reconciliation, &gate.probe.arrivals, 1).await?;
+    gate.probe.resume.add_permits(tracks.len() - 2);
+    gate.result.resume.add_permits(tracks.len() - 2);
     real::timeout(Duration::from_secs(5), &mut reconciliation).await??;
 
     assert_eq!(adapter.events().len(), tracks.len());
@@ -2556,7 +2551,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     for track in ready_tracks {
         seed_fake_mysql(&paths, track)?;
     }
-    let cancelled_gate = Arc::new(ReadinessWaveGate::new());
+    let cancelled_gate = ReadinessWaveGate::new(None, 1);
     let adapter = SqlFixture::gated(&cancelled_gate);
     let cancelled_catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
     let plan = [
@@ -2575,20 +2570,17 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
         );
         tokio::pin!(reconciliation);
 
-        drive_until(&mut reconciliation, 5, || {
-            cancelled_gate.started.load(Ordering::SeqCst) == ready_tracks.len()
-        })
-        .await?;
-        cancelled_gate.proceed.add_permits(1);
-        cancelled_gate.finish.add_permits(1);
-        drive_until(&mut reconciliation, 5, || adapter.events().len() == 1).await?;
+        drive_until(&mut reconciliation, &cancelled_gate.probe.arrivals, 2).await?;
+        cancelled_gate.probe.resume.add_permits(1);
+        cancelled_gate.result.resume.add_permits(1);
+        drive_until(&mut reconciliation, &cancelled_gate.allocation.arrivals, 1).await?;
     }
     let committed_events = adapter.events();
     assert_eq!(committed_events.len(), 1);
     let cancelled_runtime_states = database.runtime_observed_states()?;
     let mut cancelled_pids = BTreeMap::new();
     for track in ready_tracks {
-        assert!(paths.resource_runtime_metadata("mysql", track).exists());
+        let metadata = paths.resource_runtime_metadata("mysql", track);
         assert_eq!(
             runtime_has_status_for_resource(
                 &cancelled_runtime_states,
@@ -2598,19 +2590,16 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
             ),
             committed_events.contains(&format!("allocation:{track}"))
         );
-        let pid = runtime_pid(&paths.resource_runtime_metadata("mysql", track))?;
-        let adopted =
-            supervisor::adopt_recorded(&paths, &paths.resource_runtime_metadata("mysql", track))?
-                .ok_or_else(|| anyhow!("cancelled mysql {track} runtime was not live"))?;
+        let pid = runtime_pid(&metadata)?;
+        let adopted = supervisor::adopt_recorded(&paths, &metadata)?
+            .with_context(|| format!("cancelled mysql {track} runtime was not live"))?;
         assert_eq!(adopted.pid(), pid);
         cancelled_pids.insert(track, pid);
     }
 
-    let gate = Arc::new(ReadinessWaveGate::new());
-    let allocation_gate = Arc::new(Semaphore::new(0));
+    let gate = ReadinessWaveGate::new(None, 0);
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlFixture {
         gate: Some(Arc::clone(&gate)),
-        allocation_gate: Some(Arc::clone(&allocation_gate)),
         ..adapter.clone()
     });
     let result = {
@@ -2618,37 +2607,26 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
             super::reconcile_resource_tracks(&paths, &mut database, &catalog, &project, &plan);
         tokio::pin!(reconciliation);
 
-        drive_until(&mut reconciliation, 5, || {
-            gate.started.load(Ordering::SeqCst) == ready_tracks.len()
-        })
-        .await?;
-        assert_eq!(gate.active.load(Ordering::SeqCst), 2);
-        assert_eq!(gate.maximum_active.load(Ordering::SeqCst), 2);
+        drive_until(&mut reconciliation, &gate.probe.arrivals, 2).await?;
+        assert_eq!(gate.probe.arrivals.available_permits(), 0);
 
-        let mut lock_connection = rusqlite::Connection::open(paths.db())?;
+        let mut lock_connection = Connection::open(paths.db())?;
         let write_lock =
             lock_connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        gate.proceed.add_permits(ready_tracks.len());
-        drive_until(&mut reconciliation, 1, || {
-            gate.ready_to_return.load(Ordering::SeqCst) == ready_tracks.len()
-        })
-        .await?;
+        gate.probe.resume.add_permits(ready_tracks.len());
+        drive_until(&mut reconciliation, &gate.result.arrivals, 2).await?;
         assert_eq!(adapter.events(), committed_events);
-
         drop(write_lock);
-        gate.finish.add_permits(1);
-        drive_until(&mut reconciliation, 5, || {
-            adapter.events().len() == committed_events.len() + 1
-        })
-        .await?;
-        assert_eq!(gate.active.load(Ordering::SeqCst), 1);
-        gate.finish.add_permits(1);
-        drive_until(&mut reconciliation, 1, || {
-            gate.active.load(Ordering::SeqCst) == 0
-        })
-        .await
-        .context("sibling readiness stopped during allocation")?;
-        allocation_gate.add_permits(ready_tracks.len());
+
+        gate.result.resume.add_permits(1);
+        drive_until(&mut reconciliation, &gate.allocation.arrivals, 1).await?;
+        assert_eq!(adapter.events().len(), committed_events.len() + 1);
+        assert_eq!(gate.finished.available_permits(), 1);
+        gate.result.resume.add_permits(1);
+        drive_until(&mut reconciliation, &gate.finished, 2)
+            .await
+            .context("sibling readiness stopped during allocation")?;
+        gate.allocation.resume.add_permits(ready_tracks.len());
         real::timeout(Duration::from_secs(5), &mut reconciliation).await?
     };
     let runtime_states = database.runtime_observed_states()?;
@@ -3283,18 +3261,16 @@ fn seed_redis_runtime_port(paths: &PvPaths) -> Result<u16> {
 /// Polls the reconciliation in the test task so dropping the future exercises cancellation.
 async fn drive_until<T: Debug>(
     reconciliation: &mut (impl Future<Output = T> + Unpin),
-    timeout_seconds: u64,
-    ready: impl Fn() -> bool,
+    arrivals: &Semaphore,
+    count: u32,
 ) -> Result<()> {
-    real::timeout(Duration::from_secs(timeout_seconds), async {
-        while !ready() {
-            tokio::select! {
-                result = &mut *reconciliation => bail!("reconciliation finished early: {result:#?}"),
-                () = tokio::task::yield_now() => {}
-            }
+    tokio::select! {
+        result = reconciliation => bail!("reconciliation finished early: {result:#?}"),
+        permits = real::timeout(Duration::from_secs(5), arrivals.acquire_many(count)) => {
+            permits??.forget();
+            Ok(())
         }
-        Ok(())
-    }).await?
+    }
 }
 
 #[derive(Clone, Default)]
@@ -3302,7 +3278,6 @@ struct SqlFixture {
     events: Arc<Mutex<Vec<String>>>,
     failing_allocation: Option<&'static str>,
     gate: Option<Arc<ReadinessWaveGate>>,
-    allocation_gate: Option<Arc<Semaphore>>,
 }
 
 impl SqlFixture {
@@ -3338,10 +3313,9 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
         context: &ManagedResourceRuntimeContext,
     ) -> Result<(), DaemonError> {
         if let Some(gate) = &self.gate
-            && gate.preparation_track.as_deref() == Some(context.track.as_str())
+            && gate.preparation_track == Some(context.track.as_str())
         {
-            gate.preparation_started.fetch_add(1, Ordering::SeqCst);
-            gate.preparation.acquire().await.unwrap().forget();
+            gate.preparation.pause().await;
         }
         Ok(())
     }
@@ -3376,13 +3350,9 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
                 let adapter = adapter.clone();
                 Box::pin(async move {
                     if let Some(gate) = &adapter.gate {
-                        gate.started.fetch_add(1, Ordering::SeqCst);
-                        let active = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
-                        gate.maximum_active.fetch_max(active, Ordering::SeqCst);
-                        gate.proceed.acquire().await.unwrap().forget();
-                        gate.ready_to_return.fetch_add(1, Ordering::SeqCst);
-                        gate.finish.acquire().await.unwrap().forget();
-                        gate.active.fetch_sub(1, Ordering::SeqCst);
+                        gate.probe.pause().await;
+                        gate.result.pause().await;
+                        gate.finished.add_permits(1);
                     } else {
                         adapter.record("readiness");
                     }
@@ -3410,11 +3380,9 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
         context: &ManagedResourceRuntimeContext,
         allocations: &[ResourceAllocationRecord],
     ) -> Result<(), DaemonError> {
-        if self.gate.is_some() {
+        if let Some(gate) = &self.gate {
             self.record(format!("allocation:{}", context.track));
-            if let Some(gate) = &self.allocation_gate {
-                gate.acquire().await.unwrap().forget();
-            }
+            gate.allocation.pause().await;
             return Ok(());
         }
         self.record("allocation");
@@ -3437,38 +3405,44 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
     }
 }
 
-struct ReadinessWaveGate {
-    started: AtomicUsize,
-    active: AtomicUsize,
-    maximum_active: AtomicUsize,
-    ready_to_return: AtomicUsize,
-    proceed: Semaphore,
-    finish: Semaphore,
-    preparation_track: Option<String>,
-    preparation_started: AtomicUsize,
-    preparation: Semaphore,
+struct Checkpoint {
+    arrivals: Semaphore,
+    resume: Semaphore,
 }
 
-impl ReadinessWaveGate {
-    fn new() -> Self {
+impl Checkpoint {
+    fn new(permits: usize) -> Self {
         Self {
-            started: AtomicUsize::new(0),
-            active: AtomicUsize::new(0),
-            maximum_active: AtomicUsize::new(0),
-            ready_to_return: AtomicUsize::new(0),
-            proceed: Semaphore::new(0),
-            finish: Semaphore::new(0),
-            preparation_track: None,
-            preparation_started: AtomicUsize::new(0),
-            preparation: Semaphore::new(0),
+            arrivals: Semaphore::new(0),
+            resume: Semaphore::new(permits),
         }
     }
 
-    fn with_gated_preparation(track: &str) -> Self {
-        Self {
-            preparation_track: Some(track.to_owned()),
-            ..Self::new()
-        }
+    async fn pause(&self) {
+        self.arrivals.add_permits(1);
+        self.resume.acquire().await.unwrap().forget();
+    }
+}
+
+struct ReadinessWaveGate {
+    preparation_track: Option<&'static str>,
+    preparation: Checkpoint,
+    probe: Checkpoint,
+    result: Checkpoint,
+    finished: Semaphore,
+    allocation: Checkpoint,
+}
+
+impl ReadinessWaveGate {
+    fn new(preparation_track: Option<&'static str>, allocations: usize) -> Arc<Self> {
+        Arc::new(Self {
+            preparation_track,
+            preparation: Checkpoint::new(0),
+            probe: Checkpoint::new(0),
+            result: Checkpoint::new(0),
+            finished: Semaphore::new(0),
+            allocation: Checkpoint::new(allocations),
+        })
     }
 }
 

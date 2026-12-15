@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::host::{IDLE_SHELL_LOOP, process_spec, runtime_metadata, wait_for_process_exit};
@@ -8,7 +7,8 @@ use crate::shell_single_quoted;
 use anyhow::{Context, Result, anyhow, ensure};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use daemon::{MonitorStop, StopSignal};
+use daemon::gateway::gateway_readiness_check;
+use daemon::{DaemonError, MonitorStop, StopSignal};
 use daemon::{
     ProcessSpec, READINESS_PROBE_TIMEOUT, ReadinessCheck, supervisor, wait_for_readiness,
 };
@@ -32,119 +32,94 @@ const READINESS: Limit = Limit::new("test readiness", Duration::from_secs(5));
 
 #[tokio::test]
 async fn tcp_readiness_succeeds_for_listening_ports_and_times_out() -> Result<()> {
-    let port = pv_fake::port()?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-
-    wait_for_readiness(
-        ReadinessCheck::Tcp {
-            host: "127.0.0.1".to_string(),
-            port,
-        },
-        &READINESS,
-    )
-    .await?;
-
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let check = ReadinessCheck::Tcp {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr()?.port(),
+    };
+    wait_for_readiness(check.clone(), &READINESS).await?;
     drop(listener);
     clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = wait_for_readiness(
-        ReadinessCheck::Tcp {
-            host: "127.0.0.1".to_string(),
-            port,
-        },
-        &READINESS,
-    )
-    .await;
+    assert!(wait_for_readiness(check, &READINESS).await.is_err());
+    Ok(())
+}
 
-    assert!(result.is_err());
+async fn http_listener() -> Result<(TcpListener, ReadinessCheck)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let check = ReadinessCheck::Http {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr()?.port(),
+        path: "/health".into(),
+    };
+    Ok((listener, check))
+}
 
+async fn respond(listener: &TcpListener, status: &str) -> Result<()> {
+    let (mut stream, _) = listener.accept().await?;
+    let _bytes = stream.read(&mut [0; 1024]).await?;
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+    stream.write_all(response.as_bytes()).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn readiness_timeout_reports_the_last_probe_failure() -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let accepted = Arc::clone(&connections);
-    let server = tokio::spawn(async move {
-        let result: Result<(), std::io::Error> = async {
-            loop {
-                let (mut stream, _address) = listener.accept().await?;
-                accepted.fetch_add(1, Ordering::SeqCst);
-                let mut request = [0_u8; 1024];
-                let _bytes = stream.read(&mut request).await?;
-                stream
-                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-                    .await?;
+    let clock = clock::install_fake_for_test();
+    for failed_once in [false, true] {
+        let (listener, check) = http_listener().await?;
+        let server = async {
+            if failed_once {
+                respond(&listener, "500 Internal Server Error").await?;
             }
-
-            #[expect(unreachable_code, reason = "test server runs until aborted")]
-            Ok(())
-        }
-        .await;
-
-        result
-    });
-
-    let fake_clock = clock::install_fake_for_test();
-    let check = ReadinessCheck::Http {
-        host: "127.0.0.1".to_string(),
-        port,
-        path: "/health".to_string(),
-    };
-    let (result, ()) = tokio::try_join!(
-        async { Ok::<_, anyhow::Error>(wait_for_readiness(check, &READINESS).await) },
-        async {
-            // A second connection means the first probe has failed.
-            while connections.load(Ordering::SeqCst) < 2 {
-                tokio::task::yield_now().await;
-            }
-            fake_clock.advance_when_waiting(&READINESS).await?;
-            Ok(())
-        },
-    )?;
-
-    assert!(
-        matches!(
-            &result,
-            Err(daemon::DaemonError::ReadinessTimedOut {
-                last_error: Some(reason),
-                ..
-            }) if reason.contains("HTTP readiness returned non-success status")
-        ),
-        "unexpected readiness result: {result:?}"
-    );
-    server.abort();
-
+            // Leave the connection open until the entire readiness budget expires.
+            let (held, _) = listener.accept().await?;
+            clock.advance_when_waiting(&READINESS).await?;
+            Ok::<_, anyhow::Error>(held)
+        };
+        let (result, held) = real::timeout(Duration::from_secs(5), async {
+            tokio::join!(wait_for_readiness(check, &READINESS), server)
+        })
+        .await?;
+        drop(held?);
+        let Err(DaemonError::ReadinessTimedOut {
+            last_error: Some(reason),
+            ..
+        }) = result
+        else {
+            panic!("unexpected readiness result: {result:?}");
+        };
+        let expected = if failed_once {
+            "HTTP readiness returned non-success status"
+        } else {
+            "deadline has elapsed"
+        };
+        assert!(reason.contains(expected), "{reason}");
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn http_readiness_succeeds_for_successful_responses() -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio::spawn(async move {
-        let (mut stream, _address) = listener.accept().await?;
-        let mut request = [0_u8; 1024];
-        let _bytes = stream.read(&mut request).await?;
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-
-        Ok::<(), std::io::Error>(())
-    });
-
-    wait_for_readiness(
-        ReadinessCheck::Http {
-            host: "127.0.0.1".to_string(),
-            port,
-            path: "/health".to_string(),
-        },
-        &READINESS,
-    )
-    .await?;
-    server.await??;
-
+async fn http_readiness_succeeds_immediately_or_after_one_probe_hangs() -> Result<()> {
+    let clock = clock::install_fake_for_test();
+    for hang_once in [false, true] {
+        let (listener, check) = http_listener().await?;
+        let server = async {
+            let _held = if hang_once {
+                let (stream, _) = listener.accept().await?;
+                clock.advance_when_waiting(&READINESS_PROBE_TIMEOUT).await?;
+                Some(stream)
+            } else {
+                None
+            };
+            respond(&listener, "200 OK").await
+        };
+        let (result, served) = real::timeout(Duration::from_secs(5), async {
+            tokio::join!(wait_for_readiness(check, &READINESS), server)
+        })
+        .await?;
+        served?;
+        result?;
+    }
     Ok(())
 }
 
@@ -220,16 +195,7 @@ async fn gateway_identity_readiness_rejects_generic_tcp_listeners() -> Result<()
 
     clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
     let result = wait_for_readiness(
-        ReadinessCheck::GatewayIdentity {
-            http_host: "127.0.0.1".to_owned(),
-            http_port,
-            https_host: "127.0.0.1".to_owned(),
-            https_port,
-            server_name: "pv-gateway.localhost".to_owned(),
-            path: "/__pv/health".to_owned(),
-            expected_body: "pv-gateway-health-v2".to_owned(),
-            ca_certificate_path,
-        },
+        gateway_readiness_check(http_port, https_port, &ca_certificate_path),
         &READINESS,
     )
     .await;
@@ -237,80 +203,6 @@ async fn gateway_identity_readiness_rejects_generic_tcp_listeners() -> Result<()
     assert!(result.is_err());
     drop(http_listener);
     drop(https_listener);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn http_readiness_times_out_even_when_the_server_keeps_the_socket_open() -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio::spawn(async move {
-        let (_stream, _address) = listener.accept().await?;
-        std::future::pending::<()>().await;
-
-        Ok::<(), std::io::Error>(())
-    });
-
-    clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = real::timeout(
-        Duration::from_secs(5),
-        wait_for_readiness(
-            ReadinessCheck::Http {
-                host: "127.0.0.1".to_string(),
-                port,
-                path: "/health".to_string(),
-            },
-            &READINESS,
-        ),
-    )
-    .await?;
-
-    assert!(result.is_err());
-    server.abort();
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn readiness_retries_after_one_probe_hangs() -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let hanging_probe_accepted = Arc::new(AtomicBool::new(false));
-    let accepted = Arc::clone(&hanging_probe_accepted);
-    let server = tokio::spawn(async move {
-        let (_hanging_stream, _address) = listener.accept().await?;
-        accepted.store(true, Ordering::SeqCst);
-        let (mut stream, _address) = listener.accept().await?;
-        let mut request = [0_u8; 1024];
-        let _bytes = stream.read(&mut request).await?;
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-
-        Ok::<(), std::io::Error>(())
-    });
-
-    let fake_clock = clock::install_fake_for_test();
-    let check = ReadinessCheck::Http {
-        host: "127.0.0.1".to_string(),
-        port,
-        path: "/health".to_string(),
-    };
-    tokio::try_join!(
-        async { Ok::<_, anyhow::Error>(wait_for_readiness(check, &READINESS).await?) },
-        async {
-            // The first probe hangs until its own limit passes; the second one succeeds.
-            while !hanging_probe_accepted.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-            fake_clock
-                .advance_when_waiting(&READINESS_PROBE_TIMEOUT)
-                .await?;
-            Ok(())
-        },
-    )?;
-    server.await??;
 
     Ok(())
 }

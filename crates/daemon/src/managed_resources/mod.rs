@@ -1581,10 +1581,7 @@ async fn stop_undemanded_catalog_runtimes(
             continue;
         }
 
-        if track.resource_name == "postgres"
-            && track.desired_state == ManagedResourceDesiredState::Installed
-            && track.current_artifact_path.is_some()
-        {
+        if track.resource_name == "postgres" && track.has_desired_artifact() {
             resources::ensure_postgres_user_config(paths, &track.track)?;
         }
         stop_resource_runtime(paths, database, &track).await?;

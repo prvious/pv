@@ -7,8 +7,8 @@ use config::ProjectConfigFile;
 use futures_util::{StreamExt, stream};
 use platform::clock::{self, Limit};
 use state::{
-    Database, ManagedResourceDesiredState, PortAssignment, ProjectMode, ProjectRecord, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject,
+    Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PortAssignment, ProjectMode,
+    ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::DaemonError;
@@ -83,7 +83,7 @@ impl RuntimeRecoveryBackoff {
         let desired_subjects = scan
             .observations
             .iter()
-            .map(|observation| observation.subject.clone())
+            .map(|observation| &observation.subject)
             .collect::<BTreeSet<_>>();
         self.entries
             .retain(|subject, _entry| desired_subjects.contains(subject));
@@ -137,7 +137,7 @@ impl RuntimeRecoveryBackoff {
             };
             let healthy_since = *entry.healthy_since.get_or_insert(now);
             if now.duration_since(healthy_since) >= HEALTHY_RESET_INTERVAL {
-                reset_subjects.push(observation.subject.clone());
+                reset_subjects.push(&observation.subject);
             }
         }
         if reset_subjects.is_empty() {
@@ -146,7 +146,7 @@ impl RuntimeRecoveryBackoff {
 
         let mut database = Database::open(paths)?;
         let observed_states = database.runtime_observed_states()?;
-        for subject in &reset_subjects {
+        for &subject in &reset_subjects {
             let exhausted = observed_states.iter().any(|observed| {
                 observed.subject == *subject
                     && observed.status == RuntimeObservedStatus::Failed
@@ -161,7 +161,7 @@ impl RuntimeRecoveryBackoff {
             }
         }
         for subject in reset_subjects {
-            self.entries.remove(&subject);
+            self.entries.remove(subject);
         }
 
         Ok(())
@@ -198,11 +198,11 @@ impl RuntimeRecoveryBackoff {
             .observations
             .iter()
             .filter(|observation| !observation.healthy)
-            .filter_map(|observation| {
+            .map(|observation| &observation.subject)
+            .filter(|subject| {
                 self.entries
-                    .get(&observation.subject)
-                    .filter(|entry| entry.attempts >= RUNTIME_RETRY_DELAYS.len())
-                    .map(|_entry| observation.subject.clone())
+                    .get(*subject)
+                    .is_some_and(|entry| entry.attempts >= RUNTIME_RETRY_DELAYS.len())
             })
             .collect::<Vec<_>>();
         if subjects.is_empty() {
@@ -213,7 +213,7 @@ impl RuntimeRecoveryBackoff {
         let observed_states = database.runtime_observed_states()?;
         for subject in subjects {
             if observed_states.iter().any(|observed| {
-                observed.subject == subject
+                observed.subject == *subject
                     && observed.status == RuntimeObservedStatus::Failed
                     && observed
                         .message
@@ -223,7 +223,7 @@ impl RuntimeRecoveryBackoff {
                 continue;
             }
             database.record_runtime_observed_snapshot(
-                subject,
+                subject.clone(),
                 RuntimeObservedStatus::Failed,
                 Some(RUNTIME_RECOVERY_EXHAUSTED),
             )?;
@@ -303,10 +303,7 @@ fn collect_runtime_health_probes(
     let tracks = database.managed_resource_tracks()?;
     let mut probes = Vec::new();
 
-    if let Some(caddy) = tracks
-        .iter()
-        .find(|track| track.resource_name == "caddy" && track.track == "2" && track.is_installed())
-    {
+    if let Some(caddy) = ManagedResourceTrackRecord::installed(&tracks, "caddy", "2") {
         let readiness = gateway_readiness_check(
             gateway_http_port,
             gateway_https_port,
@@ -348,14 +345,10 @@ fn collect_runtime_health_probes(
         // targeted Project reconciliation, so health recovery must not keep retrying it.
         // Existing installation failure diagnostics stay authoritative until an explicit
         // installing path records the artifact.
-        let Some(artifact_root) = tracks
-            .iter()
-            .find(|track| {
-                track.resource_name == "frankenphp"
-                    && track.track == php_track
-                    && track.desired_state == ManagedResourceDesiredState::Installed
-            })
-            .and_then(|track| track.current_artifact_path.as_deref())
+        let Some(artifact_root) =
+            ManagedResourceTrackRecord::find(&tracks, "frankenphp", php_track)
+                .filter(|track| track.desired_state == ManagedResourceDesiredState::Installed)
+                .and_then(|track| track.current_artifact_path.as_deref())
         else {
             continue;
         };
@@ -721,61 +714,32 @@ mod tests {
     }
 
     #[test]
-    fn scan_errors_preserve_retry_deadlines_without_consuming_attempts() -> anyhow::Result<()> {
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let detected_at = clock::now();
-        backoff.scopes_due(detected_at, &scan(false)?);
-
-        let before_deadline = detected_at + Duration::from_millis(500);
-        assert_eq!(
-            backoff.next_scan_at(before_deadline),
-            detected_at + Duration::from_secs(1)
-        );
-
-        let after_deadline = detected_at + Duration::from_secs(2);
-        let retry_at = after_deadline + Duration::from_secs(1);
-        assert_eq!(backoff.next_scan_at(after_deadline), retry_at);
-        backoff.entries.insert(
-            RuntimeSubject::Gateway,
-            RuntimeRecoveryEntry::after_failure(after_deadline - Duration::from_millis(500), 0),
-        );
-        assert_eq!(
-            backoff.next_scan_at(after_deadline),
-            after_deadline + Duration::from_millis(500)
-        );
-        assert_eq!(accept_due(&mut backoff, retry_at, &scan(false)?).len(), 1);
-        assert_eq!(
-            backoff.next_scan_at(retry_at),
-            retry_at + Duration::from_secs(5)
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn retry_attempt_advances_only_after_accepted_dispatch() -> anyhow::Result<()> {
+    fn scan_errors_and_unaccepted_dispatch_preserve_retry_attempts() -> anyhow::Result<()> {
         let mut backoff = RuntimeRecoveryBackoff::default();
         let scan = scan(false)?;
-        let detected_at = clock::now();
-        assert!(backoff.scopes_due(detected_at, &scan).is_empty());
+        let start = clock::now();
+        let second = Duration::from_secs(1);
+        let half = Duration::from_millis(500);
+        assert!(backoff.scopes_due(start, &scan).is_empty());
+        let due = start + second;
+        assert_eq!(backoff.next_scan_at(start + half), due);
+        let pending = backoff.scopes_due(due, &scan);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(backoff.scopes_due(due, &scan), pending);
+        assert_eq!(backoff.next_scan_at(due), due + second);
 
-        let due_at = detected_at + Duration::from_secs(1);
-        let due_scopes = backoff.scopes_due(due_at, &scan);
-        assert_eq!(due_scopes.len(), 1);
-        assert_eq!(backoff.scopes_due(due_at, &scan), due_scopes);
-        assert_eq!(
-            backoff.next_scan_at(due_at),
-            due_at + Duration::from_secs(1)
+        // A failed scan leaves overdue work pending. Earlier deadlines still win.
+        let overdue = due + second;
+        let retry = overdue + second;
+        assert_eq!(backoff.next_scan_at(overdue), retry);
+        backoff.entries.insert(
+            RuntimeSubject::Gateway,
+            RuntimeRecoveryEntry::after_failure(overdue - half, 0),
         );
-
-        let accepted_at = due_at + Duration::from_secs(1);
-        assert_eq!(accept_due(&mut backoff, accepted_at, &scan), due_scopes);
-        assert!(backoff.scopes_due(accepted_at, &scan).is_empty());
-        assert_eq!(
-            backoff.next_scan_at(accepted_at),
-            accepted_at + Duration::from_secs(5)
-        );
-
+        assert_eq!(backoff.next_scan_at(overdue), overdue + half);
+        assert_eq!(accept_due(&mut backoff, retry, &scan), pending);
+        assert!(backoff.scopes_due(retry, &scan).is_empty());
+        assert_eq!(backoff.next_scan_at(retry), retry + Duration::from_secs(5));
         Ok(())
     }
 
@@ -843,6 +807,18 @@ mod tests {
         Ok(scan)
     }
 
+    fn assert_unhealthy(
+        scan: &RuntimeHealthScan,
+        subject: RuntimeSubject,
+        scope: ReconciliationScope,
+    ) {
+        assert_eq!(scan.observations.len(), 1);
+        let observation = &scan.observations[0];
+        assert_eq!(observation.subject, subject);
+        assert_eq!(observation.scopes, BTreeSet::from([scope]));
+        assert!(!observation.healthy);
+    }
+
     #[tokio::test]
     async fn scanner_requires_complete_artifacts_and_only_probes_caddy_two() -> anyhow::Result<()> {
         let (tempdir, paths) = test_home()?;
@@ -872,13 +848,11 @@ mod tests {
             &paths.resources().join("caddy/2"),
         )?;
         let scan = scan_read_only(&paths).await?;
-        assert_eq!(scan.observations.len(), 1);
-        assert_eq!(scan.observations[0].subject, RuntimeSubject::Gateway);
-        assert_eq!(
-            scan.observations[0].scopes,
-            BTreeSet::from([ReconciliationScope::resource("caddy", "2")?])
+        assert_unhealthy(
+            &scan,
+            RuntimeSubject::Gateway,
+            ReconciliationScope::resource("caddy", "2")?,
         );
-
         Ok(())
     }
 
@@ -895,14 +869,11 @@ mod tests {
         )?;
         assert!(database.assigned_ports()?.is_empty());
         let scan = scan_read_only(&paths).await?;
-        assert_eq!(scan.observations.len(), 1);
-        let worker = &scan.observations[0];
-        assert_eq!(worker.subject, RuntimeSubject::php_worker("8.4"));
-        assert_eq!(
-            worker.scopes,
-            BTreeSet::from([ReconciliationScope::project(id)?])
+        assert_unhealthy(
+            &scan,
+            RuntimeSubject::php_worker("8.4"),
+            ReconciliationScope::project(id)?,
         );
-        assert!(!worker.healthy);
         // A missing CA must not prevent worker inspection.
         assert_eq!(scan.errors.len(), 1);
         assert_eq!(scan.errors[0].subject, "project_tls");
@@ -963,7 +934,7 @@ mod tests {
         state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
         let mut database = Database::open(&paths)?;
-        link_runtime_project(&mut database, tempdir.path(), "project", "8.4")?;
+        let id = link_runtime_project(&mut database, tempdir.path(), "project", "8.4")?;
         let runtime = prepare_worker_artifact(&mut database, tempdir.path(), "8.4")?;
         let _listener = assign_php_worker_listener(&mut database, "8.4")?;
         drop(database);
@@ -998,12 +969,11 @@ mod tests {
             unapplied_scan,
             stale_scan,
         ] {
-            assert_eq!(scan.observations.len(), 1);
-            assert_eq!(
-                scan.observations[0].subject,
-                RuntimeSubject::php_worker("8.4")
+            assert_unhealthy(
+                &scan,
+                RuntimeSubject::php_worker("8.4"),
+                ReconciliationScope::project(&id)?,
             );
-            assert!(!scan.observations[0].healthy);
         }
 
         Ok(())
@@ -1036,16 +1006,11 @@ mod tests {
 
         let scan = scan_read_only(&paths).await?;
 
-        assert_eq!(scan.observations.len(), 1);
-        assert_eq!(
-            scan.observations[0].subject,
-            RuntimeSubject::resource("redis", "8.2")
+        assert_unhealthy(
+            &scan,
+            RuntimeSubject::resource("redis", "8.2"),
+            ReconciliationScope::resource("redis", "8.2")?,
         );
-        assert_eq!(
-            scan.observations[0].scopes,
-            BTreeSet::from([ReconciliationScope::resource("redis", "8.2")?])
-        );
-        assert!(!scan.observations[0].healthy);
         assert!(!state::fs::path_entry_exists(&config_path)?);
         assert!(!state::fs::path_entry_exists(&data_dir)?);
         Ok(())

@@ -1,11 +1,13 @@
 #[cfg(target_os = "macos")]
 use crate::daemon_fixture::JOB_STATUS_WAIT_TIMEOUT;
 use crate::daemon_fixture::{
-    JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, job_request, open_request,
-    propagate_after_cleanup, request_lines, request_lines_from_bytes, seed_foundation_caddy,
-    seed_foundation_caddy_with, start_without_adapters, wait_for_finished_job,
-    wait_for_job_scope_status, wait_for_succeeded_job_count, wait_for_succeeded_job_scope,
+    JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, advance_to_health_recovery, job_request,
+    open_request, propagate_after_cleanup, request_lines, request_lines_from_bytes,
+    seed_foundation_caddy, seed_foundation_caddy_with, start_without_adapters,
+    wait_for_finished_job, wait_for_job_scope_status, wait_for_succeeded_job_count,
+    wait_for_succeeded_job_scope,
 };
+use crate::host::{daemon_log_events, reconciliation_phase_events};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
@@ -109,17 +111,8 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
         .iter()
         .find(|job| job.kind == "reconcile" && job.scope == "system")
         .map(|job| job.id.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing system reconciliation job"))?;
-    let log = state::fs::read_to_string(&paths.daemon_log())?;
-    let mut phase_events = log
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|event| {
-            event["event"] == "reconciliation_phase_completed" && event["job_id"] == job_id
-        })
-        .collect::<Vec<_>>();
+        .context("missing system reconciliation job")?;
+    let mut phase_events = reconciliation_phase_events(&paths, job_id)?;
     for event in &mut phase_events {
         assert!(event["elapsed_ms"].as_u64().is_some());
         if event["phase"] == "finalization" {
@@ -160,7 +153,7 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
         .recent_jobs()?
         .into_iter()
         .find(|job| job.scope == "resource:caddy:2")
-        .ok_or_else(|| anyhow!("missing Gateway reconciliation job"))?;
+        .context("missing Gateway reconciliation job")?;
     assert_eq!(job.status, JobStatus::Failed);
 
     let selected_events = lines
@@ -185,17 +178,9 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
         assert_eq!(event["job_id"], job.id);
     }
 
-    let log = state::fs::read_to_string(&paths.daemon_log())?;
-    let phases = log
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?
+    let phases = reconciliation_phase_events(&paths, &job.id)?
         .into_iter()
-        .filter(|event| {
-            event["event"] == "reconciliation_phase_completed"
-                && event["job_id"] == job.id
-                && event["phase"] == "gateway"
-        })
+        .filter(|event| event["phase"] == "gateway")
         .map(|event| {
             assert!(event["elapsed_ms"].as_u64().is_some());
             (
@@ -487,11 +472,7 @@ async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Resul
             }
         }
 
-        let log = state::fs::read_to_string(&paths.daemon_log())?;
-        let events = log
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?
+        let events = daemon_log_events(&paths)?
             .into_iter()
             .filter(|event| {
                 matches!(
@@ -553,32 +534,17 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
         clock::poll(Duration::from_millis(100)).await;
         let gateway =
             daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
-                .ok_or_else(|| anyhow!("Gateway was not running after startup"))?;
+                .context("Gateway was not running after startup")?;
         let gateway_pid = gateway.pid();
         gateway.stop(Duration::from_secs(1)).await?;
 
         let jobs_before_first_scan = Database::open(&paths)?.recent_jobs()?;
-        // The first scan records the failure; recovery runs on the 1 s retry scan.
-        clock
-            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
-            .await?;
-        clock
-            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
-            .await?;
+        advance_to_health_recovery(clock).await?;
         wait_for_succeeded_job_scope(&paths, "resource:caddy:2").await?;
         let recovered_gateway =
             daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
-                .ok_or_else(|| anyhow!("health recovery did not restart the Gateway"))?;
-        let (http_port, _https_port) = host.gateway_listeners.ports();
-        daemon::wait_for_readiness(
-            daemon::ReadinessCheck::Http {
-                host: "127.0.0.1".to_owned(),
-                port: http_port,
-                path: "/__pv/health".to_owned(),
-            },
-            &RUNTIME_READINESS,
-        )
-        .await?;
+                .context("health recovery did not restart the Gateway")?;
+        wait_for_gateway_health(&host).await?;
 
         Ok::<_, anyhow::Error>((
             jobs_during_startup,
@@ -614,17 +580,11 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     wait_for_seeded_worker(&paths, "8.4", worker_port).await?;
     let (worker_fake, release_validation) = install_worker_validation_barrier(&paths)?;
     let worker = daemon::supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
-        .ok_or_else(|| anyhow!("worker was not running before health recovery"))?;
+        .context("worker was not running before health recovery")?;
     worker.stop(Duration::from_secs(1)).await?;
     state::fs::remove_file_if_exists(&paths.worker_runtime_metadata("8.4"))?;
 
-    // The first scan records the failure; recovery runs on the 1 s retry scan.
-    clock
-        .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
-        .await?;
-    clock
-        .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
-        .await?;
+    advance_to_health_recovery(clock).await?;
     wait_for_fake_hold(&worker_fake).await?;
     let job =
         wait_for_job_scope_status(&paths, &format!("project:{project_id}"), JobStatus::Running)
@@ -709,39 +669,45 @@ async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Re
 }
 
 #[tokio::test]
-async fn startup_reconciliation_starts_then_adopts_gateway_across_daemon_restart() -> Result<()> {
+async fn startup_adopts_a_live_gateway_and_replaces_a_killed_one() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        gateway_guard.start(host.clone()).await?;
-        wait_for_succeeded_job_id(&paths, "job_000001").await?;
-        let initial_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?
-            .as_raw_pid()
-            .to_string();
-
+        let initial = gateway_guard
+            .start_gateway(host.clone(), "job_000001")
+            .await?;
         gateway_guard.shutdown_daemon().await?;
-
-        gateway_guard.start(host).await?;
-        wait_for_succeeded_job_id(&paths, "job_000002").await?;
-        let adopted_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?
-            .as_raw_pid()
-            .to_string();
+        let adopted = gateway_guard
+            .start_gateway(host.clone(), "job_000002")
+            .await?;
+        ensure!(
+            adopted == initial,
+            "expected to adopt {initial:?}, got {adopted:?}"
+        );
         let jobs = Database::open(&paths)?.recent_jobs()?;
 
-        Ok::<_, anyhow::Error>((initial_pid, adopted_pid, jobs))
+        // The Gateway's monitor outlives the daemon and holds the exit for the next one.
+        gateway_guard.shutdown_daemon().await?;
+        kill_process_group(adopted, Signal::KILL)?;
+        let replacement = gateway_guard.start_gateway(host, "job_000003").await?;
+        Ok((jobs, adopted, replacement))
     }
     .await;
-    let (initial_pid, adopted_pid, jobs) = gateway_guard.finish(result).await?;
+    let (jobs, adopted, replacement) = gateway_guard.finish(result).await?;
 
-    assert_eq!(adopted_pid, initial_pid);
     assert_eq!(jobs.len(), 2);
     assert!(jobs.iter().all(|job| {
         job.kind == "reconcile" && job.scope == "system" && job.status == JobStatus::Succeeded
     }));
-
+    assert_ne!(replacement, adopted);
+    let exit = daemon_log_events(&paths)?
+        .into_iter()
+        .find(|event| event["event"] == "runtime_exited" && event["subject"] == "gateway")
+        .context("missing gateway exit")?;
+    assert_eq!(exit["exit"], "signal 9");
     Ok(())
 }
 
@@ -765,21 +731,22 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        gateway_guard.start(host.clone()).await?;
-        wait_for_succeeded_job_id(&paths, "job_000001").await?;
-        let started_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
+        let started_pid = gateway_guard
+            .start_gateway(host.clone(), "job_000001")
+            .await?;
 
         // Linking and unlinking a Project each make the next daemon reload the Gateway.
         gateway_guard.shutdown_daemon().await?;
         let second = Database::open(&paths)?
             .link_project(project_input(&second_project, "second.test", None))?
             .project;
-        gateway_guard.start(host.clone()).await?;
-        wait_for_succeeded_job_id(&paths, "job_000002").await?;
+        let linked_pid = gateway_guard
+            .start_gateway(host.clone(), "job_000002")
+            .await?;
+        ensure!(linked_pid == started_pid, "linking restarted the Gateway");
         gateway_guard.shutdown_daemon().await?;
         Database::open(&paths)?.unlink_project(&second.id)?;
-        gateway_guard.start(host).await?;
-        wait_for_succeeded_job_id(&paths, "job_000003").await?;
+        gateway_guard.start_gateway(host, "job_000003").await?;
         daemon::wait_for_readiness(
             daemon::gateway::gateway_readiness_check(
                 http_port,
@@ -947,46 +914,6 @@ fn inherited_sockets(fake: &InstalledFake) -> Result<InheritedSockets> {
     }
 
     Ok(InheritedSockets { runs, others })
-}
-
-#[tokio::test]
-async fn startup_reconciliation_logs_and_replaces_a_gateway_killed_while_the_daemon_was_down()
--> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    seed_foundation_caddy(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
-
-    let result = async {
-        gateway_guard.start(host.clone()).await?;
-        wait_for_succeeded_job_id(&paths, "job_000001").await?;
-        let killed_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
-        gateway_guard.shutdown_daemon().await?;
-        // The Gateway's monitor outlives the daemon and holds the exit for the next one.
-        kill_process_group(killed_pid, Signal::KILL)?;
-
-        gateway_guard.start(host).await?;
-        wait_for_succeeded_job_id(&paths, "job_000002").await?;
-        let replacement_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
-
-        Ok::<_, anyhow::Error>((killed_pid, replacement_pid))
-    }
-    .await;
-    let (killed_pid, replacement_pid) = gateway_guard.finish(result).await?;
-
-    assert_ne!(replacement_pid, killed_pid);
-    let log = state::fs::read_to_string(&paths.daemon_log())?;
-    let gateway_exits = log
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|event| event["event"] == "runtime_exited" && event["subject"] == "gateway")
-        .map(|event| event["exit"].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(gateway_exits.first(), Some(&json!("signal 9")));
-
-    Ok(())
 }
 
 #[tokio::test]
@@ -1414,12 +1341,26 @@ fn fake_ran_after_hold(fake: &InstalledFake) -> Result<bool> {
     }))
 }
 
+async fn wait_for_gateway_health(host: &HostIntegration) -> Result<()> {
+    let (http_port, _https_port) = host.gateway_listeners.ports();
+    daemon::wait_for_readiness(
+        daemon::ReadinessCheck::Http {
+            host: "127.0.0.1".to_owned(),
+            port: http_port,
+            path: "/__pv/health".to_owned(),
+        },
+        &RUNTIME_READINESS,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Waits until the seeded worker is adoptable and serving `port`, and returns its PID, which must
 /// not change while it becomes ready.
 async fn wait_for_seeded_worker(paths: &PvPaths, php_track: &str, port: u16) -> Result<u32> {
     let recorded_pid =
         daemon::supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(php_track))?
-            .ok_or_else(|| anyhow!("seeded FrankenPHP runtime was not adoptable"))?
+            .context("seeded FrankenPHP runtime was not adoptable")?
             .pid();
     daemon::wait_for_readiness(
         daemon::ReadinessCheck::Tcp {
@@ -1431,7 +1372,7 @@ async fn wait_for_seeded_worker(paths: &PvPaths, php_track: &str, port: u16) -> 
     .await?;
     let published_pid =
         daemon::supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(php_track))?
-            .ok_or_else(|| anyhow!("seeded FrankenPHP runtime was not adoptable after readiness"))?
+            .context("seeded FrankenPHP runtime was not adoptable after readiness")?
             .pid();
     if published_pid != recorded_pid {
         return Err(anyhow!(
@@ -1473,6 +1414,12 @@ impl<'a> SeededGatewayGuard<'a> {
             .await?,
         );
         Ok(())
+    }
+
+    async fn start_gateway(&mut self, host: HostIntegration, id: &str) -> Result<Pid> {
+        self.start(host).await?;
+        wait_for_succeeded_job_id(self.paths, id).await?;
+        recorded_runtime_pid(&self.paths.gateway_runtime_metadata())
     }
 
     async fn shutdown_daemon(&mut self) -> Result<()> {
@@ -1591,7 +1538,7 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
         .projects()?
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow!("expected linked project"))?;
+        .context("expected linked project")?;
 
     assert_eq!(
         completed.summary,
@@ -1638,13 +1585,13 @@ async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
     let target_workers = phases
         .iter()
         .find(|event| event["phase"] == "workers" && event["subject"] == "target_project")
-        .ok_or_else(|| anyhow!("missing target Project Workers phase"))?;
+        .context("missing target Project Workers phase")?;
     assert_eq!(target_workers["worker_count"], 0);
     assert_eq!(target_workers["project_count"], 0);
     let stale_workers = phases
         .iter()
         .find(|event| event["phase"] == "workers" && event["subject"] == "stale_workers")
-        .ok_or_else(|| anyhow!("missing stale Workers phase"))?;
+        .context("missing stale Workers phase")?;
     assert_eq!(stale_workers["worker_count"], 1);
     assert_eq!(stale_workers["project_count"], 1);
     assert!(
@@ -1662,7 +1609,7 @@ async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
         .iter()
         .find(|event| event["phase"] == "finalization")
         .and_then(|event| event["total_execution_ms"].as_u64())
-        .ok_or_else(|| anyhow!("missing finalization total_execution_ms"))?;
+        .context("missing finalization total_execution_ms")?;
     assert!(phase_total <= total_execution);
 
     Ok(())
@@ -1710,32 +1657,17 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
     .and_then(|result| result);
     let job_id = gateway_guard.finish(operation_result).await?;
 
-    let database = Database::open(&paths)?;
-    let job = database
-        .recent_jobs()?
-        .into_iter()
-        .find(|job| job.id == job_id)
-        .ok_or_else(|| anyhow!("missing targeted reconciliation job {job_id}"));
-    let log = state::fs::read_to_string(&paths.daemon_log());
-    let job = job?;
-    let phases = log?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|event| {
-            event["event"] == "reconciliation_phase_completed" && event["job_id"] == job_id
-        })
-        .collect();
-
-    Ok((job.status, phases))
+    let job = Database::open(&paths)?
+        .job(&job_id)?
+        .with_context(|| format!("missing targeted reconciliation job {job_id}"))?;
+    Ok((job.status, reconciliation_phase_events(&paths, &job_id)?))
 }
 
 fn required_response_job_id(lines: &[Value]) -> Result<&str> {
     lines
         .iter()
         .find_map(|line| line["job_id"].as_str())
-        .ok_or_else(|| anyhow!("daemon response did not include a job id"))
+        .context("daemon response did not include a job id")
 }
 
 #[tokio::test]
@@ -1755,7 +1687,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
     gateway_guard.shutdown_daemon().await?;
     let initial_worker =
         daemon::supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
-            .ok_or_else(|| anyhow!("worker was not running before health recovery"))?;
+            .context("worker was not running before health recovery")?;
     let initial_worker_pid = initial_worker.pid();
     write_fixture(&config_path, "php: [\n")?;
 
@@ -1764,13 +1696,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
         wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await?;
         initial_worker.stop(Duration::from_secs(1)).await?;
 
-        // The first scan records the failure; recovery runs on the 1 s retry scan.
-        clock
-            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
-            .await?;
-        clock
-            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
-            .await?;
+        advance_to_health_recovery(clock).await?;
         let job =
             wait_for_job_scope_status(&paths, &format!("project:{project_id}"), JobStatus::Failed)
                 .await
@@ -1779,16 +1705,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
         let recovered_worker_pid = wait_for_seeded_worker(&paths, "8.4", worker_port).await?;
 
         let database = Database::open(&paths)?;
-        let (http_port, _https_port) = host.gateway_listeners.ports();
-        daemon::wait_for_readiness(
-            daemon::ReadinessCheck::Http {
-                host: "127.0.0.1".to_owned(),
-                port: http_port,
-                path: "/__pv/health".to_owned(),
-            },
-            &RUNTIME_READINESS,
-        )
-        .await?;
+        wait_for_gateway_health(&host).await?;
         let runtime_states = database.runtime_observed_states()?;
 
         assert_ne!(recovered_worker_pid, initial_worker_pid);
@@ -1997,7 +1914,7 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
     pv_fake::seed_dns_port(&paths)?;
     let pid = std::process::id();
     let start_identity = platform::inspect_process_start_identity(pid)?
-        .ok_or_else(|| anyhow!("test process has no start identity"))?;
+        .context("test process has no start identity")?;
     let current_boot = platform::current_boot_session_id()?;
     let previous_boot =
         platform::BootSessionId::try_from("00000000-0000-0000-0000-000000000001".to_owned())?;
