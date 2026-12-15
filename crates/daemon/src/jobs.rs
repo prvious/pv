@@ -19,9 +19,8 @@ use crate::managed_resources::{
     verify_system_resource_installations,
 };
 use crate::project_env::{
-    DemandedResourceTrack, ProjectApplyOptions, ProjectApplyStage, ProjectDemand,
-    discover_project_demand, reconcile_project_env_with_runtime_catalog,
-    record_project_env_failure,
+    ProjectApplyOptions, ProjectApplyStage, ProjectDemand, discover_project_demand,
+    reconcile_project_env_with_runtime_catalog, record_project_env_failure,
 };
 use crate::reconciliation::{
     EnqueueResult, QueuedReconciliation, ReconciliationJobTiming, ReconciliationQueue,
@@ -34,8 +33,8 @@ use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, write_line};
 use resources::ManagedResourceCommandError;
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ProjectEnvObservedStatus,
-    ProjectRecord, PvPaths, ResourceAllocationStatus, RuntimeObservedStatus, RuntimeSubject,
-    StateError,
+    ProjectRecord, PvPaths, ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus,
+    RuntimeSubject, StateError,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -2521,9 +2520,9 @@ struct ProjectResourceInstall {
 
 async fn install_project_resources(
     paths: &PvPaths,
-    recorded_tracks: &BTreeSet<DemandedResourceTrack>,
+    recorded_tracks: &BTreeSet<ResourceTrack>,
     runtime_catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
     requested_php_extensions: bool,
 ) -> Result<ProjectResourceInstall, DaemonError> {
@@ -2581,7 +2580,7 @@ struct SystemProjectReconciliationReport {
 struct SystemProjectDemandReport {
     project_count: usize,
     fallback_count: usize,
-    resource_tracks: BTreeSet<DemandedResourceTrack>,
+    resource_tracks: BTreeSet<ResourceTrack>,
     project_demands: BTreeMap<String, ProjectDemand>,
 }
 
@@ -2603,7 +2602,7 @@ impl SystemProjectReconciliationReport {
 async fn reconcile_system_projects(
     paths: &PvPaths,
     runtime_catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
     project_demands: &BTreeMap<String, ProjectDemand>,
     stage: ProjectApplyStage,
     projects: &[ProjectRecord],
@@ -2656,7 +2655,7 @@ async fn reconcile_system_projects(
 /// Returns whether a new Project added resource demand that needs another full Resources pass.
 fn discover_late_system_project_demand(
     paths: &PvPaths,
-    resource_tracks: &mut BTreeSet<DemandedResourceTrack>,
+    resource_tracks: &mut BTreeSet<ResourceTrack>,
     project_demands: &mut BTreeMap<String, ProjectDemand>,
 ) -> Result<bool, DaemonError> {
     let database = Database::open(paths)?;
@@ -2706,7 +2705,7 @@ fn combined_system_reconciliation_error(mut failures: Vec<DaemonError>) -> Daemo
 async fn reconcile_system_resources_with_runtime_catalog_and_progress(
     paths: &PvPaths,
     runtime_catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
     let mut database = Database::open(paths)?;
@@ -2904,8 +2903,8 @@ mod tests {
     use state::{
         Database, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
-        ProjectEnvObservedWarningInput, ProjectManagedResourceInput, ProjectMode,
-        ProjectPhpRuntimeInput, ProjectReconciliationStateInput, PvPaths, ResourceAllocationInput,
+        ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
+        ProjectReconciliationStateInput, PvPaths, ResourceAllocationInput, ResourceTrack,
         RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex};
@@ -3322,10 +3321,7 @@ mod tests {
             ))?;
             projects.push(linked.project);
         }
-        let desired_resource = ProjectManagedResourceInput {
-            resource_name: "mailpit".to_owned(),
-            track: MAILPIT_TEST_TRACK.to_owned(),
-        };
+        let desired_resource = ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK);
         for project in &projects[..2] {
             database.replace_project_managed_resources(
                 &project.id,
@@ -3338,10 +3334,7 @@ mod tests {
             &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
         )?;
         database.record_runtime_observed_snapshot(
-            RuntimeSubject::Resource {
-                name: "mailpit".to_owned(),
-                track: MAILPIT_TEST_TRACK.to_owned(),
-            },
+            RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK),
             RuntimeObservedStatus::Running,
             Some("fixture mailpit readiness diagnostic"),
         )?;
@@ -3620,10 +3613,7 @@ mod tests {
                 if name != "unrelated" {
                     database.replace_project_managed_resources(
                         &project.id,
-                        &[ProjectManagedResourceInput {
-                            resource_name: "mailpit".to_owned(),
-                            track: MAILPIT_TEST_TRACK.to_owned(),
-                        }],
+                        &[ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)],
                     )?;
                 }
                 projects.push(project);
@@ -3654,11 +3644,7 @@ mod tests {
                 .iter()
                 .all(|content| content == previous_env);
             let runtime_failed = database.runtime_observed_states()?.iter().any(|observed| {
-                observed.subject
-                    == RuntimeSubject::Resource {
-                        name: "mailpit".to_owned(),
-                        track: MAILPIT_TEST_TRACK.to_owned(),
-                    }
+                observed.subject == RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK)
                     && observed.status == RuntimeObservedStatus::Failed
             });
             for project in &projects[..2] {
@@ -3756,10 +3742,7 @@ mod tests {
                 .project;
             database.replace_project_managed_resources(
                 &project.id,
-                &[ProjectManagedResourceInput {
-                    resource_name: "mailpit".to_owned(),
-                    track: MAILPIT_TEST_TRACK.to_owned(),
-                }],
+                &[ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)],
             )?;
             projects.push(project);
         }
@@ -3769,10 +3752,7 @@ mod tests {
             &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
         )?;
         database.record_runtime_observed_snapshot(
-            RuntimeSubject::Resource {
-                name: "mailpit".to_owned(),
-                track: MAILPIT_TEST_TRACK.to_owned(),
-            },
+            RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK),
             RuntimeObservedStatus::Running,
             Some("fixture mailpit readiness diagnostic"),
         )?;
@@ -3921,10 +3901,7 @@ mod tests {
                 .project;
             database.replace_project_managed_resources(
                 &project.id,
-                &[ProjectManagedResourceInput {
-                    resource_name: "mailpit".to_owned(),
-                    track: "1.0".to_owned(),
-                }],
+                &[ResourceTrack::new("mailpit", "1.0")],
             )?;
 
             if mode == served {
@@ -3962,10 +3939,7 @@ mod tests {
                 &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
             )?;
             database.record_runtime_observed_snapshot(
-                RuntimeSubject::Resource {
-                    name: "mailpit".to_owned(),
-                    track: "1.0".to_owned(),
-                },
+                RuntimeSubject::resource("mailpit", "1.0"),
                 RuntimeObservedStatus::Running,
                 Some("fixture mailpit readiness diagnostic"),
             )?;
@@ -4060,14 +4034,8 @@ mod tests {
             database.replace_project_managed_resources(
                 &project.id,
                 &[
-                    ProjectManagedResourceInput {
-                        resource_name: "mailpit".to_owned(),
-                        track: "1.0".to_owned(),
-                    },
-                    ProjectManagedResourceInput {
-                        resource_name: "mysql".to_owned(),
-                        track: "8.0".to_owned(),
-                    },
+                    ResourceTrack::new("mailpit", "1.0"),
+                    ResourceTrack::new("mysql", "8.0"),
                 ],
             )?;
             for (resource, track) in [("mailpit", "1.0"), ("mysql", "8.0")] {
@@ -4078,10 +4046,7 @@ mod tests {
                 )?;
             }
             database.record_runtime_observed_snapshot(
-                RuntimeSubject::Resource {
-                    name: "mailpit".to_owned(),
-                    track: "1.0".to_owned(),
-                },
+                RuntimeSubject::resource("mailpit", "1.0"),
                 RuntimeObservedStatus::Running,
                 Some("fixture mailpit readiness diagnostic"),
             )?;
@@ -4092,10 +4057,7 @@ mod tests {
                     &project.id,
                     "mysql",
                     "8.0",
-                    &[ResourceAllocationInput {
-                        allocation_name: "app".to_owned(),
-                        generated_name: generated,
-                    }],
+                    &[ResourceAllocationInput::new("app", generated)],
                 )?;
             }
             let catalog = RuntimeCatalog::without_adapters()?;
@@ -4121,10 +4083,7 @@ mod tests {
                 }
                 if let Some(status) = status {
                     database.record_runtime_observed_snapshot(
-                        RuntimeSubject::Resource {
-                            name: "mysql".to_owned(),
-                            track: "8.0".to_owned(),
-                        },
+                        RuntimeSubject::resource("mysql", "8.0"),
                         status,
                         Some("fixture mysql readiness diagnostic"),
                     )?;
@@ -4270,18 +4229,9 @@ mod tests {
         database.replace_project_managed_resources(
             &project.id,
             &[
-                ProjectManagedResourceInput {
-                    resource_name: "mailpit".to_owned(),
-                    track: "1.0".to_owned(),
-                },
-                ProjectManagedResourceInput {
-                    resource_name: "mysql".to_owned(),
-                    track: "8.0".to_owned(),
-                },
-                ProjectManagedResourceInput {
-                    resource_name: "rustfs".to_owned(),
-                    track: "1.0".to_owned(),
-                },
+                ResourceTrack::new("mailpit", "1.0"),
+                ResourceTrack::new("mysql", "8.0"),
+                ResourceTrack::new("rustfs", "1.0"),
             ],
         )?;
         let mysql_allocation = resources::generated_allocation_name("mysql", &project.slug, "app")?;
@@ -4289,10 +4239,7 @@ mod tests {
             &project.id,
             "mysql",
             "8.0",
-            &[ResourceAllocationInput {
-                allocation_name: "app".to_owned(),
-                generated_name: mysql_allocation,
-            }],
+            &[ResourceAllocationInput::new("app", mysql_allocation)],
         )?;
         database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
         let retired_allocation =
@@ -4301,10 +4248,7 @@ mod tests {
             &project.id,
             "rustfs",
             "1.0",
-            &[ResourceAllocationInput {
-                allocation_name: "retired".to_owned(),
-                generated_name: retired_allocation,
-            }],
+            &[ResourceAllocationInput::new("retired", retired_allocation)],
         )?;
         let uploads_allocation =
             resources::generated_allocation_name("rustfs", &project.slug, "uploads")?;
@@ -4312,10 +4256,7 @@ mod tests {
             &project.id,
             "rustfs",
             "1.0",
-            &[ResourceAllocationInput {
-                allocation_name: "uploads".to_owned(),
-                generated_name: uploads_allocation,
-            }],
+            &[ResourceAllocationInput::new("uploads", uploads_allocation)],
         )?;
         database.mark_resource_allocation_ready(
             &project.id,
@@ -4325,10 +4266,7 @@ mod tests {
             &BTreeMap::new(),
         )?;
         database.record_runtime_observed_snapshot(
-            RuntimeSubject::Resource {
-                name: "rustfs".to_owned(),
-                track: "1.0".to_owned(),
-            },
+            RuntimeSubject::resource("rustfs", "1.0"),
             RuntimeObservedStatus::Running,
             Some("fixture rustfs readiness diagnostic"),
         )?;
@@ -4372,19 +4310,13 @@ mod tests {
             database.link_project(project_input(&successful_path, "successful.test", None))?;
         database.replace_project_managed_resources(
             &successful.project.id,
-            &[ProjectManagedResourceInput {
-                resource_name: "redis".to_owned(),
-                track: "8.0".to_owned(),
-            }],
+            &[ResourceTrack::new("redis", "8.0")],
         )?;
         let failed_path = tempdir.path().join("failed");
         let failed = database.link_project(project_input(&failed_path, "failed.test", None))?;
         database.replace_project_managed_resources(
             &failed.project.id,
-            &[ProjectManagedResourceInput {
-                resource_name: "mailpit".to_owned(),
-                track: "1.0".to_owned(),
-            }],
+            &[ResourceTrack::new("mailpit", "1.0")],
         )?;
         drop(database);
 
@@ -5521,10 +5453,7 @@ mod tests {
         assert_eq!(demand.fallback_count, 0);
         assert_eq!(
             demand.resource_tracks,
-            BTreeSet::from([super::DemandedResourceTrack::new(
-                "mailpit",
-                MAILPIT_TEST_TRACK,
-            )])
+            BTreeSet::from([ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK,)])
         );
         for project_id in &project_ids {
             let project_demand = demand
@@ -5557,10 +5486,7 @@ mod tests {
         let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         database.replace_project_managed_resources(
             &linked.project.id,
-            &[ProjectManagedResourceInput {
-                resource_name: "redis".to_owned(),
-                track: "8.0".to_owned(),
-            }],
+            &[ResourceTrack::new("redis", "8.0")],
         )?;
         database.replace_project_php_runtime(
             &linked.project.id,
@@ -5581,9 +5507,9 @@ mod tests {
         assert_eq!(
             demand.resource_tracks,
             BTreeSet::from([
-                super::DemandedResourceTrack::new("frankenphp", "8.5"),
-                super::DemandedResourceTrack::new("php", "8.5"),
-                super::DemandedResourceTrack::new("redis", "8.0"),
+                ResourceTrack::new("frankenphp", "8.5"),
+                ResourceTrack::new("php", "8.5"),
+                ResourceTrack::new("redis", "8.0"),
             ])
         );
         assert_eq!(demand.fallback_count, 1);
@@ -5637,8 +5563,8 @@ mod tests {
             assert_eq!(
                 demand.resource_tracks,
                 BTreeSet::from([
-                    super::DemandedResourceTrack::new("php", "8.5"),
-                    super::DemandedResourceTrack::new("frankenphp", "8.5"),
+                    ResourceTrack::new("php", "8.5"),
+                    ResourceTrack::new("frankenphp", "8.5"),
                 ])
             );
 
@@ -5768,10 +5694,7 @@ mod tests {
         let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         database.replace_project_managed_resources(
             &linked.project.id,
-            &[ProjectManagedResourceInput {
-                resource_name: "mailpit".to_owned(),
-                track: MAILPIT_TEST_TRACK.to_owned(),
-            }],
+            &[ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)],
         )?;
         database.record_managed_resource_track_env_context(
             "mailpit",
@@ -5779,10 +5702,7 @@ mod tests {
             &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
         )?;
         database.record_runtime_observed_snapshot(
-            RuntimeSubject::Resource {
-                name: "mailpit".to_owned(),
-                track: MAILPIT_TEST_TRACK.to_owned(),
-            },
+            RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK),
             RuntimeObservedStatus::Running,
             Some("fixture mailpit readiness diagnostic"),
         )?;

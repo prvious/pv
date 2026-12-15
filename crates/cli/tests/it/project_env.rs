@@ -7,8 +7,8 @@ use camino_tempfile::tempdir;
 use config::ProjectConfigFile;
 use insta::assert_debug_snapshot;
 use state::{
-    Database, EnvContextValues, LinkProjectInput, ProjectManagedResourceInput, ProjectMode,
-    ProjectRecord, PvPaths, ResourceAllocationInput,
+    Database, EnvContextValues, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths,
+    ResourceAllocationInput, ResourceTrack,
 };
 
 #[test]
@@ -286,13 +286,8 @@ fn register_project_with_mode(
 
 fn record_mysql_context(home: &Utf8Path, project: &ProjectRecord) -> anyhow::Result<()> {
     let mut database = Database::open(&pv_paths(home))?;
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        }],
-    )?;
+    database
+        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
     database.record_managed_resource_track_env_context(
         "mysql",
         "8.0",
@@ -308,10 +303,7 @@ fn record_mysql_context(home: &Utf8Path, project: &ProjectRecord) -> anyhow::Res
         &project.id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app".to_string(),
-            generated_name: "acme_test_app".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app", "acme_test_app")],
     )?;
     database.mark_resource_allocation_ready(
         &project.id,

@@ -5,9 +5,7 @@ use crate::support::{TestEnvironment, run_pv};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use state::testing::project_input;
-use state::{
-    Database, ProjectManagedResourceInput, PvPaths, RuntimeObservedStatus, RuntimeSubject,
-};
+use state::{Database, PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject};
 
 #[test]
 fn mailpit_open_opens_running_dashboard_without_mutating_state() -> anyhow::Result<()> {
@@ -48,13 +46,8 @@ fn record_linked_mailpit_project(
         .link_project(project_input(project_path, "acme.test", None))?
         .project;
 
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mailpit".to_string(),
-            track: "1.0".to_string(),
-        }],
-    )?;
+    database
+        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mailpit", "1.0")])?;
     database.record_managed_resource_track_env_context(
         "mailpit",
         "1.0",
@@ -68,10 +61,7 @@ fn record_linked_mailpit_project(
         ]),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "mailpit".to_string(),
-            track: "1.0".to_string(),
-        },
+        RuntimeSubject::resource("mailpit", "1.0"),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;

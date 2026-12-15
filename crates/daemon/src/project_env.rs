@@ -14,9 +14,9 @@ use resources::{
 use state::{
     Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackDesiredInput,
     ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput,
-    ProjectManagedResourceInput, ProjectMode, ProjectPhpRuntimeInput,
-    ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceAllocationStatus, StateError,
+    ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
+    StateError,
 };
 
 use crate::DaemonError;
@@ -29,7 +29,7 @@ use crate::structured_log;
 pub(crate) struct ProjectEnvReconciliationSummary {
     message: &'static str,
     requested_php_extensions: bool,
-    recorded_tracks: BTreeSet<DemandedResourceTrack>,
+    recorded_tracks: BTreeSet<ResourceTrack>,
 }
 
 impl ProjectEnvReconciliationSummary {
@@ -37,7 +37,7 @@ impl ProjectEnvReconciliationSummary {
     /// declared backing resources plus the PHP pair when the Project configures PHP. The
     /// Resources phase installs exactly these, so install work is never timed inside a
     /// Project Apply span.
-    pub(crate) fn recorded_tracks(&self) -> &BTreeSet<DemandedResourceTrack> {
+    pub(crate) fn recorded_tracks(&self) -> &BTreeSet<ResourceTrack> {
         &self.recorded_tracks
     }
 }
@@ -94,18 +94,13 @@ impl<'a> ProjectApplyOptions<'a> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectResourcePlan {
-    pub(crate) resources: Vec<ProjectManagedResourceInput>,
-    pub(crate) allocations: BTreeMap<String, ProjectResourceAllocationPlan>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProjectResourceAllocationPlan {
-    pub(crate) allocations: Vec<ResourceAllocationInput>,
+    pub(crate) resources: Vec<ResourceTrack>,
+    pub(crate) allocations: BTreeMap<String, Vec<ResourceAllocationInput>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ProjectDemand {
-    pub(crate) resource_tracks: BTreeSet<DemandedResourceTrack>,
+    pub(crate) resource_tracks: BTreeSet<ResourceTrack>,
     resource_selections: BTreeMap<String, ProjectResourceTrackDemand>,
     pub(crate) php_track: Option<ProjectPhpTrackDemand>,
     /// Whether the Resources phase was given this demand's PHP pair to install, so a staged apply
@@ -154,21 +149,6 @@ impl ProjectPhpTrackDemand {
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct DemandedResourceTrack {
-    pub(crate) resource_name: String,
-    pub(crate) track: String,
-}
-
-impl DemandedResourceTrack {
-    pub(crate) fn new(resource_name: impl Into<String>, track: impl Into<String>) -> Self {
-        Self {
-            resource_name: resource_name.into(),
-            track: track.into(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedPhpRuntime {
     pub(crate) track: String,
@@ -197,7 +177,7 @@ pub(crate) async fn reconcile_project_env_with_runtime_catalog(
     project_id: &str,
     catalog: &RuntimeCatalog,
     discovered_demand: Option<&ProjectDemand>,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
     options: ProjectApplyOptions<'_>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
     let mut database = Database::open(paths)?;
@@ -401,17 +381,7 @@ fn project_demand_from_plan(
             )
         })
         .collect();
-    let mut resource_tracks = plan
-        .resources
-        .iter()
-        .map(|resource| {
-            DemandedResourceTrack::new(resource.resource_name.clone(), resource.track.clone())
-        })
-        .collect::<BTreeSet<_>>();
-    if let Some(track) = php_track.as_deref() {
-        resource_tracks.insert(DemandedResourceTrack::new("php", track));
-        resource_tracks.insert(DemandedResourceTrack::new("frankenphp", track));
-    }
+    let resource_tracks = recorded_demand_tracks(plan, php_track.as_deref());
 
     ProjectDemand {
         resource_tracks,
@@ -438,11 +408,11 @@ fn persisted_project_demand(
     let mut resource_tracks = database
         .project_managed_resources(&project.id)?
         .into_iter()
-        .map(|resource| DemandedResourceTrack::new(resource.resource_name, resource.track))
+        .map(|resource| ResourceTrack::new(resource.resource_name, resource.track))
         .collect::<BTreeSet<_>>();
     if let Some(track) = &project.php_runtime.track {
-        resource_tracks.insert(DemandedResourceTrack::new("php", track.clone()));
-        resource_tracks.insert(DemandedResourceTrack::new("frankenphp", track.clone()));
+        resource_tracks.insert(ResourceTrack::new("php", track.clone()));
+        resource_tracks.insert(ResourceTrack::new("frankenphp", track.clone()));
     }
 
     Ok(ProjectDemand {
@@ -462,7 +432,7 @@ async fn reconcile_loaded_project(
     project: &ProjectRecord,
     catalog: &RuntimeCatalog,
     discovered_demand: Option<&ProjectDemand>,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
     options: ProjectApplyOptions<'_>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
     let ProjectApplyOptions { stage, hooks } = options;
@@ -671,17 +641,11 @@ async fn reconcile_loaded_project(
 fn recorded_demand_tracks(
     plan: &ProjectResourcePlan,
     php_track: Option<&str>,
-) -> BTreeSet<DemandedResourceTrack> {
-    let mut tracks = plan
-        .resources
-        .iter()
-        .map(|resource| {
-            DemandedResourceTrack::new(resource.resource_name.clone(), resource.track.clone())
-        })
-        .collect::<BTreeSet<_>>();
+) -> BTreeSet<ResourceTrack> {
+    let mut tracks = plan.resources.iter().cloned().collect::<BTreeSet<_>>();
     if let Some(track) = php_track {
-        tracks.insert(DemandedResourceTrack::new("php", track));
-        tracks.insert(DemandedResourceTrack::new("frankenphp", track));
+        tracks.insert(ResourceTrack::new("php", track));
+        tracks.insert(ResourceTrack::new("frankenphp", track));
     }
 
     tracks
@@ -1196,10 +1160,7 @@ fn project_resource_plan(
             )?
         };
 
-        resources.push(ProjectManagedResourceInput {
-            resource_name: resource.clone(),
-            track: track.clone(),
-        });
+        resources.push(ResourceTrack::new(resource.clone(), track.clone()));
 
         let existing_allocations = database
             .resource_allocations(&project.id, resource)?
@@ -1211,16 +1172,13 @@ fn project_resource_plan(
             let generated_name =
                 allocation_generated_name(resource, project, allocation, &existing_allocations)?;
 
-            allocations.push(ResourceAllocationInput {
-                allocation_name: allocation.clone(),
+            allocations.push(ResourceAllocationInput::new(
+                allocation.clone(),
                 generated_name,
-            });
+            ));
         }
 
-        allocation_plans.insert(
-            resource.clone(),
-            ProjectResourceAllocationPlan { allocations },
-        );
+        allocation_plans.insert(resource.clone(), allocations);
     }
 
     Ok(ProjectResourcePlan {
@@ -1331,7 +1289,7 @@ fn apply_project_resource_plan(
             project_id,
             &resource.resource_name,
             &resource.track,
-            &allocation_plan.allocations,
+            allocation_plan,
         )?;
     }
 
@@ -1436,10 +1394,7 @@ fn validate_persisted_project_env_dependencies(
     let persisted_resources = database
         .project_managed_resources(&project.id)?
         .into_iter()
-        .map(|resource| ProjectManagedResourceInput {
-            resource_name: resource.resource_name,
-            track: resource.track,
-        })
+        .map(|resource| ResourceTrack::new(resource.resource_name, resource.track))
         .collect::<Vec<_>>();
     let resources_match = plan.resources == persisted_resources;
     let mut allocations_match = true;
@@ -1447,7 +1402,7 @@ fn validate_persisted_project_env_dependencies(
         let planned = plan
             .allocations
             .get(&resource.resource_name)
-            .map(|plan| plan.allocations.as_slice())
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let persisted = database
             .resource_allocations(&project.id, &resource.resource_name)?
@@ -1460,9 +1415,11 @@ fn validate_persisted_project_env_dependencies(
             && planned
                 == persisted
                     .into_iter()
-                    .map(|allocation| ResourceAllocationInput {
-                        allocation_name: allocation.allocation_name,
-                        generated_name: allocation.generated_name,
+                    .map(|allocation| {
+                        ResourceAllocationInput::new(
+                            allocation.allocation_name,
+                            allocation.generated_name,
+                        )
                     })
                     .collect::<Vec<_>>();
     }
@@ -1515,7 +1472,9 @@ fn validate_persisted_project_env_dependencies(
             &project.id,
             &resource.resource_name,
             &resource.track,
-            plan.allocations.get(&resource.resource_name),
+            plan.allocations
+                .get(&resource.resource_name)
+                .map(Vec::as_slice),
         )?;
     }
     let observations = database.runtime_observed_states()?;
@@ -1642,7 +1601,9 @@ fn project_env_context_for_plan(
             &project.id,
             &resource.resource_name,
             &resource.track,
-            plan.allocations.get(&resource.resource_name),
+            plan.allocations
+                .get(&resource.resource_name)
+                .map(Vec::as_slice),
         )?;
         let track = database.managed_resource_track(&resource.resource_name, &resource.track)?;
         if track.env.is_empty() {
@@ -1693,7 +1654,7 @@ fn planned_allocation_contexts(
     project_id: &str,
     resource_name: &str,
     track: &str,
-    allocation_plan: Option<&ProjectResourceAllocationPlan>,
+    allocation_plan: Option<&[ResourceAllocationInput]>,
 ) -> Result<BTreeMap<String, AllocationEnvContext>, DaemonError> {
     let Some(allocation_plan) = allocation_plan else {
         return Ok(BTreeMap::new());
@@ -1705,7 +1666,7 @@ fn planned_allocation_contexts(
         .collect::<BTreeMap<_, _>>();
     let mut allocations = BTreeMap::new();
 
-    for allocation in &allocation_plan.allocations {
+    for allocation in allocation_plan {
         let Some(existing) = existing_allocations.get(&allocation.allocation_name) else {
             return Err(config::ConfigError::MissingAllocationEnvContext {
                 resource: resource_name.to_string(),

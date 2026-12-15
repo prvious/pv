@@ -29,19 +29,15 @@ use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest, ProjectRecord,
     PvPaths, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, ResourceAllocationRecord,
-    RuntimeObservedStatus, RuntimeSubject,
+    ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
-use crate::project_env::DemandedResourceTrack;
 use crate::supervisor::{
     ManagedProcess, RUNTIME_READINESS_CONCURRENCY_LIMIT, StopSignal,
     runtime_exited_before_readiness_error, stop_policy, wait_for_started_runtime_readiness,
 };
-use crate::{
-    DaemonError, ManagedResourceProjectFailure, ProcessSpec, ProcessSupervisor, ReadinessCheck,
-    wait_for_readiness,
-};
+use crate::{DaemonError, ProcessSpec, ProcessSupervisor, ReadinessCheck, wait_for_readiness};
 
 const RESOURCE_HOST: &str = "127.0.0.1";
 /// Give a newly started database time to replay its logs before we stop it for failing readiness.
@@ -339,13 +335,11 @@ pub(crate) async fn reconcile_project_resources(
     project: &ProjectRecord,
     plan: &crate::project_env::ProjectResourcePlan,
     catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
 ) -> Result<(), DaemonError> {
     let supervisor = ProcessSupervisor::new(paths.clone());
     let mut demanded_tracks = demanded_tracks.clone();
-    demanded_tracks.extend(plan.resources.iter().map(|resource| {
-        DemandedResourceTrack::new(resource.resource_name.clone(), resource.track.clone())
-    }));
+    demanded_tracks.extend(plan.resources.iter().cloned());
 
     stop_undemanded_catalog_runtimes(paths, database, catalog, &supervisor, &demanded_tracks)
         .await?;
@@ -430,7 +424,7 @@ pub(crate) async fn reconcile_persisted_resource_track_for_projects_with_progres
     let mut project_failures = BTreeMap::new();
     let result: Result<bool, DaemonError> = async {
         let installed = if catalog.adapter(resource_name).is_some() {
-            let scoped_track = BTreeSet::from([DemandedResourceTrack::new(
+            let scoped_track = BTreeSet::from([ResourceTrack::new(
                 resource_name.to_owned(),
                 track.to_owned(),
             )]);
@@ -438,10 +432,7 @@ pub(crate) async fn reconcile_persisted_resource_track_for_projects_with_progres
         } else {
             false
         };
-        let resource = state::ProjectManagedResourceInput {
-            resource_name: resource_name.to_owned(),
-            track: track.to_owned(),
-        };
+        let resource = ResourceTrack::new(resource_name, track);
         let mut context = ResourceTrackReconciliationContext {
             catalog,
             supervisor: &supervisor,
@@ -548,7 +539,7 @@ fn persisted_resource_runtime_context(
     paths: &PvPaths,
     database: &mut Database,
     adapter: &dyn ManagedResourceRuntimeAdapter,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
 ) -> Result<ManagedResourceRuntimeContext, DaemonError> {
     let track = database.managed_resource_track(&resource.resource_name, &resource.track)?;
     let Some(artifact_path) = track.current_artifact_path else {
@@ -610,10 +601,7 @@ pub(crate) async fn restart_running_resource(
         }
     })?;
     let mut database = Database::open(paths)?;
-    let resource = state::ProjectManagedResourceInput {
-        resource_name: resource_name.to_owned(),
-        track: track.to_owned(),
-    };
+    let resource = ResourceTrack::new(resource_name, track);
     let runtime_subject = runtime_subject(&resource);
     let skipped = match require_resource_restart_eligible(paths, &database, resource_name, track) {
         Ok(()) => None,
@@ -785,7 +773,7 @@ pub(crate) async fn reconcile_system_resources_with_catalog_and_progress(
     paths: &PvPaths,
     database: &mut Database,
     catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
     database.record_managed_resource_track_desired(
@@ -813,11 +801,11 @@ pub(crate) async fn reconcile_system_resources_with_catalog_and_progress(
 pub(crate) fn verify_system_resource_installations(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
-    mut demanded_tracks: BTreeSet<DemandedResourceTrack>,
+    mut demanded_tracks: BTreeSet<ResourceTrack>,
     progress: &DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
     let database = Database::open(paths)?;
-    demanded_tracks.insert(DemandedResourceTrack::new("caddy", "2"));
+    demanded_tracks.insert(ResourceTrack::new("caddy", "2"));
     let plan =
         missing_desired_resource_installs_with_demands(&database, catalog, &demanded_tracks)?;
     if !plan.is_empty() {
@@ -857,10 +845,13 @@ pub(crate) async fn clean_up_removed_allocations(
 ) -> Result<(), DaemonError> {
     let mut database = Database::open(paths)?;
     database.forget_reclaimed_cleanups()?;
-    let mut cleanups_by_track = BTreeMap::<(String, String), Vec<PendingCleanupRecord>>::new();
+    let mut cleanups_by_track = BTreeMap::<ResourceTrack, Vec<PendingCleanupRecord>>::new();
     for cleanup in database.pending_cleanups()? {
         cleanups_by_track
-            .entry((cleanup.resource_name.clone(), cleanup.track.clone()))
+            .entry(ResourceTrack::new(
+                cleanup.resource_name.clone(),
+                cleanup.track.clone(),
+            ))
             .or_default()
             .push(cleanup);
     }
@@ -869,11 +860,7 @@ pub(crate) async fn clean_up_removed_allocations(
     }
     let supervisor = ProcessSupervisor::new(paths.clone());
 
-    for ((resource_name, track), cleanups) in cleanups_by_track {
-        let resource = state::ProjectManagedResourceInput {
-            resource_name,
-            track,
-        };
+    for (resource, cleanups) in cleanups_by_track {
         if let Err(error) = clean_up_track(
             paths,
             &mut database,
@@ -899,7 +886,7 @@ async fn clean_up_track(
     database: &mut Database,
     catalog: &RuntimeCatalog,
     supervisor: &ProcessSupervisor,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
     cleanups: &[PendingCleanupRecord],
 ) -> Result<(), DaemonError> {
     // Uninstalling a track with --prune deletes its data directory, and every object with it.
@@ -1055,7 +1042,7 @@ impl DesiredResourceInstall {
 pub(crate) async fn install_missing_resource_tracks(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
-    tracks: &BTreeSet<DemandedResourceTrack>,
+    tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<bool, DaemonError> {
     if tracks.is_empty() {
@@ -1103,7 +1090,7 @@ fn missing_desired_resource_installs(
 fn missing_desired_resource_installs_with_demands(
     database: &Database,
     catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
     let mut demanded_tracks = demanded_tracks.clone();
     demanded_tracks.extend(
@@ -1111,7 +1098,7 @@ fn missing_desired_resource_installs_with_demands(
             .managed_resource_tracks()?
             .into_iter()
             .filter(|record| record.desired_state == ManagedResourceDesiredState::Installed)
-            .map(|record| DemandedResourceTrack::new(record.resource_name, record.track)),
+            .map(|record| ResourceTrack::new(record.resource_name, record.track)),
     );
 
     missing_resource_installs(database, catalog, &demanded_tracks)
@@ -1120,7 +1107,7 @@ fn missing_desired_resource_installs_with_demands(
 fn missing_resource_installs(
     database: &Database,
     catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
     let mut php_pair_tracks = BTreeSet::new();
     let mut caddy_tracks = BTreeSet::new();
@@ -1135,14 +1122,12 @@ fn missing_resource_installs(
             record.desired_state == ManagedResourceDesiredState::Installed
                 && record.current_artifact_path.is_some()
         })
-        .map(|record| {
-            DemandedResourceTrack::new(record.resource_name.clone(), record.track.clone())
-        })
+        .map(|record| ResourceTrack::new(record.resource_name.clone(), record.track.clone()))
         .collect::<BTreeSet<_>>();
     let missing_tracks = demanded_tracks.difference(&installed_tracks).cloned();
 
     for demanded_track in missing_tracks {
-        let DemandedResourceTrack {
+        let ResourceTrack {
             resource_name,
             track,
         } = demanded_track;
@@ -1588,13 +1573,11 @@ struct ResourceTrackReconciliationContext<'context> {
     supervisor: &'context ProcessSupervisor,
 }
 
-type ProjectTrackKey = (String, String);
-
 async fn reconcile_resource_track(
     paths: &PvPaths,
     database: &mut Database,
     reconciliation: &mut ResourceTrackReconciliationContext<'_>,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
     allocations: &[ResourceAllocationRecord],
 ) -> Result<(), DaemonError> {
     let Some(prepared) =
@@ -1605,10 +1588,9 @@ async fn reconcile_resource_track(
         return Ok(());
     };
     let completed = prepared.wait().await;
-    match finish_resource_track(paths, database, reconciliation.catalog, completed).await {
-        Ok(()) => Ok(()),
-        Err(error) => Err(record_resource_runtime_failure(database, resource, error)),
-    }
+    finish_resource_track(paths, database, reconciliation.catalog, completed)
+        .await
+        .map_err(|error| record_resource_runtime_failure(database, resource, error))
 }
 
 async fn reconcile_resource_tracks(
@@ -1630,7 +1612,7 @@ async fn reconcile_resource_tracks(
         let allocations = match desired_allocations(database, project, plan, resource) {
             Ok(allocations) => allocations,
             Err(error) => {
-                failures.push((resource_key(resource), error));
+                failures.push((resource.clone(), error));
                 continue;
             }
         };
@@ -1652,7 +1634,7 @@ async fn reconcile_resource_tracks(
             Ok(None) => {}
             Err(error) => {
                 let error = record_resource_runtime_failure(database, resource, error);
-                failures.push((resource_key(resource), error));
+                failures.push((resource.clone(), error));
             }
         }
     }
@@ -1665,7 +1647,7 @@ async fn reconcile_resource_tracks(
         } else {
             break;
         };
-        let key = runtime.key();
+        let resource = ResourceTrack::new(&runtime.context.resource_name, &runtime.context.track);
         let result = {
             let finalization =
                 finish_resource_track(paths, database, reconciliation.catalog, runtime);
@@ -1678,28 +1660,19 @@ async fn reconcile_resource_tracks(
             }
         };
         if let Err(error) = result {
-            let resource = state::ProjectManagedResourceInput {
-                resource_name: key.0.clone(),
-                track: key.1.clone(),
-            };
             let error = record_resource_runtime_failure(database, &resource, error);
-            failures.push((key, error));
+            failures.push((resource, error));
         }
     }
 
-    failures.sort_by(|left, right| left.0.cmp(&right.0));
-    if !failures.is_empty() {
-        return Err(combined_project_resource_error(
-            failures
-                .into_iter()
-                .map(|((resource_name, track), error)| {
-                    ManagedResourceProjectFailure::new(resource_name, track, error)
-                })
-                .collect(),
-        ));
+    match failures.len() {
+        0 => Ok(()),
+        1 => Err(failures.remove(0).1),
+        _ => {
+            failures.sort_by(|left, right| left.0.cmp(&right.0));
+            Err(DaemonError::ManagedResourceProjectFailures { failures })
+        }
     }
-
-    Ok(())
 }
 
 struct PreparedResourceRuntime {
@@ -1731,20 +1704,11 @@ impl PreparedResourceRuntime {
     }
 }
 
-impl CompletedResourceRuntime {
-    fn key(&self) -> ProjectTrackKey {
-        (
-            self.context.resource_name.clone(),
-            self.context.track.clone(),
-        )
-    }
-}
-
 async fn prepare_resource_track(
     paths: &PvPaths,
     database: &mut Database,
     reconciliation: &mut ResourceTrackReconciliationContext<'_>,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
     allocations: &[ResourceAllocationRecord],
 ) -> Result<Option<PreparedResourceRuntime>, DaemonError> {
     let Some(adapter) = reconciliation.catalog.adapter(&resource.resource_name) else {
@@ -1878,10 +1842,7 @@ async fn finish_resource_track(
         ));
     }
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: completed.context.resource_name,
-            track: completed.context.track,
-        },
+        RuntimeSubject::resource(completed.context.resource_name, completed.context.track),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;
@@ -1908,7 +1869,7 @@ fn runtime_start_error(
 
 fn record_resource_runtime_failure(
     database: &mut Database,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
     reconciliation: DaemonError,
 ) -> DaemonError {
     let message = reconciliation.to_string();
@@ -1927,20 +1888,13 @@ fn record_resource_runtime_failure(
     }
 }
 
-fn runtime_subject(resource: &state::ProjectManagedResourceInput) -> RuntimeSubject {
-    RuntimeSubject::Resource {
-        name: resource.resource_name.clone(),
-        track: resource.track.clone(),
-    }
-}
-
-fn resource_key(resource: &state::ProjectManagedResourceInput) -> ProjectTrackKey {
-    (resource.resource_name.clone(), resource.track.clone())
+fn runtime_subject(resource: &ResourceTrack) -> RuntimeSubject {
+    RuntimeSubject::resource(resource.resource_name.clone(), resource.track.clone())
 }
 
 fn unsupported_resource_has_seeded_env_context(
     database: &Database,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
 ) -> Result<bool, DaemonError> {
     let has_context = database
         .managed_resource_tracks()?
@@ -1952,16 +1906,6 @@ fn unsupported_resource_has_seeded_env_context(
         });
 
     Ok(has_context)
-}
-
-fn combined_project_resource_error(
-    mut failures: Vec<ManagedResourceProjectFailure>,
-) -> DaemonError {
-    if failures.len() == 1 {
-        return failures.remove(0).into_error();
-    }
-
-    DaemonError::ManagedResourceProjectFailures { failures }
 }
 
 pub(crate) fn installed_track(
@@ -2061,7 +2005,7 @@ fn assign_named_ports_inner(
 async fn ports_occupied_without_recorded_runtime(
     paths: &PvPaths,
     supervisor: &ProcessSupervisor,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
     ports: &BTreeMap<String, u16>,
     stop_signal: StopSignal,
 ) -> Result<bool, DaemonError> {
@@ -2217,13 +2161,12 @@ fn desired_allocations(
     database: &Database,
     project: &ProjectRecord,
     plan: &crate::project_env::ProjectResourcePlan,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
 ) -> Result<Vec<ResourceAllocationRecord>, DaemonError> {
     let Some(allocation_plan) = plan.allocations.get(&resource.resource_name) else {
         return Ok(Vec::new());
     };
     let desired_names = allocation_plan
-        .allocations
         .iter()
         .map(|allocation| allocation.allocation_name.as_str())
         .collect::<BTreeSet<_>>();
@@ -2244,7 +2187,7 @@ async fn stop_undemanded_catalog_runtimes(
     database: &mut Database,
     catalog: &RuntimeCatalog,
     supervisor: &ProcessSupervisor,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
 ) -> Result<(), DaemonError> {
     let tracks = database.managed_resource_tracks()?;
 
@@ -2256,7 +2199,7 @@ async fn stop_undemanded_catalog_runtimes(
             && track.desired_state == ManagedResourceDesiredState::Removed
             && track.removal_prune;
         if (track.usage_count > 0
-            || demanded_tracks.contains(&DemandedResourceTrack::new(
+            || demanded_tracks.contains(&ResourceTrack::new(
                 track.resource_name.clone(),
                 track.track.clone(),
             )))
@@ -2298,10 +2241,7 @@ async fn stop_resource_runtime(
         )
         .await?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: track.resource_name.clone(),
-            track: track.track.clone(),
-        },
+        RuntimeSubject::resource(track.resource_name.clone(), track.track.clone()),
         RuntimeObservedStatus::Stopped,
         Some("Managed Resource runtime stopped; no Projects require this track"),
     )?;
@@ -2323,7 +2263,7 @@ fn cleanup_resource_runtime(
 
 fn cleanup_resource_runtime_files(
     paths: &PvPaths,
-    resource: &state::ProjectManagedResourceInput,
+    resource: &ResourceTrack,
 ) -> Result<(), DaemonError> {
     cleanup_resource_runtime_files_for_track(paths, &resource.resource_name, &resource.track)
 }

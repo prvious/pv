@@ -235,10 +235,7 @@ pub(crate) fn seed_running_resource(
         |_| true,
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: spec.resource_name.to_string(),
-            track: track.to_string(),
-        },
+        RuntimeSubject::resource(spec.resource_name, track),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;

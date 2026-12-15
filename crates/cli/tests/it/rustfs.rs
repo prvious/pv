@@ -104,10 +104,7 @@ fn seed_running_rustfs_console(paths: &PvPaths, console_port: u16) -> anyhow::Re
         |_| true,
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "rustfs".to_string(),
-            track: "1.0".to_string(),
-        },
+        RuntimeSubject::resource("rustfs", "1.0"),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;

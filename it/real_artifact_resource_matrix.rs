@@ -338,11 +338,7 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
     for resource in ["mailpit", "mysql", "postgres", "redis", "rustfs"] {
         let track = setup_track(resource)?;
         if !runtime_states.iter().any(|state| {
-            state.subject
-                == RuntimeSubject::Resource {
-                    name: resource.to_string(),
-                    track: track.to_string(),
-                }
+            state.subject == RuntimeSubject::resource(resource, track)
                 && state.status == RuntimeObservedStatus::Running
         }) {
             bail!("expected running runtime status for `{resource}`; states: {runtime_states:#?}");

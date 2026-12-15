@@ -168,7 +168,7 @@ async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
         let stopped = crate::stop_recorded_runtimes(paths.clone()).await;
         ensure!(
             matches!(&stopped, Err(DaemonError::RuntimeStopFailures { failures })
-                if failures.iter().any(|failure| matches!(failure.error(),
+                if failures.iter().any(|(_, error)| matches!(error,
                     DaemonError::RuntimeCleanupUnproven { pid, .. } if *pid == postmaster.pid()))),
             "forced Postgres exit did not block cleanup: {stopped:?}"
         );

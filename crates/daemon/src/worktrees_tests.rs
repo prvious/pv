@@ -249,10 +249,7 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
         &removed_project.id,
         "mysql",
         "8.4",
-        &[ResourceAllocationInput {
-            allocation_name: "app".to_owned(),
-            generated_name: "repo_removed_app".to_owned(),
-        }],
+        &[ResourceAllocationInput::new("app", "repo_removed_app")],
     )?;
     let opted_out_project = database
         .project_by_path(&fixture.root.join("worktrees/opted-out"))?

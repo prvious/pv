@@ -19,7 +19,7 @@ use crate::{
         redis::RedisRuntimeAdapter,
         rustfs::RustfsRuntimeAdapter,
     },
-    project_env::{DemandedResourceTrack, reconcile_project_env_with_runtime_catalog},
+    project_env::reconcile_project_env_with_runtime_catalog,
     reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -47,8 +47,8 @@ use sqlx::postgres::PgPool;
 use state::testing::project_input;
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, JobStatus, ManagedResourceDesiredState,
-    PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectManagedResourceInput, ProjectRecord,
-    PvPaths, ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus,
+    PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectRecord, PvPaths,
+    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
     RuntimeObservedStatus, RuntimeSubject, StateError,
 };
 use time::{Duration as CertificateDuration, OffsetDateTime};
@@ -610,13 +610,7 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
     let postgres_status = database
         .runtime_observed_states()?
         .into_iter()
-        .find(|state| {
-            state.subject
-                == RuntimeSubject::Resource {
-                    name: "postgres".to_owned(),
-                    track: POSTGRES_TRACK.to_owned(),
-                }
-        })
+        .find(|state| state.subject == RuntimeSubject::resource("postgres", POSTGRES_TRACK))
         .map(|state| state.status);
 
     assert!(created);
@@ -644,10 +638,7 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
         &project.id,
         "postgres",
         "17",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_owned(),
-            generated_name: "project_app_db".to_owned(),
-        }],
+        &[ResourceAllocationInput::new("app-db", "project_app_db")],
     )?;
     database.remove_discovered_project(&project.id)?;
     let data_dir = paths.resource_data_dir("postgres", "17");
@@ -1641,10 +1632,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     )?;
     write_fixture(&broken.path.join(".env"), "EXISTING=broken\n")?;
     write_fixture(&healthy.path.join(".env"), "EXISTING=healthy\n")?;
-    let desired_resource = ProjectManagedResourceInput {
-        resource_name: "mysql".to_owned(),
-        track: FAKE_SQL_TRACK.to_owned(),
-    };
+    let desired_resource = ResourceTrack::new("mysql", FAKE_SQL_TRACK);
     let mut database = Database::open(&paths)?;
     for (project, allocation_name) in [(&broken, "broken"), (&healthy, "healthy")] {
         database.replace_project_managed_resources(
@@ -1657,27 +1645,18 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
             &project.id,
             "mysql",
             FAKE_SQL_TRACK,
-            &[ResourceAllocationInput {
-                allocation_name: allocation_name.to_owned(),
-                generated_name: generated,
-            }],
+            &[ResourceAllocationInput::new(allocation_name, generated)],
         )?;
     }
     let healthy_name = resources::generated_allocation_name("mysql", &healthy.slug, "healthy")?;
     let removed_name = resources::generated_allocation_name("mysql", &healthy.slug, "broken")?;
-    let desired_healthy = ResourceAllocationInput {
-        allocation_name: "healthy".to_owned(),
-        generated_name: healthy_name,
-    };
+    let desired_healthy = ResourceAllocationInput::new("healthy", healthy_name);
     database.replace_project_resource_allocations(
         &healthy.id,
         "mysql",
         FAKE_SQL_TRACK,
         &[
-            ResourceAllocationInput {
-                allocation_name: "broken".to_owned(),
-                generated_name: removed_name,
-            },
+            ResourceAllocationInput::new("broken", removed_name),
             desired_healthy.clone(),
         ],
     )?;
@@ -1781,8 +1760,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         "first.test",
         "serve: false\n",
     )?;
-    let demanded_tracks =
-        BTreeSet::from([DemandedResourceTrack::new("mailpit", FAKE_MAILPIT_TRACK)]);
+    let demanded_tracks = BTreeSet::from([ResourceTrack::new("mailpit", FAKE_MAILPIT_TRACK)]);
     let mut database = Database::open(&paths)?;
     database.replace_project_managed_resources(&project.id, &[])?;
     drop(database);
@@ -2915,11 +2893,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
                     .runtime_observed_states()?
                     .into_iter()
                     .find(|state| {
-                        state.subject
-                            == RuntimeSubject::Resource {
-                                name: "rustfs".to_owned(),
-                                track: RUSTFS_TRACK.to_owned(),
-                            }
+                        state.subject == RuntimeSubject::resource("rustfs", RUSTFS_TRACK)
                     }),
             ))
         };
@@ -3448,7 +3422,7 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
             true,
         )?;
         let catalog = super::fake_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
-        let demands = BTreeSet::from([DemandedResourceTrack::new(demanded_resource, "1.0")]);
+        let demands = BTreeSet::from([ResourceTrack::new(demanded_resource, "1.0")]);
 
         let result = super::reconcile_system_resources_with_catalog_and_progress(
             &paths,
@@ -3693,10 +3667,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     let plan = crate::project_env::ProjectResourcePlan {
         resources: tracks
             .into_iter()
-            .map(|track| ProjectManagedResourceInput {
-                resource_name: "mysql".to_owned(),
-                track: track.to_owned(),
-            })
+            .map(|track| ResourceTrack::new("mysql", track))
             .collect(),
         allocations: BTreeMap::new(),
     };
@@ -3793,15 +3764,15 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     )?);
     let plan = crate::project_env::ProjectResourcePlan {
         resources: vec![
-            ProjectManagedResourceInput {
+            ResourceTrack {
                 resource_name: "unsupported".to_owned(),
                 track: "1".to_owned(),
             },
-            ProjectManagedResourceInput {
+            ResourceTrack {
                 resource_name: "mysql".to_owned(),
                 track: ready_tracks[0].to_owned(),
             },
-            ProjectManagedResourceInput {
+            ResourceTrack {
                 resource_name: "mysql".to_owned(),
                 track: ready_tracks[1].to_owned(),
             },
@@ -4044,10 +4015,7 @@ async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
     let mut database = Database::open(&paths)?;
     database.replace_project_managed_resources(
         &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "redis".to_string(),
-            track: REDIS_TRACK.to_string(),
-        }],
+        &[ResourceTrack::new("redis", REDIS_TRACK)],
     )?;
     database.record_managed_resource_track_env_context(
         "redis",
@@ -4062,10 +4030,7 @@ async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
         &project.id,
         "redis",
         REDIS_TRACK,
-        &[ResourceAllocationInput {
-            allocation_name: "cache".to_string(),
-            generated_name: "acme-test-cache-".to_string(),
-        }],
+        &[ResourceAllocationInput::new("cache", "acme-test-cache-")],
     )?;
     let adapter = super::redis::RedisRuntimeAdapter::new();
     let context = super::ManagedResourceRuntimeContext {
@@ -5671,10 +5636,7 @@ fn runtime_has_status_for_resource(
     track: &str,
     status: RuntimeObservedStatus,
 ) -> bool {
-    let expected_subject = RuntimeSubject::Resource {
-        name: resource_name.to_string(),
-        track: track.to_string(),
-    };
+    let expected_subject = RuntimeSubject::resource(resource_name, track);
 
     states
         .iter()

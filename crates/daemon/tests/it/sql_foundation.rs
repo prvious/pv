@@ -6,9 +6,7 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use state::testing::project_input;
-use state::{
-    Database, ProjectManagedResourceInput, ProjectRecord, PvPaths, ResourceAllocationInput,
-};
+use state::{Database, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack};
 
 // The SQL module is daemon-local; include it here so tests do not make it public.
 #[expect(
@@ -151,19 +149,16 @@ fn seed_desired_sql_allocation(
 
     database.replace_project_managed_resources(
         &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: resource_name.to_string(),
-            track: track.to_string(),
-        }],
+        &[ResourceTrack::new(resource_name, track)],
     )?;
     database.replace_project_resource_allocations(
         &project.id,
         resource_name,
         track,
-        &[ResourceAllocationInput {
-            allocation_name: allocation_name.to_string(),
-            generated_name: generated_name.to_string(),
-        }],
+        &[ResourceAllocationInput::new(
+            allocation_name,
+            generated_name,
+        )],
     )?;
 
     Ok(())

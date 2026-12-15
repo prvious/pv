@@ -492,10 +492,25 @@ pub struct ProjectReconciliationStateInput {
     pub env_warnings: Vec<ProjectEnvObservedWarningInput>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectManagedResourceInput {
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ResourceTrack {
     pub resource_name: String,
     pub track: String,
+}
+
+impl std::fmt::Display for ResourceTrack {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} {}", self.resource_name, self.track)
+    }
+}
+
+impl ResourceTrack {
+    pub fn new(resource_name: impl Into<String>, track: impl Into<String>) -> Self {
+        Self {
+            resource_name: resource_name.into(),
+            track: track.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -511,6 +526,15 @@ pub struct ProjectManagedResourceRecord {
 pub struct ResourceAllocationInput {
     pub allocation_name: String,
     pub generated_name: String,
+}
+
+impl ResourceAllocationInput {
+    pub fn new(allocation_name: impl Into<String>, generated_name: impl Into<String>) -> Self {
+        Self {
+            allocation_name: allocation_name.into(),
+            generated_name: generated_name.into(),
+        }
+    }
 }
 
 stored_status!(
@@ -1748,7 +1772,7 @@ impl Database {
     pub fn replace_project_managed_resources(
         &mut self,
         project_id: &str,
-        requirements: &[ProjectManagedResourceInput],
+        requirements: &[ResourceTrack],
     ) -> Result<Vec<ProjectManagedResourceRecord>, StateError> {
         validate_project_managed_resource_inputs(requirements)?;
         let transaction = self.begin_write()?;
@@ -3229,6 +3253,13 @@ impl PortOwner {
 }
 
 impl RuntimeSubject {
+    pub fn resource(name: impl Into<String>, track: impl Into<String>) -> Self {
+        Self::Resource {
+            name: name.into(),
+            track: track.into(),
+        }
+    }
+
     fn subject_kind(&self) -> &'static str {
         match self {
             Self::PhpRuntimeWorker { .. } => PHP_RUNTIME_WORKER_OBSERVED_SUBJECT_KIND,
@@ -3363,7 +3394,7 @@ fn ensure_project_exists_in_transaction(
 }
 
 fn validate_project_managed_resource_inputs(
-    requirements: &[ProjectManagedResourceInput],
+    requirements: &[ResourceTrack],
 ) -> Result<(), StateError> {
     let mut resource_names = BTreeSet::new();
 

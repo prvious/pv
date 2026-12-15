@@ -48,8 +48,7 @@ use crate::supervisor::{
 };
 use crate::{
     CaddyAdminClient, CaddyAdminEndpoint, CaddyAdminError, CaddyAdminOperation, DaemonError,
-    GatewayListenerHolder, ProcessSpec, ProcessSupervisor, ReadinessCheck,
-    RuntimeReconciliationFailure, StopSignal,
+    GatewayListenerHolder, ProcessSpec, ProcessSupervisor, ReadinessCheck, StopSignal,
 };
 
 #[expect(
@@ -1054,12 +1053,7 @@ fn combined_runtime_reconciliation_error(mut failures: Vec<(String, DaemonError)
         return failures.remove(0).1;
     }
 
-    DaemonError::RuntimeReconciliationFailures {
-        failures: failures
-            .into_iter()
-            .map(|(runtime_key, error)| RuntimeReconciliationFailure::new(runtime_key, error))
-            .collect(),
-    }
+    DaemonError::RuntimeReconciliationFailures { failures }
 }
 
 fn required_installed_worker_runtime(
@@ -4176,7 +4170,7 @@ mod tests {
             DaemonError::RuntimeReconciliationFailures { failures } => {
                 let failures = failures
                     .iter()
-                    .map(|failure| format!("{}: {}", failure.runtime_key(), failure.error()))
+                    .map(|(key, error)| format!("{key}: {error}"))
                     .collect::<Vec<_>>();
                 assert_eq!(
                     failures,

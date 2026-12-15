@@ -49,7 +49,7 @@ pub use client::{
     wait_until_healthy_allowing_protocol_mismatch_blocking, wait_until_healthy_blocking,
 };
 pub use dns::{dns_port_available, response_bytes};
-pub use error::{DaemonError, ManagedResourceProjectFailure, RuntimeReconciliationFailure};
+pub use error::DaemonError;
 pub use health::RUNTIME_HEALTH_SCAN;
 #[cfg(target_os = "macos")]
 pub use host::OpenSslCaHost;

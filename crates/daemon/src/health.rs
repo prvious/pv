@@ -444,10 +444,7 @@ fn collect_runtime_health_probes(
         );
         let scope = ReconciliationScope::resource(&track.resource_name, &track.track)?;
         probes.push(DesiredRuntimeProbe {
-            subject: RuntimeSubject::Resource {
-                name: track.resource_name.clone(),
-                track: track.track.clone(),
-            },
+            subject: RuntimeSubject::resource(track.resource_name.clone(), track.track.clone()),
             scopes: [scope].into_iter().collect(),
             current,
             error: ownership_error.or(readiness_error),
@@ -668,7 +665,7 @@ mod tests {
     use platform::clock::real;
     use pv_fake::Persona;
     use state::testing::project_input;
-    use state::{Database, ManagedResourceDesiredState, PortRequest, ProjectManagedResourceInput};
+    use state::{Database, ManagedResourceDesiredState, PortRequest, ResourceTrack};
     use state::{PvPaths, RuntimeSubject};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -794,10 +791,7 @@ mod tests {
 
     #[test]
     fn another_runtime_retry_does_not_rearm_exhausted_backoff() -> anyhow::Result<()> {
-        let redis_subject = RuntimeSubject::Resource {
-            name: "redis".to_owned(),
-            track: "8.2".to_owned(),
-        };
+        let redis_subject = RuntimeSubject::resource("redis", "8.2");
         let mut scan = scan(false)?;
         scan.observations.push(RuntimeHealthObservation {
             subject: RuntimeSubject::Gateway,
@@ -993,10 +987,7 @@ mod tests {
         let (_observation, failure) = inspect_runtime_probe(
             PvPaths::for_home("/unused"),
             DesiredRuntimeProbe {
-                subject: RuntimeSubject::Resource {
-                    name: "redis".to_owned(),
-                    track: "8.2".to_owned(),
-                },
+                subject: RuntimeSubject::resource("redis", "8.2"),
                 scopes: [ReconciliationScope::resource("redis", "8.2")?]
                     .into_iter()
                     .collect(),
@@ -1014,10 +1005,7 @@ mod tests {
         let stalled_readiness =
             ManagedResourceReadiness::async_check("stalled", || Box::pin(std::future::pending()));
         let stalled_probe = DesiredRuntimeProbe {
-            subject: RuntimeSubject::Resource {
-                name: "postgres".to_owned(),
-                track: "18".to_owned(),
-            },
+            subject: RuntimeSubject::resource("postgres", "18"),
             scopes: [ReconciliationScope::resource("postgres", "18")?]
                 .into_iter()
                 .collect(),
@@ -1366,10 +1354,7 @@ mod tests {
         )?;
         database.replace_project_managed_resources(
             &project_id,
-            &[ProjectManagedResourceInput {
-                resource_name: "redis".to_owned(),
-                track: "8.2".to_owned(),
-            }],
+            &[ResourceTrack::new("redis", "8.2")],
         )?;
         database.record_managed_resource_track_installed(
             "redis",

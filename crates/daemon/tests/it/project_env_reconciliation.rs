@@ -19,8 +19,7 @@ use state::fs::{open_read_file, read_dir_paths, read_to_string};
 use state::testing::project_input;
 use state::{
     Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
-    ProjectManagedResourceInput, ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput,
-    StateError,
+    ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1939,21 +1938,13 @@ fn seed_postgres_context(paths: &PvPaths, project: &ProjectRecord) -> Result<()>
     let mut database = Database::open(paths)?;
 
     seed_postgres_resource_context_in_database(&mut database)?;
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "postgres".to_string(),
-            track: "8.0".to_string(),
-        }],
-    )?;
+    database
+        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("postgres", "8.0")])?;
     database.replace_project_resource_allocations(
         &project.id,
         "postgres",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_string(),
-            generated_name: "acme_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
     database.mark_resource_allocation_ready(
         &project.id,

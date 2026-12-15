@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 
 use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
-use crate::{DaemonError, ProcessSupervisor, RuntimeReconciliationFailure, monitor};
+use crate::{DaemonError, ProcessSupervisor, monitor};
 
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
 pub const DAEMON_EXIT_GRACE: Limit = Limit::new("daemon exit", Duration::from_secs(10));
@@ -195,7 +195,7 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
                 stopped_subjects.insert(subject);
             }
             Ok(false) => {}
-            Err(error) => failures.push(RuntimeReconciliationFailure::new(subject, error)),
+            Err(error) => failures.push((subject, error)),
         }
     }
     // Only proofs remain once a monitored runtime is gone; one still running keeps them.
@@ -208,10 +208,7 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
             &subject,
             stopped_subjects.contains(&subject),
         ) {
-            failures.push(RuntimeReconciliationFailure::new(
-                metadata_path.to_string(),
-                error,
-            ));
+            failures.push((metadata_path.to_string(), error));
         }
     }
     if failures.is_empty() {

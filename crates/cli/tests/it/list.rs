@@ -8,8 +8,8 @@ use insta::{assert_debug_snapshot, assert_snapshot};
 use state::testing::project_input;
 use state::{
     Database, ManagedResourceTrackInstallInput, PortRequest, ProjectEnvObservedStatus,
-    ProjectEnvObservedWarningInput, ProjectManagedResourceInput, ProjectMode, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject,
+    ProjectEnvObservedWarningInput, ProjectMode, PvPaths, ResourceTrack, RuntimeObservedStatus,
+    RuntimeSubject,
 };
 
 #[test]
@@ -289,13 +289,8 @@ fn seed_project(paths: &PvPaths, project_path: &Utf8Path) -> anyhow::Result<()> 
     let project = database
         .link_project(project_input(project_path, "acme.test", Some("8.4")))?
         .project;
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        }],
-    )?;
+    database
+        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
 
     Ok(())
 }
@@ -330,10 +325,7 @@ fn seed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {
     }
 
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        },
+        RuntimeSubject::resource("mysql", "8.0"),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;

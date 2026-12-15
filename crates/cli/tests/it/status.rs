@@ -498,42 +498,27 @@ fn seed_resource_state(paths: &PvPaths) -> anyhow::Result<()> {
         Some("PHP worker is ready"),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        },
+        RuntimeSubject::resource("mysql", "8.0"),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "postgres".to_string(),
-            track: "16".to_string(),
-        },
+        RuntimeSubject::resource("postgres", "16"),
         RuntimeObservedStatus::Failed,
         Some("Cannot prove Postgres stopped. Restart your computer, then run `pv setup`."),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "redis".to_string(),
-            track: "7".to_string(),
-        },
+        RuntimeSubject::resource("redis", "7"),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "mailpit".to_string(),
-            track: "1".to_string(),
-        },
+        RuntimeSubject::resource("mailpit", "1"),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "rustfs".to_string(),
-            track: "1".to_string(),
-        },
+        RuntimeSubject::resource("rustfs", "1"),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;

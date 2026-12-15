@@ -20,10 +20,10 @@ use state::{
     AppReleaseLayout, Database, EnvContextValues, HelperLifecycleLock, JobDiagnosticSubject,
     JobStatus, JobsLock, LinkDiscoveredProjectInput, ManagedResourceDesiredState,
     ManagedResourceTrackInstallInput, ManagedResourceTrackRemovalInput, PortOwner, PortRequest,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectManagedResourceInput,
-    ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-    RUNTIME_PORT_FALLBACK_END, ResourceAllocationInput, ResourceAllocationStatus,
-    RuntimeLifecycleLock, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
+    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORT_FALLBACK_END,
+    ResourceAllocationInput, ResourceAllocationStatus, ResourceTrack, RuntimeLifecycleLock,
+    RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
 };
 
 #[test]
@@ -1445,14 +1445,8 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     database.replace_project_managed_resources(
         &project_id,
         &[
-            ProjectManagedResourceInput {
-                resource_name: "mysql".to_string(),
-                track: "8.0".to_string(),
-            },
-            ProjectManagedResourceInput {
-                resource_name: "redis".to_string(),
-                track: "7.2".to_string(),
-            },
+            ResourceTrack::new("mysql", "8.0"),
+            ResourceTrack::new("redis", "7.2"),
         ],
     )?;
     database.record_managed_resource_track_env_context(
@@ -1474,10 +1468,7 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
         &project_id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_string(),
-            generated_name: "acme_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
     let ready_allocation = database.mark_resource_allocation_ready(
         &project_id,
@@ -1536,35 +1527,17 @@ fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
     database.replace_project_managed_resources(
         &acme.id,
         &[
-            ProjectManagedResourceInput {
-                resource_name: "mysql".to_string(),
-                track: "8.0".to_string(),
-            },
-            ProjectManagedResourceInput {
-                resource_name: "redis".to_string(),
-                track: "7.2".to_string(),
-            },
+            ResourceTrack::new("mysql", "8.0"),
+            ResourceTrack::new("redis", "7.2"),
         ],
     )?;
-    database.replace_project_managed_resources(
-        &other.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        }],
-    )?;
+    database.replace_project_managed_resources(&other.id, &[ResourceTrack::new("mysql", "8.0")])?;
     let after_initial = (
         database.project_managed_resources(&acme.id)?,
         database.managed_resource_tracks()?,
     );
 
-    database.replace_project_managed_resources(
-        &acme.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_string(),
-            track: "8.4".to_string(),
-        }],
-    )?;
+    database.replace_project_managed_resources(&acme.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.unlink_project(&other.id)?;
     let after_switch_and_unlink = (
         database.project_managed_resources(&acme.id)?,
@@ -1588,31 +1561,13 @@ fn projects_demanding_managed_resource_track_are_selected_exactly() -> Result<()
     let beta = link_test_project(&mut database, tempdir.path(), "beta", "beta.test")?;
     let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
 
-    database.replace_project_managed_resources(
-        &acme.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_owned(),
-            track: "8.4".to_owned(),
-        }],
-    )?;
-    database.replace_project_managed_resources(
-        &beta.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_owned(),
-            track: "8.4".to_owned(),
-        }],
-    )?;
+    database.replace_project_managed_resources(&acme.id, &[ResourceTrack::new("mysql", "8.4")])?;
+    database.replace_project_managed_resources(&beta.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.replace_project_managed_resources(
         &other.id,
         &[
-            ProjectManagedResourceInput {
-                resource_name: "mysql".to_owned(),
-                track: "8.0".to_owned(),
-            },
-            ProjectManagedResourceInput {
-                resource_name: "redis".to_owned(),
-                track: "8.4".to_owned(),
-            },
+            ResourceTrack::new("mysql", "8.0"),
+            ResourceTrack::new("redis", "8.4"),
         ],
     )?;
 
@@ -1684,13 +1639,8 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        }],
-    )?;
+    database
+        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
     database.record_managed_resource_track_env_context(
         "mysql",
         "8.0",
@@ -1705,10 +1655,7 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
         &project.id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_string(),
-            generated_name: "acme_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
     let ready = database.mark_resource_allocation_ready(
         &project.id,
@@ -1726,10 +1673,10 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
         &project.id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_string(),
-            generated_name: "renamed_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new(
+            "app-db",
+            "renamed_test_app_db",
+        )],
     )?;
 
     with_normalized_timestamps(|| {
@@ -1751,10 +1698,7 @@ fn resource_allocations_reject_generated_name_collision_with_inactive_allocation
         &project.id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_string(),
-            generated_name: "acme_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
     let removed =
         database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
@@ -1763,10 +1707,7 @@ fn resource_allocations_reject_generated_name_collision_with_inactive_allocation
         &project.id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app_db".to_string(),
-            generated_name: "acme_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app_db", "acme_test_app_db")],
     );
     let collision_summary = match collision {
         Err(StateError::ResourceAllocationGeneratedNameCollision {
@@ -1798,10 +1739,7 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
         &project.id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_string(),
-            generated_name: "acme_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
     let wrong_track = database.mark_resource_allocation_ready(
         &project.id,
@@ -1828,10 +1766,7 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
         &project.id,
         "mysql",
         "8.4",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_string(),
-            generated_name: "acme_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
     let stale_track = database.mark_resource_allocation_ready(
         &project.id,
@@ -1882,10 +1817,7 @@ fn resource_allocation_track_switches_retire_previous_track_objects() -> Result<
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
-    let app_db = [ResourceAllocationInput {
-        allocation_name: "app-db".to_string(),
-        generated_name: "acme_test_app_db".to_string(),
-    }];
+    let app_db = [ResourceAllocationInput::new("app-db", "acme_test_app_db")];
 
     database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &app_db)?;
     database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &app_db)?;
@@ -1926,11 +1858,8 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
-    let allocations =
-        ["first", "second", "pending", "retired"].map(|name| ResourceAllocationInput {
-            allocation_name: name.to_owned(),
-            generated_name: format!("acme_{name}"),
-        });
+    let allocations = ["first", "second", "pending", "retired"]
+        .map(|name| ResourceAllocationInput::new(name, format!("acme_{name}")));
     database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &allocations)?;
     for allocation in &allocations {
         database.mark_resource_allocation_ready(
@@ -1960,10 +1889,7 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
             project_id,
             resource,
             track,
-            &[ResourceAllocationInput {
-                allocation_name: "app".to_owned(),
-                generated_name: "other_app".to_owned(),
-            }],
+            &[ResourceAllocationInput::new("app", "other_app")],
         )?;
         database.mark_resource_allocation_ready(
             project_id,
@@ -2044,13 +1970,8 @@ fn project_env_context_uses_ready_allocations_from_required_track_only() -> Resu
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        }],
-    )?;
+    database
+        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
     database.record_managed_resource_track_env_context(
         "mysql",
         "8.0",
@@ -2060,10 +1981,7 @@ fn project_env_context_uses_ready_allocations_from_required_track_only() -> Resu
         &project.id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput {
-            allocation_name: "app-db".to_string(),
-            generated_name: "acme_test_app_db".to_string(),
-        }],
+        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
     database.mark_resource_allocation_ready(
         &project.id,
@@ -2075,13 +1993,8 @@ fn project_env_context_uses_ready_allocations_from_required_track_only() -> Resu
     let old_track_context = database.project_env_context(&project.id)?;
     set_resource_allocation_env_json(&mut database, &project.id, "mysql", "app-db", "{")?;
 
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_string(),
-            track: "8.4".to_string(),
-        }],
-    )?;
+    database
+        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.record_managed_resource_track_env_context(
         "mysql",
         "8.4",
@@ -2116,10 +2029,10 @@ fn resource_allocations_reject_invalid_allocation_names_at_state_boundary() -> R
             &project.id,
             "mysql",
             "8.0",
-            &[ResourceAllocationInput {
-                allocation_name: allocation_name.to_string(),
-                generated_name: generated_name.to_string(),
-            }],
+            &[ResourceAllocationInput::new(
+                allocation_name,
+                generated_name,
+            )],
         );
 
         assert!(matches!(
@@ -2155,7 +2068,7 @@ fn resource_state_apis_reject_latest_tracks() -> Result<()> {
     assert!(matches!(
         database.replace_project_managed_resources(
             &project.id,
-            &[ProjectManagedResourceInput {
+            &[ResourceTrack {
                 resource_name: "mysql".to_string(),
                 track: "latest".to_string(),
             }],
@@ -2403,14 +2316,8 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
         "feat",
         ProjectMode::Served,
     ))?;
-    let app_db = [ResourceAllocationInput {
-        allocation_name: "app".to_string(),
-        generated_name: "acme_feat_app".to_string(),
-    }];
-    let cache = [ResourceAllocationInput {
-        allocation_name: "cache".to_string(),
-        generated_name: "acme-feat.cache.".to_string(),
-    }];
+    let app_db = [ResourceAllocationInput::new("app", "acme_feat_app")];
+    let cache = [ResourceAllocationInput::new("cache", "acme-feat.cache.")];
     // An old-track database, a current one, and an allocation removed from config.
     database.replace_project_resource_allocations(&feat.id, "mysql", "8.0", &app_db)?;
     database.replace_project_resource_allocations(&feat.id, "mysql", "8.4", &app_db)?;
@@ -2469,14 +2376,8 @@ fn cleanup_forgets_a_name_a_linked_project_owns_again() -> Result<()> {
         "feat",
         ProjectMode::Served,
     ))?;
-    let app_db = [ResourceAllocationInput {
-        allocation_name: "app".to_string(),
-        generated_name: "acme_feat_app".to_string(),
-    }];
-    let cache = [ResourceAllocationInput {
-        allocation_name: "cache".to_string(),
-        generated_name: "acme-feat.cache.".to_string(),
-    }];
+    let app_db = [ResourceAllocationInput::new("app", "acme_feat_app")];
+    let cache = [ResourceAllocationInput::new("cache", "acme-feat.cache.")];
     database.replace_project_resource_allocations(&feat.id, "mysql", "8.0", &app_db)?;
     database.replace_project_resource_allocations(&feat.id, "mysql", "8.4", &app_db)?;
     database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &cache)?;
@@ -2593,10 +2494,7 @@ fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
         Some("extension worker is ready"),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "mailpit".to_string(),
-            track: "1.0".to_string(),
-        },
+        RuntimeSubject::resource("mailpit", "1.0"),
         RuntimeObservedStatus::Running,
         Some("mailpit is ready"),
     )?;
