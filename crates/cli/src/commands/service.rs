@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -255,16 +255,7 @@ impl Service {
         }
 
         let database = Database::open(&paths)?;
-        let statuses = database
-            .runtime_observed_states()?
-            .into_iter()
-            .filter_map(|state| match state.subject {
-                RuntimeSubject::Resource { name, track } if name == self.name() => {
-                    Some((track, state.status))
-                }
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>();
+        let statuses = track_statuses(&database, self.name())?;
         let assignments = database.assigned_ports()?;
         let rows = tracks.iter().map(|track| {
             let name = track.track().as_str();
@@ -338,6 +329,22 @@ struct ResourceListTrack<'a> {
     path: &'a str,
 }
 
+fn track_statuses(
+    database: &Database,
+    resource: &str,
+) -> Result<BTreeMap<String, RuntimeObservedStatus>, ExecuteError> {
+    Ok(database
+        .runtime_observed_states()?
+        .into_iter()
+        .filter_map(|state| match state.subject {
+            RuntimeSubject::Resource { name, track } if name == resource => {
+                Some((track, state.status))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
 fn backing_resource_ports(
     assignments: &[PortAssignment],
     resource_name: &str,
@@ -406,38 +413,51 @@ pub(super) fn open_mailpit(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    open(
-        "Mailpit",
-        "dashboard",
-        running_dashboard_url,
-        environment,
-        streams,
-    )
+    let database = Database::open(&pv_paths(environment)?)?;
+    let statuses = track_statuses(&database, MAILPIT.name())?;
+    let url = database
+        .managed_resource_tracks()?
+        .into_iter()
+        .filter(|track| {
+            track.resource_name == MAILPIT.name()
+                && track.usage_count != 0
+                && statuses.get(&track.track) == Some(&RuntimeObservedStatus::Running)
+        })
+        .find_map(|mut track| track.env.remove("dashboard_url"));
+    open(MAILPIT, "dashboard", url, environment, streams)
 }
 
 pub(super) fn open_rustfs(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    open(
-        "RustFS",
-        "console",
-        running_console_url,
-        environment,
-        streams,
-    )
+    let database = Database::open(&pv_paths(environment)?)?;
+    let mut url = None;
+    for (track, status) in track_statuses(&database, RUSTFS.name())? {
+        if status != RuntimeObservedStatus::Running {
+            continue;
+        }
+        let ports = backing_resource_ports(&database.assigned_ports()?, RUSTFS.name(), &track);
+        if let Some(&port) = ports.get("console")
+            && console_port_is_reachable(port)
+        {
+            url = Some(format!("http://127.0.0.1:{port}"));
+            break;
+        }
+    }
+    open(RUSTFS, "console", url, environment, streams)
 }
 
 fn open(
-    name: &str,
+    service: Service,
     page: &str,
-    running_url: fn(&Database) -> Result<Option<String>, ExecuteError>,
+    url: Option<String>,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    let database = Database::open(&pv_paths(environment)?)?;
+    let name = service.display_name();
     let output = &mut streams.out;
-    if let Some(url) = running_url(&database)? {
+    if let Some(url) = url {
         environment.open_url(&url)?;
         output.success(Line::field(&format!("Opened {name} {page} at "), &url))?;
     } else {
@@ -449,69 +469,7 @@ fn open(
     Ok(ExitCode::SUCCESS)
 }
 
-fn running_dashboard_url(database: &Database) -> Result<Option<String>, ExecuteError> {
-    let running_tracks = database
-        .runtime_observed_states()?
-        .into_iter()
-        .filter_map(|state| match (state.subject, state.status) {
-            (RuntimeSubject::Resource { name, track }, RuntimeObservedStatus::Running)
-                if name == MAILPIT.name() =>
-            {
-                Some(track)
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-
-    for track in database.managed_resource_tracks()? {
-        if track.resource_name != MAILPIT.name()
-            || track.usage_count == 0
-            || !running_tracks.contains(&track.track)
-        {
-            continue;
-        }
-        if let Some(url) = track.env.get("dashboard_url") {
-            return Ok(Some(url.clone()));
-        }
-    }
-
-    Ok(None)
-}
-
 const CONSOLE_LIVENESS_TIMEOUT: Duration = Duration::from_millis(250);
-
-fn running_console_url(database: &Database) -> Result<Option<String>, ExecuteError> {
-    for state in database.runtime_observed_states()? {
-        let RuntimeSubject::Resource { name, track } = state.subject else {
-            continue;
-        };
-        if name != RUSTFS.name() || state.status != RuntimeObservedStatus::Running {
-            continue;
-        }
-        if let Some(port) = console_port(database, &track)? {
-            if !console_port_is_reachable(port) {
-                continue;
-            }
-
-            return Ok(Some(format!("http://127.0.0.1:{port}")));
-        }
-    }
-
-    Ok(None)
-}
-
-fn console_port(database: &Database, track: &str) -> Result<Option<u16>, ExecuteError> {
-    let owner = PortOwner::Resource {
-        name: RUSTFS.name().to_string(),
-        track: track.to_string(),
-        port: "console".to_string(),
-    };
-    Ok(database
-        .assigned_ports()?
-        .into_iter()
-        .find(|assignment| assignment.owner == owner)
-        .map(|assignment| assignment.port))
-}
 
 fn console_port_is_reachable(port: u16) -> bool {
     let address = SocketAddr::from(([127, 0, 0, 1], port));

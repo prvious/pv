@@ -137,12 +137,12 @@ pub struct WorktreeDiscoveryObservation {
     pub observed_at: String,
 }
 
-// The two directions must use exactly the same on-disk spelling.
+// The database and JSON reports use the same status names.
 macro_rules! stored_status {
     ($name:ident, $error:ident { $field:ident }, $($variant:ident => $value:literal),+ $(,)?) => {
-        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
         pub enum $name {
-            $($variant),+
+            $(#[serde(rename = $value)] $variant),+
         }
 
         impl $name {
@@ -169,7 +169,7 @@ stored_status!(
     Failed => "failed",
 );
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JobRecord {
     pub id: String,
     pub kind: String,

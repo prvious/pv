@@ -472,98 +472,115 @@ pub(crate) fn list(
             .then_with(|| left.id.cmp(&right.id))
     });
 
+    let output = &mut streams.out;
     if args.json {
         let projects = projects
             .into_iter()
             .map(|project| project_list_item(&database, project))
             .collect::<Result<Vec<_>, _>>()?;
-        streams.out.json(&ProjectListOutput { projects })?;
+        output.json(&ProjectListOutput { projects })?;
 
         return Ok(ExitCode::SUCCESS);
     }
 
     if projects.is_empty() {
-        streams.out.note("No linked Projects")?;
-        if streams.out.surface.decorated {
-            streams
-                .out
-                .hint("In your Project directory, run", "pv link")?;
+        output.note("No linked Projects")?;
+        if output.surface.decorated {
+            output.hint("In your Project directory, run", "pv link")?;
         }
         return Ok(ExitCode::SUCCESS);
     }
 
-    streams.out.report_heading("list", None)?;
-    if streams.out.surface.decorated {
-        streams.out.line("")?;
-        const HEADER: &str = "PROJECT  MODE  PHP  STATUS  RESOURCES  ENV  PATH";
-        streams
-            .out
-            .line(if streams.out.surface.width >= HEADER.len() {
-                HEADER
-            } else {
-                "PROJECTS"
-            })?;
-        let mut warnings = 0;
-        let mut failures = 0;
-        for project in &projects {
-            let status = project_list_status(&database, project)?;
-            let resources = status
-                .declared_resources
-                .map_or_else(|| "unknown".to_string(), |count| count.to_string());
-            let resource_label = if status.declared_resources == Some(1) {
-                "resource"
-            } else {
-                "resources"
-            };
-            let failed = matches!(
-                status.project,
-                ProjectStatus::ConfigInvalid | ProjectStatus::Failed
-            ) || matches!(status.env, ProjectEnvStatus::Invalid);
-            let warning = matches!(status.env, ProjectEnvStatus::Warning);
-            failures += usize::from(failed);
-            warnings += usize::from(warning);
-            streams.out.line("")?;
-            streams.out.status(
-                if failed {
-                    Mark::Failure
-                } else if warning {
-                    Mark::Warning
-                } else {
-                    Mark::Idle
-                },
-                format!(
-                    "{} · {}",
-                    super::project_display_name(project),
-                    status.project.as_str()
-                ),
-            )?;
-            streams.out.detail(format!(
-                "{} · PHP {} · {resources} {resource_label} · env {}",
-                project.mode.as_str(),
-                project_php_label(project),
-                status.env.as_str(),
-            ))?;
-            streams
-                .out
-                .detail(Line::default().value(project.path.as_str()))?;
+    output.report_heading("list", None)?;
+    let headers = [
+        "Project",
+        "Mode",
+        "PHP",
+        "Status",
+        "Resources",
+        "Env",
+        "Path",
+    ];
+    let mut table = (!output.surface.decorated).then(|| Table::new(&headers));
+    if output.surface.decorated {
+        output.line("")?;
+        let header = headers.join("  ").to_ascii_uppercase();
+        output.line(if output.surface.width >= header.len() {
+            &header
+        } else {
+            "PROJECTS"
+        })?;
+    }
+
+    let mut warnings = 0;
+    let mut failures = 0;
+    for project in &projects {
+        let status = project_list_status(&database, project)?;
+        let declared_resources = status.config.as_ref().map(|config| config.resources.len());
+        let resources =
+            declared_resources.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+        if let Some(table) = &mut table {
+            table.row(vec![
+                Line::from(super::project_display_name(project)),
+                Line::from(project.mode.as_str()),
+                Line::from(project_php_label(project)),
+                Line::from(status.project),
+                Line::from(resources),
+                Line::from(status.env),
+                Line::default().value(project.path.to_string()),
+            ]);
             if let Some(error) = status.config_error {
-                streams
-                    .out
-                    .detail(Line::default().toned(Tone::Failure, format!("✗ {error}")))?;
+                table.detail(format!("config: {error}"));
             }
             if let Some(detail) = status.env_detail {
-                streams.out.detail(Line::default().toned(
-                    if failed { Tone::Failure } else { Tone::Warning },
-                    format!(
-                        "{} {}",
-                        if failed { "✗" } else { "⚠" },
-                        detail.strip_prefix("warning: ").unwrap_or(&detail),
-                    ),
-                ))?;
+                table.detail(format!("env: {detail}"));
             }
+
+            continue;
         }
-        streams.out.line("")?;
-        streams.out.status(
+        let resource_label = if declared_resources == Some(1) {
+            "resource"
+        } else {
+            "resources"
+        };
+        let failed = status.mark == Mark::Failure;
+        failures += usize::from(failed);
+        warnings += usize::from(status.mark == Mark::Warning);
+        output.line("")?;
+        output.status(
+            status.mark,
+            format!(
+                "{} · {}",
+                super::project_display_name(project),
+                status.project
+            ),
+        )?;
+        output.detail(format!(
+            "{} · PHP {} · {resources} {resource_label} · env {}",
+            project.mode.as_str(),
+            project_php_label(project),
+            status.env,
+        ))?;
+        output.detail(Line::default().value(project.path.as_str()))?;
+        if let Some(error) = status.config_error {
+            output.detail(Line::default().toned(Tone::Failure, format!("✗ {error}")))?;
+        }
+        if let Some(detail) = status.env_detail {
+            output.detail(Line::default().toned(
+                if failed { Tone::Failure } else { Tone::Warning },
+                format!(
+                    "{} {}",
+                    if failed { "✗" } else { "⚠" },
+                    detail.strip_prefix("warning: ").unwrap_or(&detail),
+                ),
+            ))?;
+        }
+    }
+    if let Some(table) = table {
+        output.table(&table)?;
+    } else {
+        output.line("")?;
+        output.status(
             if failures > 0 {
                 Mark::Failure
             } else if warnings > 0 {
@@ -577,51 +594,10 @@ pub(crate) fn list(
                 if warnings == 1 { "" } else { "s" }
             ),
         )?;
-        if let Some(default_php) = database.global_php_default_track()? {
-            streams
-                .out
-                .detail(Line::field("default php ", default_php))?;
-        }
-        return Ok(ExitCode::SUCCESS);
     }
-
-    let mut table = Table::new(&[
-        "Project",
-        "Mode",
-        "PHP",
-        "Status",
-        "Resources",
-        "Env",
-        "Path",
-    ]);
-    for project in projects {
-        let status = project_list_status(&database, &project)?;
-        let resources = status
-            .declared_resources
-            .map_or_else(|| "unknown".to_string(), |count| count.to_string());
-        table.row(vec![
-            Line::from(super::project_display_name(&project)),
-            Line::from(project.mode.as_str()),
-            Line::from(project_php_label(&project)),
-            status.project.cell(),
-            Line::from(resources),
-            status.env.cell(),
-            Line::default().value(project.path.to_string()),
-        ]);
-        if let Some(error) = status.config_error {
-            table.detail(format!("config: {error}"));
-        }
-        if let Some(detail) = status.env_detail {
-            table.detail(format!("env: {detail}"));
-        }
-    }
-    streams.out.table(&table)?;
     if let Some(default_php) = database.global_php_default_track()? {
-        streams
-            .out
-            .detail(Line::field("default php ", default_php))?;
+        output.detail(Line::field("default php ", default_php))?;
     }
-
     Ok(ExitCode::SUCCESS)
 }
 
@@ -764,9 +740,10 @@ fn project_root_from_config_path(config_path: &Utf8Path) -> Result<Utf8PathBuf, 
 }
 
 struct ProjectListStatus {
-    project: ProjectStatus,
-    env: ProjectEnvStatus,
-    declared_resources: Option<usize>,
+    project: &'static str,
+    env: &'static str,
+    mark: Mark,
+    config: Option<ProjectConfig>,
     config_error: Option<String>,
     env_detail: Option<String>,
 }
@@ -803,103 +780,36 @@ struct ProjectListResource {
     track: String,
 }
 
-enum ProjectStatus {
-    ConfigInvalid,
-    Failed,
-    Missing,
-    Unknown,
-}
-
-impl ProjectStatus {
-    const fn as_str(&self) -> &'static str {
-        match self {
-            Self::ConfigInvalid => "config-invalid",
-            Self::Failed => "failed",
-            Self::Missing => "missing",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    fn cell(&self) -> Line {
-        let mark = match self {
-            Self::ConfigInvalid | Self::Failed | Self::Missing => Mark::Failure,
-            Self::Unknown => Mark::Idle,
-        };
-
-        Line::marked(mark, self.as_str())
-    }
-}
-
-enum ProjectEnvStatus {
-    Failed,
-    Invalid,
-    None,
-    Pending,
-    Rendered,
-    Warning,
-}
-
-impl ProjectEnvStatus {
-    const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Failed => "failed",
-            Self::Invalid => "invalid",
-            Self::None => "none",
-            Self::Pending => "pending",
-            Self::Rendered => "rendered",
-            Self::Warning => "warning",
-        }
-    }
-
-    fn cell(&self) -> Line {
-        let tone = match self {
-            Self::Failed | Self::Invalid => Tone::Failure,
-            Self::Warning => Tone::Warning,
-            Self::Rendered => Tone::Success,
-            Self::None | Self::Pending => Tone::Dim,
-        };
-
-        Line::default().toned(tone, self.as_str())
-    }
-}
-
 fn project_list_status(
     database: &Database,
     project: &ProjectRecord,
 ) -> Result<ProjectListStatus, ExecuteError> {
+    let invalid = |config, config_error: Option<String>| {
+        Ok(ProjectListStatus {
+            project: if config_error.is_some() {
+                "config-invalid"
+            } else {
+                "missing"
+            },
+            env: "invalid",
+            mark: Mark::Failure,
+            config,
+            config_error,
+            env_detail: None,
+        })
+    };
     // An unreadable path falls through to the config read, which reports it on this row alone.
     if matches!(state::fs::path_entry_exists(&project.path), Ok(false)) {
-        return Ok(ProjectListStatus {
-            project: ProjectStatus::Missing,
-            env: ProjectEnvStatus::Invalid,
-            declared_resources: None,
-            config_error: None,
-            env_detail: None,
-        });
+        return invalid(None, None);
     }
     let config_file = match ProjectConfigFile::read_from_root(&project.path) {
         Ok(config_file) => config_file,
-        Err(error) => {
-            return Ok(ProjectListStatus {
-                project: ProjectStatus::ConfigInvalid,
-                env: ProjectEnvStatus::Invalid,
-                declared_resources: None,
-                config_error: Some(error.to_string()),
-                env_detail: None,
-            });
-        }
+        Err(error) => return invalid(None, Some(error.to_string())),
     };
-    let declared_resources = Some(config_file.config.resources.len());
     if let Some(port) = config_file.config.active_proxy_port()
         && let Err(error) = database.validate_project_proxy_port(&project.id, port)
     {
-        return Ok(ProjectListStatus {
-            project: ProjectStatus::ConfigInvalid,
-            env: ProjectEnvStatus::Invalid,
-            declared_resources,
-            config_error: Some(error.to_string()),
-            env_detail: None,
-        });
+        return invalid(Some(config_file.config), Some(error.to_string()));
     }
     if project.mode == ProjectMode::Served
         && config_file.config.serve
@@ -907,22 +817,10 @@ fn project_list_status(
         && let Err(error) =
             database.validate_project_primary_hostname(&project.id, primary_hostname)
     {
-        return Ok(ProjectListStatus {
-            project: ProjectStatus::ConfigInvalid,
-            env: ProjectEnvStatus::Invalid,
-            declared_resources,
-            config_error: Some(error.to_string()),
-            env_detail: None,
-        });
+        return invalid(Some(config_file.config), Some(error.to_string()));
     }
     if let Err(error) = config::validate_project_env_shape(&config_file.config) {
-        return Ok(ProjectListStatus {
-            project: ProjectStatus::ConfigInvalid,
-            env: ProjectEnvStatus::Invalid,
-            declared_resources,
-            config_error: Some(error.to_string()),
-            env_detail: None,
-        });
+        return invalid(Some(config_file.config), Some(error.to_string()));
     }
 
     let (env, env_detail) = project_list_env_status(
@@ -931,14 +829,16 @@ fn project_list_status(
         database.project_env_observed_state(&project.id)?,
     );
 
+    let (project, mark) = match env {
+        Some(ProjectEnvObservedStatus::Failed) => ("failed", Mark::Failure),
+        Some(ProjectEnvObservedStatus::Warning) => ("unknown", Mark::Warning),
+        _ => ("unknown", Mark::Idle),
+    };
     Ok(ProjectListStatus {
-        project: if matches!(env, ProjectEnvStatus::Failed) {
-            ProjectStatus::Failed
-        } else {
-            ProjectStatus::Unknown
-        },
-        env,
-        declared_resources,
+        project,
+        env: env.map_or("none", ProjectEnvObservedStatus::as_str),
+        mark,
+        config: Some(config_file.config),
         config_error: None,
         env_detail,
     })
@@ -949,9 +849,7 @@ fn project_list_item(
     project: ProjectRecord,
 ) -> Result<ProjectListItem, ExecuteError> {
     let status = project_list_status(database, &project)?;
-    let env_file = ProjectConfigFile::read_from_root(&project.path)
-        .ok()
-        .map(|config_file| config_file.config.env_file.to_string());
+    let env_file = status.config.map(|config| config.env_file.into_string());
     let resources = database
         .project_managed_resources(&project.id)?
         .into_iter()
@@ -970,8 +868,8 @@ fn project_list_item(
         env_file,
         php,
         proxy_port: project.proxy_port,
-        status: status.project.as_str(),
-        env: status.env.as_str(),
+        status: status.project,
+        env: status.env,
         config_error: status.config_error,
         env_detail: status.env_detail,
         resources,
@@ -992,77 +890,67 @@ fn project_list_env_status(
     project_path: &Utf8Path,
     config_file: &ProjectConfigFile,
     observed: Option<ProjectEnvObservedStateRecord>,
-) -> (ProjectEnvStatus, Option<String>) {
+) -> (Option<ProjectEnvObservedStatus>, Option<String>) {
     let has_env_mappings = config_file.config.has_env_mappings();
     let Some(observed) = observed else {
-        if !has_env_mappings {
-            return (ProjectEnvStatus::None, None);
-        }
-
-        return (ProjectEnvStatus::Pending, None);
+        return (
+            has_env_mappings.then_some(ProjectEnvObservedStatus::Pending),
+            None,
+        );
     };
 
-    let observation_applies = has_env_mappings
-        || match observed.status {
-            ProjectEnvObservedStatus::Failed if config_file.exists => {
-                // Clearing a block needs no mappings. Confirm the recorded error
-                // still describes the configured env file.
-                if let Err(ExecuteError::Config(
-                    error @ ConfigError::MalformedManagedEnvBlock { .. },
-                )) = validate_project_env_block(project_path, &config_file.config)
-                {
-                    observed.message.as_deref()
-                        == Some(DaemonError::from(error).to_string().as_str())
-                } else {
-                    false
-                }
+    let detail = match observed.status {
+        ProjectEnvObservedStatus::Warning => {
+            let message = match (
+                ignored_extension_message(&observed),
+                observed.warnings.as_slice(),
+            ) {
+                (Some(message), _) => Some(message),
+                (None, _) if !has_env_mappings => return (None, None),
+                (None, []) => observed.message,
+                (None, [warning]) => Some(warning.message.clone()),
+                (None, warnings) => Some(format!("{} warnings", warnings.len())),
+            };
+            Some(message.map_or_else(|| "warning".to_string(), |text| format!("warning: {text}")))
+        }
+        ProjectEnvObservedStatus::Failed => {
+            if !has_env_mappings
+                && !current_block_error(project_path, config_file, observed.message.as_deref())
+            {
+                return (None, None);
             }
-            ProjectEnvObservedStatus::Warning => has_ignored_php_extension_warning(&observed),
-            _ => false,
-        };
-    if !observation_applies {
-        return (ProjectEnvStatus::None, None);
-    }
-
-    match observed.status {
-        ProjectEnvObservedStatus::Failed => (
-            ProjectEnvStatus::Failed,
-            observed.message.map(|message| format!("failed: {message}")),
-        ),
-        ProjectEnvObservedStatus::Pending => (ProjectEnvStatus::Pending, None),
-        ProjectEnvObservedStatus::Rendered => (ProjectEnvStatus::Rendered, None),
-        ProjectEnvObservedStatus::Warning => (
-            ProjectEnvStatus::Warning,
-            Some(project_env_observed_warning_summary(&observed)),
-        ),
-    }
+            observed.message.map(|message| format!("failed: {message}"))
+        }
+        _ if !has_env_mappings => return (None, None),
+        _ => None,
+    };
+    (Some(observed.status), detail)
 }
 
-fn project_env_observed_warning_summary(observed: &ProjectEnvObservedStateRecord) -> String {
+// Clearing a block needs no mappings. Confirm that a stored error still
+// describes the configured env file before showing it.
+fn current_block_error(
+    project_path: &Utf8Path,
+    config_file: &ProjectConfigFile,
+    message: Option<&str>,
+) -> bool {
+    if config_file.exists
+        && let Err(ExecuteError::Config(error @ ConfigError::MalformedManagedEnvBlock { .. })) =
+            validate_project_env_block(project_path, &config_file.config)
+    {
+        return message == Some(DaemonError::from(error).to_string().as_str());
+    }
+    false
+}
+
+pub(super) fn ignored_extension_message(
+    observed: &ProjectEnvObservedStateRecord,
+) -> Option<String> {
     let ignored = observed
         .warnings
         .iter()
         .filter(|warning| warning.kind == "ignored_php_extension")
         .map(|warning| warning.message.as_str())
         .collect::<Vec<_>>();
-    if !ignored.is_empty() {
-        return format!("warning: {}", ignored.join("; "));
-    }
-
-    match observed.warnings.as_slice() {
-        [warning] => format!("warning: {}", warning.message),
-        [] => observed
-            .message
-            .as_ref()
-            .map(|message| format!("warning: {message}"))
-            .unwrap_or_else(|| "warning".to_string()),
-        warnings => format!("warning: {} warnings", warnings.len()),
-    }
-}
-
-fn has_ignored_php_extension_warning(observed: &ProjectEnvObservedStateRecord) -> bool {
-    observed
-        .warnings
-        .iter()
-        .any(|warning| warning.kind == "ignored_php_extension")
+    (!ignored.is_empty()).then(|| ignored.join("; "))
 }

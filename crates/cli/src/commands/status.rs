@@ -715,7 +715,14 @@ fn project_statuses(database: &Database) -> Result<Vec<ProjectStatus>, ExecuteEr
         let (message, observed_at) = match observed {
             Some(state) => {
                 let message = if status == ProjectEnvObservedStatus::Warning {
-                    project_env_warning_message(&state)
+                    super::project::ignored_extension_message(&state)
+                        .or_else(|| {
+                            state
+                                .warnings
+                                .first()
+                                .map(|warning| warning.message.clone())
+                        })
+                        .or(state.message)
                 } else {
                     state.message
                 };
@@ -737,24 +744,6 @@ fn project_statuses(database: &Database) -> Result<Vec<ProjectStatus>, ExecuteEr
         });
     }
     Ok(statuses)
-}
-
-fn project_env_warning_message(observed: &state::ProjectEnvObservedStateRecord) -> Option<String> {
-    let ignored = observed
-        .warnings
-        .iter()
-        .filter(|warning| warning.kind == "ignored_php_extension")
-        .map(|warning| warning.message.as_str())
-        .collect::<Vec<_>>();
-    if !ignored.is_empty() {
-        return Some(ignored.join("; "));
-    }
-
-    observed
-        .warnings
-        .first()
-        .map(|warning| warning.message.clone())
-        .or_else(|| observed.message.clone())
 }
 
 fn daemon_registration_file_status(state: &DaemonRegistrationFileState) -> &'static str {

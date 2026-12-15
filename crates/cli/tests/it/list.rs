@@ -7,23 +7,37 @@ use crate::support::{
 };
 use camino::Utf8Path;
 use insta::{assert_debug_snapshot, assert_snapshot};
+use pv_fake::write_fixture;
 use state::testing::{project_input, test_home};
 use state::{
     Database, PortRequest, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode,
-    PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
+    ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
 };
 
 #[test]
-fn list_json_outputs_linked_projects() -> anyhow::Result<()> {
+fn list_json_tracks_a_linked_project_when_its_directory_disappears() -> anyhow::Result<()> {
     let (tempdir, paths, project) = acme_project("mysql:\n  version: \"8.0\"\n")?;
-    let environment = TestEnvironment::new(paths.home(), &project);
-    seed_project(&paths, &project)?;
+    let environment = TestEnvironment::new(paths.home(), tempdir.path());
+    let mut database = Database::open(&paths)?;
+    let linked = database
+        .link_project(project_input(&project, "acme.test", Some("8.4")))?
+        .project;
+    database
+        .replace_project_managed_resources(&linked.id, &[ResourceTrack::new("mysql", "8.0")])?;
+    drop(database);
 
-    let output = run_pv(&["list", "--json"], &environment)?;
-    let json = parse_json_output(output)?;
-
-    assert_list_json_snapshot("list_json_outputs_linked_projects", tempdir.path(), &json);
-
+    let list = || parse_json_output(run_pv(&["list", "--json"], &environment)?);
+    assert_list_json_snapshot(
+        "list_json_outputs_linked_projects",
+        tempdir.path(),
+        &list()?,
+    );
+    fs_err::rename(&project, tempdir.path().join("moved"))?;
+    assert_list_json_snapshot(
+        "list_reports_a_project_whose_directory_is_gone_as_missing",
+        tempdir.path(),
+        &list()?,
+    );
     Ok(())
 }
 
@@ -76,26 +90,6 @@ fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> 
 }
 
 #[test]
-fn list_reports_a_project_whose_directory_is_gone_as_missing() -> anyhow::Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = tempdir.path().join("acme");
-    let environment = TestEnvironment::new(paths.home(), tempdir.path());
-    seed_project(&paths, &project)?;
-
-    let output = run_pv(&["list", "--json"], &environment)?;
-    let json = parse_json_output(output)?;
-
-    assert_eq!(json["projects"][0]["status"], "missing");
-    assert_list_json_snapshot(
-        "list_reports_a_project_whose_directory_is_gone_as_missing",
-        tempdir.path(),
-        &json,
-    );
-
-    Ok(())
-}
-
-#[test]
 fn list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel() -> anyhow::Result<()> {
     let (tempdir, paths) = test_home()?;
     let project = tempdir.path().join("Resource Project");
@@ -115,12 +109,6 @@ fn list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel() -> 
     let output = run_pv(&["list", "--json"], &environment)?;
     assert!(!output.stdout.contains(".invalid"));
     let json = parse_json_output(output)?;
-    let project = &json["projects"][0];
-
-    assert_eq!(project["mode"], "resource-only");
-    assert_eq!(project["slug"], "resource-project");
-    assert_eq!(project["hostname"], serde_json::Value::Null);
-    assert_eq!(project["env_file"], "config/development.env");
     assert_list_json_snapshot(
         "list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel",
         tempdir.path(),
@@ -135,13 +123,11 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
     let (tempdir, paths) = test_home()?;
     let served = tempdir.path().join("acme");
     let resource_only = tempdir.path().join("Billing Worker");
-    fs_err::create_dir_all(&served)?;
-    fs_err::create_dir_all(&resource_only)?;
-    fs_err::write(
-        served.join("pv.yml"),
+    write_fixture(
+        &served.join("pv.yml"),
         "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\nredis:\n  version: \"7.4\"\n",
     )?;
-    fs_err::write(resource_only.join("pv.yml"), "unexpected: true\n")?;
+    write_fixture(&resource_only.join("pv.yml"), "unexpected: true\n")?;
     let environment = TestEnvironment::new(paths.home(), &served);
     let empty = render_list_on_terminal(&environment, 80)?;
     let mut database = Database::open(&paths)?;
@@ -272,17 +258,6 @@ fn parse_json_output(output: RunOutput) -> anyhow::Result<serde_json::Value> {
     assert!(output.stderr.is_empty());
 
     Ok(serde_json::from_str(&output.stdout)?)
-}
-
-fn seed_project(paths: &PvPaths, project_path: &Utf8Path) -> anyhow::Result<()> {
-    let mut database = Database::open(paths)?;
-    let project = database
-        .link_project(project_input(project_path, "acme.test", Some("8.4")))?
-        .project;
-    database
-        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
-
-    Ok(())
 }
 
 fn assert_list_json_snapshot(

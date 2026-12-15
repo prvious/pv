@@ -1383,32 +1383,39 @@ fn project_list_shows_project_and_mode_for_served_and_resource_only_projects() -
 
 #[test]
 fn project_list_reports_config_errors_after_linking() -> Result<()> {
-    for (case, initial, invalid) in [
+    for (case, initial, invalid, expected_env_file) in [
         (
             "project_list_reports_invalid_linked_config",
             "php: 8.4\n",
             "unexpected: true\n",
+            Value::Null,
         ),
         (
             "project_list_reports_env_shape_validation_errors",
             "env:\n  APP_URL: \"${url}\"\n",
-            r#"mysql:
+            r#"env_file: development.env
+mysql:
   env:
     DB_HOST: "${host}"
 redis:
   env:
     DB_HOST: "${host}"
 "#,
+            json!("development.env"),
         ),
     ] {
         let (tempdir, paths) = test_home()?;
         let project = tempdir.path().join("Acme Store");
-        fs_err::create_dir_all(&project)?;
         let config = project.join("pv.yml");
-        fs_err::write(&config, initial)?;
-        let link = run_pv_in_dir_with_home(&["link"], &project, paths.home())?;
+        write_fixture(&config, initial)?;
+        let run = |args: &[&str]| run_pv_in_dir_with_home(args, &project, paths.home());
+        let link = run(&["link"])?;
         fs_err::write(&config, invalid)?;
-        let list = run_pv_in_dir_with_home(&["list"], &project, paths.home())?;
+        let list = run(&["list"])?;
+        let json: Value = serde_json::from_str(&run(&["list", "--json"])?.stdout)?;
+        let row = &json["projects"][0];
+        assert_eq!(row["status"], "config-invalid");
+        assert_eq!(row.get("env_file"), Some(&expected_env_file));
         with_tempdir(tempdir.path(), || {
             assert_debug_snapshot!(case, (link, list))
         });

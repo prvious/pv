@@ -1,97 +1,54 @@
 use std::net::TcpListener;
-use std::process::ExitCode;
 
 use crate::support::{cli_home, run_pv};
-use insta::assert_debug_snapshot;
-use state::{Database, PortRequest, PvPaths, RuntimeObservedStatus, RuntimeSubject};
-
-#[test]
-fn rustfs_open_reports_not_running_without_observed_runtime() -> anyhow::Result<()> {
-    let (_tempdir, _paths, environment) = cli_home()?;
-
-    let output = run_pv(&["rustfs:open"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(environment.opened_urls().is_empty());
-    assert!(output.stderr.is_empty());
-    assert_open_snapshot(
-        "rustfs_open_reports_not_running_without_observed_runtime",
-        output,
-    );
-
-    Ok(())
-}
-
-#[test]
-fn rustfs_open_does_not_open_stale_observed_runtime() -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = cli_home()?;
-    let stale_console_port = pv_fake::port()?;
-    seed_running_rustfs_console(&paths, stale_console_port)?;
-
-    let output = run_pv(&["rustfs:open"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(environment.opened_urls().is_empty());
-    assert!(output.stderr.is_empty());
-    assert_open_snapshot("rustfs_open_does_not_open_stale_observed_runtime", output);
-
-    Ok(())
-}
+use insta::{Settings, assert_debug_snapshot};
+use state::{Database, PortRequest, RuntimeObservedStatus, RuntimeSubject};
 
 #[test]
 fn rustfs_open_aliases_open_live_console_port() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = cli_home()?;
-    let console_port = pv_fake::port()?;
-    let _console = TcpListener::bind(("127.0.0.1", console_port))?;
-    let console_url = format!("http://127.0.0.1:{console_port}");
-    seed_running_rustfs_console(&paths, console_port)?;
+    let snapshot = run_pv(&["rustfs:open"], &environment)?;
+    assert_debug_snapshot!(
+        "rustfs_open_reports_not_running_without_observed_runtime",
+        snapshot
+    );
+    assert!(environment.opened_urls().is_empty());
 
-    let rustfs_open = run_pv(&["rustfs:open"], &environment)?;
-    let s3_open = run_pv(&["s3:open"], &environment)?;
+    let [api, stale, live] = pv_fake::ports()?;
+    let _api = TcpListener::bind(("127.0.0.1", api))?;
+    let mut database = Database::open(&paths)?;
+    database.assign_port(PortRequest::resource("rustfs", "1.0", "api", api), |_| true)?;
+    let mut running = |track: &str, port| -> anyhow::Result<()> {
+        database.assign_port(
+            PortRequest::resource("rustfs", track, "console", port),
+            |_| true,
+        )?;
+        database.record_runtime_observed_snapshot(
+            RuntimeSubject::resource("rustfs", track),
+            RuntimeObservedStatus::Running,
+            Some("Managed Resource runtime is ready"),
+        )?;
+        Ok(())
+    };
+    // Even a live API port doesn't make a stale console safe to open.
+    running("1.0", stale)?;
+    assert_eq!(run_pv(&["rustfs:open"], &environment)?, snapshot);
+    assert!(environment.opened_urls().is_empty());
 
-    assert_eq!(rustfs_open.exit_code, ExitCode::SUCCESS);
-    assert_eq!(s3_open.exit_code, ExitCode::SUCCESS);
-    assert_eq!(
+    let _console = TcpListener::bind(("127.0.0.1", live))?;
+    running("1.1", live)?;
+    let snapshot = (
+        run_pv(&["rustfs:open"], &environment)?,
+        run_pv(&["s3:open"], &environment)?,
         environment.opened_urls(),
-        vec![console_url.clone(), console_url]
     );
-    assert!(rustfs_open.stderr.is_empty());
-    assert!(s3_open.stderr.is_empty());
-    assert_open_snapshot(
-        "rustfs_open_aliases_open_live_console_port",
-        (rustfs_open, s3_open, environment.opened_urls()),
-    );
-
-    Ok(())
-}
-
-fn assert_open_snapshot(name: &'static str, snapshot: impl std::fmt::Debug) {
-    let mut settings = insta::Settings::clone_current();
+    let url = format!("http://127.0.0.1:{live}");
+    assert_eq!(snapshot.2, [url.clone(), url]);
+    let mut settings = Settings::clone_current();
     settings.add_filter(
         r"http://127\.0\.0\.1:\d+",
         "http://127.0.0.1:<console_port>",
     );
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-    });
-}
-
-fn seed_running_rustfs_console(paths: &PvPaths, console_port: u16) -> anyhow::Result<()> {
-    let mut database = Database::open(paths)?;
-
-    database.assign_port(
-        PortRequest::resource("rustfs", "1.0", "api", 19_090),
-        |_| true,
-    )?;
-    database.assign_port(
-        PortRequest::resource("rustfs", "1.0", "console", console_port),
-        |_| true,
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource("rustfs", "1.0"),
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
-    )?;
-
+    settings.bind(|| assert_debug_snapshot!(snapshot));
     Ok(())
 }

@@ -125,7 +125,7 @@ pub(crate) fn seed_worktree_discovery(
 
 /// What `pv` printed and returned. The app version reads `<version>`, so
 /// snapshots don't change with every release.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct RunOutput {
     pub(crate) exit_code: ExitCode,
     pub(crate) stdout: String,

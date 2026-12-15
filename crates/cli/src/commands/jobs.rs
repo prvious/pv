@@ -21,7 +21,7 @@ pub(crate) fn run(
     };
 
     if args.json {
-        streams.out.json(&JobsJson::from_records(&jobs))?;
+        streams.out.json(&JobsJson { jobs })?;
 
         return Ok(ExitCode::SUCCESS);
     }
@@ -98,41 +98,6 @@ fn job_summary(job: &JobRecord) -> &str {
 }
 
 #[derive(Serialize)]
-struct JobsJson<'job> {
-    jobs: Vec<JobJson<'job>>,
-}
-
-impl<'job> JobsJson<'job> {
-    fn from_records(jobs: &'job [JobRecord]) -> Self {
-        Self {
-            jobs: jobs.iter().map(JobJson::from_record).collect(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct JobJson<'job> {
-    id: &'job str,
-    kind: &'job str,
-    scope: &'job str,
-    status: &'static str,
-    started_at: &'job str,
-    finished_at: Option<&'job str>,
-    summary: Option<&'job str>,
-    error: Option<&'job str>,
-}
-
-impl<'job> JobJson<'job> {
-    fn from_record(job: &'job JobRecord) -> Self {
-        Self {
-            id: &job.id,
-            kind: &job.kind,
-            scope: &job.scope,
-            status: job.status.as_str(),
-            started_at: &job.started_at,
-            finished_at: job.finished_at.as_deref(),
-            summary: job.summary.as_deref(),
-            error: job.error.as_deref(),
-        }
-    }
+struct JobsJson {
+    jobs: Vec<JobRecord>,
 }
