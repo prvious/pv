@@ -33,9 +33,9 @@ use tokio::task::{JoinError, JoinHandle};
 use crate::gateway_config::{
     GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER, GatewayUpstream,
     HEALTH_PATH, PromotedConfigTree, WORKER_HEALTH_HOSTNAME, gateway_project_sites_match,
-    promote_validated_config_tree_async, render_gateway_config, render_gateway_project_config,
-    render_php_worker_config, render_php_worker_project_config, worker_health_response,
-    worker_project_sites_match,
+    promote_validated_config_tree_async, read_active_fragment, read_active_root,
+    render_gateway_config, render_gateway_project_config, render_php_worker_config,
+    render_php_worker_project_config, worker_health_response, worker_project_sites_match,
 };
 use crate::jobs::{JobSuccess, ResourceRestartProgress};
 use crate::project_env::{
@@ -1953,17 +1953,8 @@ fn active_runtime_config_snapshot(
     root_path: &Utf8Path,
     fragments_directory: &Utf8Path,
 ) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
-    let root = match fs::read_to_string(root_path) {
-        Ok(root) => root,
-        Err(StateError::Filesystem { source, .. })
-            if matches!(
-                source.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
+    let Some(root) = read_active_root(root_path)? else {
+        return Ok(None);
     };
     let mut fragments = BTreeMap::new();
     for path in read_directory_files(fragments_directory)? {
@@ -1973,16 +1964,8 @@ fn active_runtime_config_snapshot(
         let Some(file_name) = path.file_name() else {
             continue;
         };
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(StateError::Filesystem { source, .. })
-                if source.kind() == io::ErrorKind::InvalidData =>
-            {
-                return Ok(None);
-            }
-            Err(error) => {
-                return Err(error.into());
-            }
+        let Some(content) = read_active_fragment(&path)? else {
+            return Ok(None);
         };
         fragments.insert(file_name.to_owned(), content);
     }
@@ -2113,17 +2096,11 @@ fn resolve_project_root(
 fn gateway_storage_path(paths: &PvPaths) -> Result<Utf8PathBuf, DaemonError> {
     let mut hasher = Sha256::new();
     for path in [paths.ca_certificate(), paths.ca_private_key()] {
-        match fs::read_to_string(&path) {
-            Ok(content) => {
-                hasher.update([1]);
-                update_fingerprint_component(&mut hasher, content.as_bytes());
-            }
-            Err(StateError::Filesystem { source, .. })
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                hasher.update([0]);
-            }
-            Err(error) => return Err(error.into()),
+        if let Some(content) = fs::read_optional_to_string(&path)? {
+            hasher.update([1]);
+            update_fingerprint_component(&mut hasher, content.as_bytes());
+        } else {
+            hasher.update([0]);
         }
     }
 
@@ -3440,13 +3417,7 @@ fn read_preserved_project_config_fragment(
     directory: &Utf8Path,
     file_name: &str,
 ) -> Result<Option<String>, DaemonError> {
-    match fs::read_to_string(&directory.join(file_name)) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(fs::read_optional_to_string(&directory.join(file_name))?)
 }
 
 fn candidate_config_dir_for(directory: &Utf8Path) -> Utf8PathBuf {

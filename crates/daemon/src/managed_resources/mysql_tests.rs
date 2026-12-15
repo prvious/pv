@@ -8,7 +8,7 @@ use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot};
 use pv_fake::Persona;
 use serde_json::{Value, json};
-use state::testing::{project_input, test_home};
+use state::testing::test_home;
 use state::{Database, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -18,7 +18,10 @@ use super::{
     mysql::{MysqlAdmin, MysqlRuntimeAdapter, TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
     sql::{SqlEngine, create_database_statement, drop_database_statement, sql_env},
 };
-use crate::{DaemonError, test_host::RuntimeGuard};
+use crate::{
+    DaemonError,
+    test_host::{RuntimeGuard, link_project, read_dotenv},
+};
 
 const MYSQL_TRACK: &str = "8.0";
 const MYSQL_ARTIFACT_VERSION: &str = "8.0.35-pv1";
@@ -188,26 +191,6 @@ mysql:
         DATABASE_URL: "${url}"
 "#,
     )
-}
-
-fn link_project(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-    primary_hostname: &str,
-    config_source: &str,
-) -> Result<ProjectRecord> {
-    let config_path = project_path.join("pv.yml");
-
-    state::fs::write_sensitive_file(&config_path, config_source)?;
-
-    let mut database = Database::open(paths)?;
-    let result = database.link_project(project_input(project_path, primary_hostname, None))?;
-
-    Ok(result.project)
-}
-
-fn read_dotenv(project: &ProjectRecord) -> Result<String> {
-    state::fs::read_to_string(&project.path.join(".env")).map_err(Into::into)
 }
 
 fn read_runtime_metadata(paths: &PvPaths, track: &str) -> Result<Value> {

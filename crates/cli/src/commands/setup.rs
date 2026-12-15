@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -130,7 +131,7 @@ pub(crate) fn setup(
         return Ok(ExitCode::FAILURE);
     }
     let mut replay_error = None;
-    if configure_shell_integration(&args, environment, &paths, streams)? != ExitCode::SUCCESS {
+    if edit_shell_integration(Some(&args), environment, &paths, streams)? != ExitCode::SUCCESS {
         return Ok(ExitCode::FAILURE);
     }
     if !run_required_step(
@@ -156,7 +157,7 @@ pub(crate) fn setup(
         "daemon registration",
         streams,
         &mut replay_error,
-        |streams| daemon_command::enable_without_reconciliation(environment, streams),
+        |streams| daemon_command::start(environment, streams, daemon_command::StartReason::Setup),
     )? {
         return Ok(ExitCode::FAILURE);
     }
@@ -432,7 +433,7 @@ pub(crate) fn uninstall(
             .flow_step(Mark::Done, "privileged helper removal")?;
     }
     streams.out.success("Privileged helper removed")?;
-    if remove_shell_integration(environment, &paths, streams)? != ExitCode::SUCCESS {
+    if edit_shell_integration(None, environment, &paths, streams)? != ExitCode::SUCCESS {
         return Ok(ExitCode::FAILURE);
     }
 
@@ -778,15 +779,15 @@ fn initialize_installed_php_default(
     Ok(selected.is_some())
 }
 
-fn configure_shell_integration(
-    args: &SetupArgs,
+fn edit_shell_integration(
+    setup: Option<&SetupArgs>,
     environment: &impl Environment,
     paths: &PvPaths,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let output = &mut streams.out;
 
-    if args.no_path {
+    if setup.is_some_and(|args| args.no_path) {
         output.flow_step(
             Mark::Idle,
             "Shell profile integration skipped by --no-path.",
@@ -796,63 +797,76 @@ fn configure_shell_integration(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let Some(shell_path) = environment.var_os("SHELL") else {
+    let shell_path = environment.var_os("SHELL");
+    let Some(shell) = shell_path.as_deref().and_then(Shell::detect) else {
+        let action = if setup.is_some() {
+            "skipped"
+        } else {
+            "not inspected"
+        };
+        let reason = match shell_path {
+            None => "because $SHELL is not set.".to_string(),
+            Some(path) => format!("for unsupported shell: {}", path.to_string_lossy()),
+        };
         output.flow_step(
             Mark::Idle,
-            "Shell profile integration skipped because $SHELL is not set.",
+            format!("Shell profile integration {action} {reason}"),
         )?;
-        write_manual_shell_integration(output, None)?;
-
-        return Ok(ExitCode::SUCCESS);
-    };
-    let Some(shell) = Shell::detect(shell_path.as_os_str()) else {
-        output.flow_step(
-            Mark::Idle,
-            format!(
-                "Shell profile integration skipped for unsupported shell: {}",
-                shell_path.to_string_lossy()
-            ),
-        )?;
-        write_manual_shell_integration(output, None)?;
-
+        if setup.is_some() {
+            write_manual_shell_integration(output, None)?;
+        }
         return Ok(ExitCode::SUCCESS);
     };
 
     let profile_path = shell_profile_path(paths.home(), shell);
-    let block = shell_profile_block(shell);
     let existing = read_user_file(&profile_path)?;
-    let (next_content, action) = match existing.as_deref() {
-        Some(content) => {
-            let transform = remove_pv_env_block(content);
-            if !transform.complete {
-                output.flow_step(
-                    Mark::Failure,
-                    format!(
-                        "Shell profile has an incomplete PV ENV block; leaving it unchanged: {profile_path}"
-                    ),
-                )?;
+    let Some(clean) = remove_pv_env_block(existing.as_deref().unwrap_or_default()) else {
+        output.flow_step(
+            Mark::Failure,
+            format!(
+                "Shell profile has an incomplete PV ENV block; leaving it unchanged: {profile_path}"
+            ),
+        )?;
+        return Ok(ExitCode::FAILURE);
+    };
 
-                return Ok(ExitCode::FAILURE);
-            }
-
-            let next = if transform.found {
-                append_shell_block(&transform.content, &block)
+    let Some(args) = setup else {
+        let Cow::Owned(content) = clean else {
+            let message = if existing.is_some() {
+                "Shell profile has no PV ENV block: "
             } else {
-                append_shell_block(content, &block)
+                "Shell profile already absent: "
             };
-            if next == content {
-                output.flow_step(
-                    Mark::Done,
-                    Line::field("Shell profile integration already current: ", &profile_path),
-                )?;
+            output.flow_step(Mark::Idle, Line::field(message, &profile_path))?;
+            return Ok(ExitCode::SUCCESS);
+        };
+        let backup = backup_user_file(&profile_path)?;
+        write_user_file(&profile_path, &content)?;
+        output.flow_step(Mark::Done, Line::field("Backed up shell profile: ", backup))?;
+        output.flow_step(
+            Mark::Done,
+            Line::field("Removed shell profile integration: ", &profile_path),
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    };
 
-                return Ok(ExitCode::SUCCESS);
-            }
-
-            let action = if transform.found { "repair" } else { "update" };
-            (next, action)
-        }
-        None => (block, "create"),
+    let block = shell_profile_block(shell);
+    let next_content = if clean.trim().is_empty() {
+        block.clone()
+    } else {
+        format!("{}\n\n{block}", clean.trim_end_matches('\n'))
+    };
+    if existing.as_ref() == Some(&next_content) {
+        output.flow_step(
+            Mark::Done,
+            Line::field("Shell profile integration already current: ", &profile_path),
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let action = match clean {
+        Cow::Owned(_) => "repair",
+        Cow::Borrowed(_) if existing.is_some() => "update",
+        Cow::Borrowed(_) => "create",
     };
 
     if args.non_interactive {
@@ -888,7 +902,7 @@ fn configure_shell_integration(
             Line::field(instruction, &profile_path)
                 .text(" after a blank line if there is other content."),
         )?;
-        for line in shell_profile_block(shell).lines() {
+        for line in block.lines() {
             output.line(line)?;
         }
 
@@ -921,76 +935,6 @@ fn configure_shell_integration(
         ),
     )?;
     write_manual_shell_integration(output, Some(shell))?;
-
-    Ok(ExitCode::SUCCESS)
-}
-
-fn remove_shell_integration(
-    environment: &impl Environment,
-    paths: &PvPaths,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let output = &mut streams.out;
-    let Some(shell_path) = environment.var_os("SHELL") else {
-        output.flow_step(
-            Mark::Idle,
-            "Shell profile integration not inspected because $SHELL is not set.",
-        )?;
-
-        return Ok(ExitCode::SUCCESS);
-    };
-    let Some(shell) = Shell::detect(shell_path.as_os_str()) else {
-        output.flow_step(
-            Mark::Idle,
-            format!(
-                "Shell profile integration not inspected for unsupported shell: {}",
-                shell_path.to_string_lossy()
-            ),
-        )?;
-
-        return Ok(ExitCode::SUCCESS);
-    };
-
-    let profile_path = shell_profile_path(paths.home(), shell);
-    let Some(content) = read_user_file(&profile_path)? else {
-        output.flow_step(
-            Mark::Idle,
-            Line::field("Shell profile already absent: ", &profile_path),
-        )?;
-
-        return Ok(ExitCode::SUCCESS);
-    };
-    let transform = remove_pv_env_block(&content);
-
-    if !transform.complete {
-        output.flow_step(
-            Mark::Failure,
-            format!(
-                "Shell profile has an incomplete PV ENV block; leaving it unchanged: {profile_path}"
-            ),
-        )?;
-
-        return Ok(ExitCode::FAILURE);
-    }
-    if !transform.found {
-        output.flow_step(
-            Mark::Idle,
-            Line::field("Shell profile has no PV ENV block: ", &profile_path),
-        )?;
-
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let backup_path = backup_user_file(&profile_path)?;
-    write_user_file(&profile_path, &transform.content)?;
-    output.flow_step(
-        Mark::Done,
-        Line::field("Backed up shell profile: ", backup_path),
-    )?;
-    output.flow_step(
-        Mark::Done,
-        Line::field("Removed shell profile integration: ", &profile_path),
-    )?;
 
     Ok(ExitCode::SUCCESS)
 }
@@ -1088,33 +1032,21 @@ fn write_manual_shell_integration(output: &mut Output<'_>, shell: Option<Shell>)
     }
 }
 
-#[derive(Debug)]
-struct BlockTransform {
-    content: String,
-    found: bool,
-    complete: bool,
-}
-
-fn remove_pv_env_block(content: &str) -> BlockTransform {
+// Borrow the original bytes if no block exists. A partial block cannot be edited safely.
+fn remove_pv_env_block(content: &str) -> Option<Cow<'_, str>> {
     let mut next = String::new();
     let mut found = false;
     let mut in_block = false;
-    let mut complete = true;
-
     for line in content.lines() {
         match (line.trim(), in_block) {
             (PV_ENV_START, false) => {
                 found = true;
                 in_block = true;
             }
-            (PV_ENV_START, true) => {
-                complete = false;
-            }
-            (PV_ENV_END, true) => {
-                in_block = false;
-            }
-            (_line, true) => {}
-            (_line, false) => {
+            (PV_ENV_START, true) => return None,
+            (PV_ENV_END, true) => in_block = false,
+            (_, true) => {}
+            (_, false) => {
                 next.push_str(line);
                 next.push('\n');
             }
@@ -1122,26 +1054,12 @@ fn remove_pv_env_block(content: &str) -> BlockTransform {
     }
 
     if in_block {
-        complete = false;
+        None
+    } else if found {
+        Some(Cow::Owned(next))
+    } else {
+        Some(Cow::Borrowed(content))
     }
-
-    BlockTransform {
-        content: next,
-        found,
-        complete,
-    }
-}
-
-fn append_shell_block(content: &str, block: &str) -> String {
-    if content.trim().is_empty() {
-        return block.to_string();
-    }
-
-    let mut next = content.trim_end_matches('\n').to_string();
-    next.push_str("\n\n");
-    next.push_str(block);
-
-    next
 }
 
 fn shell_name(shell: Shell) -> &'static str {

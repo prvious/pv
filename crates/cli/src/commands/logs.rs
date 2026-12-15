@@ -9,7 +9,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use notify::event::Flag;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use resources::{ArtifactManifestCache, ResourceName, TrackSelector};
-use state::{Database, PvPaths, StateError};
+use state::{Database, PvPaths};
 
 use super::pv_paths;
 use crate::args::LogsArgs;
@@ -385,13 +385,11 @@ fn rotated_log_paths(active_path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, Execute
 }
 
 fn read_log_lines(path: &Utf8Path) -> Result<Vec<String>, ExecuteError> {
-    match state::fs::read_to_string(path) {
-        Ok(content) => Ok(content.lines().map(ToOwned::to_owned).collect()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(Vec::new())
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(state::fs::read_optional_to_string(path)?
+        .unwrap_or_default()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect())
 }
 
 /// The source prefix PV adds before each stored log line when streams are

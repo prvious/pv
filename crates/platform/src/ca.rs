@@ -105,15 +105,31 @@ pub fn generate_project_certificate(
     ca_certificate_pem: &str,
     ca_private_key_pem: &str,
 ) -> Result<GeneratedProjectCertificate, PlatformError> {
+    let now = OffsetDateTime::now_utc();
+    sign_project_certificate(
+        primary_hostname,
+        ca_certificate_pem,
+        ca_private_key_pem,
+        now - Duration::days(1),
+        now + Duration::days(365),
+    )
+}
+
+pub fn sign_project_certificate(
+    primary_hostname: &str,
+    ca_certificate_pem: &str,
+    ca_private_key_pem: &str,
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+) -> Result<GeneratedProjectCertificate, PlatformError> {
     let ca_key_pair = KeyPair::from_pem(ca_private_key_pem)
         .map_err(PlatformError::ProjectCertificateGeneration)?;
     let issuer = Issuer::from_ca_cert_pem(ca_certificate_pem, ca_key_pair)
         .map_err(PlatformError::ProjectCertificateGeneration)?;
     let mut params = CertificateParams::new(vec![primary_hostname.to_string()])
         .map_err(PlatformError::ProjectCertificateGeneration)?;
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::days(1);
-    params.not_after = now + Duration::days(365);
+    params.not_before = not_before;
+    params.not_after = not_after;
     params
         .distinguished_name
         .push(DnType::CommonName, primary_hostname);
@@ -194,49 +210,14 @@ impl LocalCaMetadata {
             KeyPair::from_pem(private_key_pem).map_err(|_| PlatformError::MalformedPrivateKey)?;
         let (_remaining, certificate) =
             X509Certificate::from_der(&certificate_der).map_err(|_| PlatformError::X509)?;
-        let common_name = certificate
-            .subject()
-            .iter_common_name()
-            .next()
-            .and_then(|name| name.as_str().ok())
-            .ok_or(PlatformError::InvalidCaShape)?
-            .to_string();
-        let organization = certificate
-            .subject()
-            .iter_organization()
-            .next()
-            .and_then(|name| name.as_str().ok())
-            .map(ToString::to_string);
-        let basic_constraints = certificate
-            .basic_constraints()
-            .map_err(|_| PlatformError::InvalidCaShape)?
-            .ok_or(PlatformError::InvalidCaShape)?;
-        let key_usage = certificate
-            .key_usage()
-            .map_err(|_| PlatformError::InvalidCaShape)?
-            .ok_or(PlatformError::InvalidCaShape)?;
-        let is_ca = basic_constraints.value.ca;
-        let can_sign_certificates = key_usage.value.key_cert_sign();
-
-        if common_name != PV_CA_COMMON_NAME
-            || organization.as_deref() != Some(PV_CA_ORGANIZATION)
-            || !is_ca
-            || !can_sign_certificates
-        {
+        let metadata = Self::from_certificate(&certificate, &certificate_der)?;
+        if !is_pv_ca_metadata(&metadata) {
             return Err(PlatformError::InvalidCaShape);
         }
-
         if certificate.public_key().raw != key_pair.subject_public_key_info().as_slice() {
             return Err(PlatformError::KeyMismatch);
         }
-
-        Ok(Self {
-            common_name,
-            organization,
-            fingerprint: certificate_fingerprint(&certificate_der),
-            is_ca,
-            can_sign_certificates,
-        })
+        Ok(metadata)
     }
 
     pub fn from_certificate_pem(certificate_pem: &str) -> Result<Self, PlatformError> {
@@ -244,6 +225,13 @@ impl LocalCaMetadata {
             certificate_der_from_pem(certificate_pem).map_err(|_| PlatformError::X509)?;
         let (_remaining, certificate) =
             X509Certificate::from_der(&certificate_der).map_err(|_| PlatformError::X509)?;
+        Self::from_certificate(&certificate, &certificate_der)
+    }
+
+    fn from_certificate(
+        certificate: &X509Certificate<'_>,
+        der: &[u8],
+    ) -> Result<Self, PlatformError> {
         let common_name = certificate
             .subject()
             .iter_common_name()
@@ -269,7 +257,7 @@ impl LocalCaMetadata {
         Ok(Self {
             common_name,
             organization,
-            fingerprint: certificate_fingerprint(&certificate_der),
+            fingerprint: certificate_fingerprint(der),
             is_ca: basic_constraints.value.ca,
             can_sign_certificates: key_usage.value.key_cert_sign(),
         })
@@ -280,13 +268,8 @@ pub fn inspect_local_ca_files(
     certificate_path: &Utf8Path,
     private_key_path: &Utf8Path,
 ) -> CaFileState {
-    let certificate_pem = match state::fs::read_to_string(certificate_path) {
-        Ok(content) => Some(content),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            None
-        }
+    let certificate_pem = match state::fs::read_optional_to_string(certificate_path) {
+        Ok(content) => content,
         Err(error) => {
             return CaFileState::Unreadable {
                 path: certificate_path.to_path_buf(),
@@ -294,13 +277,8 @@ pub fn inspect_local_ca_files(
             };
         }
     };
-    let private_key_pem = match state::fs::read_to_string(private_key_path) {
-        Ok(content) => Some(content),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            None
-        }
+    let private_key_pem = match state::fs::read_optional_to_string(private_key_path) {
+        Ok(content) => content,
         Err(error) => {
             return CaFileState::Unreadable {
                 path: private_key_path.to_path_buf(),
@@ -309,30 +287,33 @@ pub fn inspect_local_ca_files(
         }
     };
 
-    match (certificate_pem, private_key_pem) {
-        (None, None) => CaFileState::Missing {
-            certificate_path: certificate_path.to_path_buf(),
-            private_key_path: private_key_path.to_path_buf(),
-        },
-        (Some(_), None) | (None, Some(_)) => CaFileState::RepairRequired {
-            certificate_path: certificate_path.to_path_buf(),
-            private_key_path: private_key_path.to_path_buf(),
-            reason: CaRepairReason::OneFileMissing,
-        },
-        (Some(certificate_pem), Some(private_key_pem)) => {
-            match LocalCaMetadata::from_pem_pair(&certificate_pem, &private_key_pem) {
-                Ok(metadata) => CaFileState::Current {
-                    certificate_path: certificate_path.to_path_buf(),
-                    private_key_path: private_key_path.to_path_buf(),
-                    metadata,
-                },
-                Err(error) => CaFileState::RepairRequired {
-                    certificate_path: certificate_path.to_path_buf(),
-                    private_key_path: private_key_path.to_path_buf(),
-                    reason: repair_reason_from_ca_error(error),
-                },
+    let certificate_path = certificate_path.to_owned();
+    let private_key_path = private_key_path.to_owned();
+    let reason = match (certificate_pem, private_key_pem) {
+        (None, None) => {
+            return CaFileState::Missing {
+                certificate_path,
+                private_key_path,
+            };
+        }
+        (Some(certificate), Some(key)) => {
+            match LocalCaMetadata::from_pem_pair(&certificate, &key) {
+                Ok(metadata) => {
+                    return CaFileState::Current {
+                        certificate_path,
+                        private_key_path,
+                        metadata,
+                    };
+                }
+                Err(error) => repair_reason_from_ca_error(error),
             }
         }
+        _ => CaRepairReason::OneFileMissing,
+    };
+    CaFileState::RepairRequired {
+        certificate_path,
+        private_key_path,
+        reason,
     }
 }
 

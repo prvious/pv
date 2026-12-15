@@ -5,16 +5,16 @@ use crate::catalog_resource;
 use crate::daemon_fixture::{
     request_lines, start_without_adapters, wait_for_jobs, wait_for_succeeded_job_scope,
 };
+use crate::host::{
+    link_project, read_dotenv, read_optional_dotenv, served_project_hostname,
+    write_project_certificate, write_project_config,
+};
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock;
 use pv_fake::{Persona, write_fixture};
-use rcgen::{
-    CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256,
-};
 use resources::testing::manifest_with_resources;
 use serde_json::{Value, json};
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
@@ -23,7 +23,7 @@ use state::{
     Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
     ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
 };
-use time::{Duration, OffsetDateTime};
+
 #[tokio::test]
 async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() -> Result<()> {
     let (tempdir, paths) = test_home()?;
@@ -338,7 +338,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
 "#,
     )?;
     let local_ca = pv_fake::seed_local_ca(&paths)?;
-    write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 365)?;
+    write_project_certificate(&paths, &project, &local_ca, 365)?;
 
     let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
@@ -478,7 +478,7 @@ async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result
         "env:\n  VITE_DEV_SERVER_CERT: \"${tls.cert}\"\n",
     )?;
     let local_ca = pv_fake::seed_local_ca(&paths)?;
-    write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 7)?;
+    write_project_certificate(&paths, &project, &local_ca, 7)?;
     let certificate_before =
         state::fs::read_to_string(&paths.project_tls_certificate(&project.id))?;
     let private_key_before =
@@ -577,7 +577,7 @@ async fn daemon_health_tick_replaces_expiring_tls_certificate_without_explicit_r
     let jobs_before_health_tick = Database::open(&paths)?.recent_jobs()?;
     assert_eq!(jobs_before_health_tick.len(), 1);
     assert_eq!(jobs_before_health_tick[0].scope, "system");
-    write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 7)?;
+    write_project_certificate(&paths, &project, &local_ca, 7)?;
     let stale_certificate_pem =
         state::fs::read_to_string(&paths.project_tls_certificate(&project.id))?;
     clock
@@ -1326,7 +1326,7 @@ async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Res
 "#,
     )?;
     let local_ca = pv_fake::seed_local_ca(&paths)?;
-    write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 7)?;
+    write_project_certificate(&paths, &project, &local_ca, 7)?;
     let (certificate_before, private_key_before) = read_project_tls_files(&paths, &project)?;
     assert!(!platform::project_certificate_matches(
         &certificate_before,
@@ -1348,7 +1348,7 @@ async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Res
     let finished_system_jobs = finished_system_job_count(&paths)?;
     let daemon = start_without_adapters(&paths, host).await?;
     wait_for_new_finished_system_job(&paths, finished_system_jobs).await?;
-    write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 7)?;
+    write_project_certificate(&paths, &project, &local_ca, 7)?;
     state::fs::remove_file(&paths.project_tls_private_key(&project.id))?;
     clock
         .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
@@ -1708,22 +1708,6 @@ async fn wait_for_new_finished_system_job(paths: &PvPaths, existing_count: usize
     Ok(())
 }
 
-fn link_project(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-    primary_hostname: &str,
-    config_source: &str,
-) -> Result<ProjectRecord> {
-    let config_path = project_path.join("pv.yml");
-
-    write_fixture(&config_path, config_source)?;
-
-    let mut database = Database::open(paths)?;
-    let result = database.link_project(project_input(project_path, primary_hostname, None))?;
-
-    Ok(result.project)
-}
-
 fn link_resource_only_project(
     paths: &PvPaths,
     project_path: &Utf8Path,
@@ -1739,12 +1723,6 @@ fn link_resource_only_project(
     )?;
 
     Ok(result.project)
-}
-
-fn write_project_config(project: &ProjectRecord, config_source: &str) -> Result<()> {
-    write_fixture(&project.config_path, config_source)?;
-
-    Ok(())
 }
 
 fn update_project_primary_hostname(
@@ -1843,47 +1821,6 @@ fn seed_manifest(paths: &PvPaths, default_track: &str) -> Result<()> {
     )
 }
 
-fn write_project_certificate_with_remaining_days(
-    paths: &PvPaths,
-    project: &ProjectRecord,
-    local_ca: &GeneratedLocalCa,
-    remaining_days: i64,
-) -> Result<()> {
-    let ca_key_pair = KeyPair::from_pem(&local_ca.private_key_pem)?;
-    let issuer = Issuer::from_ca_cert_pem(&local_ca.certificate_pem, ca_key_pair)?;
-    let primary_hostname = served_project_hostname(project)?;
-    let mut params = CertificateParams::new(vec![primary_hostname.to_string()])?;
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::days(1);
-    params.not_after = now + Duration::days(remaining_days);
-    params
-        .distinguished_name
-        .push(DnType::CommonName, primary_hostname);
-    params.use_authority_key_identifier_extension = true;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let certificate = params.signed_by(&key_pair, &issuer)?;
-
-    write_fixture(
-        &paths.project_tls_certificate(&project.id),
-        &format!("{}{}", certificate.pem(), local_ca.certificate_pem),
-    )?;
-    write_fixture(
-        &paths.project_tls_private_key(&project.id),
-        &key_pair.serialize_pem(),
-    )?;
-
-    Ok(())
-}
-
-fn served_project_hostname(project: &ProjectRecord) -> Result<&str> {
-    project
-        .primary_hostname
-        .as_deref()
-        .ok_or_else(|| anyhow!("expected Project `{}` to have a hostname", project.slug))
-}
-
 fn env_context(entries: &[(&str, &str)]) -> EnvContextValues {
     entries
         .iter()
@@ -1893,10 +1830,6 @@ fn env_context(entries: &[(&str, &str)]) -> EnvContextValues {
 
 fn read_project_config(project: &ProjectRecord) -> Result<String> {
     state::fs::read_to_string(&project.config_path).map_err(Into::into)
-}
-
-fn read_dotenv(project: &ProjectRecord) -> Result<String> {
-    state::fs::read_to_string(&project.path.join(".env")).map_err(Into::into)
 }
 
 fn read_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<(String, String)> {
@@ -1925,12 +1858,6 @@ fn assert_project_certificate_matches(
 
 fn certificate_pem_block_count(content: &str) -> usize {
     content.matches("-----BEGIN CERTIFICATE-----").count()
-}
-
-fn read_optional_dotenv(project: &ProjectRecord) -> Result<Option<String>> {
-    Ok(state::fs::read_optional_to_string(
-        &project.path.join(".env"),
-    )?)
 }
 
 fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<()> {

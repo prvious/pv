@@ -2,7 +2,7 @@ use std::io;
 use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use platform::{CaFileState, GeneratedLocalCa, LocalCaMetadata, TrustDomainState};
+use platform::{CaFileState, LocalCaMetadata, TrustDomainState};
 use serde::Serialize;
 use state::PvPaths;
 
@@ -17,8 +17,7 @@ pub(crate) fn status(
 ) -> Result<ExitCode, ExecuteError> {
     let system_store = SYSTEM_STORE_LABEL;
     let paths = pv_paths(environment)?;
-    let local_state =
-        platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
+    let local_state = local_ca(&paths);
     let local_metadata = metadata_from_local_state(&local_state);
     let trust_state = trust_state(environment, local_metadata.as_ref());
     let output = &mut streams.out;
@@ -43,22 +42,16 @@ pub(crate) fn trust(
 ) -> Result<ExitCode, ExecuteError> {
     let system_store = SYSTEM_STORE_LABEL;
     let paths = pv_paths(environment)?;
-    let initial_state =
-        platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
-    let (local_state, generated) = ensure_local_ca(&paths, initial_state)?;
-    let local_metadata = metadata_from_local_state(&local_state);
-    let trust_state = trust_state(environment, local_metadata.as_ref());
+    let (metadata, generated_fingerprint) = ensure_local_ca(&paths)?;
+    let trust_state = trust_state(environment, Some(&metadata));
     let output = &mut streams.out;
     let decorated = output.surface().decorated();
 
     output.success("Prepared PV local CA")?;
-    match generated {
-        Some(generated) => {
+    match generated_fingerprint {
+        Some(fingerprint) => {
             write_ca_paths(output, &paths.ca_certificate(), &paths.ca_private_key())?;
-            output.detail(Line::field(
-                "fingerprint: ",
-                &generated.metadata.fingerprint,
-            ))?;
+            output.detail(Line::field("fingerprint: ", &fingerprint))?;
         }
         None => output.detail("existing local CA is current")?,
     }
@@ -76,14 +69,30 @@ pub(crate) fn trust(
         return Ok(ExitCode::FAILURE);
     }
 
-    let exit_code = match trust_state {
+    let mut install = |previous: Option<(&str, &str)>| -> Result<(), ExecuteError> {
+        if let Some((_, fingerprint)) = previous {
+            environment.untrust_system_ca(fingerprint)?;
+        }
+        environment.trust_system_ca(&paths.ca_certificate())?;
+        if let Some((reason, _)) = previous {
+            output.success(format!(
+                "Removed {reason} PV local CA trust from the {system_store}."
+            ))?;
+        }
+        output.success(if decorated {
+            "PV’s local HTTPS certificate is trusted".to_owned()
+        } else {
+            format!("Trusted PV local CA in the {system_store}.")
+        })?;
+        Ok(())
+    };
+    match trust_state {
         #[cfg(target_os = "macos")]
         TrustDomainState::Current { ref fingerprint }
             if openssl_ca_issue(environment, &paths, fingerprint).is_some() =>
         {
             environment.repair_openssl_ca(fingerprint)?;
             output.success("Repaired PV local CA in the OpenSSL certificate directory.")?;
-            ExitCode::SUCCESS
         }
         TrustDomainState::Current { .. } => {
             output.note(if decorated {
@@ -91,55 +100,21 @@ pub(crate) fn trust(
             } else {
                 format!("{system_store} trust already matches PV.")
             })?;
-            ExitCode::SUCCESS
         }
-        TrustDomainState::NotTrusted { .. } => {
-            environment.trust_system_ca(&paths.ca_certificate())?;
-            output.success(if decorated {
-                "PV’s local HTTPS certificate is trusted".to_owned()
-            } else {
-                format!("Trusted PV local CA in the {system_store}.")
-            })?;
-            ExitCode::SUCCESS
-        }
+        TrustDomainState::NotTrusted { .. } => install(None)?,
         #[cfg(target_os = "macos")]
         TrustDomainState::Denied { .. } => {
             output.failure("System keychain trust is denied. Run `pv ca:untrust` to clear those settings before trusting PV's CA.")?;
-            ExitCode::FAILURE
+            return Ok(ExitCode::FAILURE);
         }
         #[cfg(target_os = "linux")]
-        TrustDomainState::Denied { fingerprint } => {
-            environment.untrust_system_ca(&fingerprint)?;
-            environment.trust_system_ca(&paths.ca_certificate())?;
-            output.success(format!(
-                "Removed denied PV local CA trust from the {system_store}."
-            ))?;
-            output.success(if decorated {
-                "PV’s local HTTPS certificate is trusted".to_owned()
-            } else {
-                format!("Trusted PV local CA in the {system_store}.")
-            })?;
-            ExitCode::SUCCESS
-        }
+        TrustDomainState::Denied { fingerprint } => install(Some(("denied", &fingerprint)))?,
         TrustDomainState::Stale {
             actual_fingerprint, ..
-        } => {
-            environment.untrust_system_ca(&actual_fingerprint)?;
-            environment.trust_system_ca(&paths.ca_certificate())?;
-            output.success(format!(
-                "Removed stale PV local CA trust from the {system_store}."
-            ))?;
-            output.success(if decorated {
-                "PV’s local HTTPS certificate is trusted".to_owned()
-            } else {
-                format!("Trusted PV local CA in the {system_store}.")
-            })?;
-            ExitCode::SUCCESS
+        } => install(Some(("stale", &actual_fingerprint)))?,
+        TrustDomainState::Unknown { .. } | TrustDomainState::Unreadable { .. } => {
+            return Ok(ExitCode::FAILURE);
         }
-        TrustDomainState::Unknown { .. } | TrustDomainState::Unreadable { .. } => ExitCode::FAILURE,
-    };
-    if exit_code != ExitCode::SUCCESS {
-        return Ok(exit_code);
     }
     for database in environment.browser_ca_databases(paths.home())? {
         environment.trust_browser_ca(&database, &paths.ca_certificate())?;
@@ -169,8 +144,7 @@ fn untrust_ca(
 ) -> Result<ExitCode, ExecuteError> {
     let system_store = SYSTEM_STORE_LABEL;
     let paths = pv_paths(environment)?;
-    let local_state =
-        platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
+    let local_state = local_ca(&paths);
     if remove_without_local_ca && matches!(local_state, CaFileState::Missing { .. }) {
         return untrust_without_local_ca(environment, &paths, streams);
     }
@@ -205,14 +179,13 @@ fn untrust_ca(
         )?;
     }
 
-    let exit_code = match trust_state {
+    match trust_state {
         TrustDomainState::NotTrusted { .. } => {
             output.note(if decorated {
                 "PV’s local HTTPS certificate is already untrusted".to_owned()
             } else {
                 format!("{system_store} trust is already absent.")
             })?;
-            ExitCode::SUCCESS
         }
         TrustDomainState::Current { fingerprint } | TrustDomainState::Denied { fingerprint } => {
             environment.untrust_system_ca(&fingerprint)?;
@@ -221,7 +194,6 @@ fn untrust_ca(
             } else {
                 format!("Removed PV local CA trust from the {system_store}.")
             })?;
-            ExitCode::SUCCESS
         }
         TrustDomainState::Stale {
             expected_fingerprint,
@@ -237,12 +209,10 @@ fn untrust_ca(
             output.success(format!(
                 "Removed stale PV local CA trust from the {system_store}."
             ))?;
-            ExitCode::SUCCESS
         }
-        TrustDomainState::Unknown { .. } | TrustDomainState::Unreadable { .. } => ExitCode::FAILURE,
-    };
-    if exit_code != ExitCode::SUCCESS {
-        return Ok(exit_code);
+        TrustDomainState::Unknown { .. } | TrustDomainState::Unreadable { .. } => {
+            return Ok(ExitCode::FAILURE);
+        }
     }
     for database in environment.browser_ca_databases(paths.home())? {
         environment.untrust_browser_ca(&database)?;
@@ -306,40 +276,28 @@ fn remove_openssl_ca_if_needed(
     Ok(())
 }
 
-fn ensure_local_ca(
-    paths: &PvPaths,
-    initial_state: CaFileState,
-) -> Result<(CaFileState, Option<GeneratedLocalCa>), ExecuteError> {
-    ensure_local_ca_with_generator(paths, initial_state, platform::generate_local_ca)
+pub(crate) fn local_ca(paths: &PvPaths) -> CaFileState {
+    platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key())
 }
 
-fn ensure_local_ca_with_generator(
-    paths: &PvPaths,
-    initial_state: CaFileState,
-    generate: impl FnOnce() -> Result<GeneratedLocalCa, platform::PlatformError>,
-) -> Result<(CaFileState, Option<GeneratedLocalCa>), ExecuteError> {
-    if matches!(initial_state, CaFileState::Current { .. }) {
-        return Ok((initial_state, None));
+fn ensure_local_ca(paths: &PvPaths) -> Result<(LocalCaMetadata, Option<String>), ExecuteError> {
+    if let CaFileState::Current { metadata, .. } = local_ca(paths) {
+        return Ok((metadata, None));
     }
 
-    let generated = generate()?;
+    let generated = platform::generate_local_ca()?;
     state::fs::write_sensitive_file(&paths.ca_certificate(), &generated.certificate_pem)?;
     state::fs::write_sensitive_file(&paths.ca_private_key(), &generated.private_key_pem)?;
-    let repaired_state =
-        platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
-
-    match &repaired_state {
-        CaFileState::Current { .. } => Ok((repaired_state, Some(generated))),
+    match local_ca(paths) {
+        CaFileState::Current { metadata, .. } => {
+            Ok((metadata, Some(generated.metadata.fingerprint)))
+        }
         CaFileState::Missing { .. } => Err(platform::PlatformError::LocalCaPostWriteMissing.into()),
         CaFileState::RepairRequired { reason, .. } => {
-            Err(platform::PlatformError::LocalCaPostWriteRepairRequired { reason: *reason }.into())
+            Err(platform::PlatformError::LocalCaPostWriteRepairRequired { reason }.into())
         }
         CaFileState::Unreadable { path, message } => {
-            Err(platform::PlatformError::LocalCaPostWriteUnreadable {
-                path: path.clone(),
-                message: message.clone(),
-            }
-            .into())
+            Err(platform::PlatformError::LocalCaPostWriteUnreadable { path, message }.into())
         }
     }
 }
@@ -347,9 +305,7 @@ fn ensure_local_ca_with_generator(
 pub(crate) fn metadata_from_local_state(state: &CaFileState) -> Option<LocalCaMetadata> {
     match state {
         CaFileState::Current { metadata, .. } => Some(metadata.clone()),
-        CaFileState::Missing { .. }
-        | CaFileState::RepairRequired { .. }
-        | CaFileState::Unreadable { .. } => None,
+        _ => None,
     }
 }
 

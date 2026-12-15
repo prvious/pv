@@ -1,13 +1,16 @@
 use std::io::Write as _;
 
 use anyhow::{Result, anyhow};
+use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
+use platform::{GatewayListenerSource, GeneratedLocalCa, sign_project_certificate};
+use pv_fake::write_fixture;
 use serde_json::json;
-use state::testing::test_home;
-use state::{PvPaths, fs};
+use state::testing::{project_input, test_home};
+use state::{Database, ProjectRecord, PvPaths, fs};
+use time::{Duration, OffsetDateTime};
 
 use crate::{DnsRepair, GatewayListenerHolder, HostIntegration, stop_recorded_runtimes};
-use platform::GatewayListenerSource;
 
 /// The daemon's host for a test: two test ports for the Gateway instead of ports 80 and 443, and
 /// no DNS repair, which would reach the machine's own helper.
@@ -112,4 +115,61 @@ pub(crate) fn run_test_with_env(
         "nested test {test_name} failed: {output:?}",
     );
     Ok(())
+}
+
+pub(crate) fn link_project(
+    paths: &PvPaths,
+    project_path: &Utf8Path,
+    primary_hostname: &str,
+    config_source: &str,
+) -> Result<ProjectRecord> {
+    write_fixture(&project_path.join("pv.yml"), config_source)?;
+    Ok(Database::open(paths)?
+        .link_project(project_input(project_path, primary_hostname, None))?
+        .project)
+}
+
+pub(crate) fn write_project_config(project: &ProjectRecord, config_source: &str) -> Result<()> {
+    write_fixture(&project.config_path, config_source)
+}
+
+pub(crate) fn read_dotenv(project: &ProjectRecord) -> Result<String> {
+    Ok(fs::read_to_string(&project.path.join(".env"))?)
+}
+
+pub(crate) fn read_optional_dotenv(project: &ProjectRecord) -> Result<Option<String>> {
+    Ok(fs::read_optional_to_string(&project.path.join(".env"))?)
+}
+
+pub(crate) fn write_project_certificate(
+    paths: &PvPaths,
+    project: &ProjectRecord,
+    local_ca: &GeneratedLocalCa,
+    remaining_days: i64,
+) -> Result<()> {
+    let now = OffsetDateTime::now_utc();
+    let generated = sign_project_certificate(
+        served_project_hostname(project)?,
+        &local_ca.certificate_pem,
+        &local_ca.private_key_pem,
+        now - Duration::days(1),
+        now + Duration::days(remaining_days),
+    )?;
+    write_fixture(
+        &paths.project_tls_certificate(&project.id),
+        &format!("{}{}", generated.certificate_pem, local_ca.certificate_pem),
+    )?;
+    write_fixture(
+        &paths.project_tls_private_key(&project.id),
+        &generated.private_key_pem,
+    )?;
+
+    Ok(())
+}
+
+pub(crate) fn served_project_hostname(project: &ProjectRecord) -> Result<&str> {
+    project
+        .primary_hostname
+        .as_deref()
+        .ok_or_else(|| anyhow!("expected Project `{}` to have a hostname", project.slug))
 }

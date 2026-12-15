@@ -1,5 +1,3 @@
-#[cfg(any(target_os = "macos", test))]
-use std::io;
 use std::net::Ipv4Addr;
 
 #[cfg(any(target_os = "macos", test))]
@@ -129,49 +127,31 @@ pub fn remove_system_resolver() -> Result<(), PlatformError> {
 
 #[cfg(any(target_os = "macos", test))]
 fn inspect_resolver_file(path: &Utf8Path, expected: Option<&ResolverConfig>) -> ResolverFileState {
-    let content = match state::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            return ResolverFileState::Missing {
-                path: path.to_path_buf(),
-            };
-        }
+    let path = path.to_path_buf();
+    let content = match state::fs::read_optional_to_string(&path) {
+        Ok(Some(content)) => content,
+        Ok(None) => return ResolverFileState::Missing { path },
         Err(error) => {
             return ResolverFileState::Unreadable {
-                path: path.to_path_buf(),
+                path,
                 message: error.to_string(),
             };
         }
     };
-
     if !content.lines().any(|line| line.trim() == PV_MARKER) {
-        return ResolverFileState::Conflict {
-            path: path.to_path_buf(),
-        };
+        return ResolverFileState::Conflict { path };
     }
-
-    let actual = ResolverConfig::parse(&content);
-
-    match (expected, actual) {
-        (Some(expected), Some(actual)) if expected == &actual => ResolverFileState::Current {
-            path: path.to_path_buf(),
-            port: actual.port,
-        },
-        (Some(expected), actual) => ResolverFileState::Stale {
-            path: path.to_path_buf(),
-            expected_port: Some(expected.port),
+    match ResolverConfig::parse(&content) {
+        Some(actual) if expected.is_none_or(|expected| expected == &actual) => {
+            ResolverFileState::Current {
+                path,
+                port: actual.port,
+            }
+        }
+        actual => ResolverFileState::Stale {
+            path,
+            expected_port: expected.map(|config| config.port),
             actual_port: actual.map(|config| config.port),
-        },
-        (None, Some(actual)) => ResolverFileState::Current {
-            path: path.to_path_buf(),
-            port: actual.port,
-        },
-        (None, None) => ResolverFileState::Stale {
-            path: path.to_path_buf(),
-            expected_port: None,
-            actual_port: None,
         },
     }
 }

@@ -603,8 +603,7 @@ impl IntegrationStatuses {
             environment.inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
         let (dns, dns_mark) = resolver_status(dns_port, &system_resolver);
 
-        let local_ca =
-            platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
+        let local_ca = super::ca::local_ca(paths);
         let local_metadata = super::ca::metadata_from_local_state(&local_ca);
         let trust = super::ca::trust_state(environment, local_metadata.as_ref());
         let (mut ca, mut ca_mark) = ca_status(&local_ca, &trust);

@@ -710,22 +710,16 @@ impl OpenSslCaHealth {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_host::test_gateway_listeners;
+    use crate::test_host::{link_project, test_gateway_listeners, write_project_certificate};
 
     use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::{Result, anyhow};
-    use camino::Utf8Path;
     use platform::clock::{self, real};
-    use rcgen::{
-        CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
-        PKCS_ECDSA_P256_SHA256,
-    };
 
     use state::testing::{project_input, test_home};
-    use state::{Database, JobDiagnosticSubject, JobStatus, JobsLock, ProjectRecord, PvPaths};
-    use time::{Duration as CertificateDuration, OffsetDateTime};
+    use state::{Database, JobDiagnosticSubject, JobStatus, JobsLock};
     use tokio::io::duplex;
     use tokio::sync::watch;
 
@@ -879,7 +873,7 @@ mod tests {
     async fn watcher_reconciliation_retries_after_jobs_lock_contention() -> Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths) = test_home()?;
-        let project = link_health_project(
+        let project = link_project(
             &paths,
             &tempdir.path().join("invalid-project"),
             "invalid-project.test",
@@ -920,7 +914,7 @@ mod tests {
     async fn watcher_reconciliation_stops_retrying_when_shutdown_is_requested() -> Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths) = test_home()?;
-        let project = link_health_project(
+        let project = link_project(
             &paths,
             &tempdir.path().join("invalid-project"),
             "invalid-project.test",
@@ -1004,38 +998,38 @@ mod tests {
         state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
 
-        let valid_project = link_health_project(
+        let valid_project = link_project(
             &paths,
             &tempdir.path().join("valid"),
             "m-valid.test",
             "env:\n  CERT: \"${tls.cert}\"\n",
         )?;
-        let non_tls_project = link_health_project(
+        let non_tls_project = link_project(
             &paths,
             &tempdir.path().join("non-tls"),
             "n-non-tls.test",
             "php: \"8.4\"\n",
         )?;
-        let invalid_project = link_health_project(
+        let invalid_project = link_project(
             &paths,
             &tempdir.path().join("invalid"),
             "a-invalid.test",
             "env: [\n",
         )?;
         assert!(config::ProjectConfigFile::read_from_root(&invalid_project.path).is_err());
-        let malformed_cert_only_project = link_health_project(
+        let malformed_cert_only_project = link_project(
             &paths,
             &tempdir.path().join("malformed-cert-only"),
             "b-malformed-cert-only.test",
             "env: [\n",
         )?;
-        let malformed_key_only_project = link_health_project(
+        let malformed_key_only_project = link_project(
             &paths,
             &tempdir.path().join("malformed-key-only"),
             "c-malformed-key-only.test",
             "env: [\n",
         )?;
-        let expiring_project = link_health_project(
+        let expiring_project = link_project(
             &paths,
             &tempdir.path().join("expiring"),
             "z-expiring.test",
@@ -1079,7 +1073,7 @@ mod tests {
         state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
 
-        let project = link_health_project(
+        let project = link_project(
             &paths,
             &tempdir.path().join("invalid"),
             "invalid.test",
@@ -1093,56 +1087,6 @@ mod tests {
         assert!(!state::fs::path_entry_exists(
             &paths.project_tls_certificate(&project.id)
         )?);
-
-        Ok(())
-    }
-
-    fn link_health_project(
-        paths: &PvPaths,
-        project_path: &Utf8Path,
-        primary_hostname: &str,
-        config_source: &str,
-    ) -> Result<ProjectRecord> {
-        let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, config_source)?;
-        let mut database = Database::open(paths)?;
-        Ok(database
-            .link_project(project_input(project_path, primary_hostname, None))?
-            .project)
-    }
-
-    fn write_project_certificate(
-        paths: &PvPaths,
-        project: &ProjectRecord,
-        local_ca: &platform::GeneratedLocalCa,
-        remaining_days: i64,
-    ) -> Result<()> {
-        let ca_key_pair = KeyPair::from_pem(&local_ca.private_key_pem)?;
-        let issuer = Issuer::from_ca_cert_pem(&local_ca.certificate_pem, ca_key_pair)?;
-        let primary_hostname = project
-            .primary_hostname
-            .as_deref()
-            .ok_or_else(|| anyhow!("expected Project `{}` to have a hostname", project.slug))?;
-        let mut params = CertificateParams::new(vec![primary_hostname.to_string()])?;
-        let now = OffsetDateTime::now_utc();
-        params.not_before = now - CertificateDuration::days(1);
-        params.not_after = now + CertificateDuration::days(remaining_days);
-        params
-            .distinguished_name
-            .push(DnType::CommonName, primary_hostname);
-        params.use_authority_key_identifier_extension = true;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-        let certificate = params.signed_by(&key_pair, &issuer)?;
-        state::fs::write_sensitive_file(
-            &paths.project_tls_certificate(&project.id),
-            &format!("{}{}", certificate.pem(), local_ca.certificate_pem),
-        )?;
-        state::fs::write_sensitive_file(
-            &paths.project_tls_private_key(&project.id),
-            &key_pair.serialize_pem(),
-        )?;
 
         Ok(())
     }

@@ -1,4 +1,7 @@
-use crate::test_host::{RuntimeGuard, test_gateway_listeners};
+use crate::test_host::{
+    RuntimeGuard, link_project, read_dotenv, read_optional_dotenv, test_gateway_listeners,
+    write_project_certificate, write_project_config,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::net::TcpListener;
@@ -33,10 +36,6 @@ use protocol::{DaemonResponse, ResponseStatus};
 use pv_fake::{
     EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Pause, Persona, write_fixture,
 };
-use rcgen::{
-    CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256,
-};
 use resources::testing::ScriptedClient;
 use resources::{
     ManagedResourceCommandError, ResourceAdapter, ResourcesError, RuntimeArtifactAdapter,
@@ -46,14 +45,14 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
 
 use sqlx::postgres::PgPool;
-use state::testing::{project_input, test_home};
+use state::testing::test_home;
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, JobStatus, ManagedResourceDesiredState,
     PortOwner, ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationInput,
     ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus,
     RuntimeSubject, StateError,
 };
-use time::{Duration as CertificateDuration, OffsetDateTime};
+
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 
@@ -3096,7 +3095,7 @@ mailpit:
     write_fixture(&project.path.join(".env"), dotenv_before)?;
     let config_before = state::fs::read_to_string(&project.config_path)?;
     let local_ca = pv_fake::seed_local_ca(&paths)?;
-    write_expiring_project_certificate(&paths, &project, &local_ca)?;
+    write_project_certificate(&paths, &project, &local_ca, 7)?;
     seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     let result = reconcile_with_unready_mailpit(&paths, &project.id).await;
@@ -3965,22 +3964,6 @@ async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
     Ok(())
 }
 
-fn link_project(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-    primary_hostname: &str,
-    config_source: &str,
-) -> Result<ProjectRecord> {
-    let config_path = project_path.join("pv.yml");
-
-    write_fixture(&config_path, config_source)?;
-
-    let mut database = Database::open(paths)?;
-    let result = database.link_project(project_input(project_path, primary_hostname, None))?;
-
-    Ok(result.project)
-}
-
 fn link_project_with_rustfs_bucket_env(
     paths: &PvPaths,
     project_path: &Utf8Path,
@@ -4041,58 +4024,6 @@ fn link_project_with_postgres_track(
     );
 
     link_project(paths, project_path, primary_hostname, &config)
-}
-
-fn write_project_config(project: &ProjectRecord, config_source: &str) -> Result<()> {
-    write_fixture(&project.config_path, config_source)?;
-
-    Ok(())
-}
-
-fn write_expiring_project_certificate(
-    paths: &PvPaths,
-    project: &ProjectRecord,
-    local_ca: &platform::GeneratedLocalCa,
-) -> Result<()> {
-    let ca_key_pair = KeyPair::from_pem(&local_ca.private_key_pem)?;
-    let issuer = Issuer::from_ca_cert_pem(&local_ca.certificate_pem, ca_key_pair)?;
-    let primary_hostname = project
-        .primary_hostname
-        .as_deref()
-        .ok_or_else(|| anyhow!("expected Project `{}` to have a hostname", project.slug))?;
-    let mut params = CertificateParams::new(vec![primary_hostname.to_string()])?;
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - CertificateDuration::days(1);
-    params.not_after = now + CertificateDuration::days(7);
-    params
-        .distinguished_name
-        .push(DnType::CommonName, primary_hostname);
-    params.use_authority_key_identifier_extension = true;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let certificate = params.signed_by(&key_pair, &issuer)?;
-
-    write_fixture(
-        &paths.project_tls_certificate(&project.id),
-        &format!("{}{}", certificate.pem(), local_ca.certificate_pem),
-    )?;
-    write_fixture(
-        &paths.project_tls_private_key(&project.id),
-        &key_pair.serialize_pem(),
-    )?;
-
-    Ok(())
-}
-
-fn read_dotenv(project: &ProjectRecord) -> Result<String> {
-    state::fs::read_to_string(&project.path.join(".env")).map_err(Into::into)
-}
-
-fn read_optional_dotenv(project: &ProjectRecord) -> Result<Option<String>> {
-    Ok(state::fs::read_optional_to_string(
-        &project.path.join(".env"),
-    )?)
 }
 
 fn reserve_available_rustfs_ports(paths: &PvPaths) -> Result<[u16; 2]> {

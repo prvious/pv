@@ -12,78 +12,77 @@ use crate::output::{Line, Output, Streams};
 
 const RECONCILE_KIND: &str = "reconcile";
 
-pub(crate) fn enable(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    enable_inner(environment, streams, true)
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum StartReason {
+    Setup,
+    Enable,
+    Restart,
 }
 
-pub(crate) fn enable_without_reconciliation(
+pub(super) fn start(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    enable_inner(environment, streams, false)
-}
-
-fn enable_inner(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-    request_reconciliation: bool,
+    reason: StartReason,
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
-
     let config = DaemonRegistrationConfig::for_paths(&paths);
     let path = daemon_registration_path(environment)?;
     let state = platform::inspect_daemon_registration_file(&path, Some(&config));
     let output = &mut streams.out;
-    let started_message = if output.surface().decorated() {
-        "PV started · starts at login"
-    } else {
-        "Daemon started"
-    };
+    let restart = reason == StartReason::Restart;
 
     match state {
         DaemonRegistrationFileState::Current { .. } => {
-            #[cfg(target_os = "linux")]
+            if restart && cfg!(target_os = "macos") {
+                restart_daemon_without_reconciliation(
+                    environment,
+                    &paths,
+                    &path,
+                    DaemonHealthCheck::RequireCompatibleProtocol,
+                )?;
+            } else {
+                #[cfg(target_os = "linux")]
+                environment.enable_daemon_registration(&path)?;
+                environment.restart_daemon_registration()?;
+            }
+            if !restart {
+                output.note(format!("{DAEMON_REGISTRATION_NAME} already installed"))?;
+            }
+        }
+        DaemonRegistrationFileState::Missing { .. } | DaemonRegistrationFileState::Stale { .. } => {
+            if matches!(state, DaemonRegistrationFileState::Stale { .. }) {
+                unload_and_wait_for_daemon(environment, &paths)?;
+            }
+            platform::write_daemon_registration_file(&path, &config)?;
             environment.enable_daemon_registration(&path)?;
             environment.restart_daemon_registration()?;
-            output.note(format!("{DAEMON_REGISTRATION_NAME} already installed"))?;
-            output.success(started_message)?;
-            wait_for_daemon(paths.clone(), output)?;
-            if request_reconciliation {
-                submit_system_reconciliation(paths, output)?;
-            }
-
-            Ok(ExitCode::SUCCESS)
-        }
-        DaemonRegistrationFileState::Missing { .. } => install_and_start_daemon_registration(
-            environment,
-            &path,
-            &config,
-            paths,
-            output,
-            started_message,
-            request_reconciliation,
-        ),
-        DaemonRegistrationFileState::Stale { .. } => {
-            unload_and_wait_for_daemon(environment, &paths)?;
-            install_and_start_daemon_registration(
-                environment,
+            output.success(Line::field(
+                &format!("{DAEMON_REGISTRATION_NAME} installed: "),
                 &path,
-                &config,
-                paths,
-                output,
-                started_message,
-                request_reconciliation,
-            )
+            ))?;
         }
         DaemonRegistrationFileState::Conflict { .. }
         | DaemonRegistrationFileState::Unreadable { .. } => {
-            refuse_daemon_registration(&mut streams.err, &state)
+            return refuse_daemon_registration(&mut streams.err, &state);
         }
     }
+
+    output.success(match (restart, output.surface().decorated()) {
+        (true, true) => "PV restarted",
+        (true, false) => "Daemon restarted",
+        (false, true) => "PV started · starts at login",
+        (false, false) => "Daemon started",
+    })?;
+    ::daemon::wait_until_healthy_blocking(paths.clone())?;
+    output.success("Daemon healthy")?;
+
+    // Setup runs its own foreground reconciliation with progress.
+    if reason != StartReason::Setup {
+        let submitted = ::daemon::submit_job_blocking(paths, RECONCILE_KIND, super::SYSTEM_SCOPE)?;
+        super::write_reconciliation_requested(output, &submitted.id)?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) fn disable(
@@ -156,69 +155,6 @@ pub(crate) fn unload_and_wait_for_daemon(
     Ok(())
 }
 
-pub(crate) fn restart(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let paths = pv_paths(environment)?;
-    state::fs::ensure_layout(&paths)?;
-
-    let config = DaemonRegistrationConfig::for_paths(&paths);
-    let path = daemon_registration_path(environment)?;
-    let state = platform::inspect_daemon_registration_file(&path, Some(&config));
-    let output = &mut streams.out;
-    let restarted_message = if output.surface().decorated() {
-        "PV restarted"
-    } else {
-        "Daemon restarted"
-    };
-
-    match state {
-        DaemonRegistrationFileState::Current { .. } => {
-            if cfg!(target_os = "macos") {
-                restart_daemon_without_reconciliation(
-                    environment,
-                    &paths,
-                    &path,
-                    DaemonHealthCheck::RequireCompatibleProtocol,
-                )?;
-            } else {
-                environment.enable_daemon_registration(&path)?;
-                environment.restart_daemon_registration()?;
-            }
-            output.success(restarted_message)?;
-            wait_for_daemon_and_submit_reconciliation(paths, output)?;
-
-            Ok(ExitCode::SUCCESS)
-        }
-        DaemonRegistrationFileState::Missing { .. } => install_and_start_daemon_registration(
-            environment,
-            &path,
-            &config,
-            paths,
-            output,
-            restarted_message,
-            true,
-        ),
-        DaemonRegistrationFileState::Stale { .. } => {
-            unload_and_wait_for_daemon(environment, &paths)?;
-            install_and_start_daemon_registration(
-                environment,
-                &path,
-                &config,
-                paths,
-                output,
-                restarted_message,
-                true,
-            )
-        }
-        DaemonRegistrationFileState::Conflict { .. }
-        | DaemonRegistrationFileState::Unreadable { .. } => {
-            refuse_daemon_registration(&mut streams.err, &state)
-        }
-    }
-}
-
 pub(crate) fn run() -> Result<ExitCode, ExecuteError> {
     let paths = PvPaths::default_home()?;
 
@@ -269,56 +205,6 @@ fn refuse_daemon_registration(
     Ok(ExitCode::FAILURE)
 }
 
-fn wait_for_daemon_and_submit_reconciliation(
-    paths: PvPaths,
-    output: &mut Output<'_>,
-) -> Result<(), ExecuteError> {
-    wait_for_daemon(paths.clone(), output)?;
-    submit_system_reconciliation(paths, output)
-}
-
-fn wait_for_daemon(paths: PvPaths, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-    ::daemon::wait_until_healthy_blocking(paths)?;
-    output.success("Daemon healthy")?;
-
-    Ok(())
-}
-
-fn submit_system_reconciliation(
-    paths: PvPaths,
-    output: &mut Output<'_>,
-) -> Result<(), ExecuteError> {
-    let submitted = ::daemon::submit_job_blocking(paths, RECONCILE_KIND, super::SYSTEM_SCOPE)?;
-    super::write_reconciliation_requested(output, &submitted.id)?;
-
-    Ok(())
-}
-
-fn install_and_start_daemon_registration(
-    environment: &impl Environment,
-    path: &Utf8PathBuf,
-    config: &DaemonRegistrationConfig,
-    paths: PvPaths,
-    output: &mut Output<'_>,
-    started_message: &str,
-    request_reconciliation: bool,
-) -> Result<ExitCode, ExecuteError> {
-    platform::write_daemon_registration_file(path, config)?;
-    environment.enable_daemon_registration(path)?;
-    environment.restart_daemon_registration()?;
-    output.success(Line::field(
-        &format!("{DAEMON_REGISTRATION_NAME} installed: "),
-        path,
-    ))?;
-    output.success(started_message)?;
-    wait_for_daemon(paths.clone(), output)?;
-    if request_reconciliation {
-        submit_system_reconciliation(paths, output)?;
-    }
-
-    Ok(ExitCode::SUCCESS)
-}
-
 fn stop_daemon_registration_if_loaded(environment: &impl Environment) -> Result<(), ExecuteError> {
     match environment.stop_daemon_registration() {
         Ok(()) => Ok(()),
@@ -328,17 +214,18 @@ fn stop_daemon_registration_if_loaded(environment: &impl Environment) -> Result<
 }
 
 fn daemon_registration_is_already_stopped(error: &platform::PlatformError) -> bool {
-    match error {
-        platform::PlatformError::LaunchAgent(message) => {
-            let message = message.to_ascii_lowercase();
-            message.contains("already unloaded")
-                || message.contains("not loaded")
-                || message.contains("not running")
-                || message.contains("no such process")
-        }
-        platform::PlatformError::LaunchAgentCommandStatus { .. } => false,
-        _ => false,
-    }
+    let platform::PlatformError::LaunchAgent(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    [
+        "already unloaded",
+        "not loaded",
+        "not running",
+        "no such process",
+    ]
+    .iter()
+    .any(|reason| message.contains(reason))
 }
 
 pub(super) fn daemon_registration_path(
@@ -359,9 +246,16 @@ pub(super) fn restart_daemon_without_reconciliation(
 ) -> Result<(), ExecuteError> {
     unload_and_wait_for_daemon(environment, paths)?;
     environment.enable_daemon_registration(daemon_registration_path)?;
-    clear_daemon_startup_failure_marker(paths)?;
+    state::fs::remove_file_if_exists(&paths.daemon_startup_error())?;
     environment.restart_daemon_registration()?;
-    wait_until_daemon_started(paths.clone(), health_check)?;
+    match health_check {
+        DaemonHealthCheck::RequireCompatibleProtocol => {
+            ::daemon::wait_until_healthy_blocking(paths.clone())?
+        }
+        DaemonHealthCheck::AcceptProtocolMismatch => {
+            ::daemon::wait_until_healthy_allowing_protocol_mismatch_blocking(paths.clone())?;
+        }
+    }
 
     Ok(())
 }
@@ -370,26 +264,4 @@ pub(super) fn restart_daemon_without_reconciliation(
 pub(super) enum DaemonHealthCheck {
     RequireCompatibleProtocol,
     AcceptProtocolMismatch,
-}
-
-fn wait_until_daemon_started(
-    paths: PvPaths,
-    health_check: DaemonHealthCheck,
-) -> Result<(), ExecuteError> {
-    match health_check {
-        DaemonHealthCheck::RequireCompatibleProtocol => {
-            ::daemon::wait_until_healthy_blocking(paths)?
-        }
-        DaemonHealthCheck::AcceptProtocolMismatch => {
-            ::daemon::wait_until_healthy_allowing_protocol_mismatch_blocking(paths)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn clear_daemon_startup_failure_marker(paths: &PvPaths) -> Result<(), ExecuteError> {
-    state::fs::remove_file_if_exists(&paths.daemon_startup_error())?;
-
-    Ok(())
 }

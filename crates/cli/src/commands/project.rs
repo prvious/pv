@@ -1,4 +1,3 @@
-use std::io;
 use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -763,13 +762,7 @@ fn validate_project_env_block(
     project_config: &ProjectConfig,
 ) -> Result<(), ExecuteError> {
     let env_file_path = config::resolve_project_env_file_path(project_path, project_config)?;
-    let existing_env = match state::fs::read_to_string(&env_file_path) {
-        Ok(content) => Some(content),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            None
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let existing_env = state::fs::read_optional_to_string(&env_file_path)?;
     config::validate_managed_env_block(existing_env.as_deref())?;
 
     Ok(())

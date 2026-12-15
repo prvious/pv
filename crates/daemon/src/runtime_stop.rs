@@ -83,17 +83,10 @@ fn read_daemon_process_record(paths: &PvPaths) -> Result<Option<DaemonProcess>, 
     if fs::path_entry_exists(&path)? && !fs::path_is_file(&path)? {
         return Err(DaemonError::InvalidRuntimeRecord { path });
     }
-    match fs::read_to_string(&path) {
-        Ok(content) => serde_json::from_str(&content)
-            .map(Some)
-            .map_err(|source| DaemonError::InvalidDaemonProcessRecord { path, source }),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
+    fs::read_optional_to_string(&path)?
+        .map(|content| serde_json::from_str(&content))
+        .transpose()
+        .map_err(|source| DaemonError::InvalidDaemonProcessRecord { path, source })
 }
 
 pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<(), DaemonError> {

@@ -313,15 +313,7 @@ fn initialize_data_dir_if_missing(
 }
 
 fn data_dir_is_initialized(context: &ManagedResourceRuntimeContext) -> Result<bool, DaemonError> {
-    match state::fs::read_to_string(&context.data_dir.join("PG_VERSION")) {
-        Ok(_) => Ok(true),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(state::fs::read_optional_to_string(&context.data_dir.join("PG_VERSION"))?.is_some())
 }
 
 fn run_initdb(

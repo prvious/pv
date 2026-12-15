@@ -180,6 +180,30 @@ pub fn render_php_worker_project_config(
     ))
 }
 
+// Corrupt text cannot be used for rollback. Missing fragments after a directory
+// listing still signal an I/O error, while an absent root is normal on first use.
+pub(super) fn read_active_root(path: &Utf8Path) -> Result<Option<String>, StateError> {
+    match fs::read_optional_to_string(path) {
+        Err(StateError::Filesystem { source, .. })
+            if source.kind() == io::ErrorKind::InvalidData =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
+pub(super) fn read_active_fragment(path: &Utf8Path) -> Result<Option<String>, StateError> {
+    match fs::read_to_string(path) {
+        Err(StateError::Filesystem { source, .. })
+            if source.kind() == io::ErrorKind::InvalidData =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 pub(crate) async fn promote_validated_config_tree_async<Validate, Validation>(
     path: &Utf8Path,
     candidate_content: &str,
@@ -194,18 +218,7 @@ where
 {
     let candidate_path = candidate_path_for(path);
     let mut candidate = CandidateConfigGuard::new(candidate_path.clone());
-    let previous_root_content = match fs::read_to_string(path) {
-        Ok(content) => Some(content),
-        Err(StateError::Filesystem { source, .. })
-            if matches!(
-                source.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-            ) =>
-        {
-            None
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let previous_root_content = read_active_root(path)?;
     if let Err(error) = write_candidate_config(&candidate_path, candidate_content) {
         return Err(candidate.preserve_error(error));
     }
@@ -354,15 +367,7 @@ impl PromotedConfig {
                 if !path.as_str().ends_with(".Caddyfile") {
                     continue;
                 }
-                match fs::read_to_string(&path) {
-                    Ok(_) => {}
-                    Err(StateError::Filesystem { source, .. })
-                        if source.kind() == io::ErrorKind::InvalidData =>
-                    {
-                        previous_contents_readable = false;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+                previous_contents_readable &= read_active_fragment(&path)?.is_some();
             }
         }
         kind.remove(&backup_path)?;

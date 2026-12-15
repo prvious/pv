@@ -8,11 +8,7 @@ use platform::{
     GeneratedLocalCa, KeychainCertificate, KeychainTrustResult, LocalCaMetadata, ResolverConfig,
     SystemTrustInspector, TrustDomainState, generate_local_ca, generate_project_certificate,
     inspect_local_ca_files, inspect_system_ca_trust, project_certificate_matches,
-    trusted_pv_ca_fingerprints,
-};
-use rcgen::{
-    CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256,
+    sign_project_certificate, trusted_pv_ca_fingerprints,
 };
 use state::fs;
 use time::{Duration, OffsetDateTime};
@@ -140,7 +136,7 @@ fn project_certificate_match_requires_current_validity_renewal_margin_and_maximu
     ];
 
     for (_name, not_before, not_after, expected) in cases {
-        let certificate = project_certificate_with_validity(
+        let certificate = sign_project_certificate(
             "acme.test",
             &local.certificate_pem,
             &local.private_key_pem,
@@ -176,34 +172,6 @@ fn first_certificate_der(certificate_pem: &str) -> Result<Vec<u8>> {
 
 fn assert_time_is_near(actual: OffsetDateTime, expected: OffsetDateTime) {
     assert!((actual - expected).abs() <= Duration::seconds(2));
-}
-
-fn project_certificate_with_validity(
-    primary_hostname: &str,
-    ca_certificate_pem: &str,
-    ca_private_key_pem: &str,
-    not_before: OffsetDateTime,
-    not_after: OffsetDateTime,
-) -> Result<platform::GeneratedProjectCertificate> {
-    let ca_key_pair = KeyPair::from_pem(ca_private_key_pem)?;
-    let issuer = Issuer::from_ca_cert_pem(ca_certificate_pem, ca_key_pair)?;
-    let mut params = CertificateParams::new(vec![primary_hostname.to_string()])?;
-    params.not_before = not_before;
-    params.not_after = not_after;
-    params
-        .distinguished_name
-        .push(DnType::CommonName, primary_hostname);
-    params.use_authority_key_identifier_extension = true;
-    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-    let certificate = params.signed_by(&key_pair, &issuer)?;
-
-    Ok(platform::GeneratedProjectCertificate {
-        certificate_pem: certificate.pem(),
-        private_key_pem: key_pair.serialize_pem(),
-    })
 }
 
 #[test]

@@ -103,8 +103,7 @@ impl DoctorReport {
             last_known_discovery,
         )?);
 
-        let local =
-            platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
+        let local = super::ca::local_ca(&paths);
         let metadata = super::ca::metadata_from_local_state(&local);
         match super::ca::browser_ca_reports(environment, &paths, metadata.as_ref()) {
             Ok(reports) => {
@@ -564,8 +563,7 @@ fn dns_check(
 
 fn ca_check(environment: &impl Environment, paths: &PvPaths) -> DoctorCheck {
     let store = super::ca::SYSTEM_STORE_LABEL;
-    let local_ca =
-        platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
+    let local_ca = super::ca::local_ca(paths);
     let local_metadata = super::ca::metadata_from_local_state(&local_ca);
     let trust = super::ca::trust_state(environment, local_metadata.as_ref());
 

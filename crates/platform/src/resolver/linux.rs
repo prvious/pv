@@ -320,15 +320,8 @@ async fn observe(
 }
 
 async fn observe_owned() -> Result<(Connection, Observation), PlatformError> {
-    let unit_content = match state::fs::read_to_string(Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH)) {
-        Ok(content) => Some(content),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            None
-        }
-        Err(error) => return Err(PlatformError::SystemIntegration(error.to_string())),
-    };
+    let unit_content = state::fs::read_optional_to_string(Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH))
+        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
     let mut observation =
         with_netlink(|handle| async move { query_network(&handle).await }).await?;
     let systemd = system_manager().await.map_err(bus_error)?;

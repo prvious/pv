@@ -1,4 +1,3 @@
-use std::io;
 use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -58,51 +57,31 @@ pub fn inspect_daemon_registration_file(
     path: &Utf8Path,
     expected: Option<&DaemonRegistrationConfig>,
 ) -> DaemonRegistrationFileState {
-    let content = match state::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            return DaemonRegistrationFileState::Missing {
-                path: path.to_path_buf(),
-            };
-        }
+    let path = path.to_path_buf();
+    let content = match state::fs::read_optional_to_string(&path) {
+        Ok(Some(content)) => content,
+        Ok(None) => return DaemonRegistrationFileState::Missing { path },
         Err(error) => {
             return DaemonRegistrationFileState::Unreadable {
-                path: path.to_path_buf(),
+                path,
                 message: error.to_string(),
             };
         }
     };
-
     if !content.lines().any(|line| line.trim() == PV_MARKER) {
-        return DaemonRegistrationFileState::Conflict {
-            path: path.to_path_buf(),
-        };
+        return DaemonRegistrationFileState::Conflict { path };
     }
-
-    let actual = DaemonRegistrationConfig::parse(&content);
-
-    match (expected, actual) {
-        (Some(expected), Some(actual)) if expected == &actual => {
+    match DaemonRegistrationConfig::parse(&content) {
+        Some(actual) if expected.is_none_or(|expected| expected == &actual) => {
             DaemonRegistrationFileState::Current {
-                path: path.to_path_buf(),
+                path,
                 value: actual,
             }
         }
-        (Some(expected), actual) => DaemonRegistrationFileState::Stale {
-            path: path.to_path_buf(),
-            expected: Some(expected.clone()),
+        actual => DaemonRegistrationFileState::Stale {
+            path,
+            expected: expected.cloned(),
             actual,
-        },
-        (None, Some(actual)) => DaemonRegistrationFileState::Current {
-            path: path.to_path_buf(),
-            value: actual,
-        },
-        (None, None) => DaemonRegistrationFileState::Stale {
-            path: path.to_path_buf(),
-            expected: None,
-            actual: None,
         },
     }
 }
