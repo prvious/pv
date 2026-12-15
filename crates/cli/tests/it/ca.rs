@@ -1,9 +1,9 @@
 use std::process::ExitCode;
 
 use crate::support::diagnostics::diagnostic_home;
-use crate::support::{run_pv, tempdir_settings};
 #[cfg(target_os = "macos")]
-use crate::support::{seed_openssl_ca, seed_rotated_openssl_ca};
+use crate::support::{check_rotated_ca_cleanup, seed_openssl_ca};
+use crate::support::{run_pv, tempdir_settings};
 use camino::Utf8Path;
 use insta::assert_debug_snapshot;
 use platform::{CaFileState, KeychainCertificate, KeychainTrustResult};
@@ -191,18 +191,9 @@ fn trust_and_untrust_preserve_existing_local_ca_files() -> anyhow::Result<()> {
 fn ca_untrust_removes_rotated_openssl_cas_already_absent_from_keychain() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = diagnostic_home()?;
     environment.inspect_openssl_ca.set(true);
-    let [current, stale, foreign, symlink] =
-        seed_rotated_openssl_ca(&environment.openssl_ca_directory, &paths)?;
-    let foreign_pem = state::fs::read_to_string(&foreign)?;
-
-    let output = run_pv(&["ca:untrust"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!state::fs::path_entry_exists(&current)?);
-    assert!(!state::fs::path_entry_exists(&stale)?);
-    assert_eq!(state::fs::read_to_string(&foreign)?, foreign_pem);
-    assert_eq!(state::fs::read_link(&symlink)?, paths.ca_certificate());
-    Ok(())
+    check_rotated_ca_cleanup(&environment.openssl_ca_directory, &paths, || {
+        run_pv(&["ca:untrust"], &environment)
+    })
 }
 
 #[cfg(target_os = "macos")]

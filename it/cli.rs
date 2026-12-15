@@ -34,7 +34,7 @@ use state::{
     PortRequest, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
     testing::project_input,
 };
-use support::{PREPARE_HOOK, run_pv_in};
+use support::{PREPARE_HOOK, TRUST_HOOKS, assert_hook_trust, run_pv_in};
 
 mod real_artifact_resource_matrix;
 mod support;
@@ -98,21 +98,9 @@ fn daemon_run_is_hidden_from_top_level_help() -> Result<()> {
 
 #[test]
 fn hooks_trust_without_a_terminal_never_approves_or_links() -> Result<()> {
-    let (directory, paths, project) = acme_project(
-        "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - touch set-up\n",
-    )?;
+    let (directory, paths, project) = acme_project(TRUST_HOOKS)?;
     let output = run_with_home(&["hooks:trust"], &project, paths.home())?;
-    let database = Database::open(&paths)?;
-    let folder = state::fs::canonicalize(&project)?;
-    let commands = vec!["touch prepared".to_owned(), "touch set-up".to_owned()];
-    assert_eq!(
-        database.unapproved_hook_commands(&folder, &commands)?,
-        commands
-    );
-    assert!(database.projects()?.is_empty());
-    assert!(database.recent_jobs()?.is_empty());
-    assert!(!project.join("prepared").exists());
-    assert!(!project.join("set-up").exists());
+    assert_hook_trust(&paths, &project, false)?;
     with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
 }
@@ -412,11 +400,9 @@ fn project_link_waits_on_the_accepted_coalesced_job_then_runs_setup() -> Result<
 #[test]
 fn project_link_setup_failure_keeps_the_link_and_env_and_records_failure() -> Result<()> {
     let directory = tempdir()?;
-    let (output, paths, project) = link_with_job(
-        directory.path(),
-        "serve: false\nhooks:\n  setup:\n    - printf 'setup failed\\n'; exit 9\n",
-        LinkJobOutcome::Succeeded,
-    )?;
+    let config = "serve: false\nhooks:\n  setup:\n    - printf 'setup failed\\n'; exit 9\n";
+    let (output, paths, project) =
+        link_with_job(directory.path(), config, LinkJobOutcome::Succeeded)?;
     let database = Database::open(&paths)?;
     assert_eq!(database.projects()?.len(), 1);
     assert_eq!(
@@ -425,30 +411,23 @@ fn project_link_setup_failure_keeps_the_link_and_env_and_records_failure() -> Re
     );
     let jobs = job_errors(&database)?;
     with_tempdir(directory.path(), || assert_debug_snapshot!((output, jobs)));
-    Ok(())
-}
 
-#[test]
-fn project_link_skipped_setup_does_not_clear_an_earlier_hook_failure() -> Result<()> {
-    let directory = tempdir()?;
-    let (output, paths, project) = link_with_job(
-        directory.path(),
-        "serve: false\nhooks:\n  prepare:\n    - printf prepared > prepared\n  setup:\n    - exit 9\n",
-        LinkJobOutcome::Succeeded,
-    )?;
-    assert_ne!(output.code, Some(0));
-    let output = run_approved(&["link"], &project, paths.home())?;
-    let database = Database::open(&paths)?;
     let failures = database.unresolved_job_failures()?;
     assert_eq!(failures.len(), 1);
-    let failure = &failures[0].job;
+    // A later prepare succeeds offline, but skipping setup cannot resolve its earlier failure.
+    fs_err::write(
+        project.join("pv.yml"),
+        format!("{config}  prepare:\n    - printf prepared > prepared\n"),
+    )?;
+    let output = run_approved(&["link"], &project, paths.home())?;
+    assert_eq!(database.unresolved_job_failures()?, failures);
     let jobs = database
         .recent_jobs()?
         .into_iter()
         .map(|job| (job.kind, job.status, job.summary))
         .collect::<Vec<_>>();
     with_tempdir(directory.path(), || {
-        assert_debug_snapshot!((output, jobs, &failure.error))
+        assert_debug_snapshot!("skipped_setup_after_failure", (output, jobs))
     });
     Ok(())
 }

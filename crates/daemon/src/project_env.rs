@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use config::{
     ProjectConfig, ProjectConfigFile, ProjectEnvContext, RenderedProjectEnv, ResourceEnvContext,
 };
+use platform::ProjectCertificate;
 use resources::{
     ArtifactManifest, ArtifactManifestCache, PhpExtensionResolution, ResourceName, TrackName,
     TrackSelector, ensure_php_runtime_overlay, generated_allocation_name,
@@ -430,15 +431,14 @@ pub(crate) fn project_tls_files_are_current(
     let private_key_pem =
         state::fs::read_optional_to_string(&paths.project_tls_private_key(&project.id))?;
 
-    Ok(match (certificate_pem, private_key_pem) {
-        (Some(certificate_pem), Some(private_key_pem)) => platform::project_certificate_matches(
-            &certificate_pem,
-            &private_key_pem,
-            primary_hostname,
-            ca_certificate_pem,
-        ),
-        _ => false,
-    })
+    let (Some(certificate_pem), Some(private_key_pem)) = (certificate_pem, private_key_pem) else {
+        return Ok(false);
+    };
+    Ok(ProjectCertificate {
+        certificate_pem,
+        private_key_pem,
+    }
+    .matches(primary_hostname, ca_certificate_pem))
 }
 
 pub(crate) fn project_tls_artifact_exists(

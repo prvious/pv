@@ -7,5 +7,5 @@ CommandOutput {
         0,
     ),
     stdout: "",
-    stderr: "Hook commands not approved for <tempdir>/acme\n  prepare  touch prepared\n  setup    touch set-up\nwarning: Hook approval skipped; run `pv hooks:trust` here in a terminal to review the commands\n",
+    stderr: "Hook commands not approved for <tempdir>/acme\n  prepare  touch prepared\n  setup    touch set-up # \\u{1b}[2K\\u{d}hidden\nwarning: Hook approval skipped; run `pv hooks:trust` here in a terminal to review the commands\n",
 }

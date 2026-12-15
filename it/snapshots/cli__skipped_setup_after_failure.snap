@@ -1,6 +1,6 @@
 ---
 source: it/cli.rs
-expression: "(output, jobs, &failure.error)"
+expression: "(output, jobs)"
 ---
 (
     CommandOutput {
@@ -31,7 +31,4 @@ expression: "(output, jobs, &failure.error)"
             ),
         ),
     ],
-    Some(
-        "setup: hook command `exit 9` exited with exit status: 9",
-    ),
 )

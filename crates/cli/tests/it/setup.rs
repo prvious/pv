@@ -12,7 +12,7 @@ use crate::support::daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
 use crate::support::resource_cli::resource_records;
 use crate::support::{
-    RunOutput, run_pv, seed_rotated_openssl_ca, tempdir_settings, trust_certificate,
+    RunOutput, check_rotated_ca_cleanup, run_pv, tempdir_settings, trust_certificate,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -871,22 +871,11 @@ fn uninstall_prunes_user_data_only_when_requested() -> anyhow::Result<()> {
 #[test]
 fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
-    let [current, stale, foreign, symlink] =
-        seed_rotated_openssl_ca(&fixture.openssl_ca_directory, &fixture.paths)?;
-    let foreign_pem = state::fs::read_to_string(&foreign)?;
-    state::fs::remove_file(&fixture.paths.ca_certificate())?;
-    state::fs::remove_file(&fixture.paths.ca_private_key())?;
-
-    let output = run_pv(&["uninstall"], &fixture)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!state::fs::path_entry_exists(&current)?);
-    assert!(!state::fs::path_entry_exists(&stale)?);
-    assert_eq!(state::fs::read_to_string(&foreign)?, foreign_pem);
-    assert_eq!(
-        state::fs::read_link(&symlink)?,
-        fixture.paths.ca_certificate()
-    );
+    check_rotated_ca_cleanup(&fixture.openssl_ca_directory, &fixture.paths, || {
+        state::fs::remove_file(&fixture.paths.ca_certificate())?;
+        state::fs::remove_file(&fixture.paths.ca_private_key())?;
+        run_pv(&["uninstall"], &fixture)
+    })?;
     assert_eq!(
         fixture.operations().last().map(String::as_str),
         Some("remove helper")

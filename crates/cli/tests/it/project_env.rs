@@ -1,5 +1,3 @@
-use std::process::ExitCode;
-
 use crate::support::{TestEnvironment, register_project, run_pv, tempdir_settings};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -65,25 +63,6 @@ mysql:
 }
 
 #[test]
-fn project_env_returns_empty_output_for_no_mappings() -> anyhow::Result<()> {
-    let (_tempdir, paths, project) = acme_project("php: 8.4\n")?;
-    let project_record = register_project(paths.home(), &project, Some("acme.test"))?;
-    let environment = TestEnvironment::new(paths.home(), &project_record.path);
-
-    let output = run_pv(&["project:env"], &environment)?;
-    let json = run_pv(&["project:env", "--json"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(json.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.is_empty());
-    assert_eq!(json.stdout, "{}\n");
-    assert!(output.stderr.is_empty());
-    assert!(json.stderr.is_empty());
-
-    Ok(())
-}
-
-#[test]
 fn project_env_resolves_resource_only_slug_and_reads_configured_env_file() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
@@ -133,55 +112,55 @@ fn project_env_rejects_bare_slug_hostname_ambiguity() -> anyhow::Result<()> {
 }
 
 #[test]
-fn project_env_previews_conflicting_keys_without_mutating_dotenv() -> anyhow::Result<()> {
-    let (_tempdir, paths, project) = acme_project("env:\n  APP_URL: \"${url}\"\n")?;
+fn project_env_previews_without_writing_files_or_starting_jobs() -> anyhow::Result<()> {
+    let mapping = "env:\n  APP_URL: \"${url}\"\n";
+    let (_tempdir, paths, project) = acme_project(mapping)?;
+    let linked = register_project(paths.home(), &project, Some("acme.test"))?;
+    let environment = TestEnvironment::new(paths.home(), &linked.path);
     let env_path = project.join(".env");
-    let existing_env = "APP_URL=https://user.test\nOTHER=value\n";
-    fs_err::write(&env_path, existing_env)?;
-    let project_record = register_project(paths.home(), &project, Some("acme.test"))?;
-    let environment = TestEnvironment::new(paths.home(), &project_record.path);
+    let mut previews = Vec::new();
 
-    let output = run_pv(&["project:env"], &environment)?;
-    let json = run_pv(&["project:env", "--json"], &environment)?;
-    let env_after = fs_err::read_to_string(&env_path)?;
-    let database = Database::open(&paths)?;
-    let jobs = database.recent_jobs()?;
-
-    assert_eq!(env_after, existing_env);
-    assert_debug_snapshot!((output, json, env_after, jobs));
-
-    Ok(())
-}
-
-#[test]
-fn project_env_reports_config_errors_to_stderr() -> anyhow::Result<()> {
-    let (_tempdir, paths, project) = acme_project("env:\n  APP_URL: \"${url}\"\n")?;
-    let project_record = register_project(paths.home(), &project, Some("acme.test"))?;
-    fs_err::write(project.join("pv.yml"), "unexpected: true\n")?;
-    let environment = TestEnvironment::new(paths.home(), &project_record.path);
-
-    let output = run_pv(&["project:env"], &environment)?;
-
-    assert_debug_snapshot!(output);
-
-    Ok(())
-}
-
-#[test]
-fn project_env_reports_malformed_env_blocks_without_stdout() -> anyhow::Result<()> {
-    let (_tempdir, paths, project) = acme_project("env:\n  APP_URL: \"${url}\"\n")?;
-    let env_path = project.join(".env");
-    let existing_env = "# >>> PV MANAGED\nAPP_URL=old\n";
-    fs_err::write(&env_path, existing_env)?;
-    let project_record = register_project(paths.home(), &project, Some("acme.test"))?;
-    let environment = TestEnvironment::new(paths.home(), &project_record.path);
-
-    let output = run_pv(&["project:env"], &environment)?;
-    let env_after = fs_err::read_to_string(&env_path)?;
-
-    assert_eq!(env_after, existing_env);
-    assert_debug_snapshot!((output, env_after));
-
+    for (case, config, contents) in [
+        ("no mappings", "php: 8.4\n", None),
+        (
+            "conflict",
+            mapping,
+            Some("APP_URL=https://user.test\nOTHER=value\n"),
+        ),
+        (
+            "malformed block",
+            mapping,
+            Some("# >>> PV MANAGED\nAPP_URL=old\n"),
+        ),
+        ("invalid config", "unexpected: true\n", None),
+    ] {
+        fs_err::write(&linked.config_path, config)?;
+        match contents {
+            Some(contents) => fs_err::write(&env_path, contents)?,
+            None => state::fs::remove_file_if_exists(&env_path)?,
+        }
+        let preview = |args: &[&str]| -> anyhow::Result<_> {
+            let output = run_pv(args, &environment)?;
+            assert_eq!(
+                state::fs::read_optional_to_string(&env_path)?.as_deref(),
+                contents,
+                "{case}"
+            );
+            assert_eq!(
+                fs_err::read_to_string(&linked.config_path)?,
+                config,
+                "{case}"
+            );
+            assert!(Database::open(&paths)?.recent_jobs()?.is_empty(), "{case}");
+            Ok(output)
+        };
+        let text = preview(&["project:env"])?;
+        let json = preview(&["project:env", "--json"])?;
+        assert_eq!(text.exit_code, json.exit_code, "{case}");
+        assert_eq!(text.stderr, json.stderr, "{case}");
+        previews.push((case, text.exit_code, text.stdout, json.stdout, text.stderr));
+    }
+    assert_debug_snapshot!(previews);
     Ok(())
 }
 

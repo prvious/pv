@@ -1,5 +1,4 @@
 use std::io;
-use std::io::Cursor;
 
 use camino::{Utf8Path, Utf8PathBuf};
 #[cfg(target_os = "macos")]
@@ -30,7 +29,7 @@ pub struct GeneratedLocalCa {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GeneratedProjectCertificate {
+pub struct ProjectCertificate {
     pub certificate_pem: String,
     pub private_key_pem: String,
 }
@@ -101,7 +100,7 @@ pub fn generate_project_certificate(
     primary_hostname: &str,
     ca_certificate_pem: &str,
     ca_private_key_pem: &str,
-) -> Result<GeneratedProjectCertificate> {
+) -> Result<ProjectCertificate> {
     let now = OffsetDateTime::now_utc();
     sign_project_certificate(
         primary_hostname,
@@ -118,7 +117,7 @@ pub fn sign_project_certificate(
     ca_private_key_pem: &str,
     not_before: OffsetDateTime,
     not_after: OffsetDateTime,
-) -> Result<GeneratedProjectCertificate> {
+) -> Result<ProjectCertificate> {
     let ca_key_pair = KeyPair::from_pem(ca_private_key_pem)
         .map_err(PlatformError::ProjectCertificateGeneration)?;
     let issuer = Issuer::from_ca_cert_pem(ca_certificate_pem, ca_key_pair)
@@ -140,60 +139,53 @@ pub fn sign_project_certificate(
         .signed_by(&key_pair, &issuer)
         .map_err(PlatformError::ProjectCertificateGeneration)?;
 
-    Ok(GeneratedProjectCertificate {
+    Ok(ProjectCertificate {
         certificate_pem: certificate.pem(),
         private_key_pem: key_pair.serialize_pem(),
     })
 }
 
-pub fn project_certificate_matches(
-    certificate_chain_pem: &str,
-    private_key_pem: &str,
-    primary_hostname: &str,
-    ca_certificate_pem: &str,
-) -> bool {
-    let Ok(certificate_der) = first_certificate_der_from_pem(certificate_chain_pem) else {
-        return false;
-    };
-    let Ok(ca_certificate_der) = certificate_der_from_pem(ca_certificate_pem) else {
-        return false;
-    };
-    let Ok(key_pair) = KeyPair::from_pem(private_key_pem) else {
-        return false;
-    };
-    let Ok((_remaining, certificate)) = X509Certificate::from_der(&certificate_der) else {
-        return false;
-    };
-    let Ok((_remaining, ca_certificate)) = X509Certificate::from_der(&ca_certificate_der) else {
-        return false;
-    };
+impl ProjectCertificate {
+    pub fn matches(&self, primary_hostname: &str, ca_certificate_pem: &str) -> bool {
+        // Only the leaf identifies the Project. The signing CA is checked separately.
+        let mut chain = self.certificate_pem.as_bytes();
+        let Some(Ok(certificate_der)) = rustls_pemfile::certs(&mut chain).next() else {
+            return false;
+        };
+        let Ok(ca_certificate_der) = certificate_der_from_pem(ca_certificate_pem) else {
+            return false;
+        };
+        let Ok(key_pair) = KeyPair::from_pem(&self.private_key_pem) else {
+            return false;
+        };
+        let Ok((_remaining, certificate)) = X509Certificate::from_der(&certificate_der) else {
+            return false;
+        };
+        let Ok((_remaining, ca_certificate)) = X509Certificate::from_der(&ca_certificate_der)
+        else {
+            return false;
+        };
 
-    if certificate.public_key().raw != key_pair.subject_public_key_info().as_slice() {
-        return false;
-    }
-    if certificate
-        .verify_signature(Some(&ca_certificate.tbs_certificate.subject_pki))
-        .is_err()
-    {
-        return false;
-    }
+        if certificate.public_key().raw != key_pair.subject_public_key_info().as_slice() {
+            return false;
+        }
+        if certificate
+            .verify_signature(Some(&ca_certificate.tbs_certificate.subject_pki))
+            .is_err()
+        {
+            return false;
+        }
 
-    let now = OffsetDateTime::now_utc();
-    let validity = certificate.validity();
-    let not_before = validity.not_before.to_datetime();
-    let not_after = validity.not_after.to_datetime();
+        let now = OffsetDateTime::now_utc();
+        let validity = certificate.validity();
+        let not_before = validity.not_before.to_datetime();
+        let not_after = validity.not_after.to_datetime();
 
-    if not_before > now || not_after < now {
-        return false;
+        not_before <= now
+            && not_after - now > PROJECT_CERTIFICATE_MIN_REMAINING
+            && not_after - not_before <= PROJECT_CERTIFICATE_MAX_VALIDITY
+            && certificate_has_dns_name(&certificate, primary_hostname)
     }
-    if not_after - not_before > PROJECT_CERTIFICATE_MAX_VALIDITY {
-        return false;
-    }
-    if not_after - now <= PROJECT_CERTIFICATE_MIN_REMAINING {
-        return false;
-    }
-
-    certificate_has_dns_name(&certificate, primary_hostname)
 }
 
 impl LocalCaMetadata {
@@ -300,7 +292,7 @@ pub(crate) fn certificate_pem(der: Vec<u8>) -> String {
 }
 
 pub(crate) fn certificate_der_from_pem(certificate_pem: &str) -> io::Result<Vec<u8>> {
-    let mut reader = Cursor::new(certificate_pem.as_bytes());
+    let mut reader = certificate_pem.as_bytes();
     let certificates = rustls_pemfile::certs(&mut reader).collect::<io::Result<Vec<_>>>()?;
 
     match certificates.as_slice() {
@@ -308,19 +300,6 @@ pub(crate) fn certificate_der_from_pem(certificate_pem: &str) -> io::Result<Vec<
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected exactly one certificate PEM block",
-        )),
-    }
-}
-
-fn first_certificate_der_from_pem(certificate_pem: &str) -> io::Result<Vec<u8>> {
-    let mut reader = Cursor::new(certificate_pem.as_bytes());
-    let mut certificates = rustls_pemfile::certs(&mut reader);
-
-    match certificates.next().transpose()? {
-        Some(certificate) => Ok(certificate.as_ref().to_vec()),
-        None => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected at least one certificate PEM block",
         )),
     }
 }

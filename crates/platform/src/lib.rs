@@ -26,9 +26,9 @@ pub use process::inspect_process_comm;
 
 pub use browser::open_url;
 pub use ca::{
-    CaFileState, CaRepairReason, GeneratedLocalCa, GeneratedProjectCertificate, LocalCaMetadata,
+    CaFileState, CaRepairReason, GeneratedLocalCa, LocalCaMetadata, ProjectCertificate,
     generate_local_ca, generate_project_certificate, inspect_local_ca_files,
-    project_certificate_matches, sign_project_certificate,
+    sign_project_certificate,
 };
 pub use daemon_registration::{
     DAEMON_REGISTRATION_FILE_NAME, DAEMON_REGISTRATION_LABEL, DAEMON_REGISTRATION_NAME,

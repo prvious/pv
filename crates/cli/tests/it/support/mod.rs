@@ -168,8 +168,8 @@ pub(crate) fn trust_certificate(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn seed_openssl_ca(
-    directory: &camino::Utf8Path,
-    certificate: &camino::Utf8Path,
+    directory: &Utf8Path,
+    certificate: &Utf8Path,
 ) -> anyhow::Result<camino::Utf8PathBuf> {
     let hash = platform::openssl_ca_subject_hash(certificate)?;
     let entry = directory.join(format!("{hash}.0"));
@@ -178,19 +178,18 @@ pub(crate) fn seed_openssl_ca(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn seed_rotated_openssl_ca(
-    directory: &camino::Utf8Path,
+pub(crate) fn check_rotated_ca_cleanup(
+    directory: &Utf8Path,
     paths: &PvPaths,
-) -> anyhow::Result<[camino::Utf8PathBuf; 4]> {
-    let current = platform::generate_local_ca()?;
+    remove: impl FnOnce() -> anyhow::Result<RunOutput>,
+) -> anyhow::Result<()> {
+    let current = pv_fake::seed_local_ca(paths)?;
     let old = platform::generate_local_ca()?;
     let foreign = platform::generate_project_certificate(
         "foreign.test",
         &current.certificate_pem,
         &current.private_key_pem,
     )?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &current.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &current.private_key_pem)?;
     let collision = seed_openssl_ca(directory, &paths.ca_certificate())?;
     let current_entry = collision.with_extension("1");
     let old_entry = collision.with_extension("3");
@@ -199,7 +198,17 @@ pub(crate) fn seed_rotated_openssl_ca(
     state::fs::write_sensitive_file(&collision, &foreign.certificate_pem)?;
     state::fs::write_sensitive_file(&old_entry, &old.certificate_pem)?;
     state::fs::symlink_file(&paths.ca_certificate(), &symlink)?;
-    Ok([current_entry, old_entry, collision, symlink])
+
+    let output = remove()?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    assert!(!state::fs::path_entry_exists(&current_entry)?);
+    assert!(!state::fs::path_entry_exists(&old_entry)?);
+    assert_eq!(
+        state::fs::read_to_string(&collision)?,
+        foreign.certificate_pem
+    );
+    assert_eq!(state::fs::read_link(&symlink)?, paths.ca_certificate());
+    Ok(())
 }
 
 pub(crate) fn tempdir_settings(tempdir: &Utf8Path) -> Settings {

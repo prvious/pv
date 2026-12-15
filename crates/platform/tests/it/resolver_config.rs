@@ -1,13 +1,10 @@
-use std::io::Cursor;
-
 use anyhow::{Context, Result};
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use platform::{
     GeneratedLocalCa, KeychainCertificate, KeychainTrustResult, LocalCaMetadata, ResolverConfig,
     TrustDomainState, generate_local_ca, generate_project_certificate, inspect_local_ca_files,
-    inspect_system_ca_trust, project_certificate_matches, sign_project_certificate,
-    trusted_pv_ca_fingerprints,
+    inspect_system_ca_trust, sign_project_certificate, trusted_pv_ca_fingerprints,
 };
 use state::fs;
 use time::{Duration, OffsetDateTime};
@@ -46,43 +43,23 @@ fn local_ca_generation_produces_matching_pv_root_certificate_and_key() -> Result
 }
 
 #[test]
-fn project_certificate_generation_signs_primary_hostname_with_local_ca() -> Result<()> {
+fn project_certificate_matches_the_hostname_and_local_ca_and_is_valid_for_366_days() -> Result<()> {
     let local = generate_local_ca()?;
     let stale = generate_local_ca()?;
-    let generated =
-        generate_project_certificate("acme.test", &local.certificate_pem, &local.private_key_pem)?;
-    let certificate_chain = format!("{}{}", generated.certificate_pem, local.certificate_pem);
-
-    assert!(project_certificate_matches(
-        &certificate_chain,
-        &generated.private_key_pem,
-        "acme.test",
-        &local.certificate_pem
-    ));
-    assert!(!project_certificate_matches(
-        &certificate_chain,
-        &generated.private_key_pem,
-        "api.acme.test",
-        &local.certificate_pem
-    ));
-    assert!(!project_certificate_matches(
-        &certificate_chain,
-        &generated.private_key_pem,
-        "acme.test",
-        &stale.certificate_pem
-    ));
-
-    Ok(())
-}
-
-#[test]
-fn project_certificate_generation_uses_current_366_day_validity_profile() -> Result<()> {
-    let local = generate_local_ca()?;
     let before_generation = OffsetDateTime::now_utc();
-    let generated =
+    let mut generated =
         generate_project_certificate("acme.test", &local.certificate_pem, &local.private_key_pem)?;
     let after_generation = OffsetDateTime::now_utc();
-    let certificate_der = first_certificate_der(&generated.certificate_pem)?;
+    generated.certificate_pem.push_str(&local.certificate_pem);
+    assert!(generated.matches("acme.test", &local.certificate_pem));
+    assert!(!generated.matches("api.acme.test", &local.certificate_pem));
+    assert!(!generated.matches("acme.test", &stale.certificate_pem));
+    assert!(!generated.matches("acme.test", &local.certificate_pem.repeat(2)));
+
+    let mut pem = generated.certificate_pem.as_bytes();
+    let certificate_der = rustls_pemfile::certs(&mut pem)
+        .next()
+        .context("missing certificate")??;
     let (_remaining, certificate) = x509_parser::parse_x509_certificate(&certificate_der)?;
     let validity = certificate.validity();
 
@@ -103,72 +80,31 @@ fn project_certificate_match_requires_current_validity_renewal_margin_and_maximu
 -> Result<()> {
     let local = generate_local_ca()?;
     let now = OffsetDateTime::now_utc();
-    let cases = [
-        (
-            "not yet valid",
-            now + Duration::hours(1),
-            now + Duration::days(365),
-            false,
-        ),
-        (
-            "expired",
-            now - Duration::days(365),
-            now - Duration::seconds(1),
-            false,
-        ),
-        (
-            "only 30 days remaining",
-            now - Duration::days(1),
-            now + Duration::days(30),
-            false,
-        ),
-        (
-            "too long",
-            now - Duration::days(1),
-            now + Duration::days(366),
-            false,
-        ),
-        (
-            "current and within maximum span",
-            now - Duration::days(1),
-            now + Duration::days(365),
-            true,
-        ),
-    ];
-
-    for (_name, not_before, not_after, expected) in cases {
-        let certificate = sign_project_certificate(
+    let yesterday = -Duration::days(1);
+    for (start, end, expected) in [
+        (Duration::hours(1), Duration::days(365), false),
+        (-Duration::days(365), -Duration::seconds(1), false),
+        (yesterday, Duration::days(30), false),
+        (yesterday, Duration::days(31), true),
+        (yesterday, Duration::days(365), true),
+        (yesterday, Duration::days(366), false),
+    ] {
+        let mut certificate = sign_project_certificate(
             "acme.test",
             &local.certificate_pem,
             &local.private_key_pem,
-            not_before,
-            not_after,
+            now + start,
+            now + end,
         )?;
-        let certificate_chain = format!("{}{}", certificate.certificate_pem, local.certificate_pem);
-
+        certificate.certificate_pem.push_str(&local.certificate_pem);
         assert_eq!(
-            project_certificate_matches(
-                &certificate_chain,
-                &certificate.private_key_pem,
-                "acme.test",
-                &local.certificate_pem,
-            ),
+            certificate.matches("acme.test", &local.certificate_pem),
             expected,
-            "{_name}",
+            "validity offsets {start} to {end}",
         );
     }
 
     Ok(())
-}
-
-fn first_certificate_der(certificate_pem: &str) -> Result<Vec<u8>> {
-    let mut reader = Cursor::new(certificate_pem.as_bytes());
-    let certificate = rustls_pemfile::certs(&mut reader)
-        .next()
-        .transpose()?
-        .context("missing certificate")?;
-
-    Ok(certificate.as_ref().to_vec())
 }
 
 fn assert_time_is_near(actual: OffsetDateTime, expected: OffsetDateTime) {

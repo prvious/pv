@@ -15,7 +15,7 @@ use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use config::ProjectConfigFile;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
-use platform::GeneratedLocalCa;
+use platform::ProjectCertificate;
 use platform::clock;
 use pv_fake::{Persona, write_fixture};
 use resources::testing::{manifest_with_resources, write_php_extensions};
@@ -39,7 +39,8 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
         &valid_config,
     )?;
     run_project_reconciliation(&paths, &project).await?;
-    let applied = || Database::open(&paths)?.require_project(&project.id);
+    let mut database = Database::open(&paths)?;
+    let applied = || database.require_project(&project.id);
     let initial = applied()?;
     assert_eq!(initial.proxy_port, Some(port));
     assert_eq!(initial.php_runtime.track, None);
@@ -52,7 +53,7 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
     run_project_reconciliation(&paths, &project).await?;
     assert_eq!(applied()?.proxy_port, Some(port));
     assert_eq!(
-        Database::open(&paths)?
+        database
             .project_env_observed_state(&project.id)?
             .context("missing env status")?
             .status,
@@ -62,29 +63,22 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
     let sibling = link_named_project(&paths, tempdir.path(), "sibling", &valid_config)?;
     run_project_reconciliation(&paths, &sibling).await?;
     assert!(matches!(
-        Database::open(&paths)?.validate_project_proxy_port(&sibling.id, port),
+        database.validate_project_proxy_port(&sibling.id, port),
         Err(StateError::ProjectProxyPortCollision { port: used, .. }) if used == port
     ));
-    assert_eq!(
-        Database::open(&paths)?
-            .require_project(&sibling.id)?
-            .proxy_port,
-        None
-    );
+    assert_eq!(database.require_project(&sibling.id)?.proxy_port, None);
 
     write_project_config(&project, &format!("serve: false\n{valid_config}"))?;
     run_project_reconciliation(&paths, &project).await?;
-    assert_eq!(applied()?.mode, ProjectMode::ResourceOnly);
-    assert_eq!(applied()?.proxy_port, None);
+    let disabled = applied()?;
+    assert_eq!(disabled.mode, ProjectMode::ResourceOnly);
+    assert_eq!(disabled.proxy_port, None);
     run_project_reconciliation(&paths, &sibling).await?;
     assert_eq!(
-        Database::open(&paths)?
-            .require_project(&sibling.id)?
-            .proxy_port,
+        database.require_project(&sibling.id)?.proxy_port,
         Some(port)
     );
 
-    let mut database = Database::open(&paths)?;
     let request = PortRequest::php_worker("8.4", port);
     assert!(matches!(
         database.assign_port(request, |_| true),
@@ -163,38 +157,6 @@ postgres:
 }
 
 #[tokio::test]
-async fn invalid_resource_only_transition_preserves_served_mode() -> Result<()> {
-    let (_tempdir, paths, project) = linked_project("env:\n  APP_NAME: acme\n")?;
-    write_project_config(
-        &project,
-        r#"serve: false
-postgres:
-  version: "8.0"
-  allocations:
-    analytics:
-      env:
-        DATABASE_URL: "postgres://${database}"
-    app:
-      env:
-        DATABASE_URL: "postgres://${database}"
-"#,
-    )?;
-
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-    let reconciled = database.require_project(&project.id)?;
-
-    let _settings = project_settings(&project).bind_to_scope();
-    assert_debug_snapshot!((
-        lines,
-        reconciled,
-        database.project_env_observed_state(&project.id)?,
-        latest_job(&database, &project)?,
-    ));
-    Ok(())
-}
-
-#[tokio::test]
 async fn failed_mode_transition_after_preflight_preserves_the_previous_mode() -> Result<()> {
     let resource = r#"postgres:
   version: "8.0"
@@ -203,38 +165,30 @@ async fn failed_mode_transition_after_preflight_preserves_the_previous_mode() ->
       env:
         DB_DATABASE: "${database}"
 "#;
-    for (from_mode, previous_hostname) in [
+    for (mode, previous_hostname) in [
         (ProjectMode::Served, Some("acme.test")),
         (ProjectMode::ResourceOnly, None),
     ] {
         let (tempdir, paths) = test_home()?;
-        let project_path = tempdir.path().join("project");
-        let project = match from_mode {
-            ProjectMode::Served => {
-                let project = link_project(&paths, &project_path, "acme.test", "")?;
-                write_project_config(&project, &format!("serve: false\n{resource}"))?;
-                project
-            }
-            ProjectMode::ResourceOnly => {
-                let project = link_resource_only_project(&paths, &project_path, "serve: false\n")?;
-                write_project_config(&project, resource)?;
-                project
-            }
+        let path = tempdir.path().join("project");
+        let (project, next) = match previous_hostname {
+            Some(hostname) => (
+                link_project(&paths, &path, hostname, "")?,
+                format!("serve: false\n{resource}"),
+            ),
+            None => (
+                link_resource_only_project(&paths, &path, "serve: false\n")?,
+                resource.to_owned(),
+            ),
         };
-
+        write_project_config(&project, &next)?;
         let lines = run_project_reconciliation(&paths, &project).await?;
         let database = Database::open(&paths)?;
         let reconciled = database.require_project(&project.id)?;
-        let job = latest_job(&database, &project)?;
-
-        assert!(!lines.is_empty(), "{from_mode:?}");
-        assert_eq!(job.status, JobStatus::Failed, "{from_mode:?}");
-        assert_eq!(reconciled.mode, from_mode);
-        assert_eq!(
-            reconciled.primary_hostname.as_deref(),
-            previous_hostname,
-            "{from_mode:?}"
-        );
+        assert!(!lines.is_empty());
+        assert_eq!(latest_job(&database, &project)?.status, JobStatus::Failed);
+        assert_eq!(reconciled.mode, mode);
+        assert_eq!(reconciled.primary_hostname.as_deref(), previous_hostname);
     }
 
     Ok(())
@@ -257,8 +211,9 @@ env:
 "#,
     )?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
+    let result = run_project_reconciliation(&paths, &project).await;
     set_mode(&locked_directory, 0o700)?;
+    let lines = result?;
     let database = Database::open(&paths)?;
     let reconciled = database.require_project(&project.id)?;
     let job = latest_job(&database, &project)?;
@@ -287,7 +242,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
 
     let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
-    let (certificate_pem, private_key_pem) = read_project_tls_files(&paths, &project)?;
+    let certificate = read_project_tls_files(&paths, &project)?;
     let project_scope = format!("project:{}", project.id);
     let project_jobs = database
         .recent_jobs()?
@@ -295,7 +250,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
         .filter(|job| job.scope == project_scope)
         .collect::<Vec<_>>();
 
-    assert_project_certificate_matches(&certificate_pem, &private_key_pem, "acme.test", &local_ca);
+    assert!(certificate.matches("acme.test", &local_ca.certificate_pem));
     // A new `.env` holds secrets, so only its owner may read it.
     assert_eq!(file_mode(&project.path.join(".env"))?, 0o600);
 
@@ -349,52 +304,25 @@ async fn tls_placeholders_generate_and_refresh_primary_hostname_certificate() ->
     let local_ca = pv_fake::seed_local_ca(&paths)?;
 
     run_project_reconciliation(&paths, &project).await?;
-    let (initial_certificate_pem, initial_private_key_pem) =
-        read_project_tls_files(&paths, &project)?;
-
-    assert_eq!(certificate_pem_block_count(&initial_certificate_pem), 2);
-    assert_project_certificate_matches(
-        &initial_certificate_pem,
-        &initial_private_key_pem,
-        "acme.test",
-        &local_ca,
+    let initial = read_project_tls_files(&paths, &project)?;
+    assert_eq!(
+        initial
+            .certificate_pem
+            .matches("-----BEGIN CERTIFICATE-----")
+            .count(),
+        2
     );
+    assert!(initial.matches("acme.test", &local_ca.certificate_pem));
 
     run_project_reconciliation(&paths, &project).await?;
-    let (rerun_certificate_pem, rerun_private_key_pem) = read_project_tls_files(&paths, &project)?;
-    assert_eq!(
-        (
-            initial_certificate_pem.as_str(),
-            initial_private_key_pem.as_str()
-        ),
-        (
-            rerun_certificate_pem.as_str(),
-            rerun_private_key_pem.as_str()
-        ),
-        "unchanged TLS placeholders should not rewrite Project cert files"
-    );
+    assert_eq!(initial, read_project_tls_files(&paths, &project)?);
 
     let renamed_project = update_project_primary_hostname(&paths, &project, "renamed.test")?;
     run_project_reconciliation(&paths, &renamed_project).await?;
-    let (renamed_certificate_pem, renamed_private_key_pem) =
-        read_project_tls_files(&paths, &renamed_project)?;
-
-    assert_ne!(
-        renamed_certificate_pem, initial_certificate_pem,
-        "primary hostname changes should refresh the Project certificate"
-    );
-    assert_project_certificate_matches(
-        &renamed_certificate_pem,
-        &renamed_private_key_pem,
-        "renamed.test",
-        &local_ca,
-    );
-    assert!(!platform::project_certificate_matches(
-        &renamed_certificate_pem,
-        &renamed_private_key_pem,
-        "acme.test",
-        &local_ca.certificate_pem
-    ));
+    let renamed = read_project_tls_files(&paths, &renamed_project)?;
+    assert_ne!(renamed.certificate_pem, initial.certificate_pem);
+    assert!(renamed.matches("renamed.test", &local_ca.certificate_pem));
+    assert!(!renamed.matches("acme.test", &local_ca.certificate_pem));
 
     Ok(())
 }
@@ -405,10 +333,7 @@ async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result
         linked_project("env:\n  VITE_DEV_SERVER_CERT: \"${tls.cert}\"\n")?;
     let local_ca = pv_fake::seed_local_ca(&paths)?;
     write_project_certificate(&paths, &project, &local_ca, 7)?;
-    let certificate_before =
-        state::fs::read_to_string(&paths.project_tls_certificate(&project.id))?;
-    let private_key_before =
-        state::fs::read_to_string(&paths.project_tls_private_key(&project.id))?;
+    let before = read_project_tls_files(&paths, &project)?;
     write_project_config(
         &project,
         "serve: false\nenv:\n  VITE_DEV_SERVER_CERT: \"${tls.cert}\"\n",
@@ -419,14 +344,7 @@ async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result
     let reconciled = database.require_project(&project.id)?;
 
     assert_eq!(reconciled.mode, ProjectMode::ResourceOnly);
-    assert_eq!(
-        state::fs::read_to_string(&paths.project_tls_certificate(&project.id))?,
-        certificate_before
-    );
-    assert_eq!(
-        state::fs::read_to_string(&paths.project_tls_private_key(&project.id))?,
-        private_key_before
-    );
+    assert_eq!(read_project_tls_files(&paths, &project)?, before);
     assert_eq!(read_optional_dotenv(&project)?, None);
 
     Ok(())
@@ -481,17 +399,12 @@ async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid()
         let hostname = project.served_hostname()?;
         let expire = || -> Result<String> {
             write_project_certificate(&paths, &project, &local_ca, 7)?;
-            let (certificate, key) = read_project_tls_files(&paths, &project)?;
-            assert!(!platform::project_certificate_matches(
-                &certificate,
-                &key,
-                hostname,
-                &local_ca.certificate_pem
-            ));
+            let certificate = read_project_tls_files(&paths, &project)?;
+            assert!(!certificate.matches(hostname, &local_ca.certificate_pem));
             if invalid {
                 state::fs::remove_file(&paths.project_tls_private_key(&project.id))?;
             }
-            Ok(certificate)
+            Ok(certificate.certificate_pem)
         };
         let expected_status = if invalid {
             expire()?;
@@ -515,9 +428,9 @@ async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid()
                 .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
                 .await?;
             let job = wait_for_scope(&paths, 1, &scope, expected_status).await?;
-            let (certificate, key) = read_project_tls_files(&paths, &project)?;
-            assert_ne!(certificate, stale);
-            assert_project_certificate_matches(&certificate, &key, hostname, &local_ca);
+            let certificate = read_project_tls_files(&paths, &project)?;
+            assert_ne!(certificate.certificate_pem, stale);
+            assert!(certificate.matches(hostname, &local_ca.certificate_pem));
             Ok(job)
         })
         .await?;
@@ -921,9 +834,8 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
 }
 
 #[tokio::test]
-async fn duplicate_rendered_env_key_leaves_resource_state_unchanged() -> Result<()> {
-    let (_tempdir, paths, project) = linked_project(
-        r#"postgres:
+async fn duplicate_rendered_env_key_preserves_project_and_resources() -> Result<()> {
+    let duplicate = r#"postgres:
   version: "8.0"
   allocations:
     analytics:
@@ -932,15 +844,26 @@ async fn duplicate_rendered_env_key_leaves_resource_state_unchanged() -> Result<
     app:
       env:
         DATABASE_URL: "postgres://${database}"
-"#,
-    )?;
-
-    assert_postgres_reconciliation(
-        &paths,
-        &project,
-        "duplicate_rendered_env_key_leaves_resource_state_unchanged",
-    )
-    .await
+"#;
+    for (initial, disable_serving) in [(duplicate, false), ("env:\n  APP_NAME: acme\n", true)] {
+        let (_tempdir, paths, project) = linked_project(initial)?;
+        if disable_serving {
+            write_project_config(&project, &format!("serve: false\n{duplicate}"))?;
+        }
+        assert_postgres_reconciliation(
+            &paths,
+            &project,
+            "duplicate_rendered_env_key_leaves_resource_state_unchanged",
+        )
+        .await?;
+        assert_eq!(project.mode, ProjectMode::Served);
+        assert_eq!(project.primary_hostname.as_deref(), Some("acme.test"));
+        assert_eq!(
+            Database::open(&paths)?.require_project(&project.id)?,
+            project
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1255,32 +1178,11 @@ fn read_project_config(project: &ProjectRecord) -> Result<String> {
     state::fs::read_to_string(&project.config_path).map_err(Into::into)
 }
 
-fn read_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<(String, String)> {
-    let certificate_pem = state::fs::read_to_string(&paths.project_tls_certificate(&project.id))?;
-    let private_key_pem = state::fs::read_to_string(&paths.project_tls_private_key(&project.id))?;
-
-    Ok((certificate_pem, private_key_pem))
-}
-
-fn assert_project_certificate_matches(
-    certificate_pem: &str,
-    private_key_pem: &str,
-    primary_hostname: &str,
-    local_ca: &GeneratedLocalCa,
-) {
-    assert!(
-        platform::project_certificate_matches(
-            certificate_pem,
-            private_key_pem,
-            primary_hostname,
-            &local_ca.certificate_pem,
-        ),
-        "Project certificate should match the primary hostname and current local CA"
-    );
-}
-
-fn certificate_pem_block_count(content: &str) -> usize {
-    content.matches("-----BEGIN CERTIFICATE-----").count()
+fn read_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<ProjectCertificate> {
+    Ok(ProjectCertificate {
+        certificate_pem: read_to_string(&paths.project_tls_certificate(&project.id))?,
+        private_key_pem: read_to_string(&paths.project_tls_private_key(&project.id))?,
+    })
 }
 
 fn latest_job(database: &Database, project: &ProjectRecord) -> Result<JobRecord> {

@@ -1,0 +1,50 @@
+---
+source: crates/cli/tests/it/project_env.rs
+expression: previews
+---
+[
+    (
+        "no mappings",
+        ExitCode(
+            unix_exit_status(
+                0,
+            ),
+        ),
+        "",
+        "{}\n",
+        "",
+    ),
+    (
+        "conflict",
+        ExitCode(
+            unix_exit_status(
+                0,
+            ),
+        ),
+        "APP_URL=https://acme.test\n",
+        "{\"APP_URL\":\"https://acme.test\"}\n",
+        "",
+    ),
+    (
+        "malformed block",
+        ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        "",
+        "",
+        "error: malformed PV-managed .env block: start marker without end marker\n",
+    ),
+    (
+        "invalid config",
+        ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        "",
+        "",
+        "error: unknown Project config key `unexpected`\n",
+    ),
+]
