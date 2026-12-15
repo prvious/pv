@@ -1,13 +1,11 @@
-use std::process::Output;
-
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use pv_release::archive::validate_archive;
 use pv_release::record::load_release_records;
 use resources::ArtifactManifest;
 
-use crate::run_pv_release;
+use crate::{assert_command_success, run_pv_release};
 
 #[test]
 fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result<()> {
@@ -27,7 +25,7 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
     let rustfs = workspace_root.join("release/artifacts/recipes/rustfs/recipe.toml");
     let defaults = workspace_root.join("release/artifacts/default-tracks.toml");
 
-    let fixture_output = run_pv_release(&[
+    let fixture_output = run_pv_release([
         "generate-recipe-fixtures",
         "--php",
         php.as_str(),
@@ -58,18 +56,8 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
 
     // Every archive unpacks into one folder named after its published file.
     for record in load_release_records(&records)? {
-        let license_files = record
-            .license_files()
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let notice_files = record
-            .notice_files()
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
         let archive = archives.join(record.object_key());
-        let validation = validate_archive(&archive, &license_files, &notice_files)?;
+        let validation = validate_archive(&archive, record.license_files(), record.notice_files())?;
         let archive_name = archive
             .file_name()
             .and_then(|name| name.strip_suffix(".tar.gz"))
@@ -77,7 +65,7 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         assert_eq!(validation.root(), archive_name);
     }
 
-    let manifest_output = run_pv_release(&[
+    let manifest_output = run_pv_release([
         "generate-manifest",
         "--records",
         records.as_str(),
@@ -94,17 +82,4 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
     ArtifactManifest::parse(&fs_err::read_to_string(&manifest)?)?;
 
     Ok(())
-}
-
-fn assert_command_success(output: &Output, label: &str) -> Result<()> {
-    if output.status.success() {
-        return Ok(());
-    }
-
-    bail!(
-        "{label} failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }

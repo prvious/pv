@@ -15,7 +15,7 @@ fn release_record_writer_serializes_record_metadata() -> Result<()> {
 
     let url = "https://www.php.net/distributions/php-8.4.20.tar.gz?mirror=primary&fallback=1";
     let digest = "a2def5d534d57c6a0236f2265de7537608af871900a4f7955eff463e9e38247d";
-    let output = run_pv_release(&[
+    let output = run_pv_release([
         "write-release-record",
         "--record",
         record.as_str(),

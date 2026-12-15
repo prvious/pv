@@ -89,20 +89,11 @@ pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
 
         let archive_name = archive_name(candidate.record.object_key())?;
         let source_archive = find_source_archive(&request.source_archives, archive_name)?;
-        let license_files = candidate
-            .record
-            .license_files()
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let notice_files = candidate
-            .record
-            .notice_files()
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let validation =
-            crate::archive::validate_archive(&source_archive, &license_files, &notice_files)?;
+        let validation = crate::archive::validate_archive(
+            &source_archive,
+            candidate.record.license_files(),
+            candidate.record.notice_files(),
+        )?;
         candidate.record.verify_archive(&validation)?;
 
         let archive_local_path = Utf8PathBuf::from("archives").join(candidate.record.object_key());

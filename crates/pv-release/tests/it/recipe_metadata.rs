@@ -1,3 +1,4 @@
+use crate::run_pv_release;
 use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -252,6 +253,41 @@ fn recipe_metadata_rejects_strict_php_metadata() -> Result<()> {
             &unsafe_notice_file
         ),
     ));
+    Ok(())
+}
+
+#[test]
+fn print_recipe_env_requires_one_recipe() -> Result<()> {
+    for recipes in [
+        &[][..],
+        &["--php", "php", "--composer", "composer"],
+        &["--php", "php", "--redis", "redis"],
+        &[
+            "--redis",
+            "redis",
+            "--mysql",
+            "mysql",
+            "--mailpit",
+            "mailpit",
+        ],
+    ] {
+        let args = [
+            "print-recipe-env",
+            "--resource",
+            "php",
+            "--track",
+            "8.4",
+            "--platform",
+            "darwin-arm64",
+        ];
+        let output = run_pv_release(args.iter().chain(recipes))?;
+        assert_eq!(output.status.code(), Some(1), "{recipes:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr)?.trim(),
+            "Error: print-recipe-env requires exactly one recipe metadata path",
+            "{recipes:?}"
+        );
+    }
     Ok(())
 }
 

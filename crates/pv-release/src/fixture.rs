@@ -3,12 +3,12 @@ use crate::record::{Provenance, ReleaseRecordJson, SourceInput};
 use camino::{Utf8Path, Utf8PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use resources::ArtifactPlatform;
 use std::io::Write;
 use tar::{Builder, Header};
 
 use crate::recipe::{
-    BackingRecipe, BackingRecipeKind, BackingTrack, ComposerRecipe, PhpRecipe, PhpTrack,
+    BackingRecipe, BackingRecipeKind, ComposerRecipe, PhpRecipe, PhpRecipeResource, RecipeArtifact,
+    RecipeHeader,
 };
 
 const PUBLISHED_AT: &str = "2026-01-01T00:00:00Z";
@@ -25,43 +25,33 @@ pub fn generate_recipe_fixtures_with_backing(
     let php = PhpRecipe::load(php)?;
     let composer = ComposerRecipe::load(composer)?;
 
-    for track in php.tracks() {
-        for platform in php.platforms() {
-            write_php_fixture(
-                &php,
-                track,
-                *platform,
-                archives,
-                records,
-                pv_commit,
-                build_run_id,
-            )?;
-            write_frankenphp_fixture(
-                &php,
-                track,
-                *platform,
-                archives,
-                records,
-                pv_commit,
-                build_run_id,
-            )?;
+    let fixtures = Fixtures {
+        archives,
+        records,
+        pv_commit,
+        build_run_id,
+    };
+    for track in &php.tracks {
+        for &platform in &php.header.platforms {
+            let cli = php.artifact(PhpRecipeResource::Php, track, platform);
+            let server = php.artifact(PhpRecipeResource::Frankenphp, track, platform);
+            let sources = vec![source_input(&server), source_input(&cli)];
+            fixtures.write(cli, &["bin/php"], Vec::new())?;
+            fixtures.write(server, &["bin/frankenphp"], sources)?;
         }
     }
-    write_composer_fixture(&composer, archives, records, pv_commit, build_run_id)?;
+    fixtures.write(composer.artifact(), &["composer.phar"], Vec::new())?;
 
     for (kind, path) in backing_recipes {
         let recipe = BackingRecipe::load(path, *kind)?;
-        for track in recipe.tracks() {
-            for platform in recipe.platforms() {
-                write_backing_fixture(
-                    &recipe,
-                    track,
-                    *platform,
-                    archives,
-                    records,
-                    pv_commit,
-                    build_run_id,
-                )?;
+        let payloads = recipe
+            .payload_paths
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        for track in &recipe.tracks {
+            for &platform in &recipe.header.platforms {
+                fixtures.write(recipe.artifact(track, platform)?, &payloads, Vec::new())?;
             }
         }
     }
@@ -69,269 +59,77 @@ pub fn generate_recipe_fixtures_with_backing(
     Ok(())
 }
 
-fn write_php_fixture(
-    recipe: &PhpRecipe,
-    track: &PhpTrack,
-    platform: ArtifactPlatform,
-    archives: &Utf8Path,
-    records: &Utf8Path,
-    pv_commit: &str,
-    build_run_id: &str,
-) -> crate::Result<()> {
-    let upstream_version = track.php_version();
-    let pv_build_revision = recipe.pv_build_revision();
-    let recipe_path = recipe_provenance_path(recipe.path());
-    let artifact = FixtureArtifact {
-        resource: "php",
-        track: track.name().as_str(),
-        upstream_version,
-        pv_build_revision,
-        platform,
-        payload_paths: vec!["bin/php"],
-        source_url: track.php_source_url(),
-        source_sha256: track.php_source_sha256().as_str(),
-        source_inputs: Vec::new(),
-        recipe: &recipe_path,
-        minimum_pv_version: recipe.minimum_pv_version().as_str(),
-        license_files: recipe.license_files(),
-        notice_files: recipe.notice_files(),
-        pv_commit,
-        build_run_id,
-    };
-
-    write_fixture_artifact(archives, records, artifact)
+fn source_input(artifact: &RecipeArtifact<'_>) -> SourceInput {
+    SourceInput {
+        name: artifact.resource.to_string(),
+        source_url: artifact.source_url.to_string(),
+        source_sha256: artifact.source_sha256.to_string(),
+    }
 }
 
-fn write_frankenphp_fixture(
-    recipe: &PhpRecipe,
-    track: &PhpTrack,
-    platform: ArtifactPlatform,
-    archives: &Utf8Path,
-    records: &Utf8Path,
-    pv_commit: &str,
-    build_run_id: &str,
-) -> crate::Result<()> {
-    let upstream_version = format!(
-        "{}-frankenphp{}",
-        track.php_version(),
-        recipe.frankenphp_version()
-    );
-    let pv_build_revision = recipe.pv_build_revision();
-    let recipe_path = recipe_provenance_path(recipe.path());
-    let artifact = FixtureArtifact {
-        resource: "frankenphp",
-        track: track.name().as_str(),
-        upstream_version: &upstream_version,
-        pv_build_revision,
-        platform,
-        payload_paths: vec!["bin/frankenphp"],
-        source_url: recipe.frankenphp_source_url(),
-        source_sha256: recipe.frankenphp_source_sha256().as_str(),
-        source_inputs: vec![
-            SourceInput {
-                name: "frankenphp".to_string(),
-                source_url: recipe.frankenphp_source_url().to_string(),
-                source_sha256: recipe.frankenphp_source_sha256().as_str().to_string(),
-            },
-            SourceInput {
-                name: "php".to_string(),
-                source_url: track.php_source_url().to_string(),
-                source_sha256: track.php_source_sha256().as_str().to_string(),
-            },
-        ],
-        recipe: &recipe_path,
-        minimum_pv_version: recipe.minimum_pv_version().as_str(),
-        license_files: recipe.license_files(),
-        notice_files: recipe.notice_files(),
-        pv_commit,
-        build_run_id,
-    };
-
-    write_fixture_artifact(archives, records, artifact)
-}
-
-fn write_composer_fixture(
-    recipe: &ComposerRecipe,
-    archives: &Utf8Path,
-    records: &Utf8Path,
-    pv_commit: &str,
-    build_run_id: &str,
-) -> crate::Result<()> {
-    let upstream_version = recipe.upstream_version();
-    let pv_build_revision = recipe.pv_build_revision();
-    let recipe_path = recipe_provenance_path(recipe.path());
-    let artifact = FixtureArtifact {
-        resource: "composer",
-        track: recipe.track().as_str(),
-        upstream_version,
-        pv_build_revision,
-        platform: recipe.platform(),
-        payload_paths: vec!["composer.phar"],
-        source_url: recipe.source_url(),
-        source_sha256: recipe.source_sha256().as_str(),
-        source_inputs: Vec::new(),
-        recipe: &recipe_path,
-        minimum_pv_version: recipe.minimum_pv_version().as_str(),
-        license_files: recipe.license_files(),
-        notice_files: recipe.notice_files(),
-        pv_commit,
-        build_run_id,
-    };
-
-    write_fixture_artifact(archives, records, artifact)
-}
-
-fn write_backing_fixture(
-    recipe: &BackingRecipe,
-    track: &BackingTrack,
-    platform: ArtifactPlatform,
-    archives: &Utf8Path,
-    records: &Utf8Path,
-    pv_commit: &str,
-    build_run_id: &str,
-) -> crate::Result<()> {
-    let upstream_version = track.upstream_version();
-    let pv_build_revision = recipe.pv_build_revision();
-    let recipe_path = recipe_provenance_path(recipe.path());
-    let payload_paths = recipe
-        .payload_paths()
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let source = track.source_for_platform(recipe.path(), platform)?;
-    let artifact = FixtureArtifact {
-        resource: recipe.resource().as_str(),
-        track: track.name().as_str(),
-        upstream_version,
-        pv_build_revision,
-        platform,
-        payload_paths,
-        source_url: source.source_url(),
-        source_sha256: source.source_sha256().as_str(),
-        source_inputs: Vec::new(),
-        recipe: &recipe_path,
-        minimum_pv_version: recipe.minimum_pv_version().as_str(),
-        license_files: recipe.license_files(),
-        notice_files: recipe.notice_files(),
-        pv_commit,
-        build_run_id,
-    };
-
-    write_fixture_artifact(archives, records, artifact)
-}
-
-struct FixtureArtifact<'a> {
-    resource: &'a str,
-    track: &'a str,
-    upstream_version: &'a str,
-    pv_build_revision: &'a str,
-    platform: ArtifactPlatform,
-    payload_paths: Vec<&'a str>,
-    source_url: &'a str,
-    source_sha256: &'a str,
-    source_inputs: Vec<SourceInput>,
-    recipe: &'a str,
-    minimum_pv_version: &'a str,
-    license_files: &'a [String],
-    notice_files: &'a [String],
+struct Fixtures<'a> {
+    archives: &'a Utf8Path,
+    records: &'a Utf8Path,
     pv_commit: &'a str,
     build_run_id: &'a str,
 }
 
-fn write_fixture_artifact(
-    archives: &Utf8Path,
-    records: &Utf8Path,
-    artifact: FixtureArtifact<'_>,
-) -> crate::Result<()> {
-    let artifact_version = format!(
-        "{}-{}",
-        artifact.upstream_version, artifact.pv_build_revision
-    );
-    let platform = artifact.platform.as_str();
-    let artifact_basename = artifact_basename(artifact.resource, &artifact_version, platform);
-    let object_key = object_key(
-        artifact.resource,
-        artifact.track,
-        &artifact_version,
-        platform,
-        &artifact_basename,
-    );
-    let archive = archives.join(&object_key);
-    write_fixture_archive(&archive, &artifact, &artifact_basename)?;
-
-    let license_files = artifact
-        .license_files
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let notice_files = artifact
-        .notice_files
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let validation = crate::archive::validate_archive(&archive, &license_files, &notice_files)?;
-    let record = ReleaseRecordJson {
-        resource: artifact.resource.to_string(),
-        track: artifact.track.to_string(),
-        upstream_version: artifact.upstream_version.to_string(),
-        pv_build_revision: artifact.pv_build_revision.to_string(),
-        artifact_version: artifact_version.clone(),
-        platform: platform.to_string(),
-        object_key,
-        sha256: validation.sha256().to_string(),
-        size: validation.size(),
-        published_at: PUBLISHED_AT.to_string(),
-        minimum_pv_version: artifact.minimum_pv_version.to_string(),
-        license_files: artifact.license_files.to_vec(),
-        notice_files: artifact.notice_files.to_vec(),
-        php_extensions: Vec::new(),
-        provenance: Provenance {
-            source_url: artifact.source_url.to_string(),
-            source_sha256: artifact.source_sha256.to_string(),
-            source_inputs: artifact.source_inputs,
-            recipe: artifact.recipe.to_string(),
-            pv_commit: artifact.pv_commit.to_string(),
-            build_run_id: artifact.build_run_id.to_string(),
-        },
-    };
-    let record_path = records.join(record_key(
-        artifact.resource,
-        artifact.track,
-        &artifact_version,
-        platform,
-        &artifact_basename,
-    ));
-    write(&record_path, &record.to_json(&record_path)?)?;
-    crate::archive::validate_archive_for_record_file(&archive, &record_path)
-}
-
-fn artifact_basename(resource: &str, artifact_version: &str, platform: &str) -> String {
-    format!("{resource}-{artifact_version}-{platform}")
-}
-
-fn object_key(
-    resource: &str,
-    track: &str,
-    artifact_version: &str,
-    platform: &str,
-    artifact_basename: &str,
-) -> String {
-    format!("resources/{resource}/{track}/{artifact_version}/{platform}/{artifact_basename}.tar.gz")
-}
-
-fn record_key(
-    resource: &str,
-    track: &str,
-    artifact_version: &str,
-    platform: &str,
-    artifact_basename: &str,
-) -> String {
-    format!("resources/{resource}/{track}/{artifact_version}/{platform}/{artifact_basename}.json")
+impl Fixtures<'_> {
+    fn write(
+        &self,
+        artifact: RecipeArtifact<'_>,
+        payloads: &[&str],
+        source_inputs: Vec<SourceInput>,
+    ) -> crate::Result<()> {
+        let header = artifact.header;
+        let resource = artifact.resource;
+        let track = artifact.track;
+        let platform = artifact.platform.as_str();
+        let artifact_version = artifact.version();
+        let basename = format!("{resource}-{artifact_version}-{platform}");
+        let key = format!("resources/{resource}/{track}/{artifact_version}/{platform}/{basename}");
+        let object_key = format!("{key}.tar.gz");
+        let archive = self.archives.join(&object_key);
+        let record_path = self.records.join(format!("{key}.json"));
+        write_fixture_archive(&archive, header, payloads, &basename)?;
+        let validation = crate::archive::validate_archive(
+            &archive,
+            &header.license_files,
+            &header.notice_files,
+        )?;
+        let record = ReleaseRecordJson {
+            resource: resource.to_string(),
+            track: track.to_string(),
+            upstream_version: artifact.upstream_version,
+            pv_build_revision: header.pv_build_revision.clone(),
+            artifact_version,
+            platform: platform.to_string(),
+            object_key,
+            sha256: validation.sha256().to_string(),
+            size: validation.size(),
+            published_at: PUBLISHED_AT.to_string(),
+            minimum_pv_version: header.minimum_pv_version.as_str().to_string(),
+            license_files: header.license_files.clone(),
+            notice_files: header.notice_files.clone(),
+            php_extensions: Vec::new(),
+            provenance: Provenance {
+                source_url: artifact.source_url.to_string(),
+                source_sha256: artifact.source_sha256.to_string(),
+                source_inputs,
+                recipe: recipe_provenance_path(&header.path),
+                pv_commit: self.pv_commit.to_string(),
+                build_run_id: self.build_run_id.to_string(),
+            },
+        };
+        write(&record_path, &record.to_json(&record_path)?)?;
+        crate::archive::validate_archive_for_record_file(&archive, &record_path)
+    }
 }
 
 fn write_fixture_archive(
     archive: &Utf8Path,
-    artifact: &FixtureArtifact<'_>,
+    header: &RecipeHeader,
+    payloads: &[&str],
     archive_root: &str,
 ) -> crate::Result<()> {
     if let Some(parent) = archive.parent() {
@@ -341,7 +139,7 @@ fn write_fixture_archive(
     let file = create_file(archive)?;
     let encoder = GzEncoder::new(file, Compression::best());
     let mut builder = Builder::new(encoder);
-    for license_file in artifact.license_files {
+    for license_file in &header.license_files {
         append_archive_file(
             archive,
             &mut builder,
@@ -350,7 +148,7 @@ fn write_fixture_archive(
             0o644,
         )?;
     }
-    for notice_file in artifact.notice_files {
+    for notice_file in &header.notice_files {
         append_archive_file(
             archive,
             &mut builder,
@@ -359,7 +157,7 @@ fn write_fixture_archive(
             0o644,
         )?;
     }
-    for payload_path in &artifact.payload_paths {
+    for payload_path in payloads {
         append_archive_file(
             archive,
             &mut builder,

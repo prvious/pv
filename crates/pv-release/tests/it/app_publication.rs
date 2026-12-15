@@ -1,3 +1,4 @@
+use crate::run_pv_release;
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
@@ -7,12 +8,6 @@ use self_update::AppUpdateManifest;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::process::Output;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests execute the pv-release CLI fixture directly"
-)]
-type StdCommand = std::process::Command;
 
 const APP_PUBLICATION_BASE_URL: &str = "https://downloads.prvious.test";
 
@@ -683,24 +678,26 @@ fn run_stage_app_publication_with_current_installer(
 }
 
 fn run_stage_app_publication_with_extra_args<'a>(
-    fixture: &AppPublicationFixture,
+    fixture: &'a AppPublicationFixture,
     extra_args: impl IntoIterator<Item = &'a str>,
 ) -> Result<Output> {
-    StdCommand::new(env!("CARGO_BIN_EXE_pv-release"))
-        .arg("stage-app-publication")
-        .arg("--source-binaries")
-        .arg(&fixture.source_binaries)
-        .arg("--candidate-records")
-        .arg(&fixture.candidate_records)
-        .arg("--stage")
-        .arg(&fixture.stage)
-        .arg("--source-run-id")
-        .arg("987654321")
-        .arg("--base-url")
-        .arg(APP_PUBLICATION_BASE_URL)
-        .args(extra_args)
-        .output()
-        .context("failed to execute pv-release stage-app-publication")
+    run_pv_release(
+        [
+            "stage-app-publication",
+            "--source-binaries",
+            fixture.source_binaries.as_str(),
+            "--candidate-records",
+            fixture.candidate_records.as_str(),
+            "--stage",
+            fixture.stage.as_str(),
+            "--source-run-id",
+            "987654321",
+            "--base-url",
+            APP_PUBLICATION_BASE_URL,
+        ]
+        .into_iter()
+        .chain(extra_args),
+    )
 }
 
 /// The failure of a run that must reject its inputs before writing the stage.

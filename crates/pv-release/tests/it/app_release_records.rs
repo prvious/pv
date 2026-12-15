@@ -1,15 +1,10 @@
-use anyhow::{Context, Result};
+use crate::{assert_command_success, run_pv_release};
+use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
-use std::process::{ExitStatus, Output};
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling CLI tests execute the pv-release binary"
-)]
-type StdCommand = std::process::Command;
+use std::process::Output;
 
 const STAGING_BASE_URL: &str = "https://artifacts-staging.pv.prvious.dev";
 
@@ -51,45 +46,44 @@ fn app_release_record_writer_serializes_binary_metadata() -> Result<()> {
     let binary = tempdir.path().join("pv");
     let helper_binary = tempdir.path().join("pv-helper");
     let record = tempdir.path().join("records/pv/0.2.0/pv-darwin-arm64.json");
-    write_binary_file(&binary, b"pv app bytes")?;
-    write_binary_file(&helper_binary, b"pv helper bytes")?;
+    fs_err::write(&binary, b"pv app bytes")?;
+    fs_err::write(&helper_binary, b"pv helper bytes")?;
 
-    let output = StdCommand::new(env!("CARGO_BIN_EXE_pv-release"))
-        .arg("write-app-release-record")
-        .arg("--record")
-        .arg(record.as_str())
-        .arg("--binary")
-        .arg(binary.as_str())
-        .arg("--helper-binary")
-        .arg(helper_binary.as_str())
-        .arg("--version")
-        .arg("0.2.0")
-        .arg("--minimum-pv-version")
-        .arg("0.1.0")
-        .arg("--published-at")
-        .arg("2026-06-11T12:00:00Z")
-        .arg("--platform")
-        .arg("darwin-arm64")
-        .arg("--object-key")
-        .arg("pv/0.2.0/pv-darwin-arm64")
-        .arg("--helper-version")
-        .arg("1.0.0")
-        .arg("--helper-protocol-version")
-        .arg("1")
-        .arg("--helper-object-key")
-        .arg("pv/0.2.0/pv-helper-1.0.0-darwin-arm64")
-        .arg("--source-url")
-        .arg("https://github.com/prvious/pv/archive/refs/tags/v0.2.0.tar.gz")
-        .arg("--source-sha256")
-        .arg("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
-        .arg("--recipe")
-        .arg(".github/workflows/app-release.yml")
-        .arg("--pv-commit")
-        .arg("0123456789abcdef0123456789abcdef01234567")
-        .arg("--build-run-id")
-        .arg("123456789")
-        .output()
-        .context("failed to execute pv-release write-app-release-record")?;
+    let output = run_pv_release([
+        "write-app-release-record",
+        "--record",
+        record.as_str(),
+        "--binary",
+        binary.as_str(),
+        "--helper-binary",
+        helper_binary.as_str(),
+        "--version",
+        "0.2.0",
+        "--minimum-pv-version",
+        "0.1.0",
+        "--published-at",
+        "2026-06-11T12:00:00Z",
+        "--platform",
+        "darwin-arm64",
+        "--object-key",
+        "pv/0.2.0/pv-darwin-arm64",
+        "--helper-version",
+        "1.0.0",
+        "--helper-protocol-version",
+        "1",
+        "--helper-object-key",
+        "pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
+        "--source-url",
+        "https://github.com/prvious/pv/archive/refs/tags/v0.2.0.tar.gz",
+        "--source-sha256",
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "--recipe",
+        ".github/workflows/app-release.yml",
+        "--pv-commit",
+        "0123456789abcdef0123456789abcdef01234567",
+        "--build-run-id",
+        "123456789",
+    ])?;
 
     assert_command_success(&output, "write-app-release-record")?;
     let json = fs_err::read_to_string(&record)?;
@@ -177,7 +171,7 @@ fn app_release_records_reject_invalid_record_metadata() -> Result<()> {
             let output = fixture.generate_manifest()?;
             Ok(InvalidAppReleaseRecordSnapshot {
                 name: case.name,
-                status: status_code(output.status),
+                status: output.status.code(),
                 stderr: normalize_command_stderr(&output.stderr, fixture.tempdir.path())?,
             })
         })
@@ -212,44 +206,21 @@ impl AppManifestFixture {
     }
 
     fn generate_manifest(&self) -> Result<Output> {
-        StdCommand::new(env!("CARGO_BIN_EXE_pv-release"))
-            .arg("generate-app-manifest")
-            .arg("--records")
-            .arg(self.records.as_str())
-            .arg("--output")
-            .arg(self.output.as_str())
-            .arg("--base-url")
-            .arg(STAGING_BASE_URL)
-            .output()
-            .context("failed to execute pv-release generate-app-manifest")
+        run_pv_release([
+            "generate-app-manifest",
+            "--records",
+            self.records.as_str(),
+            "--output",
+            self.output.as_str(),
+            "--base-url",
+            STAGING_BASE_URL,
+        ])
     }
-}
-
-fn assert_command_success(output: &Output, label: &str) -> Result<()> {
-    if output.status.success() {
-        return Ok(());
-    }
-
-    Err(anyhow::anyhow!(
-        "{label} failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
-        status_code(output.status),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
-}
-
-fn status_code(status: ExitStatus) -> Option<i32> {
-    status.code()
 }
 
 fn normalize_command_stderr(stderr: &[u8], tempdir: &Utf8Path) -> Result<String> {
     let stderr = String::from_utf8(stderr.to_vec())?;
     Ok(stderr.replace(tempdir.as_str(), "<tempdir>"))
-}
-
-fn write_binary_file(path: &Utf8Path, content: &[u8]) -> Result<()> {
-    fs_err::write(path, content)?;
-    Ok(())
 }
 
 const PV_APP_ARM64: &str = r#"{

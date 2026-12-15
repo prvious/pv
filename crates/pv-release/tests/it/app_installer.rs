@@ -1,3 +1,4 @@
+use crate::{StdCommand, run_pv_release};
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -7,12 +8,6 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "installer contract tests execute generated CLI and shell script fixtures"
-)]
-type StdCommand = std::process::Command;
 
 const APP_VERSION: &str = "0.9.0";
 const STAGING_BASE_URL: &str = "https://artifacts-staging.pv.prvious.dev";
@@ -758,14 +753,6 @@ fn write_app_record(
     });
     let json = format!("{}\n", serde_json::to_string_pretty(&record)?);
     write_file(path, &json)
-}
-
-fn run_pv_release(args: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Output> {
-    let mut command = StdCommand::new(env!("CARGO_BIN_EXE_pv-release"));
-    for arg in args {
-        command.arg(arg.as_ref());
-    }
-    Ok(command.output()?)
 }
 
 fn command_output_summary(output: &Output) -> String {

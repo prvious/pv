@@ -90,10 +90,10 @@ impl ExtractedArchive {
     }
 }
 
-pub fn validate_archive(
+pub fn validate_archive<T: AsRef<str>>(
     archive_path: &Utf8Path,
-    license_files: &[&str],
-    notice_files: &[&str],
+    license_files: &[T],
+    notice_files: &[T],
 ) -> crate::Result<ArchiveValidation> {
     let (sha256, size) = digest_and_size(archive_path)?;
     let file = open_file(archive_path)?;
@@ -149,7 +149,8 @@ pub fn validate_archive(
         }
     };
 
-    for required in license_files.iter().chain(notice_files.iter()) {
+    for required in license_files.iter().chain(notice_files) {
+        let required = required.as_ref();
         let expected = format!("{root}/{required}");
         if !regular_file_entries.contains(&expected) {
             return Err(invalid_archive(
@@ -183,17 +184,7 @@ pub fn validate_archive_for_record_file_with_smoke_hook(
 ) -> crate::Result<()> {
     let json = read_to_string(record)?;
     let record = crate::record::ReleaseRecord::from_json(record, &json)?;
-    let license_files = record
-        .license_files()
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let notice_files = record
-        .notice_files()
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let validation = validate_archive(archive, &license_files, &notice_files)?;
+    let validation = validate_archive(archive, record.license_files(), record.notice_files())?;
     record.verify_archive(&validation)?;
     if let Some(smoke_hook) = smoke_hook {
         let extracted = extract_archive_for_smoke(archive, validation.root())?;
