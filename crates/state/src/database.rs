@@ -5,8 +5,8 @@ use std::time::Duration;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
 use rusqlite::{
-    Connection, MAIN_DB, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, ffi,
-    params,
+    Connection, MAIN_DB, OpenFlags, OptionalExtension, Params, Row, Transaction,
+    TransactionBehavior, ffi, params,
 };
 use serde::{Deserialize, Serialize};
 
@@ -137,31 +137,37 @@ pub struct WorktreeDiscoveryObservation {
     pub observed_at: String,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum JobStatus {
-    Running,
-    Succeeded,
-    Failed,
+// The two directions must use exactly the same on-disk spelling.
+macro_rules! stored_status {
+    ($name:ident, $error:ident { $field:ident }, $($variant:ident => $value:literal),+ $(,)?) => {
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        pub enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $value),+
+                }
+            }
+
+            fn from_database($field: String) -> Result<Self, StateError> {
+                match $field.as_str() {
+                    $($value => Ok(Self::$variant),)+
+                    _ => Err(StateError::$error { $field }),
+                }
+            }
+        }
+    };
 }
 
-impl JobStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-        }
-    }
-
-    fn from_database(status: String) -> Result<Self, StateError> {
-        match status.as_str() {
-            "running" => Ok(Self::Running),
-            "succeeded" => Ok(Self::Succeeded),
-            "failed" => Ok(Self::Failed),
-            _ => Err(StateError::UnknownJobStatus { status }),
-        }
-    }
-}
+stored_status!(
+    JobStatus, UnknownJobStatus { status },
+    Running => "running",
+    Succeeded => "succeeded",
+    Failed => "failed",
+);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobRecord {
@@ -309,11 +315,11 @@ pub struct ProjectConfigWatch {
     pub discovered: bool,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ManagedResourceDesiredState {
-    Installed,
-    Removed,
-}
+stored_status!(
+    ManagedResourceDesiredState, UnknownManagedResourceDesiredState { desired_state },
+    Installed => "installed",
+    Removed => "removed",
+);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedResourceTrackRecord {
@@ -507,13 +513,13 @@ pub struct ResourceAllocationInput {
     pub generated_name: String,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ResourceAllocationStatus {
-    Desired,
-    Ready,
-    Inactive,
-    Failed,
-}
+stored_status!(
+    ResourceAllocationStatus, UnknownResourceAllocationStatus { status },
+    Desired => "desired",
+    Ready => "ready",
+    Inactive => "inactive",
+    Failed => "failed",
+);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceAllocationRecord {
@@ -557,13 +563,13 @@ pub struct ProjectEnvAllocationContext {
     pub values: EnvContextValues,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ProjectEnvObservedStatus {
-    Pending,
-    Rendered,
-    Warning,
-    Failed,
-}
+stored_status!(
+    ProjectEnvObservedStatus, UnknownProjectEnvObservedStatus { status },
+    Pending => "pending",
+    Rendered => "rendered",
+    Warning => "warning",
+    Failed => "failed",
+);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectEnvObservedWarningInput {
@@ -596,14 +602,14 @@ pub enum RuntimeSubject {
     Resource { name: String, track: String },
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum RuntimeObservedStatus {
-    Pending,
-    Running,
-    Degraded,
-    Failed,
-    Stopped,
-}
+stored_status!(
+    RuntimeObservedStatus, UnknownRuntimeObservedStatus { status },
+    Pending => "pending",
+    Running => "running",
+    Degraded => "degraded",
+    Failed => "failed",
+    Stopped => "stopped",
+);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeObservedStateRecord {
@@ -629,129 +635,11 @@ pub fn php_runtime_key(track: &str, loaded_extensions: &[String]) -> Result<Stri
     Ok(format!("{track}+{}", loaded_extensions.join("+")))
 }
 
-struct JobRecordRow {
-    id: String,
-    kind: String,
-    scope: String,
-    status: String,
-    started_at: String,
-    finished_at: Option<String>,
-    summary: Option<String>,
-    error: Option<String>,
-}
-
-impl JobRecordRow {
-    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get(0)?,
-            kind: row.get(1)?,
-            scope: row.get(2)?,
-            status: row.get(3)?,
-            started_at: row.get(4)?,
-            finished_at: row.get(5)?,
-            summary: row.get(6)?,
-            error: row.get(7)?,
-        })
-    }
-
-    fn into_record(self) -> Result<JobRecord, StateError> {
-        Ok(JobRecord {
-            id: self.id,
-            kind: self.kind,
-            scope: self.scope,
-            status: JobStatus::from_database(self.status)?,
-            started_at: self.started_at,
-            finished_at: self.finished_at,
-            summary: self.summary,
-            error: self.error,
-        })
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct JobDiagnosticOutcome {
     job_id: String,
     subject: JobDiagnosticSubject,
     outcome: String,
-}
-
-struct PortAssignmentRow {
-    owner_kind: String,
-    owner_id: String,
-    owner_track: String,
-    owner_port: String,
-    port: u16,
-    updated_at: String,
-}
-
-struct ManagedResourceTrackRow {
-    resource_name: String,
-    track: String,
-    desired_state: String,
-    installed_version: Option<String>,
-    current_artifact_path: Option<String>,
-    env_json: String,
-    usage_count: i64,
-    removal_prune: bool,
-    removal_force: bool,
-    updated_at: String,
-}
-
-struct ProjectManagedResourceRow {
-    project_id: String,
-    resource_name: String,
-    track: String,
-    created_at: String,
-    updated_at: String,
-}
-
-struct ResourceAllocationRow {
-    id: String,
-    project_id: String,
-    resource_name: String,
-    track: String,
-    allocation_name: String,
-    generated_name: String,
-    env_json: String,
-    status: String,
-    created_at: String,
-    updated_at: String,
-}
-
-struct ProjectEnvObservedStateRow {
-    project_id: String,
-    status: String,
-    message: Option<String>,
-    observed_at: String,
-}
-
-struct ProjectEnvObservedWarningRow {
-    project_id: String,
-    kind: String,
-    message: String,
-    observed_at: String,
-}
-
-struct RuntimeObservedStateRow {
-    subject_kind: String,
-    subject_id: String,
-    status: String,
-    message: Option<String>,
-    observed_at: String,
-}
-
-struct ProjectRow {
-    id: String,
-    project_slug: Option<String>,
-    serves_http: i64,
-    proxy_port: Option<u16>,
-    path: String,
-    original_path: Option<String>,
-    primary_hostname: String,
-    config_path: Option<String>,
-    desired_php_track: Option<String>,
-    created_at: String,
-    updated_at: String,
 }
 
 struct PortIdentity {
@@ -828,9 +716,7 @@ impl Database {
         summary: Option<&str>,
     ) -> Result<JobRecord, StateError> {
         let started_at = timestamp()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         let job = start_job_in_transaction(&transaction, kind, scope, summary, started_at)?;
         transaction.commit()?;
         Ok(job)
@@ -850,9 +736,7 @@ impl Database {
             Ok(summary) => (JobStatus::Succeeded, Some(summary), None, "success"),
             Err(error) => (JobStatus::Failed, None, Some(error), "failure"),
         };
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         let id = next_job_id(&transaction)?;
         transaction.execute(
             "INSERT INTO jobs (id, kind, scope, status, started_at, finished_at, summary, error)
@@ -1013,36 +897,30 @@ impl Database {
         let mut statement = self.connection.prepare(
             "SELECT id, kind, scope, status, started_at, finished_at, summary, error FROM jobs ORDER BY started_at DESC, id DESC LIMIT ?1",
         )?;
-        let rows = statement.query_map(params![RECENT_JOB_LIMIT], JobRecordRow::read)?;
-        let mut jobs = Vec::new();
-
-        for row in rows {
-            jobs.push(row?.into_record()?);
-        }
-
-        Ok(jobs)
+        statement
+            .query_and_then(params![RECENT_JOB_LIMIT], job_from_row)?
+            .collect()
     }
 
     /// Reads a job by its accepted ID, including running jobs beyond the history display limit.
     pub fn job(&self, id: &str) -> Result<Option<JobRecord>, StateError> {
-        self.connection.query_row(
+        query_optional(
+            &self.connection,
             "SELECT id, kind, scope, status, started_at, finished_at, summary, error FROM jobs WHERE id = ?1",
-            params![id], JobRecordRow::read,
-        ).optional()?.map(JobRecordRow::into_record).transpose()
+            [id],
+            job_from_row,
+        )
     }
 
     /// Queued daemon hook runs also have running rows, so terminal runs see them before execution.
     pub fn active_hook_job(&self, scope: &str) -> Result<Option<JobRecord>, StateError> {
-        self.connection
-            .query_row(
-                "SELECT id, kind, scope, status, started_at, finished_at, summary, error FROM jobs
-            WHERE kind = 'hooks' AND scope = ?1 AND status = 'running' ORDER BY id LIMIT 1",
-                params![scope],
-                JobRecordRow::read,
-            )
-            .optional()?
-            .map(JobRecordRow::into_record)
-            .transpose()
+        query_optional(
+            &self.connection,
+            "SELECT id, kind, scope, status, started_at, finished_at, summary, error FROM jobs
+             WHERE kind = 'hooks' AND scope = ?1 AND status = 'running' ORDER BY id LIMIT 1",
+            [scope],
+            job_from_row,
+        )
     }
 
     pub fn unresolved_job_failures(&self) -> Result<Vec<UnresolvedJobFailure>, StateError> {
@@ -1216,10 +1094,8 @@ impl Database {
         mode: ProjectMode,
     ) -> Result<LinkProjectResult, StateError> {
         validate_link_project_input(&input, mode)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = project_by_path_in_transaction(&transaction, &input.path)?;
+        let transaction = self.begin_write()?;
+        let existing = project_by_path_in_connection(&transaction, &input.path)?;
         let project_id = match &existing {
             Some(project) => project.id.clone(),
             None => generate_project_id(&transaction)?,
@@ -1267,12 +1143,11 @@ impl Database {
                 &input.primary_hostname,
             )?;
         }
-        let project =
-            project_by_id_in_transaction(&transaction, &project_id)?.ok_or_else(|| {
-                StateError::ProjectNotFound {
-                    target: project_id.clone(),
-                }
-            })?;
+        let project = project_by_id_in_connection(&transaction, &project_id)?.ok_or_else(|| {
+            StateError::ProjectNotFound {
+                target: project_id.clone(),
+            }
+        })?;
         transaction.commit()?;
 
         Ok(LinkProjectResult { status, project })
@@ -1300,10 +1175,8 @@ impl Database {
         project_id: &str,
         removed_by_git: bool,
     ) -> Result<ProjectRecord, StateError> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let project = project_by_id_in_transaction(&transaction, project_id)?.ok_or_else(|| {
+        let transaction = self.begin_write()?;
+        let project = project_by_id_in_connection(&transaction, project_id)?.ok_or_else(|| {
             StateError::ProjectNotFound {
                 target: project_id.to_string(),
             }
@@ -1375,10 +1248,8 @@ impl Database {
         validate_project_path("path", &input.path)?;
         validate_project_path("config path", &input.config_path)?;
         validate_worktree_id(&input.worktree_id)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let source = project_by_id_in_transaction(&transaction, &input.source_project_id)?
+        let transaction = self.begin_write()?;
+        let source = project_by_id_in_connection(&transaction, &input.source_project_id)?
             .ok_or_else(|| StateError::ProjectNotFound {
                 target: input.source_project_id.clone(),
             })?;
@@ -1412,12 +1283,11 @@ impl Database {
                 &link.primary_hostname,
             )?;
         }
-        let project =
-            project_by_id_in_transaction(&transaction, &project_id)?.ok_or_else(|| {
-                StateError::ProjectNotFound {
-                    target: project_id.clone(),
-                }
-            })?;
+        let project = project_by_id_in_connection(&transaction, &project_id)?.ok_or_else(|| {
+            StateError::ProjectNotFound {
+                target: project_id.clone(),
+            }
+        })?;
         transaction.commit()?;
 
         Ok(project)
@@ -1533,9 +1403,7 @@ impl Database {
         commands: &[String],
     ) -> Result<(), StateError> {
         let approved_at = timestamp()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         for command in commands {
             transaction.execute(
                 "INSERT OR IGNORE INTO hook_approvals (folder, command, approved_at)
@@ -1687,11 +1555,9 @@ impl Database {
         validate_link_project_input(&input.link, input.mode)?;
         validate_project_env_observed_warnings(&input.env_warnings)?;
         let runtime = project_php_runtime_database_values(input.php_runtime.as_ref())?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         let project =
-            project_by_id_in_transaction(&transaction, &input.project_id)?.ok_or_else(|| {
+            project_by_id_in_connection(&transaction, &input.project_id)?.ok_or_else(|| {
                 StateError::ProjectNotFound {
                     target: input.project_id.clone(),
                 }
@@ -1759,12 +1625,11 @@ impl Database {
         } else {
             None
         };
-        let project =
-            project_by_id_in_transaction(&transaction, &project.id)?.ok_or_else(|| {
-                StateError::ProjectNotFound {
-                    target: input.project_id,
-                }
-            })?;
+        let project = project_by_id_in_connection(&transaction, &project.id)?.ok_or_else(|| {
+            StateError::ProjectNotFound {
+                target: input.project_id,
+            }
+        })?;
         transaction.commit()?;
 
         Ok((project, setup_job))
@@ -1785,60 +1650,30 @@ impl Database {
     }
 
     pub fn project_by_id(&self, project_id: &str) -> Result<Option<ProjectRecord>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
-            FROM projects
-            WHERE id = ?1",
-        )?;
-        let mut rows = statement.query_map(params![project_id], project_from_row)?;
-
-        match rows.next() {
-            Some(row) => row?.into_record(&self.connection).map(Some),
-            None => Ok(None),
-        }
+        project_by_id_in_connection(&self.connection, project_id)
     }
 
     pub fn project_by_path(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
-            FROM projects
-            WHERE path = ?1",
-        )?;
-        let mut rows = statement.query_map(params![path.as_str()], project_from_row)?;
-
-        match rows.next() {
-            Some(row) => row?.into_record(&self.connection).map(Some),
-            None => Ok(None),
-        }
+        project_by_path_in_connection(&self.connection, path)
     }
 
     pub fn project_by_hostname(&self, hostname: &str) -> Result<Option<ProjectRecord>, StateError> {
-        let mut statement = self.connection.prepare(
+        query_optional(&self.connection,
             "SELECT projects.id, projects.path, projects.original_path, projects.primary_hostname, projects.config_path, projects.desired_php_track, projects.created_at, projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port
             FROM projects
             INNER JOIN project_hostnames ON project_hostnames.project_id = projects.id
             WHERE project_hostnames.hostname = ?1",
-        )?;
-        let mut rows = statement.query_map(params![hostname], project_from_row)?;
-
-        match rows.next() {
-            Some(row) => row?.into_record(&self.connection).map(Some),
-            None => Ok(None),
-        }
+            [hostname], |row| project_from_row(&self.connection, row),
+        )
     }
 
     pub fn project_by_slug(&self, slug: &str) -> Result<Option<ProjectRecord>, StateError> {
-        let mut statement = self.connection.prepare(
+        query_optional(&self.connection,
             "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
             FROM projects
             WHERE project_slug = ?1",
-        )?;
-        let mut rows = statement.query_map(params![slug], project_from_row)?;
-
-        match rows.next() {
-            Some(row) => row?.into_record(&self.connection).map(Some),
-            None => Ok(None),
-        }
+            [slug], |row| project_from_row(&self.connection, row),
+        )
     }
 
     /// The nearest linked Project at or above `path`, within the Git checkout holding `path`. A
@@ -1864,14 +1699,9 @@ impl Database {
             FROM projects
             ORDER BY project_slug",
         )?;
-        let rows = statement.query_map([], project_from_row)?;
-        let mut projects = Vec::new();
-
-        for row in rows {
-            projects.push(row?.into_record(&self.connection)?);
-        }
-
-        Ok(projects)
+        statement
+            .query_and_then([], |row| project_from_row(&self.connection, row))?
+            .collect()
     }
 
     pub fn global_php_default_track(&self) -> Result<Option<String>, StateError> {
@@ -1921,9 +1751,7 @@ impl Database {
         requirements: &[ProjectManagedResourceInput],
     ) -> Result<Vec<ProjectManagedResourceRecord>, StateError> {
         validate_project_managed_resource_inputs(requirements)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
 
@@ -1973,7 +1801,7 @@ impl Database {
         }
 
         recalculate_managed_resource_usage_counts_in_transaction(&transaction)?;
-        let records = project_managed_resources_in_transaction(&transaction, project_id)?;
+        let records = project_managed_resources_in_connection(&transaction, project_id)?;
         transaction.commit()?;
 
         Ok(records)
@@ -1991,8 +1819,7 @@ impl Database {
         resource_name: &str,
         track: &str,
     ) -> Result<Vec<ProjectRecord>, StateError> {
-        validate_managed_resource_identity("name", resource_name)?;
-        validate_concrete_track(track)?;
+        validate_resource_track(resource_name, track)?;
         let mut statement = self.connection.prepare(
             "SELECT projects.id, projects.path, projects.original_path, projects.primary_hostname, projects.config_path, projects.desired_php_track, projects.created_at, projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port
             FROM projects
@@ -2002,14 +1829,11 @@ impl Database {
             AND project_managed_resources.track = ?2
             ORDER BY projects.project_slug",
         )?;
-        let rows = statement.query_map(params![resource_name, track], project_from_row)?;
-        let mut projects = Vec::new();
-
-        for row in rows {
-            projects.push(row?.into_record(&self.connection)?);
-        }
-
-        Ok(projects)
+        statement
+            .query_and_then(params![resource_name, track], |row| {
+                project_from_row(&self.connection, row)
+            })?
+            .collect()
     }
 
     pub fn php_runtime_is_demanded(&self, runtime_key: &str) -> Result<bool, StateError> {
@@ -2048,28 +1872,17 @@ impl Database {
         track: &str,
         desired_state: ManagedResourceDesiredState,
     ) -> Result<ManagedResourceTrackRecord, StateError> {
-        validate_managed_resource_identity("name", resource_name)?;
-        validate_concrete_track(track)?;
+        validate_resource_track(resource_name, track)?;
 
-        let updated_at = timestamp()?;
-        self.connection.execute(
-            "INSERT INTO managed_resource_tracks (
-                resource_name,
-                track,
-                desired_state,
-                removal_prune,
-                removal_force,
-                updated_at
-            )
-            VALUES (?1, ?2, ?3, 0, 0, ?4)
-            ON CONFLICT(resource_name, track) DO UPDATE SET
-                desired_state = excluded.desired_state,
-                removal_prune = 0,
-                removal_force = 0,
-                updated_at = excluded.updated_at",
-            params![resource_name, track, desired_state.as_str(), updated_at],
+        write_track_intent(
+            &self.connection,
+            resource_name,
+            track,
+            desired_state,
+            false,
+            false,
+            &timestamp()?,
         )?;
-
         self.managed_resource_track(resource_name, track)
     }
 
@@ -2078,8 +1891,7 @@ impl Database {
         resource_name: &str,
         track: &str,
     ) -> Result<(), StateError> {
-        validate_managed_resource_identity("name", resource_name)?;
-        validate_concrete_track(track)?;
+        validate_resource_track(resource_name, track)?;
 
         self.connection.execute(
             "INSERT INTO managed_resource_tracks (resource_name, track, desired_state, updated_at)
@@ -2103,14 +1915,11 @@ impl Database {
         inputs: &[ManagedResourceTrackDesiredInput<'_>],
     ) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
         for input in inputs {
-            validate_managed_resource_identity("name", input.resource_name)?;
-            validate_concrete_track(input.track)?;
+            validate_resource_track(input.resource_name, input.track)?;
         }
 
         let updated_at = timestamp()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         for input in inputs {
             upsert_managed_resource_track_desired_in_transaction(
                 &transaction,
@@ -2137,35 +1946,17 @@ impl Database {
         prune: bool,
         force: bool,
     ) -> Result<ManagedResourceTrackRecord, StateError> {
-        validate_managed_resource_identity("name", resource_name)?;
-        validate_concrete_track(track)?;
+        validate_resource_track(resource_name, track)?;
 
-        let updated_at = timestamp()?;
-        self.connection.execute(
-            "INSERT INTO managed_resource_tracks (
-                resource_name,
-                track,
-                desired_state,
-                removal_prune,
-                removal_force,
-                updated_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(resource_name, track) DO UPDATE SET
-                desired_state = excluded.desired_state,
-                removal_prune = excluded.removal_prune,
-                removal_force = excluded.removal_force,
-                updated_at = excluded.updated_at",
-            params![
-                resource_name,
-                track,
-                ManagedResourceDesiredState::Removed.as_str(),
-                prune,
-                force,
-                updated_at
-            ],
+        write_track_intent(
+            &self.connection,
+            resource_name,
+            track,
+            ManagedResourceDesiredState::Removed,
+            prune,
+            force,
+            &timestamp()?,
         )?;
-
         self.managed_resource_track(resource_name, track)
     }
 
@@ -2174,18 +1965,19 @@ impl Database {
         removals: &[ManagedResourceTrackRemovalInput<'_>],
     ) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
         for removal in removals {
-            validate_managed_resource_identity("name", removal.resource_name)?;
-            validate_concrete_track(removal.track)?;
+            validate_resource_track(removal.resource_name, removal.track)?;
         }
 
         let updated_at = timestamp()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         for removal in removals {
-            upsert_managed_resource_track_removal_intent_in_transaction(
+            write_track_intent(
                 &transaction,
-                removal,
+                removal.resource_name,
+                removal.track,
+                ManagedResourceDesiredState::Removed,
+                removal.prune,
+                removal.force,
                 &updated_at,
             )?;
         }
@@ -2204,8 +1996,7 @@ impl Database {
         installed_version: &str,
         current_artifact_path: &Utf8Path,
     ) -> Result<ManagedResourceTrackRecord, StateError> {
-        validate_managed_resource_identity("name", resource_name)?;
-        validate_concrete_track(track)?;
+        validate_resource_track(resource_name, track)?;
         validate_managed_resource_identity("artifact version", installed_version)?;
 
         let updated_at = timestamp()?;
@@ -2241,15 +2032,12 @@ impl Database {
         installs: &[ManagedResourceTrackInstallInput<'_>],
     ) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
         for install in installs {
-            validate_managed_resource_identity("name", install.resource_name)?;
-            validate_concrete_track(install.track)?;
+            validate_resource_track(install.resource_name, install.track)?;
             validate_managed_resource_identity("artifact version", install.installed_version)?;
         }
 
         let updated_at = timestamp()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         for install in installs {
             upsert_managed_resource_track_desired_and_installed_in_transaction(
                 &transaction,
@@ -2271,8 +2059,7 @@ impl Database {
         track: &str,
         env: &EnvContextValues,
     ) -> Result<ManagedResourceTrackRecord, StateError> {
-        validate_managed_resource_identity("name", resource_name)?;
-        validate_concrete_track(track)?;
+        validate_resource_track(resource_name, track)?;
         let context = format!("managed resource {resource_name:?} track {track:?}");
         let env_json = serialize_env_context(&context, env)?;
         let updated_at = timestamp()?;
@@ -2309,14 +2096,9 @@ impl Database {
             FROM managed_resource_tracks
             ORDER BY resource_name, track",
         )?;
-        let rows = statement.query_map([], managed_resource_track_from_row)?;
-        let mut tracks = Vec::new();
-
-        for row in rows {
-            tracks.push(row?.into_record()?);
-        }
-
-        Ok(tracks)
+        statement
+            .query_and_then([], managed_resource_track_from_row)?
+            .collect()
     }
 
     pub fn replace_project_resource_allocations(
@@ -2327,12 +2109,10 @@ impl Database {
         allocations: &[ResourceAllocationInput],
     ) -> Result<Vec<ResourceAllocationRecord>, StateError> {
         validate_resource_allocation_group(resource_name, track, allocations)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
-        let existing_allocations = resource_allocations_for_project_resource_in_transaction(
+        let existing_allocations = resource_allocations_for_project_resource_in_connection(
             &transaction,
             project_id,
             resource_name,
@@ -2478,7 +2258,7 @@ impl Database {
             }
         }
 
-        let records = resource_allocations_for_project_resource_in_transaction(
+        let records = resource_allocations_for_project_resource_in_connection(
             &transaction,
             project_id,
             resource_name,
@@ -2705,9 +2485,7 @@ impl Database {
         warnings: &[ProjectEnvObservedWarningInput],
     ) -> Result<ProjectEnvObservedStateRecord, StateError> {
         validate_project_env_observed_warnings(warnings)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         record_project_env_observed_snapshot_in_transaction(
             &transaction,
@@ -2728,22 +2506,24 @@ impl Database {
         &self,
         project_id: &str,
     ) -> Result<Option<ProjectEnvObservedStateRecord>, StateError> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT subject_id, status, message, observed_at
-                FROM observed_states
-                WHERE subject_kind = ?1
-                AND subject_id = ?2",
-                params![PROJECT_ENV_OBSERVED_SUBJECT_KIND, project_id],
-                project_env_observed_state_from_row,
-            )
-            .optional()?;
-
-        match row {
-            Some(row) => row.into_record(&self.connection).map(Some),
-            None => Ok(None),
-        }
+        query_optional(
+            &self.connection,
+            "SELECT subject_id, status, message, observed_at
+             FROM observed_states WHERE subject_kind = ?1 AND subject_id = ?2",
+            [PROJECT_ENV_OBSERVED_SUBJECT_KIND, project_id],
+            |row| {
+                let project_id: String = row.get(0)?;
+                let warnings =
+                    project_env_observed_warnings_in_connection(&self.connection, &project_id)?;
+                Ok(ProjectEnvObservedStateRecord {
+                    project_id,
+                    status: ProjectEnvObservedStatus::from_database(row.get(1)?)?,
+                    message: row.get(2)?,
+                    observed_at: row.get(3)?,
+                    warnings,
+                })
+            },
+        )
     }
 
     pub fn project_env_observed_warnings(
@@ -2886,20 +2666,15 @@ impl Database {
             WHERE subject_kind IN (?1, ?2)
             ORDER BY subject_kind, subject_id",
         )?;
-        let rows = statement.query_map(
-            params![
-                RUNTIME_OBSERVED_SUBJECT_KIND,
-                PHP_RUNTIME_WORKER_OBSERVED_SUBJECT_KIND,
-            ],
-            runtime_observed_state_from_row,
-        )?;
-        let mut states = Vec::new();
-
-        for row in rows {
-            states.push(row?.into_record()?);
-        }
-
-        Ok(states)
+        statement
+            .query_and_then(
+                params![
+                    RUNTIME_OBSERVED_SUBJECT_KIND,
+                    PHP_RUNTIME_WORKER_OBSERVED_SUBJECT_KIND,
+                ],
+                runtime_observed_state_from_row,
+            )?
+            .collect()
     }
 
     pub fn assign_port(
@@ -2910,9 +2685,7 @@ impl Database {
         let identity = request.owner.identity()?;
         let request_name = identity.display_name();
         let candidates = request.candidates();
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
 
         if let Some(existing) = port_assignment_in_transaction(&transaction, &identity)? {
             transaction.commit()?;
@@ -2954,9 +2727,7 @@ impl Database {
         port: u16,
     ) -> Result<PortAssignment, StateError> {
         let identity = request.owner.identity()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         if assigned_port_numbers_except_in_transaction(&transaction, &identity)?.contains(&port) {
             return Err(StateError::NoAvailablePort {
                 name: identity.display_name(),
@@ -2983,9 +2754,7 @@ impl Database {
         mut is_available: impl FnMut(u16) -> bool,
     ) -> Result<PortAssignment, StateError> {
         let php_runtime_key = php_runtime_key.into();
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let transaction = self.begin_write()?;
         let mut assigned_ports = assigned_port_numbers_in_transaction(&transaction)?;
         let assignment = assign_port_in_transaction(
             &transaction,
@@ -3055,14 +2824,9 @@ impl Database {
             FROM resource_ports
             ORDER BY owner_kind, owner_id, owner_track, owner_port",
         )?;
-        let rows = statement.query_map([], port_assignment_from_row)?;
-        let mut assignments = Vec::new();
-
-        for row in rows {
-            assignments.push(row?.into_assignment()?);
-        }
-
-        Ok(assignments)
+        statement
+            .query_and_then([], port_assignment_from_row)?
+            .collect()
     }
 
     pub fn project_config_watches(&self) -> Result<Vec<ProjectConfigWatch>, StateError> {
@@ -3076,13 +2840,13 @@ impl Database {
                 discovered: row.get(2)?,
             })
         })?;
-        let mut watches = Vec::new();
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(StateError::from)
+    }
 
-        for row in rows {
-            watches.push(row?);
-        }
-
-        Ok(watches)
+    fn begin_write(&mut self) -> rusqlite::Result<Transaction<'_>> {
+        self.connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
     }
 
     pub(crate) fn transaction<T>(
@@ -3121,13 +2885,8 @@ impl Database {
             "SELECT printf('%03d:%s', version, name) FROM pv_migrations ORDER BY version",
         )?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut migrations = Vec::new();
-
-        for row in rows {
-            migrations.push(row?);
-        }
-
-        Ok(migrations)
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(StateError::from)
     }
 
     fn table_names(&self) -> Result<Vec<String>, StateError> {
@@ -3135,13 +2894,8 @@ impl Database {
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
         )?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        let mut tables = Vec::new();
-
-        for row in rows {
-            tables.push(row?);
-        }
-
-        Ok(tables)
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(StateError::from)
     }
 
     pub fn managed_resource_track(
@@ -3158,17 +2912,11 @@ fn managed_resource_track_in_connection(
     resource_name: &str,
     track: &str,
 ) -> Result<ManagedResourceTrackRecord, StateError> {
-    let mut statement = connection.prepare(
+    connection.query_row_and_then(
         "SELECT resource_name, track, desired_state, installed_version, current_artifact_path, env_json, usage_count, removal_prune, removal_force, updated_at
-        FROM managed_resource_tracks
-        WHERE resource_name = ?1 AND track = ?2",
-    )?;
-    let row = statement.query_row(
-        params![resource_name, track],
-        managed_resource_track_from_row,
-    )?;
-
-    row.into_record()
+         FROM managed_resource_tracks WHERE resource_name = ?1 AND track = ?2",
+        [resource_name, track], managed_resource_track_from_row,
+    )
 }
 
 struct ProjectPhpRuntimeDatabaseValues {
@@ -3286,23 +3034,6 @@ fn record_project_env_observed_snapshot_in_transaction(
     }
 
     Ok(())
-}
-
-impl ManagedResourceDesiredState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Installed => "installed",
-            Self::Removed => "removed",
-        }
-    }
-
-    fn from_database(desired_state: String) -> Result<Self, StateError> {
-        match desired_state.as_str() {
-            "installed" => Ok(Self::Installed),
-            "removed" => Ok(Self::Removed),
-            _ => Err(StateError::UnknownManagedResourceDesiredState { desired_state }),
-        }
-    }
 }
 
 impl PortRequest {
@@ -3423,8 +3154,7 @@ impl PortOwner {
                 })
             }
             Self::Resource { name, track, port } => {
-                validate_managed_resource_identity("name", name)?;
-                validate_concrete_track(track)?;
+                validate_resource_track(name, track)?;
                 validate_managed_resource_identity("port", port)?;
 
                 Ok(PortIdentity {
@@ -3498,164 +3228,6 @@ impl PortOwner {
     }
 }
 
-impl PortAssignmentRow {
-    fn into_assignment(self) -> Result<PortAssignment, StateError> {
-        let owner = PortOwner::from_database(
-            self.owner_kind,
-            self.owner_id,
-            self.owner_track,
-            self.owner_port,
-        )?;
-
-        Ok(PortAssignment {
-            owner,
-            port: self.port,
-            updated_at: self.updated_at,
-        })
-    }
-}
-
-impl ManagedResourceTrackRow {
-    fn into_record(self) -> Result<ManagedResourceTrackRecord, StateError> {
-        validate_managed_resource_identity("name", &self.resource_name)?;
-        validate_managed_resource_identity("track", &self.track)?;
-        if let Some(installed_version) = &self.installed_version {
-            validate_managed_resource_identity("artifact version", installed_version)?;
-        }
-        let context = format!(
-            "managed resource {:?} track {:?}",
-            self.resource_name, self.track
-        );
-
-        Ok(ManagedResourceTrackRecord {
-            resource_name: self.resource_name,
-            track: self.track,
-            desired_state: ManagedResourceDesiredState::from_database(self.desired_state)?,
-            installed_version: self.installed_version,
-            current_artifact_path: self.current_artifact_path.map(Utf8PathBuf::from),
-            env: parse_env_context(&context, &self.env_json)?,
-            usage_count: self.usage_count,
-            removal_prune: self.removal_prune,
-            removal_force: self.removal_force,
-            updated_at: self.updated_at,
-        })
-    }
-}
-
-impl ProjectManagedResourceRow {
-    fn into_record(self) -> Result<ProjectManagedResourceRecord, StateError> {
-        validate_managed_resource_identity("name", &self.resource_name)?;
-        validate_managed_resource_identity("track", &self.track)?;
-
-        Ok(ProjectManagedResourceRecord {
-            project_id: self.project_id,
-            resource_name: self.resource_name,
-            track: self.track,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-        })
-    }
-}
-
-impl ResourceAllocationStatus {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Desired => "desired",
-            Self::Ready => "ready",
-            Self::Inactive => "inactive",
-            Self::Failed => "failed",
-        }
-    }
-
-    fn from_database(status: String) -> Result<Self, StateError> {
-        match status.as_str() {
-            "desired" => Ok(Self::Desired),
-            "ready" => Ok(Self::Ready),
-            "inactive" => Ok(Self::Inactive),
-            "failed" => Ok(Self::Failed),
-            _ => Err(StateError::UnknownResourceAllocationStatus { status }),
-        }
-    }
-}
-
-impl ResourceAllocationRow {
-    fn into_record(self) -> Result<ResourceAllocationRecord, StateError> {
-        validate_resource_allocation_identity("resource", &self.resource_name)?;
-        validate_concrete_track(&self.track)?;
-        validate_resource_allocation_name(&self.allocation_name)?;
-        validate_resource_allocation_identity("generated name", &self.generated_name)?;
-        let context = format!(
-            "resource allocation {:?}/{:?}/{:?}",
-            self.project_id, self.resource_name, self.allocation_name
-        );
-
-        Ok(ResourceAllocationRecord {
-            id: self.id,
-            project_id: self.project_id,
-            resource_name: self.resource_name,
-            track: self.track,
-            allocation_name: self.allocation_name,
-            generated_name: self.generated_name,
-            env: parse_env_context(&context, &self.env_json)?,
-            status: ResourceAllocationStatus::from_database(self.status)?,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-        })
-    }
-}
-
-impl ProjectEnvObservedStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Rendered => "rendered",
-            Self::Warning => "warning",
-            Self::Failed => "failed",
-        }
-    }
-
-    fn from_database(status: String) -> Result<Self, StateError> {
-        match status.as_str() {
-            "pending" => Ok(Self::Pending),
-            "rendered" => Ok(Self::Rendered),
-            "warning" => Ok(Self::Warning),
-            "failed" => Ok(Self::Failed),
-            _ => Err(StateError::UnknownProjectEnvObservedStatus { status }),
-        }
-    }
-}
-
-impl ProjectEnvObservedStateRow {
-    fn into_record(
-        self,
-        connection: &Connection,
-    ) -> Result<ProjectEnvObservedStateRecord, StateError> {
-        let warnings = project_env_observed_warnings_in_connection(connection, &self.project_id)?;
-
-        Ok(ProjectEnvObservedStateRecord {
-            project_id: self.project_id,
-            status: ProjectEnvObservedStatus::from_database(self.status)?,
-            message: self.message,
-            observed_at: self.observed_at,
-            warnings,
-        })
-    }
-}
-
-impl ProjectEnvObservedWarningRow {
-    fn into_record(self) -> Result<ProjectEnvObservedWarningRecord, StateError> {
-        validate_project_env_observed_warning_component("kind", &self.kind)?;
-        validate_project_env_observed_warning_component("message", &self.message)?;
-
-        Ok(ProjectEnvObservedWarningRecord {
-            project_id: self.project_id,
-            kind: self.kind,
-            message: self.message,
-            observed_at: self.observed_at,
-        })
-    }
-}
-
 impl RuntimeSubject {
     fn subject_kind(&self) -> &'static str {
         match self {
@@ -3680,8 +3252,7 @@ impl RuntimeSubject {
                 Ok(php_runtime_key.clone())
             }
             Self::Resource { name, track } => {
-                validate_managed_resource_identity("name", name)?;
-                validate_concrete_track(track)?;
+                validate_resource_track(name, track)?;
 
                 Ok(format!("resource:{name}:{track}"))
             }
@@ -3721,8 +3292,7 @@ impl RuntimeSubject {
         if let Some(resource) = subject_id.strip_prefix("resource:")
             && let Some((name, track)) = resource.split_once(':')
         {
-            validate_managed_resource_identity("name", name)?;
-            validate_concrete_track(track)?;
+            validate_resource_track(name, track)?;
 
             return Ok(Self::Resource {
                 name: name.to_string(),
@@ -3733,79 +3303,6 @@ impl RuntimeSubject {
         Err(StateError::InvalidRuntimeSubject {
             kind: "subject_id",
             value: subject_id,
-        })
-    }
-}
-
-impl RuntimeObservedStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Running => "running",
-            Self::Degraded => "degraded",
-            Self::Failed => "failed",
-            Self::Stopped => "stopped",
-        }
-    }
-
-    fn from_database(status: String) -> Result<Self, StateError> {
-        match status.as_str() {
-            "pending" => Ok(Self::Pending),
-            "running" => Ok(Self::Running),
-            "degraded" => Ok(Self::Degraded),
-            "failed" => Ok(Self::Failed),
-            "stopped" => Ok(Self::Stopped),
-            _ => Err(StateError::UnknownRuntimeObservedStatus { status }),
-        }
-    }
-}
-
-impl RuntimeObservedStateRow {
-    fn into_record(self) -> Result<RuntimeObservedStateRecord, StateError> {
-        Ok(RuntimeObservedStateRecord {
-            subject: RuntimeSubject::from_database(self.subject_kind, self.subject_id)?,
-            status: RuntimeObservedStatus::from_database(self.status)?,
-            message: self.message,
-            observed_at: self.observed_at,
-        })
-    }
-}
-
-impl ProjectRow {
-    fn into_record(self, connection: &Connection) -> Result<ProjectRecord, StateError> {
-        let php_runtime =
-            project_php_runtime_for_project(connection, &self.id, self.desired_php_track.clone())?;
-        let path = Utf8PathBuf::from(self.path);
-        let original_path = self
-            .original_path
-            .map(Utf8PathBuf::from)
-            .unwrap_or_else(|| path.clone());
-        let config_path = self
-            .config_path
-            .map(Utf8PathBuf::from)
-            .unwrap_or_else(|| path.join("pv.yml"));
-        let slug = self
-            .project_slug
-            .ok_or_else(|| StateError::ProjectSlugMissing {
-                project_id: self.id.clone(),
-            })?;
-        let mode = ProjectMode::from_database(self.serves_http)?;
-        let primary_hostname = (!is_internal_project_hostname(&self.primary_hostname))
-            .then_some(self.primary_hostname);
-
-        Ok(ProjectRecord {
-            id: self.id,
-            slug,
-            mode,
-            proxy_port: self.proxy_port.filter(|_| mode == ProjectMode::Served),
-            path,
-            original_path,
-            primary_hostname,
-            config_path,
-            desired_php_track: self.desired_php_track,
-            php_runtime,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
         })
     }
 }
@@ -3825,44 +3322,26 @@ impl PortIdentity {
     }
 }
 
-fn project_by_path_in_transaction(
-    transaction: &Transaction<'_>,
+fn project_by_path_in_connection(
+    connection: &Connection,
     path: &Utf8Path,
 ) -> Result<Option<ProjectRecord>, StateError> {
-    let row = transaction
-        .query_row(
-            "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
-            FROM projects
-            WHERE path = ?1",
-            params![path.as_str()],
-            project_from_row,
-        )
-        .optional()?;
-
-    match row {
-        Some(row) => row.into_record(transaction).map(Some),
-        None => Ok(None),
-    }
+    query_optional(connection,
+        "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
+         FROM projects WHERE path = ?1",
+        [path.as_str()], |row| project_from_row(connection, row),
+    )
 }
 
-fn project_by_id_in_transaction(
-    transaction: &Transaction<'_>,
+fn project_by_id_in_connection(
+    connection: &Connection,
     project_id: &str,
 ) -> Result<Option<ProjectRecord>, StateError> {
-    let row = transaction
-        .query_row(
-            "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
-            FROM projects
-            WHERE id = ?1",
-            params![project_id],
-            project_from_row,
-        )
-        .optional()?;
-
-    match row {
-        Some(row) => row.into_record(transaction).map(Some),
-        None => Ok(None),
-    }
+    query_optional(connection,
+        "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
+         FROM projects WHERE id = ?1",
+        [project_id], |row| project_from_row(connection, row),
+    )
 }
 
 fn ensure_project_exists_in_transaction(
@@ -3889,8 +3368,7 @@ fn validate_project_managed_resource_inputs(
     let mut resource_names = BTreeSet::new();
 
     for requirement in requirements {
-        validate_managed_resource_identity("name", &requirement.resource_name)?;
-        validate_concrete_track(&requirement.track)?;
+        validate_resource_track(&requirement.resource_name, &requirement.track)?;
         if !resource_names.insert(requirement.resource_name.as_str()) {
             return Err(StateError::InvalidManagedResourceIdentity {
                 kind: "name",
@@ -3983,36 +3461,33 @@ fn upsert_managed_resource_track_desired_and_installed_in_transaction(
     Ok(())
 }
 
-fn upsert_managed_resource_track_removal_intent_in_transaction(
-    transaction: &Transaction<'_>,
-    removal: &ManagedResourceTrackRemovalInput<'_>,
+fn write_track_intent(
+    connection: &Connection,
+    resource_name: &str,
+    track: &str,
+    desired: ManagedResourceDesiredState,
+    prune: bool,
+    force: bool,
     updated_at: &str,
 ) -> Result<(), StateError> {
-    transaction.execute(
+    connection.execute(
         "INSERT INTO managed_resource_tracks (
-            resource_name,
-            track,
-            desired_state,
-            removal_prune,
-            removal_force,
-            updated_at
-        )
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            resource_name, track, desired_state, removal_prune, removal_force, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
         ON CONFLICT(resource_name, track) DO UPDATE SET
             desired_state = excluded.desired_state,
             removal_prune = excluded.removal_prune,
             removal_force = excluded.removal_force,
             updated_at = excluded.updated_at",
         params![
-            removal.resource_name,
-            removal.track,
-            ManagedResourceDesiredState::Removed.as_str(),
-            removal.prune,
-            removal.force,
+            resource_name,
+            track,
+            desired.as_str(),
+            prune,
+            force,
             updated_at
         ],
     )?;
-
     Ok(())
 }
 
@@ -4027,20 +3502,8 @@ fn project_managed_resource_names_in_transaction(
         ORDER BY resource_name",
     )?;
     let rows = statement.query_map(params![project_id], |row| row.get::<_, String>(0))?;
-    let mut resource_names = Vec::new();
-
-    for row in rows {
-        resource_names.push(row?);
-    }
-
-    Ok(resource_names)
-}
-
-fn project_managed_resources_in_transaction(
-    transaction: &Transaction<'_>,
-    project_id: &str,
-) -> Result<Vec<ProjectManagedResourceRecord>, StateError> {
-    project_managed_resources_in_connection(transaction, project_id)
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(StateError::from)
 }
 
 fn project_managed_resources_in_connection(
@@ -4053,14 +3516,9 @@ fn project_managed_resources_in_connection(
         WHERE project_id = ?1
         ORDER BY resource_name",
     )?;
-    let rows = statement.query_map(params![project_id], project_managed_resource_from_row)?;
-    let mut records = Vec::new();
-
-    for row in rows {
-        records.push(row?.into_record()?);
-    }
-
-    Ok(records)
+    statement
+        .query_and_then(params![project_id], project_managed_resource_from_row)?
+        .collect()
 }
 
 fn recalculate_managed_resource_usage_counts_in_transaction(
@@ -4110,14 +3568,6 @@ fn validate_resource_allocation_group(
     Ok(())
 }
 
-fn resource_allocations_for_project_resource_in_transaction(
-    transaction: &Transaction<'_>,
-    project_id: &str,
-    resource_name: &str,
-) -> Result<Vec<ResourceAllocationRecord>, StateError> {
-    resource_allocations_for_project_resource_in_connection(transaction, project_id, resource_name)
-}
-
 fn resource_allocations_for_project_resource_in_connection(
     connection: &Connection,
     project_id: &str,
@@ -4130,17 +3580,12 @@ fn resource_allocations_for_project_resource_in_connection(
         AND resource_name = ?2
         ORDER BY allocation_name",
     )?;
-    let rows = statement.query_map(
-        params![project_id, resource_name],
-        resource_allocation_from_row,
-    )?;
-    let mut allocations = Vec::new();
-
-    for row in rows {
-        allocations.push(row?.into_record()?);
-    }
-
-    Ok(allocations)
+    statement
+        .query_and_then(
+            params![project_id, resource_name],
+            resource_allocation_from_row,
+        )?
+        .collect()
 }
 
 fn ready_resource_allocations_for_project_resource_track_in_connection(
@@ -4158,22 +3603,17 @@ fn ready_resource_allocations_for_project_resource_track_in_connection(
         AND status = ?4
         ORDER BY allocation_name",
     )?;
-    let rows = statement.query_map(
-        params![
-            project_id,
-            resource_name,
-            track,
-            ResourceAllocationStatus::Ready.as_str()
-        ],
-        resource_allocation_from_row,
-    )?;
-    let mut allocations = Vec::new();
-
-    for row in rows {
-        allocations.push(row?.into_record()?);
-    }
-
-    Ok(allocations)
+    statement
+        .query_and_then(
+            params![
+                project_id,
+                resource_name,
+                track,
+                ResourceAllocationStatus::Ready.as_str()
+            ],
+            resource_allocation_from_row,
+        )?
+        .collect()
 }
 
 fn resource_allocation_generated_name_exists_in_transaction(
@@ -4215,24 +3655,16 @@ fn resource_allocation_by_key(
     resource_name: &str,
     allocation_name: &str,
 ) -> Result<ResourceAllocationRecord, StateError> {
-    let row = connection
-        .query_row(
-            "SELECT id, project_id, resource_name, track, allocation_name, generated_name, env_json, status, created_at, updated_at
-            FROM resource_allocations
-            WHERE project_id = ?1
-            AND resource_name = ?2
-            AND allocation_name = ?3",
-            params![project_id, resource_name, allocation_name],
-            resource_allocation_from_row,
-        )
-        .optional()?;
-
-    row.ok_or_else(|| StateError::ResourceAllocationNotFound {
+    query_optional(connection,
+        "SELECT id, project_id, resource_name, track, allocation_name, generated_name, env_json, status, created_at, updated_at
+         FROM resource_allocations
+         WHERE project_id = ?1 AND resource_name = ?2 AND allocation_name = ?3",
+        [project_id,resource_name,allocation_name], resource_allocation_from_row,
+    )?.ok_or_else(|| StateError::ResourceAllocationNotFound {
         project_id: project_id.to_string(),
         resource: resource_name.to_string(),
         allocation: allocation_name.to_string(),
-    })?
-    .into_record()
+    })
 }
 
 fn ready_allocation_env_contexts(
@@ -4272,14 +3704,9 @@ fn project_env_observed_warnings_in_connection(
         WHERE project_id = ?1
         ORDER BY warning_kind, message",
     )?;
-    let rows = statement.query_map(params![project_id], project_env_observed_warning_from_row)?;
-    let mut warnings = Vec::new();
-
-    for row in rows {
-        warnings.push(row?.into_record()?);
-    }
-
-    Ok(warnings)
+    statement
+        .query_and_then(params![project_id], project_env_observed_warning_from_row)?
+        .collect()
 }
 
 fn validate_project_env_observed_warnings(
@@ -4894,19 +4321,17 @@ fn port_assignment_in_transaction(
             AND track = ?2
             AND port_name = ?3",
         )?;
-        let mut rows = statement.query_map(
-            params![
-                identity.owner_id.as_str(),
-                identity.owner_track.as_str(),
-                identity.owner_port.as_str(),
-            ],
-            port_assignment_from_row,
-        )?;
-
-        return match rows.next() {
-            Some(row) => Ok(Some(row?.into_assignment()?)),
-            None => Ok(None),
-        };
+        return statement
+            .query_and_then(
+                params![
+                    identity.owner_id.as_str(),
+                    identity.owner_track.as_str(),
+                    identity.owner_port.as_str(),
+                ],
+                port_assignment_from_row,
+            )?
+            .next()
+            .transpose();
     }
 
     let mut statement = transaction.prepare(
@@ -4922,19 +4347,17 @@ fn port_assignment_in_transaction(
         AND owner_id = ?2
         AND owner_track = ?3",
     )?;
-    let mut rows = statement.query_map(
-        params![
-            identity.owner_kind,
-            identity.owner_id.as_str(),
-            identity.owner_track.as_str(),
-        ],
-        port_assignment_from_row,
-    )?;
-
-    match rows.next() {
-        Some(row) => Ok(Some(row?.into_assignment()?)),
-        None => Ok(None),
-    }
+    statement
+        .query_and_then(
+            params![
+                identity.owner_kind,
+                identity.owner_id.as_str(),
+                identity.owner_track.as_str(),
+            ],
+            port_assignment_from_row,
+        )?
+        .next()
+        .transpose()
 }
 
 fn assign_port_in_transaction(
@@ -4988,13 +4411,8 @@ fn assigned_port_numbers_in_transaction(
         SELECT proxy_port FROM projects WHERE proxy_port IS NOT NULL",
     )?;
     let rows = statement.query_map([], |row| row.get::<_, u16>(0))?;
-    let mut assigned_ports = BTreeSet::new();
-
-    for row in rows {
-        assigned_ports.insert(row?);
-    }
-
-    Ok(assigned_ports)
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(StateError::from)
 }
 
 fn assigned_port_numbers_except_in_transaction(
@@ -5051,27 +4469,60 @@ fn upsert_port_in_transaction(
     Ok(())
 }
 
-fn port_assignment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PortAssignmentRow> {
-    Ok(PortAssignmentRow {
-        owner_kind: row.get(0)?,
-        owner_id: row.get(1)?,
-        owner_track: row.get(2)?,
-        owner_port: row.get(3)?,
+fn query_optional<T>(
+    connection: &Connection,
+    sql: &str,
+    params: impl Params,
+    read: impl FnOnce(&Row<'_>) -> Result<T, StateError>,
+) -> Result<Option<T>, StateError> {
+    connection
+        .prepare(sql)?
+        .query(params)?
+        .next()?
+        .map(read)
+        .transpose()
+}
+
+fn job_from_row(row: &Row<'_>) -> Result<JobRecord, StateError> {
+    Ok(JobRecord {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        scope: row.get(2)?,
+        status: JobStatus::from_database(row.get(3)?)?,
+        started_at: row.get(4)?,
+        finished_at: row.get(5)?,
+        summary: row.get(6)?,
+        error: row.get(7)?,
+    })
+}
+
+fn port_assignment_from_row(row: &Row<'_>) -> Result<PortAssignment, StateError> {
+    Ok(PortAssignment {
+        owner: PortOwner::from_database(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)?,
         port: row.get(4)?,
         updated_at: row.get(5)?,
     })
 }
 
 fn managed_resource_track_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ManagedResourceTrackRow> {
-    Ok(ManagedResourceTrackRow {
-        resource_name: row.get(0)?,
-        track: row.get(1)?,
-        desired_state: row.get(2)?,
-        installed_version: row.get(3)?,
-        current_artifact_path: row.get(4)?,
-        env_json: row.get(5)?,
+    row: &Row<'_>,
+) -> Result<ManagedResourceTrackRecord, StateError> {
+    let resource_name: String = row.get(0)?;
+    let track: String = row.get(1)?;
+    let installed_version: Option<String> = row.get(3)?;
+    validate_managed_resource_identity("name", &resource_name)?;
+    validate_managed_resource_identity("track", &track)?;
+    if let Some(version) = &installed_version {
+        validate_managed_resource_identity("artifact version", version)?;
+    }
+    let context = format!("managed resource {resource_name:?} track {track:?}");
+    Ok(ManagedResourceTrackRecord {
+        resource_name,
+        track,
+        desired_state: ManagedResourceDesiredState::from_database(row.get(2)?)?,
+        installed_version,
+        current_artifact_path: row.get::<_, Option<String>>(4)?.map(Utf8PathBuf::from),
+        env: parse_env_context(&context, &row.get::<_, String>(5)?)?,
         usage_count: row.get(6)?,
         removal_prune: row.get(7)?,
         removal_force: row.get(8)?,
@@ -5080,81 +4531,108 @@ fn managed_resource_track_from_row(
 }
 
 fn project_managed_resource_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ProjectManagedResourceRow> {
-    Ok(ProjectManagedResourceRow {
+    row: &Row<'_>,
+) -> Result<ProjectManagedResourceRecord, StateError> {
+    let resource_name: String = row.get(1)?;
+    let track: String = row.get(2)?;
+    validate_managed_resource_identity("name", &resource_name)?;
+    validate_managed_resource_identity("track", &track)?;
+    Ok(ProjectManagedResourceRecord {
         project_id: row.get(0)?,
-        resource_name: row.get(1)?,
-        track: row.get(2)?,
+        resource_name,
+        track,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
     })
 }
 
-fn resource_allocation_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ResourceAllocationRow> {
-    Ok(ResourceAllocationRow {
+fn resource_allocation_from_row(row: &Row<'_>) -> Result<ResourceAllocationRecord, StateError> {
+    let project_id: String = row.get(1)?;
+    let resource_name: String = row.get(2)?;
+    let track: String = row.get(3)?;
+    let allocation_name: String = row.get(4)?;
+    let generated_name: String = row.get(5)?;
+    validate_resource_allocation_identity("resource", &resource_name)?;
+    validate_concrete_track(&track)?;
+    validate_resource_allocation_name(&allocation_name)?;
+    validate_resource_allocation_identity("generated name", &generated_name)?;
+    let context =
+        format!("resource allocation {project_id:?}/{resource_name:?}/{allocation_name:?}");
+    Ok(ResourceAllocationRecord {
         id: row.get(0)?,
-        project_id: row.get(1)?,
-        resource_name: row.get(2)?,
-        track: row.get(3)?,
-        allocation_name: row.get(4)?,
-        generated_name: row.get(5)?,
-        env_json: row.get(6)?,
-        status: row.get(7)?,
+        project_id,
+        resource_name,
+        track,
+        allocation_name,
+        generated_name,
+        env: parse_env_context(&context, &row.get::<_, String>(6)?)?,
+        status: ResourceAllocationStatus::from_database(row.get(7)?)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
     })
 }
 
-fn project_env_observed_state_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ProjectEnvObservedStateRow> {
-    Ok(ProjectEnvObservedStateRow {
-        project_id: row.get(0)?,
-        status: row.get(1)?,
-        message: row.get(2)?,
-        observed_at: row.get(3)?,
-    })
-}
-
 fn project_env_observed_warning_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ProjectEnvObservedWarningRow> {
-    Ok(ProjectEnvObservedWarningRow {
+    row: &Row<'_>,
+) -> Result<ProjectEnvObservedWarningRecord, StateError> {
+    let kind: String = row.get(1)?;
+    let message: String = row.get(2)?;
+    validate_project_env_observed_warning_component("kind", &kind)?;
+    validate_project_env_observed_warning_component("message", &message)?;
+    Ok(ProjectEnvObservedWarningRecord {
         project_id: row.get(0)?,
-        kind: row.get(1)?,
-        message: row.get(2)?,
+        kind,
+        message,
         observed_at: row.get(3)?,
     })
 }
 
 fn runtime_observed_state_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<RuntimeObservedStateRow> {
-    Ok(RuntimeObservedStateRow {
-        subject_kind: row.get(0)?,
-        subject_id: row.get(1)?,
-        status: row.get(2)?,
+    row: &Row<'_>,
+) -> Result<RuntimeObservedStateRecord, StateError> {
+    Ok(RuntimeObservedStateRecord {
+        subject: RuntimeSubject::from_database(row.get(0)?, row.get(1)?)?,
+        status: RuntimeObservedStatus::from_database(row.get(2)?)?,
         message: row.get(3)?,
         observed_at: row.get(4)?,
     })
 }
 
-fn project_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRow> {
-    Ok(ProjectRow {
-        id: row.get(0)?,
-        path: row.get(1)?,
-        original_path: row.get(2)?,
-        primary_hostname: row.get(3)?,
-        config_path: row.get(4)?,
-        desired_php_track: row.get(5)?,
+fn project_from_row(connection: &Connection, row: &Row<'_>) -> Result<ProjectRecord, StateError> {
+    let id: String = row.get(0)?;
+    let desired_php_track: Option<String> = row.get(5)?;
+    let php_runtime = project_php_runtime_for_project(connection, &id, desired_php_track.clone())?;
+    let path = Utf8PathBuf::from(row.get::<_, String>(1)?);
+    let original_path = row
+        .get::<_, Option<String>>(2)?
+        .map(Utf8PathBuf::from)
+        .unwrap_or_else(|| path.clone());
+    let hostname: String = row.get(3)?;
+    let config_path = row
+        .get::<_, Option<String>>(4)?
+        .map(Utf8PathBuf::from)
+        .unwrap_or_else(|| path.join("pv.yml"));
+    let slug = row
+        .get::<_, Option<String>>(8)?
+        .ok_or_else(|| StateError::ProjectSlugMissing {
+            project_id: id.clone(),
+        })?;
+    let mode = ProjectMode::from_database(row.get(9)?)?;
+    Ok(ProjectRecord {
+        id,
+        slug,
+        mode,
+        proxy_port: row
+            .get::<_, Option<u16>>(10)?
+            .filter(|_| mode == ProjectMode::Served),
+        path,
+        original_path,
+        primary_hostname: (!is_internal_project_hostname(&hostname)).then_some(hostname),
+        config_path,
+        desired_php_track,
+        php_runtime,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
-        project_slug: row.get(8)?,
-        serves_http: row.get(9)?,
-        proxy_port: row.get(10)?,
     })
 }
 
@@ -5174,6 +4652,11 @@ fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result
             value: value.to_string(),
         })
     }
+}
+
+fn validate_resource_track(resource_name: &str, track: &str) -> Result<(), StateError> {
+    validate_managed_resource_identity("name", resource_name)?;
+    validate_concrete_track(track)
 }
 
 fn validate_concrete_track(track: &str) -> Result<(), StateError> {
