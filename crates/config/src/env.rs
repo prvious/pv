@@ -7,7 +7,7 @@ pub use state::{
     ProjectEnvResourceContext as ResourceEnvContext,
 };
 
-use crate::{ConfigError, ProjectConfig, resolve_project_env_file_path};
+use crate::{ConfigError, ProjectConfig, Result, resolve_project_env_file_path};
 
 pub const MANAGED_ENV_START_MARKER: &str = "# >>> PV MANAGED";
 pub const MANAGED_ENV_END_MARKER: &str = "# <<< PV MANAGED";
@@ -59,7 +59,7 @@ impl ProjectEnvContext {
         &'a self,
         resource: &str,
         allocation: Option<&str>,
-    ) -> Result<impl Fn(&str) -> Option<&'a str>, ConfigError> {
+    ) -> Result<impl Fn(&str) -> Option<&'a str>> {
         let service =
             self.resources
                 .get(resource)
@@ -104,7 +104,7 @@ pub struct ManagedEnvBlockTransform {
 pub fn render_project_env(
     config: &ProjectConfig,
     context: &ProjectEnvContext,
-) -> Result<RenderedProjectEnv, ConfigError> {
+) -> Result<RenderedProjectEnv> {
     if config.serve && context.primary_hostname.is_empty() {
         return Err(ConfigError::MissingEnvContext {
             field: "project.primary_hostname".to_owned(),
@@ -127,7 +127,7 @@ pub fn render_project_env(
     Ok(rendered)
 }
 
-pub fn validate_project_env_shape(config: &ProjectConfig) -> Result<(), ConfigError> {
+pub fn validate_project_env_shape(config: &ProjectConfig) -> Result<()> {
     apply_resource_env(config, None, &mut RenderedProjectEnv::new())
 }
 
@@ -137,7 +137,7 @@ fn apply_resource_env(
     config: &ProjectConfig,
     context: Option<&ProjectEnvContext>,
     rendered: &mut RenderedProjectEnv,
-) -> Result<(), ConfigError> {
+) -> Result<()> {
     let resources = config
         .resources
         .iter()
@@ -229,7 +229,7 @@ pub fn format_env_value(value: &str) -> String {
 pub fn transform_managed_env_block(
     existing_content: Option<&str>,
     rendered: &RenderedProjectEnv,
-) -> Result<ManagedEnvBlockTransform, ConfigError> {
+) -> Result<ManagedEnvBlockTransform> {
     let existing_content = existing_content.unwrap_or_default();
     let (lines, placement) = user_env_lines(existing_content)?;
     let mut updated = comment_overridden_assignments(&lines, rendered);
@@ -264,7 +264,7 @@ pub fn transform_managed_env_block(
 pub fn validate_managed_env_block<E: From<ConfigError> + From<pv_fs::Error>>(
     root: &Utf8Path,
     config: &ProjectConfig,
-) -> Result<(), E> {
+) -> std::result::Result<(), E> {
     let path = resolve_project_env_file_path(root, config)?;
     let content = state::fs::read_optional_to_string(&path)?;
     user_env_lines(content.as_deref().unwrap_or_default())?;
@@ -274,7 +274,7 @@ pub fn validate_managed_env_block<E: From<ConfigError> + From<pv_fs::Error>>(
 pub fn write_project_env_file(
     path: &Utf8Path,
     rendered: &RenderedProjectEnv,
-) -> Result<ManagedEnvBlockTransform, ConfigError> {
+) -> Result<ManagedEnvBlockTransform> {
     let existing_content = pv_fs::read_optional_to_string(path)?;
     let existing_mode = if existing_content.is_some() {
         Some(pv_fs::file_mode(path)?)
@@ -302,7 +302,7 @@ pub(crate) enum EnvPart<'a> {
 pub(crate) fn env_parts<'a>(
     field: &'a str,
     mut value: &'a str,
-) -> impl Iterator<Item = Result<EnvPart<'a>, ConfigError>> {
+) -> impl Iterator<Item = Result<EnvPart<'a>>> {
     std::iter::from_fn(move || {
         if value.is_empty() {
             return None;
@@ -349,7 +349,7 @@ fn render_env_value<'a>(
     field: &str,
     value: &str,
     lookup: impl Fn(&str) -> Option<&'a str>,
-) -> Result<String, ConfigError> {
+) -> Result<String> {
     let mut rendered = String::new();
     for part in env_parts(field, value) {
         rendered.push_str(match part? {
@@ -380,7 +380,7 @@ enum ManagedBlock {
 
 /// Strip complete blocks, remembering where to put a single one back.
 /// Multiple blocks are folded into one at the end of the file.
-fn user_env_lines(content: &str) -> Result<(Vec<&str>, ManagedBlock), ConfigError> {
+fn user_env_lines(content: &str) -> Result<(Vec<&str>, ManagedBlock)> {
     let mut lines = Vec::new();
     let mut placement = ManagedBlock::Absent;
     let mut inside = false;

@@ -41,7 +41,7 @@ use crate::supervisor::{
     RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
 };
-use crate::{DaemonError, ProcessSpec, ReadinessCheck, supervisor};
+use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, supervisor};
 
 const RESOURCE_HOST: &str = "127.0.0.1";
 /// Give a newly started database time to replay its logs before we stop it for failing readiness.
@@ -80,7 +80,7 @@ impl ManagedResourceRuntimeContext {
         })
     }
 
-    fn required_port(&self, name: &str) -> Result<u16, DaemonError> {
+    fn required_port(&self, name: &str) -> Result<u16> {
         self.ports
             .get(name)
             .copied()
@@ -91,7 +91,7 @@ impl ManagedResourceRuntimeContext {
             })
     }
 
-    fn executable(&self) -> Result<Utf8PathBuf, DaemonError> {
+    fn executable(&self) -> Result<Utf8PathBuf> {
         let descriptor = resources::registry::resolve_canonical(&self.resource_name)?;
         Ok(self.artifact_path.join(descriptor.executable))
     }
@@ -101,7 +101,7 @@ impl ManagedResourceRuntimeContext {
         paths: &PvPaths,
         settings: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
         arguments: Vec<String>,
-    ) -> Result<ProcessSpec, DaemonError> {
+    ) -> Result<ProcessSpec> {
         let mut config = BTreeMap::from([
             ("resource", self.resource_name.as_str().into()),
             ("track", self.track.as_str().into()),
@@ -118,7 +118,7 @@ impl ManagedResourceRuntimeContext {
         paths: &PvPaths,
         config_path: Utf8PathBuf,
         arguments: Vec<String>,
-    ) -> Result<ProcessSpec, DaemonError> {
+    ) -> Result<ProcessSpec> {
         Ok(ProcessSpec {
             name: format!("{}-{}", self.resource_name, self.track),
             command: self.executable()?,
@@ -145,7 +145,7 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
         &self,
         _paths: &PvPaths,
         _context: &ManagedResourceRuntimeContext,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -153,17 +153,11 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
         &self,
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ProcessSpec, DaemonError>;
+    ) -> Result<ProcessSpec>;
 
-    fn readiness(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ReadinessCheck, DaemonError>;
+    fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck>;
 
-    fn resource_env(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, DaemonError>;
+    fn resource_env(&self, context: &ManagedResourceRuntimeContext) -> Result<EnvContextValues>;
 
     async fn reconcile_allocations(
         &self,
@@ -171,7 +165,7 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
         _database: &mut Database,
         _context: &ManagedResourceRuntimeContext,
         _allocations: &[ResourceAllocationRecord],
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -181,7 +175,7 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
         &self,
         _context: &ManagedResourceRuntimeContext,
         _generated_name: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let resource = self.resource_name().to_string();
 
         Err(resources::ResourcesError::UnsupportedResourceAllocation { resource }.into())
@@ -203,7 +197,7 @@ pub(crate) struct ManagedResourceUpdateReport {
 }
 
 impl RuntimeCatalog {
-    pub(crate) fn production() -> Result<Self, DaemonError> {
+    pub(crate) fn production() -> Result<Self> {
         let catalog = Self::for_manifest(resources::default_artifact_manifest_url())?;
         Ok(catalog
             .with_adapter(MailpitRuntimeAdapter)
@@ -214,11 +208,11 @@ impl RuntimeCatalog {
     }
 
     /// An empty catalog whose artifact manifest is offline.
-    pub fn without_adapters() -> Result<Self, DaemonError> {
+    pub fn without_adapters() -> Result<Self> {
         Self::for_manifest(OFFLINE_MANIFEST_URL)
     }
 
-    pub(crate) fn for_manifest(manifest_url: impl Into<String>) -> Result<Self, DaemonError> {
+    pub(crate) fn for_manifest(manifest_url: impl Into<String>) -> Result<Self> {
         Self::new(manifest_url, resources::UreqResourceHttpClient::default())
     }
 
@@ -226,7 +220,7 @@ impl RuntimeCatalog {
     pub fn new(
         manifest_url: impl Into<String>,
         client: impl resources::ResourceHttpClient + Send + Sync + 'static,
-    ) -> Result<Self, DaemonError> {
+    ) -> Result<Self> {
         Ok(Self {
             adapters: BTreeMap::new(),
             manifest_url: manifest_url.into(),
@@ -252,10 +246,7 @@ impl RuntimeCatalog {
         self.adapters.get(resource_name).map(Box::as_ref)
     }
 
-    fn require_adapter(
-        &self,
-        resource_name: &str,
-    ) -> Result<&dyn ManagedResourceRuntimeAdapter, DaemonError> {
+    fn require_adapter(&self, resource_name: &str) -> Result<&dyn ManagedResourceRuntimeAdapter> {
         self.adapter(resource_name)
             .ok_or_else(|| DaemonError::UnsupportedManagedResourceRuntime {
                 resource: resource_name.to_owned(),
@@ -272,7 +263,7 @@ impl RuntimeCatalog {
         paths: &PvPaths,
         track: &ManagedResourceTrackRecord,
         assignments: &[PortAssignment],
-    ) -> Result<Option<ReadinessCheck>, DaemonError> {
+    ) -> Result<Option<ReadinessCheck>> {
         let Some(adapter) = self.adapter(&track.resource_name) else {
             return Ok(None);
         };
@@ -291,7 +282,7 @@ impl RuntimeCatalog {
         adapter.readiness(&context).map(Some)
     }
 
-    fn artifact_adapter(&self, name: &str) -> Result<ResourceAdapter, DaemonError> {
+    fn artifact_adapter(&self, name: &str) -> Result<ResourceAdapter> {
         self.require_adapter(name)?;
         Ok(ResourceAdapter::for_target(name, self.target_platform)?)
     }
@@ -304,7 +295,7 @@ pub(crate) async fn reconcile_project_resources(
     plan: &[PlannedResource],
     catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<ResourceTrack>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut demanded_tracks = demanded_tracks.clone();
     demanded_tracks.extend(plan.iter().map(|(track, _)| track.clone()));
 
@@ -324,7 +315,7 @@ pub(crate) async fn reconcile_persisted_resource_track(
     catalog: &RuntimeCatalog,
     projects: &[ProjectRecord],
     progress: DaemonDownloadProgress,
-) -> Result<(bool, BTreeMap<String, DaemonError>), DaemonError> {
+) -> Result<(bool, BTreeMap<String, DaemonError>)> {
     if projects.is_empty() {
         let records = database.managed_resource_tracks()?;
         if let Some(track_record) = ManagedResourceTrackRecord::find(&records, resource_name, track)
@@ -413,7 +404,7 @@ async fn apply_allocations(
     adapter: &dyn ManagedResourceRuntimeAdapter,
     context: &ManagedResourceRuntimeContext,
     allocations: &[ResourceAllocationRecord],
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let Err(error) = adapter
         .reconcile_allocations(paths, database, context, allocations)
         .await
@@ -441,7 +432,7 @@ pub(crate) fn require_resource_restart_eligible(
     database: &Database,
     resource_name: &str,
     track: &str,
-) -> Result<ManagedResourceRuntimeContext, DaemonError> {
+) -> Result<ManagedResourceRuntimeContext> {
     let records = database.managed_resource_tracks()?;
     let context = ManagedResourceTrackRecord::installed(&records, resource_name, track)
         .and_then(|record| ManagedResourceRuntimeContext::from_track(paths, record))
@@ -465,7 +456,7 @@ pub(crate) async fn restart_running_resource(
     track: &str,
     catalog: &RuntimeCatalog,
     progress: ResourceRestartProgress,
-) -> Result<JobSuccess, DaemonError> {
+) -> Result<JobSuccess> {
     let adapter = catalog.require_adapter(resource_name)?;
     let mut database = Database::open(paths)?;
     let resource = ResourceTrack::new(resource_name, track);
@@ -546,7 +537,7 @@ pub(crate) async fn restart_running_resource(
 pub(crate) fn update_check(
     paths: PvPaths,
     catalog: &RuntimeCatalog,
-) -> Result<ProtocolUpdateCheck, DaemonError> {
+) -> Result<ProtocolUpdateCheck> {
     state::UpdateLock::require_no_update_in_progress(&paths)?;
 
     let check = catalog
@@ -564,7 +555,7 @@ pub(crate) async fn update_installed_with_progress(
     paths: PvPaths,
     catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
-) -> Result<ManagedResourceUpdateReport, DaemonError> {
+) -> Result<ManagedResourceUpdateReport> {
     let commands = catalog.commands(paths);
     let client = Arc::clone(&catalog.http_client);
     let artifact_adapters = update_artifact_adapters(catalog);
@@ -592,7 +583,7 @@ pub(crate) async fn update_installed_with_progress(
     .await?
 }
 
-fn update_artifact_adapters(catalog: &RuntimeCatalog) -> Result<Vec<ResourceAdapter>, DaemonError> {
+fn update_artifact_adapters(catalog: &RuntimeCatalog) -> Result<Vec<ResourceAdapter>> {
     catalog
         .adapters
         .keys()
@@ -607,7 +598,7 @@ pub(crate) async fn reconcile_system_resources(
     catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut database = Database::open(paths)?;
     database.request_managed_resource_install("caddy", "2")?;
 
@@ -624,7 +615,7 @@ pub(crate) fn verify_system_resource_installations(
     catalog: &RuntimeCatalog,
     mut demanded_tracks: BTreeSet<ResourceTrack>,
     progress: &DaemonDownloadProgress,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     demanded_tracks.insert(ResourceTrack::new("caddy", "2"));
     let plan = missing_desired_resource_installs(database, catalog, &demanded_tracks)?;
     let mut failures = Vec::new();
@@ -655,7 +646,7 @@ pub(crate) fn verify_system_resource_installations(
 pub(crate) async fn clean_up_removed_allocations(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut database = Database::open(paths)?;
     database.forget_reclaimed_cleanups()?;
     let mut cleanups_by_track = BTreeMap::<ResourceTrack, Vec<PendingCleanupRecord>>::new();
@@ -691,7 +682,7 @@ async fn clean_up_track(
     catalog: &RuntimeCatalog,
     resource: &ResourceTrack,
     cleanups: &[PendingCleanupRecord],
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     // Uninstalling a track with --prune deletes its data directory, and every object with it.
     if !state::fs::path_entry_exists(
         &paths.resource_data_dir(&resource.resource_name, &resource.track),
@@ -737,7 +728,7 @@ async fn clean_up_track(
 pub(crate) async fn stop_undemanded_system_resource_runtimes(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     // Post-apply usage supersedes conservative discovery demand while Projects with invalid config
     // retain their last-valid usage protection.
     let mut database = Database::open(paths)?;
@@ -750,7 +741,7 @@ async fn install_missing_desired_resource_tracks(
     catalog: &RuntimeCatalog,
     plan: DesiredResourceInstallPlan,
     progress: DaemonDownloadProgress,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     if plan.installs.is_empty() && plan.failures.is_empty() {
         return Ok(false);
     }
@@ -780,7 +771,7 @@ impl DesiredResourceInstall {
         &'a self,
         commands: &ManagedResourceCommands,
         manifest: &'a resources::ArtifactManifest,
-    ) -> Result<ResolvedInstall<'a>, DaemonError> {
+    ) -> Result<ResolvedInstall<'a>> {
         Ok(match self {
             Self::PhpPair(track) => {
                 commands.resolve_install_php_pair(&TrackName::new(track)?, manifest)?
@@ -805,7 +796,7 @@ pub(crate) async fn install_missing_resource_tracks(
     catalog: &RuntimeCatalog,
     tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let tracks = tracks
         .iter()
         .filter(|track| catalog.has_adapter(track.resource_name.as_str()))
@@ -824,7 +815,7 @@ fn missing_desired_resource_installs(
     database: &Database,
     catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<ResourceTrack>,
-) -> Result<DesiredResourceInstallPlan, DaemonError> {
+) -> Result<DesiredResourceInstallPlan> {
     let records = database.managed_resource_tracks()?;
     let demanded_tracks = demanded_tracks
         .iter()
@@ -843,7 +834,7 @@ fn missing_resource_installs<'a>(
     records: &'a [ManagedResourceTrackRecord],
     catalog: &RuntimeCatalog,
     mut demanded_tracks: BTreeSet<(&'a str, &'a str)>,
-) -> Result<DesiredResourceInstallPlan, DaemonError> {
+) -> Result<DesiredResourceInstallPlan> {
     let mut installs = Vec::new();
     let mut php_pair_tracks = BTreeSet::new();
     let mut composer = None;
@@ -913,7 +904,7 @@ fn install_missing_desired_resource_tracks_blocking(
     client: &(dyn resources::ResourceHttpClient + Sync),
     installs: DesiredResourceInstallPlan,
     progress: DaemonDownloadProgress,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let DesiredResourceInstallPlan {
         installs,
         mut failures,
@@ -983,7 +974,7 @@ fn install_missing_desired_resource_tracks_blocking(
 
 fn finish_desired_resource_install_failures(
     mut failures: Vec<(String, DaemonError)>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     match failures.len() {
         0 => Ok(()),
         1 => Err(failures.remove(0).1),
@@ -1003,7 +994,7 @@ async fn reconcile_resource_track(
     database: &mut Database,
     catalog: &RuntimeCatalog,
     resource: &ResourceTrack,
-) -> Result<Option<ManagedResourceRuntimeContext>, DaemonError> {
+) -> Result<Option<ManagedResourceRuntimeContext>> {
     let Some(readiness) = prepare_resource_track(paths, database, catalog, resource, Vec::new())
         .await
         .map_err(|error| record_resource_runtime_failure(database, resource, error))?
@@ -1022,7 +1013,7 @@ async fn reconcile_resource_tracks(
     catalog: &RuntimeCatalog,
     project: &ProjectRecord,
     plan: &[PlannedResource],
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut pending = FuturesUnordered::new();
     let mut ready = VecDeque::new();
     let mut failures = Vec::new();
@@ -1096,7 +1087,7 @@ async fn poll_readiness_during<T>(
 struct CompletedResourceRuntime {
     context: ManagedResourceRuntimeContext,
     allocations: Vec<ResourceAllocationRecord>,
-    readiness: Result<(), DaemonError>,
+    readiness: Result<()>,
 }
 
 async fn prepare_resource_track(
@@ -1105,7 +1096,7 @@ async fn prepare_resource_track(
     catalog: &RuntimeCatalog,
     resource: &ResourceTrack,
     allocations: Vec<ResourceAllocationRecord>,
-) -> Result<Option<impl Future<Output = CompletedResourceRuntime> + use<>>, DaemonError> {
+) -> Result<Option<impl Future<Output = CompletedResourceRuntime> + use<>>> {
     let records = database.managed_resource_tracks()?;
     let Some(adapter) = catalog.adapter(&resource.resource_name) else {
         if ManagedResourceTrackRecord::find(&records, &resource.resource_name, &resource.track)
@@ -1196,7 +1187,7 @@ async fn finish_resource_track(
     database: &mut Database,
     catalog: &RuntimeCatalog,
     completed: CompletedResourceRuntime,
-) -> Result<ManagedResourceRuntimeContext, DaemonError> {
+) -> Result<ManagedResourceRuntimeContext> {
     let CompletedResourceRuntime {
         context,
         allocations,
@@ -1262,7 +1253,7 @@ pub(crate) fn artifact_track<'a>(
     records: &'a [ManagedResourceTrackRecord],
     resource_name: &str,
     track: &str,
-) -> Result<Option<&'a ManagedResourceTrackRecord>, DaemonError> {
+) -> Result<Option<&'a ManagedResourceTrackRecord>> {
     let record = ManagedResourceTrackRecord::find(records, resource_name, track);
     if record.is_some_and(|record| record.desired_state == ManagedResourceDesiredState::Removed) {
         return Err(DaemonError::ManagedResourceTrackRemoved {
@@ -1278,7 +1269,7 @@ fn assign_named_ports(
     adapter: &dyn ManagedResourceRuntimeAdapter,
     resource_name: &str,
     track: &str,
-) -> Result<BTreeMap<String, u16>, DaemonError> {
+) -> Result<BTreeMap<String, u16>> {
     let assignments = adapter
         .port_specs()
         .iter()
@@ -1299,7 +1290,7 @@ fn assign_named_ports(
 
             Ok((name.to_string(), assignment.port))
         })
-        .collect::<Result<_, DaemonError>>();
+        .collect::<Result<_>>();
     if assignments.is_err() {
         release_resource_track_ports(database, resource_name, track)?;
     }
@@ -1310,7 +1301,7 @@ async fn ports_occupied_without_recorded_runtime(
     paths: &PvPaths,
     resource: &ResourceTrack,
     ports: &BTreeMap<String, u16>,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     if ports
         .values()
         .all(|port| loopback_tcp_port_available(*port))
@@ -1334,8 +1325,8 @@ async fn start_or_adopt_runtime(
     paths: &PvPaths,
     spec: ProcessSpec,
     readiness: ReadinessCheck,
-    prepare: Option<BoxFuture<'_, Result<(), DaemonError>>>,
-) -> Result<impl Future<Output = Result<(), DaemonError>> + use<>, DaemonError> {
+    prepare: Option<BoxFuture<'_, Result<()>>>,
+) -> Result<impl Future<Output = Result<()>> + use<>> {
     let process = if supervisor::verify_ownership(paths, &spec)?.is_some() {
         None
     } else {
@@ -1390,7 +1381,7 @@ async fn stop_undemanded_catalog_runtimes(
     database: &mut Database,
     catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<ResourceTrack>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let tracks = database.managed_resource_tracks()?;
 
     for track in tracks {
@@ -1429,7 +1420,7 @@ async fn stop_resource_runtime(
     paths: &PvPaths,
     database: &mut Database,
     track: &ManagedResourceTrackRecord,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     supervisor::stop_subject(
         paths,
         &paths.resource_runtime_metadata(&track.resource_name, &track.track),
@@ -1448,7 +1439,7 @@ fn cleanup_resource_runtime(
     database: &mut Database,
     resource_name: &str,
     track: &str,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     state::fs::remove_file_if_exists(&paths.resource_runtime_metadata(resource_name, track))?;
     state::fs::remove_file_if_exists(&paths.resource_runtime_config(resource_name, track))?;
     release_resource_track_ports(database, resource_name, track)
@@ -1458,7 +1449,7 @@ fn release_resource_track_ports(
     database: &mut Database,
     resource_name: &str,
     track: &str,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     for assignment in database.assigned_ports()? {
         if assignment
             .resource_port_name(resource_name, track)

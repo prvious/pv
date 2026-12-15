@@ -19,7 +19,9 @@ use super::{
 use crate::ca::{certificate_der_from_pem, certificate_pem, is_pv_ca_metadata};
 use crate::clock::{self, Deadline, Limit};
 use crate::trust::openssl;
-use crate::{LocalCaMetadata, NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PlatformError};
+use crate::{
+    LocalCaMetadata, NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PlatformError, Result,
+};
 
 pub const HELPER_EXECUTABLE_PATH: &str = "/Library/PrivilegedHelperTools/com.prvious.pv.helper";
 pub const HELPER_METADATA_PATH: &str = "/Library/Application Support/PV/helper.json";
@@ -62,7 +64,7 @@ struct MachineHelperLifecycleLock {
     _file: std::fs::File,
 }
 
-pub fn remove_privileged_helper() -> Result<(), PlatformError> {
+pub fn remove_privileged_helper() -> Result<()> {
     let owner_uid = rustix::process::getuid().as_raw();
     if owner_uid == 0 {
         return Err(installation_error(
@@ -97,7 +99,7 @@ pub fn install_privileged_helper(
     expected_sha256: &str,
     helper_version: &str,
     protocol_version: u32,
-) -> Result<PrivilegedHelperInstallOutcome, PlatformError> {
+) -> Result<PrivilegedHelperInstallOutcome> {
     validate_helper_candidate(candidate_path, expected_sha256)?;
     validate_helper_identity(helper_version, protocol_version)?;
     let owner_uid = rustix::process::getuid().as_raw();
@@ -178,7 +180,7 @@ pub fn install_privileged_helper(
     }
 }
 
-fn acquire_machine_helper_lifecycle_lock() -> Result<MachineHelperLifecycleLock, PlatformError> {
+fn acquire_machine_helper_lifecycle_lock() -> Result<MachineHelperLifecycleLock> {
     run_sudo(&[
         "/usr/bin/install",
         "-d",
@@ -201,9 +203,7 @@ fn acquire_machine_helper_lifecycle_lock() -> Result<MachineHelperLifecycleLock,
     clippy::disallowed_types,
     reason = "machine-wide helper lifecycle coordination opens and owns a fixed root-owned lock file"
 )]
-fn lock_machine_helper_lifecycle_file(
-    path: &Utf8Path,
-) -> Result<MachineHelperLifecycleLock, PlatformError> {
+fn lock_machine_helper_lifecycle_file(path: &Utf8Path) -> Result<MachineHelperLifecycleLock> {
     let file = std::fs::File::open(path).map_err(|error| {
         installation_error(format!(
             "could not open machine-wide helper lifecycle lock {path}: {error}"
@@ -220,7 +220,7 @@ fn lock_machine_helper_lifecycle_file(
     }
 }
 
-fn inspect_helper_backups() -> Result<Vec<HelperBackup>, PlatformError> {
+fn inspect_helper_backups() -> Result<Vec<HelperBackup>> {
     let files = [
         (
             HELPER_EXECUTABLE_PATH,
@@ -250,7 +250,7 @@ fn inspect_helper_backups() -> Result<Vec<HelperBackup>, PlatformError> {
         .collect()
 }
 
-fn move_helper_candidates_into_place() -> Result<(), PlatformError> {
+fn move_helper_candidates_into_place() -> Result<()> {
     for (source, destination) in [
         (HELPER_METADATA_CANDIDATE_PATH, HELPER_METADATA_PATH),
         (HELPER_PLIST_CANDIDATE_PATH, HELPER_LAUNCH_DAEMON_PATH),
@@ -264,7 +264,7 @@ fn move_helper_candidates_into_place() -> Result<(), PlatformError> {
 
 fn rollback_helper_installation(
     backups: &[HelperBackup],
-    previous: Option<Result<PrivilegedHelperStatus, PlatformError>>,
+    previous: Option<Result<PrivilegedHelperStatus>>,
     install_error: PlatformError,
 ) -> PlatformError {
     let mut rollback_errors = Vec::new();
@@ -309,7 +309,7 @@ fn rollback_helper_installation(
     }
 }
 
-fn restore_helper_file(file: &HelperBackup) -> Result<(), PlatformError> {
+fn restore_helper_file(file: &HelperBackup) -> Result<()> {
     if root_owned_regular_file_present(Utf8Path::new(file.rollback), file.mode)? {
         run_sudo(&["/bin/mv", "-f", file.rollback, file.path])
     } else if file.existed {
@@ -322,7 +322,7 @@ fn restore_helper_file(file: &HelperBackup) -> Result<(), PlatformError> {
     }
 }
 
-fn clear_helper_transaction_files() -> Result<(), PlatformError> {
+fn clear_helper_transaction_files() -> Result<()> {
     run_sudo(&[
         "/bin/rm",
         "-f",
@@ -339,7 +339,7 @@ fn validate_root_staged_helper(
     expected_sha256: &str,
     expected_metadata: &str,
     expected_plist: &str,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     let executable_path = Utf8Path::new(HELPER_EXECUTABLE_CANDIDATE_PATH);
     validate_staged_executable(executable_path, expected_sha256)?;
     crate::command::run_system_command(
@@ -353,7 +353,7 @@ fn validate_root_staged_helper(
     validate_root_staged_file(Utf8Path::new(HELPER_PLIST_CANDIDATE_PATH), expected_plist)
 }
 
-fn validate_root_staged_file(path: &Utf8Path, expected: &str) -> Result<(), PlatformError> {
+fn validate_root_staged_file(path: &Utf8Path, expected: &str) -> Result<()> {
     let actual = read_root_owned_text(path, 0o644)?;
     if actual != expected {
         return Err(installation_error(format!(
@@ -364,7 +364,7 @@ fn validate_root_staged_file(path: &Utf8Path, expected: &str) -> Result<(), Plat
     Ok(())
 }
 
-fn validate_existing_helper_owner(owner_uid: u32) -> Result<(), PlatformError> {
+fn validate_existing_helper_owner(owner_uid: u32) -> Result<()> {
     let exists = |path, label| {
         pv_fs::path_entry_exists(Utf8Path::new(path)).map_err(|error| {
             installation_error(format!(
@@ -401,7 +401,7 @@ fn validate_existing_helper_owner(owner_uid: u32) -> Result<(), PlatformError> {
     }
 }
 
-fn require_matching_plist_owner(owner_uid: u32) -> Result<(), PlatformError> {
+fn require_matching_plist_owner(owner_uid: u32) -> Result<()> {
     let content = read_root_owned_text(Utf8Path::new(HELPER_LAUNCH_DAEMON_PATH), 0o644)?;
     let plist =
         plist::from_bytes::<HelperLaunchDaemonPlist>(content.as_bytes()).map_err(|error| {
@@ -415,10 +415,7 @@ fn require_matching_plist_owner(owner_uid: u32) -> Result<(), PlatformError> {
     require_matching_helper_owner(socket.owner_uid, owner_uid)
 }
 
-fn validate_helper_candidate(
-    candidate_path: &Utf8Path,
-    expected_sha256: &str,
-) -> Result<(), PlatformError> {
+fn validate_helper_candidate(candidate_path: &Utf8Path, expected_sha256: &str) -> Result<()> {
     validate_regular_file_owned_by(candidate_path, rustix::process::getuid().as_raw())?;
     validate_fingerprint(expected_sha256)?;
     let actual_sha256 = sha256_file(candidate_path)?;
@@ -457,7 +454,7 @@ struct HelperSocketPlist {
     mode: u32,
 }
 
-fn render_launch_daemon_plist(owner_uid: u32, owner_gid: u32) -> Result<String, PlatformError> {
+fn render_launch_daemon_plist(owner_uid: u32, owner_gid: u32) -> Result<String> {
     let plist = HelperLaunchDaemonPlist {
         label: HELPER_LABEL.to_string(),
         program_arguments: vec![HELPER_EXECUTABLE_PATH.to_string()],
@@ -494,7 +491,7 @@ fn render_launch_daemon_plist(owner_uid: u32, owner_gid: u32) -> Result<String, 
     ))
 }
 
-fn bootstrap_helper() -> Result<(), PlatformError> {
+fn bootstrap_helper() -> Result<()> {
     run_sudo(&[
         "/bin/launchctl",
         "bootstrap",
@@ -503,7 +500,7 @@ fn bootstrap_helper() -> Result<(), PlatformError> {
     ])
 }
 
-fn bootout_helper_if_loaded() -> Result<(), PlatformError> {
+fn bootout_helper_if_loaded() -> Result<()> {
     if helper_is_loaded()? {
         let service_target = format!("system/{HELPER_LABEL}");
         run_sudo(&["/bin/launchctl", "bootout", &service_target])?;
@@ -511,7 +508,7 @@ fn bootout_helper_if_loaded() -> Result<(), PlatformError> {
     Ok(())
 }
 
-fn helper_is_loaded() -> Result<bool, PlatformError> {
+fn helper_is_loaded() -> Result<bool> {
     let service_target = format!("system/{HELPER_LABEL}");
     match crate::command::run_system_command_output("/bin/launchctl", &["print", &service_target]) {
         Ok(_output) => Ok(true),
@@ -524,7 +521,7 @@ fn helper_is_loaded() -> Result<bool, PlatformError> {
     }
 }
 
-fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
+fn installed_helper_artifacts_present() -> Result<bool> {
     for path in [
         HELPER_EXECUTABLE_PATH,
         HELPER_LAUNCH_DAEMON_PATH,
@@ -549,7 +546,7 @@ fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
     Ok(false)
 }
 
-fn validate_helper_support_directory_for_removal() -> Result<(), PlatformError> {
+fn validate_helper_support_directory_for_removal() -> Result<()> {
     let path = Utf8Path::new(HELPER_SUPPORT_DIRECTORY);
     let Some(metadata) = pv_fs::optional(pv_fs::symlink_metadata(path)).map_err(|error| {
         installation_error(format!(
@@ -570,7 +567,7 @@ fn validate_helper_support_directory_for_removal() -> Result<(), PlatformError> 
     Ok(())
 }
 
-fn probe_helper_lifecycle(socket_path: &Utf8Path) -> Result<PrivilegedHelperStatus, PlatformError> {
+fn probe_helper_lifecycle(socket_path: &Utf8Path) -> Result<PrivilegedHelperStatus> {
     let mut stream = connect_helper(socket_path)?;
     stream
         .write_all(HELPER_LIFECYCLE_PROBE)
@@ -580,9 +577,7 @@ fn probe_helper_lifecycle(socket_path: &Utf8Path) -> Result<PrivilegedHelperStat
 }
 
 /// Bootstrap can return before launchd has created the control socket.
-fn wait_for_helper_lifecycle(
-    socket_path: &Utf8Path,
-) -> Result<PrivilegedHelperStatus, PlatformError> {
+fn wait_for_helper_lifecycle(socket_path: &Utf8Path) -> Result<PrivilegedHelperStatus> {
     let deadline = Deadline::after(&HELPER_SOCKET_WAIT);
     loop {
         match probe_helper_lifecycle(socket_path) {
@@ -594,7 +589,7 @@ fn wait_for_helper_lifecycle(
     }
 }
 
-pub(super) fn helper_listener() -> Result<UnixListener, PlatformError> {
+pub(super) fn helper_listener() -> Result<UnixListener> {
     let socket_fds = raunch::activate_socket(HELPER_SOCKET_NAME).map_err(|error| {
         installation_error(format!("could not activate launchd socket: {error}"))
     })?;
@@ -614,7 +609,7 @@ pub(super) fn publish_staged_ca(
     owner_uid: u32,
     fingerprint: &str,
     publication: openssl::Publication,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     validate_fingerprint(fingerprint)?;
     let certificate_path = owner_ca_certificate_path(owner_uid)?;
     let pem = state::fs::read_to_string(&certificate_path)?;
@@ -654,10 +649,7 @@ pub(super) fn publish_staged_ca(
     }
 }
 
-fn root_owned_regular_file_present(
-    path: &Utf8Path,
-    expected_mode: u32,
-) -> Result<bool, PlatformError> {
+fn root_owned_regular_file_present(path: &Utf8Path, expected_mode: u32) -> Result<bool> {
     let present = pv_fs::path_entry_exists(path).map_err(|error| {
         installation_error(format!("could not inspect {path}: {}", error.source))
     })?;
@@ -667,7 +659,7 @@ fn root_owned_regular_file_present(
     Ok(present)
 }
 
-pub(crate) fn validate_root_owned_file_if_present(path: &Utf8Path) -> Result<(), PlatformError> {
+pub(crate) fn validate_root_owned_file_if_present(path: &Utf8Path) -> Result<()> {
     let Some(metadata) = pv_fs::optional(pv_fs::symlink_metadata(path)).map_err(|error| {
         PlatformError::SystemIntegration(format!(
             "could not inspect fixed system path {path}: {}",
@@ -690,7 +682,7 @@ pub(crate) fn validate_root_owned_file_if_present(path: &Utf8Path) -> Result<(),
     clippy::disallowed_methods,
     reason = "root helper atomically writes fixed root-owned preparation files"
 )]
-pub(crate) fn write_root_work_file(path: &Utf8Path, content: &str) -> Result<(), PlatformError> {
+pub(crate) fn write_root_work_file(path: &Utf8Path, content: &str) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         PlatformError::SystemIntegration(format!("root work file has no parent: {path}"))
     })?;

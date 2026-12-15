@@ -16,7 +16,7 @@ use state::{Database, PvPaths, RuntimeObservedStatus, RuntimeSubject, StateError
 use self::service::Service;
 use crate::args::{Cli, Command};
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{Line, Mark, Output, Streams};
 use crate::progress::DownloadProgressRenderer;
 
@@ -43,7 +43,7 @@ pub(crate) fn execute(
     cli: Cli,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> ExecuteResult<ExitCode> {
     #[cfg(target_os = "linux")]
     if matches!(cli.command, Command::Setup(_)) {
         environment.check_linux_setup_host()?;
@@ -125,7 +125,7 @@ pub(crate) fn execute(
 fn admit_command(
     command: &Command,
     environment: &impl Environment,
-) -> Result<Option<state::RuntimeLifecycleLock>, ExecuteError> {
+) -> ExecuteResult<Option<state::RuntimeLifecycleLock>> {
     let check_update = match command {
         // The controller holds admission during startup. A monitor outlives its command
         // and holding admission for that long would block daemon:disable.
@@ -199,7 +199,7 @@ const DEFERRED_RECONCILIATION_WARNING: &str =
 const DAEMON_UNAVAILABLE_WARNING: &str =
     "PV daemon is not running; reconciliation will run after `pv setup` starts it";
 
-fn acquire_jobs_lock(paths: &PvPaths) -> Result<state::JobsLock, ExecuteError> {
+fn acquire_jobs_lock(paths: &PvPaths) -> ExecuteResult<state::JobsLock> {
     state::JobsLock::acquire(paths).map_err(coordination_lock_error)
 }
 
@@ -213,7 +213,7 @@ async fn submit_reconciliation(
     paths: &PvPaths,
     scope: &str,
     stderr: &mut Output<'_>,
-) -> Result<Option<String>, ExecuteError> {
+) -> ExecuteResult<Option<String>> {
     let mut deferred = false;
     loop {
         let submitted = submit_job(paths, RECONCILE_KIND, scope).await;
@@ -244,10 +244,7 @@ async fn submit_reconciliation(
 
 /// Requests system reconciliation for committed state. The job line is part
 /// of the command's result; warnings go to stderr.
-fn request_system_reconciliation(
-    paths: &PvPaths,
-    streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+fn request_system_reconciliation(paths: &PvPaths, streams: &mut Streams<'_>) -> ExecuteResult<()> {
     if let Some(job_id) = block_on(submit_reconciliation(paths, SYSTEM_SCOPE, &mut streams.err))? {
         write_reconciliation_requested(&mut streams.out, &job_id)?;
     }
@@ -260,7 +257,7 @@ fn request_project_reconciliation(
     paths: &PvPaths,
     project: &state::ProjectRecord,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     block_on(request_project_reconciliation_async(
         paths, project, streams,
     ))?;
@@ -271,7 +268,7 @@ async fn request_project_reconciliation_async(
     paths: &PvPaths,
     project: &state::ProjectRecord,
     streams: &mut Streams<'_>,
-) -> Result<Option<String>, ExecuteError> {
+) -> ExecuteResult<Option<String>> {
     let scope = format!("project:{}", project.id);
     let submitted = submit_reconciliation(paths, &scope, &mut streams.err).await?;
     if let Some(job_id) = &submitted {
@@ -294,7 +291,7 @@ fn daemon_connection_denied(error: &DaemonError) -> bool {
 /// Opens `pv.db` for a command that only reads it. Current state opens read-only, so the command
 /// writes nothing and works where `~/.pv` is read-only, as inside a coding agent's sandbox. A
 /// missing or outdated database is created or migrated as for any other command.
-fn open_database_for_reading(paths: &PvPaths) -> Result<Database, ExecuteError> {
+fn open_database_for_reading(paths: &PvPaths) -> ExecuteResult<Database> {
     match Database::open_current_read_only(paths) {
         Ok(Some(database)) => return Ok(database),
         Ok(None) => {}
@@ -333,7 +330,7 @@ fn project_display_name(project: &state::ProjectRecord) -> &str {
 fn unresolved_project_error(
     database: &Database,
     current_dir: &Utf8Path,
-) -> Result<ExecuteError, ExecuteError> {
+) -> ExecuteResult<ExecuteError> {
     if let Some(checkout) = state::fs::git_checkout_root(current_dir)?
         && let Some(parent) = checkout.parent()
         && database.nearest_project_for_path(parent)?.is_some()
@@ -517,14 +514,14 @@ fn coordination_lock_error(error: StateError) -> ExecuteError {
     }
 }
 
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
+fn pv_paths(environment: &impl Environment) -> ExecuteResult<PvPaths> {
     let home = environment.home_dir().ok_or(StateError::MissingHome)?;
     let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
 
     Ok(PvPaths::for_home(home))
 }
 
-fn cached_default_track(paths: &PvPaths, resource: &str) -> Result<String, ExecuteError> {
+fn cached_default_track(paths: &PvPaths, resource: &str) -> ExecuteResult<String> {
     let name = ResourceName::new(resource)?;
     let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
     Ok(manifest
@@ -532,7 +529,7 @@ fn cached_default_track(paths: &PvPaths, resource: &str) -> Result<String, Execu
         .to_string())
 }
 
-fn current_dir(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
+fn current_dir(environment: &impl Environment) -> ExecuteResult<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(environment.current_dir()?)
         .map_err(|path| CliError::NonUtf8Path { path }.into())
 }
@@ -540,7 +537,7 @@ fn current_dir(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteErr
 fn resolve_project_path(
     path: Option<&str>,
     environment: &impl Environment,
-) -> Result<Utf8PathBuf, ExecuteError> {
+) -> ExecuteResult<Utf8PathBuf> {
     match path.map(Utf8Path::new) {
         Some(path) if path.is_absolute() => Ok(path.to_owned()),
         Some(path) => Ok(current_dir(environment)?.join(path)),
@@ -551,7 +548,7 @@ fn resolve_project_path(
 fn resource_commands(
     paths: &PvPaths,
     environment: &impl Environment,
-) -> Result<ManagedResourceCommands, ExecuteError> {
+) -> ExecuteResult<ManagedResourceCommands> {
     Ok(ManagedResourceCommands::new(
         paths.clone(),
         resources::default_artifact_manifest_url(),
@@ -568,8 +565,8 @@ fn download_resource<T>(
         &ManagedResourceCommands,
         &dyn ResourceHttpClient,
         &DownloadProgressRenderer<'_>,
-    ) -> Result<T, ExecuteError>,
-) -> Result<T, ExecuteError> {
+    ) -> ExecuteResult<T>,
+) -> ExecuteResult<T> {
     let commands = resource_commands(paths, environment)?;
     let _lock = acquire_jobs_lock(paths)?;
     let progress = DownloadProgressRenderer::with_output(stderr);

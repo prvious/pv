@@ -16,7 +16,7 @@ use state::{
 use super::{PhpAction, current_dir, pv_paths, resource_commands, with_resource_http_client};
 use crate::args::{ListArgs, PhpUseArgs};
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{Line, Mark, Output, Streams, Table};
 use crate::progress::DownloadProgressRenderer;
 
@@ -24,7 +24,7 @@ pub(crate) fn use_track(
     args: PhpUseArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let requested_track = args.track;
     let selector = TrackSelector::parse(requested_track.as_str())?;
@@ -124,7 +124,7 @@ pub(super) fn write_update(
     Ok(())
 }
 
-pub(super) fn require_unused(paths: &PvPaths, track: &TrackName) -> Result<(), ExecuteError> {
+pub(super) fn require_unused(paths: &PvPaths, track: &TrackName) -> ExecuteResult<()> {
     let database = Database::open(paths)?;
     let default_track = effective_global_php_default_track(paths, &database)?;
     let counts = php_project_selection_counts(&database, default_track.as_deref())?;
@@ -146,7 +146,7 @@ pub(super) fn list(
     tracks: Vec<ManagedResourceTrack>,
     args: ListArgs,
     output: &mut Output<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     if tracks.is_empty() {
         if args.json {
             output.json_list("tracks", Vec::<PhpListTrack>::new())?;
@@ -205,7 +205,7 @@ pub(super) fn shim(
     composer: bool,
     environment: &impl Environment,
     runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
-) -> Result<ExitCode, ExecuteError> {
+) -> ExecuteResult<ExitCode> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let mut env = if composer {
@@ -257,7 +257,7 @@ struct PhpShimRuntime {
 }
 
 impl PhpShimRuntime {
-    fn project(track: String, loaded_extensions: Vec<String>) -> Result<Self, ExecuteError> {
+    fn project(track: String, loaded_extensions: Vec<String>) -> ExecuteResult<Self> {
         Ok(Self {
             runtime_key: state::php_runtime_key(&track, &loaded_extensions)?,
             track,
@@ -270,7 +270,7 @@ fn resolve_php_runtime_for_shim(
     paths: &PvPaths,
     database: &Database,
     environment: &impl Environment,
-) -> Result<PhpShimRuntime, ExecuteError> {
+) -> ExecuteResult<PhpShimRuntime> {
     if let Some(project) = database.nearest_project_for_path(&current_dir(environment)?)? {
         let stored = project.php_runtime;
         let config = match config::ProjectConfigFile::read_from_root(&project.path) {
@@ -310,7 +310,7 @@ fn project_shim_track(
     database: &Database,
     php: &config::PhpConfig,
     stored: Option<String>,
-) -> Result<String, ExecuteError> {
+) -> ExecuteResult<String> {
     let track = match (php.version_selector(), stored) {
         // An installed Project keeps its resolved `latest` until reconciliation.
         (Some(selector), Some(track))
@@ -333,7 +333,7 @@ fn project_shim_track(
     Ok(TrackName::concrete(track)?.to_string())
 }
 
-fn default_shim_track(paths: &PvPaths, database: &Database) -> Result<String, ExecuteError> {
+fn default_shim_track(paths: &PvPaths, database: &Database) -> ExecuteResult<String> {
     match database.global_php_default_track()? {
         Some(track) => Ok(track),
         None => super::cached_default_track(paths, "php"),
@@ -343,7 +343,7 @@ fn default_shim_track(paths: &PvPaths, database: &Database) -> Result<String, Ex
 fn effective_global_php_default_track(
     paths: &PvPaths,
     database: &Database,
-) -> Result<Option<String>, ExecuteError> {
+) -> ExecuteResult<Option<String>> {
     if let Some(track) = database.global_php_default_track()? {
         return Ok(Some(track));
     }
@@ -359,7 +359,7 @@ fn effective_global_php_default_track(
 fn resolve_current_project(
     database: &Database,
     environment: &impl Environment,
-) -> Result<ProjectRecord, ExecuteError> {
+) -> ExecuteResult<ProjectRecord> {
     let current_dir = current_dir(environment)?;
 
     match database.nearest_project_for_path(&current_dir)? {
@@ -371,7 +371,7 @@ fn resolve_current_project(
 fn php_project_selection_counts(
     database: &Database,
     default_track: Option<&str>,
-) -> Result<HashMap<String, i64>, ExecuteError> {
+) -> ExecuteResult<HashMap<String, i64>> {
     let mut counts = HashMap::new();
     for project in database.projects()? {
         if let Some(track) = project.php_runtime.track.as_deref().or(default_track) {

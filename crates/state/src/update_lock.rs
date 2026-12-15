@@ -8,7 +8,7 @@ use rustix::fs::{
     flock,
 };
 
-use crate::{PvPaths, StateError, fs};
+use crate::{PvPaths, Result, StateError, fs};
 
 #[derive(Debug)]
 pub struct UpdateLock {
@@ -44,7 +44,7 @@ pub struct MonitorReservation {
 }
 
 impl MonitorReservation {
-    pub fn acquire(paths: &PvPaths, subject: &str) -> Result<Self, StateError> {
+    pub fn acquire(paths: &PvPaths, subject: &str) -> Result<Self> {
         fs::ensure_user_dir(paths.run())?;
         fs::ensure_user_dir(&paths.monitors())?;
         let path = paths.monitor_lock(subject);
@@ -54,7 +54,7 @@ impl MonitorReservation {
     }
 
     /// Checks existing reservations without waiting. An unlocked file is harmless.
-    pub fn require_none_held(paths: &PvPaths) -> Result<(), StateError> {
+    pub fn require_none_held(paths: &PvPaths) -> Result<()> {
         for path in fs::read_dir_paths(&paths.monitors())? {
             if path.extension() == Some("lock") && fs::path_is_file(&path)? {
                 require_lock_not_held(&path)?;
@@ -65,7 +65,7 @@ impl MonitorReservation {
 
     /// Another descriptor for the same locked file, for a child process's stdin. The lock stays
     /// held while any descriptor for the file is open.
-    pub fn child_stdio(&self) -> Result<std::process::Stdio, StateError> {
+    pub fn child_stdio(&self) -> Result<std::process::Stdio> {
         let file = self
             .file
             .try_clone()
@@ -76,7 +76,7 @@ impl MonitorReservation {
 
     /// Adopts a reservation inherited as `descriptor`. It must be `subject`'s lock file, and it
     /// must hold the lock: locking again succeeds on the open file that already holds it.
-    pub fn adopt(paths: &PvPaths, subject: &str, descriptor: OwnedFd) -> Result<Self, StateError> {
+    pub fn adopt(paths: &PvPaths, subject: &str, descriptor: OwnedFd) -> Result<Self> {
         let path = paths.monitor_lock(subject);
         let held = rustix::fs::fstat(&descriptor)
             .map_err(|error| StateError::filesystem(path.clone(), io::Error::from(error)))?;
@@ -108,15 +108,15 @@ impl MonitorReservation {
 }
 
 impl RuntimeLifecycleLock {
-    pub fn acquire_shared(paths: &PvPaths) -> Result<Self, StateError> {
+    pub fn acquire_shared(paths: &PvPaths) -> Result<Self> {
         Self::acquire(paths, NonBlockingLockShared)
     }
 
-    pub fn acquire_exclusive(paths: &PvPaths) -> Result<Self, StateError> {
+    pub fn acquire_exclusive(paths: &PvPaths) -> Result<Self> {
         Self::acquire(paths, NonBlockingLockExclusive)
     }
 
-    fn acquire(paths: &PvPaths, operation: FlockOperation) -> Result<Self, StateError> {
+    fn acquire(paths: &PvPaths, operation: FlockOperation) -> Result<Self> {
         let path = paths.runtime_lifecycle_lock();
         // A shared lock needs only a readable file, so admission works where the home directory
         // is read-only, as inside a coding agent's sandbox.
@@ -134,20 +134,20 @@ impl RuntimeLifecycleLock {
 }
 
 impl UpdateLock {
-    pub fn acquire(paths: &PvPaths) -> Result<Self, StateError> {
+    pub fn acquire(paths: &PvPaths) -> Result<Self> {
         fs::ensure_user_dir(paths.run())?;
         Ok(Self {
             _file: acquire_exclusive(&paths.update_lock())?,
         })
     }
 
-    pub fn require_no_update_in_progress(paths: &PvPaths) -> Result<(), StateError> {
+    pub fn require_no_update_in_progress(paths: &PvPaths) -> Result<()> {
         require_lock_not_held(&paths.update_lock())
     }
 }
 
 impl JobsLock {
-    pub fn acquire(paths: &PvPaths) -> Result<Self, StateError> {
+    pub fn acquire(paths: &PvPaths) -> Result<Self> {
         fs::ensure_user_dir(paths.run())?;
         Ok(Self {
             _file: acquire_exclusive(&paths.jobs_lock())?,
@@ -156,7 +156,7 @@ impl JobsLock {
 }
 
 impl HelperLifecycleLock {
-    pub fn acquire(paths: &PvPaths) -> Result<Self, StateError> {
+    pub fn acquire(paths: &PvPaths) -> Result<Self> {
         let file =
             acquire_exclusive(&paths.helper_lifecycle_lock()).map_err(|error| match error {
                 StateError::CoordinationLockHeld { path } => {
@@ -168,14 +168,14 @@ impl HelperLifecycleLock {
     }
 }
 
-fn acquire_exclusive(path: &Utf8Path) -> Result<OwnedFd, StateError> {
+fn acquire_exclusive(path: &Utf8Path) -> Result<OwnedFd> {
     let file = open_lock_file(path, true)?;
     fs::secure_sensitive_file(path)?;
     lock(&file, path, NonBlockingLockExclusive)?;
     Ok(file)
 }
 
-fn require_lock_not_held(path: &Utf8Path) -> Result<(), StateError> {
+fn require_lock_not_held(path: &Utf8Path) -> Result<()> {
     let file = match open_lock_file(path, false) {
         Ok(file) => file,
         Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -187,7 +187,7 @@ fn require_lock_not_held(path: &Utf8Path) -> Result<(), StateError> {
     flock(&file, Unlock).map_err(|error| StateError::filesystem(path.to_owned(), error.into()))
 }
 
-fn lock(file: &OwnedFd, path: &Utf8Path, operation: FlockOperation) -> Result<(), StateError> {
+fn lock(file: &OwnedFd, path: &Utf8Path, operation: FlockOperation) -> Result<()> {
     flock(file, operation).map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock {
             StateError::CoordinationLockHeld {
@@ -203,7 +203,7 @@ fn lock(file: &OwnedFd, path: &Utf8Path, operation: FlockOperation) -> Result<()
     clippy::disallowed_types,
     reason = "coordination lock helper owns direct file handles for OS locking"
 )]
-fn open_lock_file(path: &Utf8Path, create: bool) -> Result<OwnedFd, StateError> {
+fn open_lock_file(path: &Utf8Path, create: bool) -> Result<OwnedFd> {
     if create && let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

@@ -6,7 +6,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    GATEWAY_HTTP_PORT, GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_PORT, GATEWAY_HTTPS_SOCKET, PlatformError,
+    GATEWAY_HTTP_PORT, GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_PORT, GATEWAY_HTTPS_SOCKET,
+    PlatformError, Result,
 };
 
 pub const DAEMON_REGISTRATION_LABEL: &str = "com.prvious.pv.daemon";
@@ -42,7 +43,7 @@ impl DaemonRegistrationConfig {
         }
     }
 
-    pub fn render(&self) -> Result<String, PlatformError> {
+    pub fn render(&self) -> Result<String> {
         let mut content = Vec::new();
         plist::to_writer_xml(&mut content, &LaunchAgentPlist::from(self))
             .map_err(|error| PlatformError::LaunchAgent(error.to_string()))?;
@@ -166,18 +167,18 @@ fn insert_pv_marker(content: &str) -> String {
     }
 }
 
-pub fn enable(path: &Utf8Path) -> Result<(), PlatformError> {
+pub fn enable(path: &Utf8Path) -> Result<()> {
     let target = launchctl_gui_target();
     let plist_path = path.to_string();
     run_launchctl(&["bootstrap", &target, &plist_path])
 }
 
-pub fn stop() -> Result<(), PlatformError> {
+pub fn stop() -> Result<()> {
     let service = launchctl_service_target();
     run_launchctl(&["bootout", &service])
 }
 
-pub fn restart() -> Result<(), PlatformError> {
+pub fn restart() -> Result<()> {
     let service = launchctl_service_target();
     run_launchctl(&["kickstart", "-k", &service])
 }
@@ -190,7 +191,7 @@ fn launchctl_service_target() -> String {
     format!("{}/{}", launchctl_gui_target(), DAEMON_REGISTRATION_LABEL)
 }
 
-fn run_launchctl(args: &[&str]) -> Result<(), PlatformError> {
+fn run_launchctl(args: &[&str]) -> Result<()> {
     let command = format!("/bin/launchctl {}", args.join(" "));
     let output = launchctl_output(args).map_err(|source| PlatformError::LaunchAgentCommand {
         command: command.clone(),

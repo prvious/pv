@@ -19,7 +19,7 @@ use state::{
 
 use crate::hooks::DaemonHooks;
 use crate::watcher::{ConfigModifiedTimes, config_modified_times};
-use crate::{DaemonError, structured_log};
+use crate::{DaemonError, Result, structured_log};
 
 /// The PV-owned file in a worktree's Git entry directory that holds its worktree ID.
 const WORKTREE_ID_FILE: &str = "pv-id";
@@ -116,7 +116,7 @@ pub(crate) fn plan_worktree_changes(
     database: &Database,
     projects: &[ProjectRecord],
     hooks: Option<&DaemonHooks>,
-) -> Result<WorktreePlan, DaemonError> {
+) -> Result<WorktreePlan> {
     let mut opt_outs = database.worktree_opt_outs()?;
     let mut observations = database
         .worktree_discovery_observations()?
@@ -191,10 +191,7 @@ pub(crate) fn plan_worktree_changes(
 /// handed to the independent runner; a discovery change that fails is logged, remembered in
 /// `hooks` so the health scan doesn't keep requesting it, and retried by every system
 /// reconciliation.
-pub(crate) fn discover_worktrees(
-    paths: &PvPaths,
-    hooks: Option<&DaemonHooks>,
-) -> Result<(), DaemonError> {
+pub(crate) fn discover_worktrees(paths: &PvPaths, hooks: Option<&DaemonHooks>) -> Result<()> {
     let mut database = Database::open(paths)?;
     let plan = plan_worktree_changes(&database, &database.projects()?, hooks)?;
     for DiscoveryUpdate {
@@ -259,7 +256,7 @@ pub(crate) fn registered_worktree_path(
     source: &Utf8Path,
     path: &Utf8Path,
     worktree_id: &str,
-) -> Result<Option<Utf8PathBuf>, DaemonError> {
+) -> Result<Option<Utf8PathBuf>> {
     // An unavailable source is not evidence of removal, and discovery leaves it alone too.
     let Some(SourceWorktrees {
         worktrees, issues, ..
@@ -282,7 +279,7 @@ fn plan_source_changes(
     children: &BTreeMap<&str, &ProjectRecord>,
     opted_out: &BTreeSet<String>,
     changes: &mut Vec<WorktreeChange>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut registered = BTreeSet::new();
     // Applied after the removals, so a re-created worktree can take the name its predecessor had.
     let mut worktree_changes = Vec::new();
@@ -347,13 +344,13 @@ fn plan_source_changes(
 }
 
 /// An existing directory no Project is linked at yet.
-fn path_is_free(database: &Database, path: &Utf8Path) -> Result<bool, DaemonError> {
+fn path_is_free(database: &Database, path: &Utf8Path) -> Result<bool> {
     Ok(state::fs::path_is_directory(path)? && database.project_by_path(path)?.is_none())
 }
 
 /// The worktrees of the repository whose main checkout holds `source_path`, or `None` when it
 /// isn't a source: a missing directory, or one outside a main checkout.
-fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, DaemonError> {
+fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>> {
     // A missing source changes nothing: its disk might just not be mounted.
     if !state::fs::path_is_directory(source_path)? {
         return Ok(None);
@@ -431,7 +428,7 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, D
 fn read_entry(
     entry_dir: &Utf8Path,
     relative_path: &Utf8Path,
-) -> Result<Option<Worktree>, WorktreeDiscoveryIssue> {
+) -> std::result::Result<Option<Worktree>, WorktreeDiscoveryIssue> {
     let issue = |kind| discovery_issue(entry_dir.to_owned(), kind);
     if !state::fs::path_is_directory(entry_dir).map_err(|_| issue(EntryUnreadable))? {
         return Ok(None);
@@ -489,9 +486,7 @@ fn discovery_issue(
 
 /// The main checkout holding `path` and `path` relative to it. The nearest `.git` decides: a
 /// directory is a main checkout, and a file is a linked worktree or a submodule.
-pub(crate) fn main_checkout(
-    path: &Utf8Path,
-) -> Result<Option<(&Utf8Path, &Utf8Path)>, DaemonError> {
+pub(crate) fn main_checkout(path: &Utf8Path) -> Result<Option<(&Utf8Path, &Utf8Path)>> {
     for ancestor in path.ancestors() {
         let git = ancestor.join(".git");
         if state::fs::path_is_directory(&git)? {
@@ -550,7 +545,7 @@ fn linked_worktree_main_folder(path: &Utf8Path) -> Option<Utf8PathBuf> {
     Some(common_dir.parent()?.join(path.strip_prefix(checkout).ok()?))
 }
 
-fn read_worktree_id(entry_dir: &Utf8Path) -> Result<Option<String>, DaemonError> {
+fn read_worktree_id(entry_dir: &Utf8Path) -> Result<Option<String>> {
     let path = entry_dir.join(WORKTREE_ID_FILE);
     if !state::fs::path_entry_exists(&path)? {
         return Ok(None);
@@ -583,7 +578,7 @@ fn apply_change(
     database: &mut Database,
     change: WorktreeChange,
     hooks: Option<&DaemonHooks>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     match change {
         WorktreeChange::Link {
             source_project_id,
@@ -698,7 +693,7 @@ fn copy_source_env_file(
     source_project_id: &str,
     path: &Utf8Path,
     config_file: &ProjectConfigFile,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let target = config::resolve_project_env_file_path(path, &config_file.config)?;
     let Some(source) = database.project_by_id(source_project_id)? else {
         return Ok(());
@@ -721,7 +716,7 @@ fn copy_source_env_file(
     Ok(())
 }
 
-fn write_new_worktree_id(entry_dir: &Utf8Path) -> Result<String, DaemonError> {
+fn write_new_worktree_id(entry_dir: &Utf8Path) -> Result<String> {
     let worktree_id = crate::random_hex().map_err(|source| {
         DaemonError::unexpected(format!("failed to generate a worktree ID: {source}"))
     })?;

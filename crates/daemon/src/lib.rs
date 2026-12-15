@@ -46,7 +46,7 @@ pub use client::{
     health, managed_resource_update_check, run_job, submit_job, wait_until_healthy,
 };
 pub use dns::dns_port_available;
-pub use error::DaemonError;
+pub use error::{DaemonError, Result};
 pub use health::RUNTIME_HEALTH_SCAN;
 #[cfg(target_os = "macos")]
 pub use host::OpenSslCaHost;
@@ -74,7 +74,7 @@ pub use supervisor::{
 };
 pub use worktrees::hook_approval_folder;
 
-fn random_hex() -> Result<String, getrandom::Error> {
+fn random_hex() -> std::result::Result<String, getrandom::Error> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes)?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
@@ -90,13 +90,13 @@ pub struct RunningDaemon {
 #[derive(Debug)]
 struct DaemonTask {
     shutdown: oneshot::Sender<()>,
-    task: JoinHandle<Result<(), DaemonError>>,
+    task: JoinHandle<Result<()>>,
 }
 
 impl DaemonTask {
     fn spawn<F>(run: impl FnOnce(oneshot::Receiver<()>) -> F) -> Self
     where
-        F: Future<Output = Result<(), DaemonError>> + Send + 'static,
+        F: Future<Output = Result<()>> + Send + 'static,
     {
         let (shutdown, receiver) = oneshot::channel();
         Self {
@@ -105,18 +105,18 @@ impl DaemonTask {
         }
     }
 
-    async fn wait(&mut self) -> Result<(), DaemonError> {
+    async fn wait(&mut self) -> Result<()> {
         (&mut self.task).await?
     }
 
-    async fn shutdown(self) -> Result<(), DaemonError> {
+    async fn shutdown(self) -> Result<()> {
         let _ = self.shutdown.send(());
         self.task.await?
     }
 }
 
 impl RunningDaemon {
-    pub async fn start(paths: PvPaths, host: HostIntegration) -> Result<Self, DaemonError> {
+    pub async fn start(paths: PvPaths, host: HostIntegration) -> Result<Self> {
         Self::start_with_catalog(paths, host, RuntimeCatalog::production()?).await
     }
 
@@ -124,7 +124,7 @@ impl RunningDaemon {
         paths: PvPaths,
         host: HostIntegration,
         runtime_catalog: RuntimeCatalog,
-    ) -> Result<Self, DaemonError> {
+    ) -> Result<Self> {
         let _runtime_lifecycle_lock = state::RuntimeLifecycleLock::acquire_shared(&paths)?;
         Self::launch(paths.clone(), host, runtime_catalog)
             .await
@@ -135,7 +135,7 @@ impl RunningDaemon {
         paths: PvPaths,
         host: HostIntegration,
         runtime_catalog: RuntimeCatalog,
-    ) -> Result<Self, DaemonError> {
+    ) -> Result<Self> {
         runtime_stop::require_previous_daemon_exited(&paths)?;
         let mut database = Database::open(&paths)?;
         ipc::prepare_endpoint(&paths).await?;
@@ -174,7 +174,7 @@ impl RunningDaemon {
         Ok(Self { paths, server, dns })
     }
 
-    pub async fn shutdown(self) -> Result<(), DaemonError> {
+    pub async fn shutdown(self) -> Result<()> {
         // Keep DNS available until the server has drained its jobs.
         finish_shutdown(&self.paths, self.server.shutdown().await, self.dns).await
     }
@@ -210,7 +210,7 @@ fn startup_failure_kind(error: &DaemonError) -> &'static str {
 
 fn startup_error_after_endpoint_cleanup(
     startup_error: DaemonError,
-    cleanup_result: Result<(), DaemonError>,
+    cleanup_result: Result<()>,
 ) -> DaemonError {
     match cleanup_result {
         Ok(()) => startup_error,
@@ -221,7 +221,7 @@ fn startup_error_after_endpoint_cleanup(
     }
 }
 
-pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<(), DaemonError> {
+pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<()> {
     // If bootstrap fails before identity publication, admission must outlive
     // runtime destruction too: canceled blocking work can still be running.
     let mut admission = Some(state::RuntimeLifecycleLock::acquire_shared(&paths)?);
@@ -235,10 +235,7 @@ pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<(), DaemonE
     })
 }
 
-async fn publish_started_daemon(
-    paths: &PvPaths,
-    daemon: RunningDaemon,
-) -> Result<RunningDaemon, DaemonError> {
+async fn publish_started_daemon(paths: &PvPaths, daemon: RunningDaemon) -> Result<RunningDaemon> {
     if let Err(source) = runtime_stop::record_daemon_process(paths) {
         let error = match daemon.shutdown().await {
             Ok(()) => source,
@@ -256,8 +253,8 @@ async fn publish_started_daemon(
 
 /// Run an asynchronous operation on a synchronous caller's thread.
 pub fn block_on<T, E: From<io::Error>>(
-    operation: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
+    operation: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
     build_runtime()?.block_on(operation)
 }
 
@@ -271,7 +268,7 @@ fn build_runtime() -> io::Result<Runtime> {
 async fn wait_for_shutdown(
     mut daemon: RunningDaemon,
     shutdown_signal: impl Future<Output = io::Result<()>>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     // Keep the signal subscription alive while the other task drains.
     tokio::pin!(shutdown_signal);
     let (first, remaining) = tokio::select! {
@@ -285,11 +282,7 @@ async fn wait_for_shutdown(
     finish_shutdown(&daemon.paths, first, remaining).await
 }
 
-async fn finish_shutdown(
-    paths: &PvPaths,
-    first: Result<(), DaemonError>,
-    remaining: DaemonTask,
-) -> Result<(), DaemonError> {
+async fn finish_shutdown(paths: &PvPaths, first: Result<()>, remaining: DaemonTask) -> Result<()> {
     // Attempt both cleanups even on failure. Cleanup errors take precedence.
     let cleanup = remaining.shutdown().await;
     ipc::remove_endpoint(paths)?;
@@ -494,7 +487,7 @@ mod tests {
         let events = content
             .lines()
             .map(serde_json::from_str::<serde_json::Value>)
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<serde_json::Result<Vec<_>>>()?;
 
         assert!(
             events

@@ -27,7 +27,7 @@ fn php_track_defaults_reject_unsupported_tracks() -> Result<()> {
 #[test]
 fn php_track_defaults_reject_blocking_paths() -> Result<()> {
     let mut errors = Vec::new();
-    let mut check = |name, block: fn(&PhpTrackDefaults) -> Result<(), StateError>| -> Result<()> {
+    let mut check = |name, block: fn(&PhpTrackDefaults) -> state::Result<()>| -> Result<()> {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let defaults = php_track_defaults(&paths, "8.5")?;

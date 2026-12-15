@@ -25,7 +25,7 @@ use sha1::{Digest, Sha1};
 use super::NativeSystemTrustInspector;
 use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata};
 use crate::command::run_system_command;
-use crate::{LocalCaMetadata, PlatformError};
+use crate::{LocalCaMetadata, PlatformError, Result};
 
 const SYSTEM_KEYCHAIN_PATH: &str = "/Library/Keychains/System.keychain";
 
@@ -43,21 +43,15 @@ pub(super) enum AdminTrustSettings {
 }
 
 pub(crate) trait SystemCaTrust {
-    fn admin_settings(
-        &self,
-        certificate: &SecCertificate,
-    ) -> Result<Option<CFArray<CFType>>, PlatformError>;
-    fn admin_certificates(&self) -> Result<impl Iterator<Item = SecCertificate>, PlatformError>;
-    fn remove_admin_settings(&self, certificate: &SecCertificate) -> Result<(), PlatformError>;
-    fn delete_certificate(&self, fingerprint: &str) -> Result<(), PlatformError>;
-    fn apply(&self, certificate: &Utf8Path) -> Result<(), PlatformError>;
+    fn admin_settings(&self, certificate: &SecCertificate) -> Result<Option<CFArray<CFType>>>;
+    fn admin_certificates(&self) -> Result<impl Iterator<Item = SecCertificate>>;
+    fn remove_admin_settings(&self, certificate: &SecCertificate) -> Result<()>;
+    fn delete_certificate(&self, fingerprint: &str) -> Result<()>;
+    fn apply(&self, certificate: &Utf8Path) -> Result<()>;
 }
 
 impl SystemCaTrust for NativeSystemTrustInspector {
-    fn admin_settings(
-        &self,
-        certificate: &SecCertificate,
-    ) -> Result<Option<CFArray<CFType>>, PlatformError> {
+    fn admin_settings(&self, certificate: &SecCertificate) -> Result<Option<CFArray<CFType>>> {
         let mut settings: CFArrayRef = ptr::null();
         // SAFETY: certificate owns a valid reference for the call and settings is a writable
         // out-pointer. On success the API transfers ownership of the returned array.
@@ -82,13 +76,13 @@ impl SystemCaTrust for NativeSystemTrustInspector {
         Ok(Some(unsafe { CFArray::wrap_under_create_rule(settings) }))
     }
 
-    fn admin_certificates(&self) -> Result<impl Iterator<Item = SecCertificate>, PlatformError> {
+    fn admin_certificates(&self) -> Result<impl Iterator<Item = SecCertificate>> {
         TrustSettings::new(Domain::Admin)
             .iter()
             .map_err(keychain_error)
     }
 
-    fn remove_admin_settings(&self, certificate: &SecCertificate) -> Result<(), PlatformError> {
+    fn remove_admin_settings(&self, certificate: &SecCertificate) -> Result<()> {
         // SAFETY: certificate owns a valid reference for the duration of the call.
         let result = unsafe {
             SecTrustSettingsRemoveTrustSettings(
@@ -102,7 +96,7 @@ impl SystemCaTrust for NativeSystemTrustInspector {
         }
     }
 
-    fn delete_certificate(&self, fingerprint: &str) -> Result<(), PlatformError> {
+    fn delete_certificate(&self, fingerprint: &str) -> Result<()> {
         run_system_command(
             "/usr/bin/security",
             &[
@@ -114,7 +108,7 @@ impl SystemCaTrust for NativeSystemTrustInspector {
         )
     }
 
-    fn apply(&self, certificate: &Utf8Path) -> Result<(), PlatformError> {
+    fn apply(&self, certificate: &Utf8Path) -> Result<()> {
         run_system_command(
             "/usr/bin/security",
             &[
@@ -135,7 +129,7 @@ impl SystemCaTrust for NativeSystemTrustInspector {
 pub(super) fn admin_ca_settings(
     keychain: &impl SystemCaTrust,
     certificate: &SecCertificate,
-) -> Result<AdminTrustSettings, PlatformError> {
+) -> Result<AdminTrustSettings> {
     let Some(settings) = keychain.admin_settings(certificate)? else {
         return Ok(AdminTrustSettings::Missing);
     };
@@ -162,10 +156,7 @@ pub(super) fn admin_ca_settings(
     })
 }
 
-pub(super) fn remove_ca_trust(
-    fingerprint: &str,
-    keychain: &impl SystemCaTrust,
-) -> Result<(), PlatformError> {
+pub(super) fn remove_ca_trust(fingerprint: &str, keychain: &impl SystemCaTrust) -> Result<()> {
     for certificate in keychain.admin_certificates()? {
         if let Ok(metadata) = LocalCaMetadata::from_certificate_der(&certificate.to_der())
             && metadata.fingerprint == fingerprint
@@ -183,7 +174,7 @@ pub(super) fn remove_ca_trust(
     Ok(())
 }
 
-pub(super) fn certificate_from_der(der: &[u8]) -> Result<SecCertificate, PlatformError> {
+pub(super) fn certificate_from_der(der: &[u8]) -> Result<SecCertificate> {
     SecCertificate::from_der(der).map_err(keychain_error)
 }
 
@@ -192,7 +183,7 @@ fn keychain_error(error: Error) -> PlatformError {
 }
 
 /// Checks whether PV's certificate has admin settings outside its SSL server trust policy.
-pub fn has_custom_macos_ca_trust(certificate: &Utf8Path) -> Result<bool, PlatformError> {
+pub fn has_custom_macos_ca_trust(certificate: &Utf8Path) -> Result<bool> {
     let pem = state::fs::read_to_string(certificate)
         .map_err(|error| PlatformError::Keychain(error.to_string()))?;
     let der = certificate_der_from_pem(&pem)

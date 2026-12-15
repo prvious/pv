@@ -7,7 +7,7 @@ use state::PvPaths;
 use tokio::process::Command as AsyncCommand;
 
 use super::{ManagedResourceRuntimeContext, RESOURCE_HOST, sql};
-use crate::{DaemonError, ProcessSpec};
+use crate::{DaemonError, ProcessSpec, Result};
 
 pub(super) const ZONEINFO: &str = "/usr/share/zoneinfo";
 pub(super) const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
@@ -15,7 +15,7 @@ pub(super) const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIM
 pub(super) fn build_process_spec(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
-) -> Result<ProcessSpec, DaemonError> {
+) -> Result<ProcessSpec> {
     let mysql_port = context.required_port("mysql")?;
     let run_dir = paths.run().join("resources");
     let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
@@ -57,10 +57,10 @@ pub(super) fn build_process_spec(
 }
 
 pub(super) trait TimeZoneTables {
-    async fn has_time_zones(&mut self) -> Result<bool, DaemonError>;
-    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError>;
+    async fn has_time_zones(&mut self) -> Result<bool>;
+    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<()>;
 
-    async fn ensure_time_zones(&mut self, artifact_path: &Utf8Path) -> Result<(), DaemonError> {
+    async fn ensure_time_zones(&mut self, artifact_path: &Utf8Path) -> Result<()> {
         if self.has_time_zones().await? {
             return Ok(());
         }
@@ -78,14 +78,14 @@ pub(super) trait TimeZoneTables {
 }
 
 impl TimeZoneTables for MySqlConnection {
-    async fn has_time_zones(&mut self) -> Result<bool, DaemonError> {
+    async fn has_time_zones(&mut self) -> Result<bool> {
         Ok(sqlx::query(TIME_ZONE_QUERY)
             .fetch_optional(self)
             .await?
             .is_some())
     }
 
-    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError> {
+    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<()> {
         let output = AsyncCommand::new(converter)
             .arg(ZONEINFO)
             .kill_on_drop(true)
@@ -107,7 +107,7 @@ impl TimeZoneTables for MySqlConnection {
     }
 }
 
-pub(super) fn prepare_runtime(context: &ManagedResourceRuntimeContext) -> Result<(), DaemonError> {
+pub(super) fn prepare_runtime(context: &ManagedResourceRuntimeContext) -> Result<()> {
     let executable = context.executable()?;
     let data_dir = &context.data_dir;
     if pv_fs::path_entry_exists(&data_dir.join("mysql")).map_err(|error| error.source)? {
@@ -122,7 +122,7 @@ fn run_initialize_insecure(
     executable: &Utf8Path,
     data_dir: &Utf8Path,
     artifact_path: &Utf8Path,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let status = Command::new(executable.as_std_path())
         .arg("--no-defaults")
         .arg("--initialize-insecure")

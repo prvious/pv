@@ -14,7 +14,7 @@ use state::{Database, ProjectConfigWatch, PvPaths, StateError, fs};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::reconciliation::{ReconciliationDebouncer, ReconciliationScope};
-use crate::{DaemonError, structured_log};
+use crate::{Result, structured_log};
 
 pub(crate) struct ProjectConfigWatcher {
     paths: PvPaths,
@@ -61,7 +61,7 @@ impl ProjectConfigWatcher {
     pub(crate) fn start(
         paths: PvPaths,
         database: &Database,
-    ) -> Result<(Arc<Self>, UnboundedReceiver<WatchMessage>), DaemonError> {
+    ) -> Result<(Arc<Self>, UnboundedReceiver<WatchMessage>)> {
         let (messages, receiver) = unbounded_channel();
         let events = messages.clone();
         // notify calls this on its own thread, which a reload stops while it holds the watch
@@ -107,7 +107,7 @@ impl ProjectConfigWatcher {
         self: Arc<Self>,
         mut messages: UnboundedReceiver<WatchMessage>,
         debouncer: Arc<ReconciliationDebouncer>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         while let Some(message) = messages.recv().await {
             // One save is a dozen events. Checking them in one trip keeps their requests inside
             // one debounce window on a busy machine, where each trip to a blocking thread costs
@@ -311,9 +311,7 @@ fn worktree_entries(git: &Utf8Path) -> WorktreeEntries {
         .collect()
 }
 
-fn load_project_config_watches(
-    paths: &PvPaths,
-) -> Result<Option<Vec<ProjectConfigWatch>>, DaemonError> {
+fn load_project_config_watches(paths: &PvPaths) -> Result<Option<Vec<ProjectConfigWatch>>> {
     let Some(database) = Database::open_read_only(paths)? else {
         return Ok(None);
     };
@@ -463,7 +461,7 @@ mod tests {
     struct RunningWatcher {
         watcher: Arc<ProjectConfigWatcher>,
         scopes: UnboundedReceiver<ReconciliationScope>,
-        task: JoinHandle<Result<(), crate::DaemonError>>,
+        task: JoinHandle<crate::Result<()>>,
     }
 
     impl RunningWatcher {

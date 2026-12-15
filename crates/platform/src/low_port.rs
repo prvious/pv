@@ -3,9 +3,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+use crate::PlatformError;
 #[cfg(target_os = "macos")]
 use crate::command::run_system_command_output_with_timeout;
-use crate::{PlatformError, loopback_tcp_port_available};
+use crate::{Result, loopback_tcp_port_available};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -58,7 +60,7 @@ impl LowPortState {
 }
 
 /// Root decides availability with a bind probe; listener inspection supplies diagnostics only.
-pub(crate) fn inspect_loopback_ports(ports: &[u16]) -> Result<LowPortInspection, PlatformError> {
+pub(crate) fn inspect_loopback_ports(ports: &[u16]) -> Result<LowPortInspection> {
     let mut inspection = LowPortInspection {
         ports: ports
             .iter()

@@ -1,19 +1,19 @@
 use rustix::fs::{Access, FileType, access, stat};
 
-use crate::PlatformError;
 use crate::daemon_registration::check_user_manager;
 use crate::helper::SUDO_EXECUTABLE;
+use crate::{PlatformError, Result};
 
 mod resolved;
 
 /// Checks that systemd-resolved is active and that `/etc/resolv.conf` sends lookups to it first.
-pub fn check_linux_resolved_stub() -> Result<(), PlatformError> {
+pub fn check_linux_resolved_stub() -> Result<()> {
     resolved::check_stub()
 }
 
 /// Checks what Linux setup needs and a plain host may lack: sudo, certutil, the user's systemd
 /// session and systemd-resolved.
-pub fn check_linux_setup_host() -> Result<(), PlatformError> {
+pub fn check_linux_setup_host() -> Result<()> {
     require_executable(SUDO_EXECUTABLE).map_err(|error| {
         PlatformError::SystemIntegration(format!(
             "{error}; install the sudo package before running `pv setup`"
@@ -32,7 +32,7 @@ pub fn check_linux_setup_host() -> Result<(), PlatformError> {
     resolved::check_active()
 }
 
-fn require_executable(path: &str) -> Result<(), PlatformError> {
+fn require_executable(path: &str) -> Result<()> {
     let metadata = stat(path).map_err(|error| {
         PlatformError::SystemIntegration(format!("could not inspect executable {path}: {error}"))
     })?;

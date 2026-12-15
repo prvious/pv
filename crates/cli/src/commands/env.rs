@@ -1,6 +1,6 @@
 use crate::args::EnvArgs;
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteResult};
 use crate::output::Streams;
 use crate::shell::Shell;
 
@@ -8,7 +8,7 @@ pub(crate) fn run(
     args: EnvArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let shell = match args.shell {
         Some(shell) => shell,
         None => detect_shell(environment)?,

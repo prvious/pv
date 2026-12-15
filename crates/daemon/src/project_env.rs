@@ -16,7 +16,7 @@ use state::{
     installed_release,
 };
 
-use crate::DaemonError;
+use crate::{DaemonError, Result};
 
 use crate::hooks::DaemonHooks;
 use crate::managed_resources::{RuntimeCatalog, artifact_track};
@@ -80,7 +80,7 @@ pub(crate) async fn apply_project_env(
     catalog: &RuntimeCatalog,
     demand: &SystemDemand,
     stage: ProjectApplyStage<'_>,
-) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
+) -> Result<ProjectEnvReconciliationSummary> {
     let result = reconcile_project(paths, database, project_id, catalog, demand, stage).await;
     match result {
         // No project row exists, so there is no env to attribute a failure to;
@@ -110,7 +110,7 @@ pub(crate) struct SystemDemand {
 }
 
 impl SystemDemand {
-    pub(crate) fn discover(paths: &PvPaths) -> Result<Self, DaemonError> {
+    pub(crate) fn discover(paths: &PvPaths) -> Result<Self> {
         let mut demand = Self::default();
         demand.discover_new_projects(paths)?;
         Ok(demand)
@@ -118,7 +118,7 @@ impl SystemDemand {
 
     /// Pin each Project's demand once. A Project linked during Resources can require a
     /// second pass, but an existing selection must survive a manifest refresh.
-    pub(crate) fn discover_new_projects(&mut self, paths: &PvPaths) -> Result<bool, DaemonError> {
+    pub(crate) fn discover_new_projects(&mut self, paths: &PvPaths) -> Result<bool> {
         let database = Database::open(paths)?;
         let mut added_resources = false;
         for project in database.projects()? {
@@ -139,7 +139,7 @@ pub(crate) fn discover_project_demand(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
-) -> Result<(BTreeSet<ResourceTrack>, Option<ProjectSelections>), DaemonError> {
+) -> Result<(BTreeSet<ResourceTrack>, Option<ProjectSelections>)> {
     // A failed discovery keeps the last applied tracks alive, but cannot pin
     // selections or promise that Resources installed the current PHP pair.
     let Ok((tracks, selections)) = current_project_selections(paths, database, project) else {
@@ -156,7 +156,7 @@ fn current_project_selections(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
-) -> Result<(BTreeSet<ResourceTrack>, ProjectSelections), DaemonError> {
+) -> Result<(BTreeSet<ResourceTrack>, ProjectSelections)> {
     let file = ProjectConfigFile::read_from_root(&project.path)?;
     let candidate = project_with_config_mode(project, &file.config);
     let (plan, php_track) = plan_project(paths, database, &candidate, &file, None)?;
@@ -183,7 +183,7 @@ fn plan_project(
     project: &ProjectRecord,
     file: &ProjectConfigFile,
     discovery: Option<&ProjectSelections>,
-) -> Result<(Vec<PlannedResource>, Option<ProjectPhpTrackDemand>), DaemonError> {
+) -> Result<(Vec<PlannedResource>, Option<ProjectPhpTrackDemand>)> {
     let plan = plan_project_resources(paths, database, project, file, discovery)?;
     let php = maybe_resolve_project_php_track(
         paths,
@@ -202,7 +202,7 @@ async fn reconcile_project(
     catalog: &RuntimeCatalog,
     demand: &SystemDemand,
     stage: ProjectApplyStage<'_>,
-) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
+) -> Result<ProjectEnvReconciliationSummary> {
     // Another command may have changed or unlinked this Project since discovery.
     let project = &database.require_project(project_id)?;
     let discovered_demand = demand.projects.get(project_id).and_then(Option::as_ref);
@@ -394,7 +394,7 @@ fn maintain_existing_project_tls_after_config_error(
     }
 }
 
-fn ensure_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<(), DaemonError> {
+fn ensure_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
     let primary_hostname = project.served_hostname()?;
     let ca_certificate_pem = state::fs::read_to_string(&paths.ca_certificate())?;
     let ca_private_key_pem = state::fs::read_to_string(&paths.ca_private_key())?;
@@ -423,7 +423,7 @@ pub(crate) fn project_tls_files_are_current(
     paths: &PvPaths,
     project: &ProjectRecord,
     ca_certificate_pem: &str,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let primary_hostname = project.served_hostname()?;
     let certificate_pem =
         state::fs::read_optional_to_string(&paths.project_tls_certificate(&project.id))?;
@@ -444,7 +444,7 @@ pub(crate) fn project_tls_files_are_current(
 pub(crate) fn project_tls_artifact_exists(
     paths: &PvPaths,
     project: &ProjectRecord,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     Ok(
         state::fs::path_entry_exists(&paths.project_tls_certificate(&project.id))?
             || state::fs::path_entry_exists(&paths.project_tls_private_key(&project.id))?,
@@ -457,7 +457,7 @@ fn maybe_resolve_project_php_track(
     project: &ProjectRecord,
     config: &ProjectConfig,
     discovered: Option<&ProjectPhpTrackDemand>,
-) -> Result<Option<ProjectPhpTrackDemand>, DaemonError> {
+) -> Result<Option<ProjectPhpTrackDemand>> {
     let global = database.global_php_default_track()?;
     let php = config.php.as_ref();
     if php.is_none() && !config.serves_php() {
@@ -496,7 +496,7 @@ pub(crate) fn resolve_project_php_runtime(
     database: &Database,
     project: &ProjectRecord,
     config: &ProjectConfig,
-) -> Result<ResolvedPhpRuntime, DaemonError> {
+) -> Result<ResolvedPhpRuntime> {
     let global_version_selector = database.global_php_default_track()?;
     let track = selected_project_php_track(
         paths,
@@ -515,7 +515,7 @@ pub(crate) fn check_applied_dependencies(
     database: &Database,
     project: &ProjectRecord,
     recorded: &[ResourceTrack],
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let drift = || {
         DaemonError::ProjectEnvDependenciesNotApplied {
         project_id: project.id.clone(),
@@ -560,7 +560,7 @@ fn php_identity_matches_config(
     database: &Database,
     project: &ProjectRecord,
     config: &ProjectConfig,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let php_track = maybe_resolve_project_php_track(paths, database, project, config, None)?
         .map(|php| php.track);
     let applied = &project.php_runtime;
@@ -584,7 +584,7 @@ fn selected_project_php_track(
     global_version_selector: Option<&str>,
     project: &ProjectRecord,
     php: Option<&config::PhpConfig>,
-) -> Result<String, DaemonError> {
+) -> Result<String> {
     let selector = php.and_then(config::PhpConfig::version_selector);
     let fallback = if selector.is_some()
         || (!paths.downloads().join("manifest.json").exists() && global_version_selector.is_none())
@@ -616,7 +616,7 @@ fn resolve_project_php_runtime_for_track(
     database: &Database,
     config: &ProjectConfig,
     track: String,
-) -> Result<ResolvedPhpRuntime, DaemonError> {
+) -> Result<ResolvedPhpRuntime> {
     let resolution = resolve_project_php_extensions(database, config, &track)?;
     let loaded_extensions = resolution
         .loaded
@@ -642,13 +642,13 @@ pub fn resolve_project_php_extensions(
     database: &Database,
     config: &ProjectConfig,
     track: &str,
-) -> Result<PhpExtensionResolution, DaemonError> {
+) -> Result<PhpExtensionResolution> {
     let requested = config.requested_php_extensions();
     if requested.is_empty() {
         return Ok(PhpExtensionResolution::default());
     }
     let tracks = database.managed_resource_tracks()?;
-    let read_catalog = |resource_name| -> Result<_, DaemonError> {
+    let read_catalog = |resource_name| -> Result<_> {
         Ok(installed_release(&tracks, resource_name, track)
             .map(|release| read_php_extension_metadata(release, resource_name))
             .transpose()?
@@ -669,7 +669,7 @@ pub fn resolve_project_php_extensions(
 fn require_project_artifacts<'a>(
     database: &Database,
     required: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut required = required.into_iter().peekable();
     if required.peek().is_none() {
         return Ok(());
@@ -689,9 +689,9 @@ fn require_project_artifacts<'a>(
 fn record_project_php_runtime_resource_requirements(
     database: &mut Database,
     track: &str,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let pair = ["php", "frankenphp"];
-    let check_removal = |records: &[ManagedResourceTrackRecord]| -> Result<(), DaemonError> {
+    let check_removal = |records: &[ManagedResourceTrackRecord]| -> Result<()> {
         for name in pair {
             artifact_track(records, name, track)?;
         }
@@ -709,7 +709,7 @@ pub(crate) fn plan_project_resources(
     project: &ProjectRecord,
     config_file: &ProjectConfigFile,
     discovered_demand: Option<&ProjectSelections>,
-) -> Result<Vec<PlannedResource>, DaemonError> {
+) -> Result<Vec<PlannedResource>> {
     let config = &config_file.config;
     if project.mode == ProjectMode::Served && config.serve {
         database.validate_project_primary_hostname(&project.id, project.served_hostname()?)?;
@@ -773,7 +773,7 @@ fn resolved_project_resource_track(
     resource_name: &ResourceName,
     selector: Option<&str>,
     existing_track: Option<&str>,
-) -> Result<String, DaemonError> {
+) -> Result<String> {
     match (
         selector.map(TrackSelector::parse).transpose()?,
         existing_track,
@@ -786,7 +786,7 @@ fn resolved_project_resource_track(
     }
 }
 
-fn load_cached_artifact_manifest(paths: &PvPaths) -> Result<ArtifactManifest, DaemonError> {
+fn load_cached_artifact_manifest(paths: &PvPaths) -> Result<ArtifactManifest> {
     let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
     for warning in manifest.warnings() {
         structured_log::artifact_manifest_warning(paths, warning);
@@ -798,7 +798,7 @@ fn apply_project_resource_plan(
     database: &mut Database,
     project_id: &str,
     plan: &[PlannedResource],
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let removed = database
         .replace_project_managed_resources(project_id, plan.iter().map(|(resource, _)| resource))?;
     let mut replace = |resource: &ResourceTrack, allocations: &[(&str, &str)]| {
@@ -830,7 +830,7 @@ fn render_project_env(
     file: &ProjectConfigFile,
     plan: &[PlannedResource],
     has_warnings: bool,
-) -> Result<(&'static str, &'static str), DaemonError> {
+) -> Result<(&'static str, &'static str)> {
     let config = &file.config;
     let mapped = config.has_env_mappings();
     let rendered = if mapped {
@@ -876,7 +876,7 @@ pub(crate) fn planned_allocations(
     database: &Database,
     project: &ProjectRecord,
     (resource, names): &PlannedResource,
-) -> Result<Vec<ResourceAllocationRecord>, DaemonError> {
+) -> Result<Vec<ResourceAllocationRecord>> {
     let mut allocations = database.resource_allocations(&project.id, &resource.resource_name)?;
     allocations.retain(|record| {
         record.track == resource.track && names.contains_key(&record.allocation_name)
@@ -890,7 +890,7 @@ fn project_env_context_for_plan(
     project: &ProjectRecord,
     config: &ProjectConfig,
     plan: &[PlannedResource],
-) -> Result<ProjectEnvContext, DaemonError> {
+) -> Result<ProjectEnvContext> {
     let mut resources = BTreeMap::new();
 
     for entry @ (resource, names) in plan {
@@ -959,7 +959,7 @@ pub(crate) fn record_project_env_failure(
     database: &mut Database,
     project_id: &str,
     message: &str,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     database.record_project_env_observed_snapshot(
         project_id,
         ProjectEnvObservedStatus::Failed,

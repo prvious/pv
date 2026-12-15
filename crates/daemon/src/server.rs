@@ -26,7 +26,7 @@ use crate::health::{
 use crate::hooks::DaemonHooks;
 use crate::ipc::{LocalListener, LocalStream};
 use crate::jobs::{
-    JobError, ScheduledReconciliation, complete_queued_background_reconciliation_job,
+    JobError, JobResult, ScheduledReconciliation, complete_queued_background_reconciliation_job,
     enqueue_background_reconciliation_job, record_background_reconciliation_error, run_job,
 };
 use crate::managed_resources::RuntimeCatalog;
@@ -35,7 +35,7 @@ use crate::reconciliation::{
 };
 use crate::structured_log;
 use crate::watcher::{ProjectConfigWatcher, WatchMessage};
-use crate::{DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration};
+use crate::{DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, Result};
 use protocol::{
     DaemonCommand, DaemonRequest, DaemonResponse, DaemonTransport, PROTOCOL_VERSION, write_line,
 };
@@ -62,7 +62,7 @@ pub(crate) async fn serve(
         Arc<ProjectConfigWatcher>,
         mpsc::UnboundedReceiver<WatchMessage>,
     ),
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut connections = JoinSet::new();
     let mut background_tasks = JoinSet::new();
     let hooks = DaemonHooks::new(paths.clone());
@@ -86,7 +86,7 @@ pub(crate) async fn serve(
     let mut watcher_task =
         tokio::spawn(project_config_watcher.run(watch_messages, debouncer.clone()));
     let mut watcher_task_finished = false;
-    let mut runtime_health_task: Option<JoinHandle<Result<RuntimeHealthScan, DaemonError>>> = None;
+    let mut runtime_health_task: Option<JoinHandle<Result<RuntimeHealthScan>>> = None;
     let mut recovery_backoff = RuntimeRecoveryBackoff::default();
     let mut next_health_scan: Option<Instant> = None;
     let dns_repair = host.dns_repair;
@@ -249,7 +249,7 @@ fn enqueue_runtime_recovery_job(
     now: Instant,
     scan: &RuntimeHealthScan,
     scope: &ReconciliationScope,
-) -> Result<Option<EnqueueResult>, JobError> {
+) -> JobResult<Option<EnqueueResult>> {
     let result =
         enqueue_background_reconciliation_job(queue, scope.clone()).map_err(JobError::admission)?;
     if matches!(&result, Some(EnqueueResult::Queued(_))) {
@@ -261,16 +261,16 @@ fn enqueue_runtime_recovery_job(
 
 fn handle_startup_task_result(
     paths: &PvPaths,
-    result: Result<Result<(), JobError>, tokio::task::JoinError>,
-) -> Result<(), DaemonError> {
+    result: std::result::Result<JobResult<()>, tokio::task::JoinError>,
+) -> Result<()> {
     handle_background_reconciliation_result(paths, "system", result?)
 }
 
 fn handle_background_reconciliation_result(
     paths: &PvPaths,
     scope: &str,
-    result: Result<(), JobError>,
-) -> Result<(), DaemonError> {
+    result: JobResult<()>,
+) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
         Err(JobError::Execution {
@@ -313,7 +313,7 @@ impl ServerJobs {
         self,
         request: ScheduledReconciliation,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<(), JobError> {
+    ) -> JobResult<()> {
         request
             .run(
                 &self.gateway_listeners,
@@ -374,7 +374,7 @@ impl ServerJobs {
         }
     }
 
-    async fn handle_connection(self, stream: LocalStream) -> Result<(), DaemonError> {
+    async fn handle_connection(self, stream: LocalStream) -> Result<()> {
         let mut transport = protocol::transport(stream);
         let request = match read_request_line(&mut transport).await {
             Ok(Some(line)) => serde_json::from_str::<DaemonRequest>(&line).map_err(|error| {
@@ -446,7 +446,7 @@ impl ServerJobs {
 
 async fn read_request_line<Stream>(
     transport: &mut DaemonTransport<Stream>,
-) -> Result<Option<String>, DaemonError>
+) -> Result<Option<String>>
 where
     Stream: AsyncRead + Unpin,
 {
@@ -483,7 +483,7 @@ struct OpenSslCaHealth {
 
 #[cfg(target_os = "macos")]
 impl OpenSslCaHealth {
-    fn repair_if_needed(&mut self, paths: &PvPaths) -> Result<bool, PlatformError> {
+    fn repair_if_needed(&mut self, paths: &PvPaths) -> platform::Result<bool> {
         let certificate = paths.ca_certificate();
         let CaFileState::Current(metadata) =
             inspect_local_ca_files(&certificate, &paths.ca_private_key())
@@ -507,7 +507,7 @@ impl OpenSslCaHealth {
         }
     }
 
-    fn report(&mut self, paths: &PvPaths, result: Result<bool, String>) {
+    fn report(&mut self, paths: &PvPaths, result: std::result::Result<bool, String>) {
         match result {
             Ok(repaired) => {
                 let failure_cleared = self.last_error.take().is_some();

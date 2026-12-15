@@ -23,14 +23,14 @@ pub use database::{
     WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
     installed_release, php_runtime_input, php_runtime_key, validate_worktree_id,
 };
-pub use error::StateError;
+pub use error::{Result, StateError};
 pub use paths::PvPaths;
 pub use update_lock::{
     HelperLifecycleLock, JobsLock, MonitorReservation, RuntimeLifecycleLock, UpdateLock,
 };
 
 /// UTC to the second, shared by database rows, runtime metadata and daemon logs.
-pub fn timestamp() -> Result<String, time::error::Format> {
+pub fn timestamp() -> std::result::Result<String, time::error::Format> {
     time::OffsetDateTime::now_utc().format(time::macros::format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
     ))
@@ -47,7 +47,7 @@ pub mod testing {
     use crate::{
         Database, EnvContextValues, LinkDiscoveredProjectInput, LinkProjectInput,
         ProjectEnvObservedStatus, ProjectMode, ProjectReconciliationStateInput, ProjectRecord,
-        PvPaths, StateError,
+        PvPaths, Result,
     };
 
     /// Keep the temporary directory alive while using the isolated PV home inside it.
@@ -144,21 +144,18 @@ pub mod testing {
         }
     }
 
-    pub fn open_with_migrations(
-        paths: &PvPaths,
-        migrations: &[Migration],
-    ) -> Result<Database, StateError> {
+    pub fn open_with_migrations(paths: &PvPaths, migrations: &[Migration]) -> Result<Database> {
         Database::open_with_migrations(paths, migrations)
     }
 
-    pub fn query_i64(database: &Database, sql: &str) -> Result<i64, StateError> {
+    pub fn query_i64(database: &Database, sql: &str) -> Result<i64> {
         database.query_i64(sql)
     }
 
     pub fn transaction<T>(
         database: &mut Database,
         operation: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
-    ) -> Result<T, StateError> {
+    ) -> Result<T> {
         database.transaction(operation)
     }
 }

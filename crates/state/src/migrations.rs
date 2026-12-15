@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, Transaction, params};
 
-use crate::{PvPaths, StateError, backup};
+use crate::{PvPaths, Result, StateError, backup};
 
 // Keep the stored version and name tied to the SQL filename at compile time.
 macro_rules! migration {
@@ -61,7 +61,7 @@ pub(crate) fn run(
     connection: &mut Connection,
     migrations: &[Migration],
     database_existed: bool,
-) -> Result<(), StateError> {
+) -> Result<()> {
     let pending = pending(connection, migrations)?;
     if pending.is_empty() {
         connection.execute_batch(MIGRATION_TABLE_SQL)?;
@@ -84,10 +84,7 @@ pub(crate) fn run(
     Ok(())
 }
 
-pub(crate) fn pending(
-    connection: &Connection,
-    migrations: &[Migration],
-) -> Result<Vec<Migration>, StateError> {
+pub(crate) fn pending(connection: &Connection, migrations: &[Migration]) -> Result<Vec<Migration>> {
     let applied = applied_migrations(connection)?;
     let mut pending = Vec::new();
     for &migration in migrations {
@@ -114,7 +111,7 @@ CREATE TABLE IF NOT EXISTS pv_migrations (
 );
 "#;
 
-fn apply_migration(transaction: &Transaction<'_>, migration: Migration) -> Result<(), StateError> {
+fn apply_migration(transaction: &Transaction<'_>, migration: Migration) -> Result<()> {
     let failed = |source| StateError::MigrationFailed {
         version: migration.version,
         name: migration.name,
@@ -128,7 +125,7 @@ fn apply_migration(transaction: &Transaction<'_>, migration: Migration) -> Resul
     Ok(())
 }
 
-fn applied_migrations(connection: &Connection) -> Result<BTreeMap<i64, String>, StateError> {
+fn applied_migrations(connection: &Connection) -> Result<BTreeMap<i64, String>> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'pv_migrations')",
         [],

@@ -13,7 +13,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
-use crate::{PvPaths, StateError, fs, migrations, timestamp};
+use crate::{PvPaths, Result, StateError, fs, migrations, timestamp};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const RECENT_JOB_LIMIT: i64 = 100;
@@ -153,7 +153,7 @@ macro_rules! stored_status {
                 }
             }
 
-            fn from_database($field: String) -> Result<Self, StateError> {
+            fn from_database($field: String) -> Result<Self> {
                 match $field.as_str() {
                     $($value => Ok(Self::$variant),)+
                     _ => Err(StateError::$error { $field }),
@@ -419,7 +419,7 @@ impl ProjectMode {
         }
     }
 
-    fn from_database(serves_http: i64) -> Result<Self, StateError> {
+    fn from_database(serves_http: i64) -> Result<Self> {
         match serves_http {
             1 => Ok(Self::Served),
             0 => Ok(Self::ResourceOnly),
@@ -466,7 +466,7 @@ impl ProjectRecord {
             .unwrap_or_else(|| format!("{}.test", self.slug))
     }
 
-    pub fn served_hostname(&self) -> Result<&str, StateError> {
+    pub fn served_hostname(&self) -> Result<&str> {
         self.primary_hostname
             .as_deref()
             .ok_or_else(|| StateError::ProjectNotServed {
@@ -606,7 +606,7 @@ pub struct ProjectEnvWarning {
 }
 
 impl ProjectEnvWarning {
-    fn validate(&self) -> Result<(), StateError> {
+    fn validate(&self) -> Result<()> {
         for (kind, value) in [("kind", &self.kind), ("message", &self.message)] {
             if value.trim().is_empty() {
                 return Err(StateError::InvalidProjectEnvObservedWarning {
@@ -653,7 +653,7 @@ pub struct RuntimeObservedStateRecord {
     pub observed_at: String,
 }
 
-pub fn php_runtime_key(track: &str, loaded_extensions: &[String]) -> Result<String, StateError> {
+pub fn php_runtime_key(track: &str, loaded_extensions: &[String]) -> Result<String> {
     validate_project_php_track(track)?;
     PhpExtensions::Loaded.validate(loaded_extensions)?;
     let mut names: Vec<_> = loaded_extensions.iter().map(String::as_str).collect();
@@ -712,11 +712,11 @@ macro_rules! select_allocations {
 }
 
 impl Database {
-    pub fn open(paths: &PvPaths) -> Result<Self, StateError> {
+    pub fn open(paths: &PvPaths) -> Result<Self> {
         Self::open_with_migrations(paths, migrations::DEFAULT_MIGRATIONS)
     }
 
-    pub fn open_read_only(paths: &PvPaths) -> Result<Option<Self>, StateError> {
+    pub fn open_read_only(paths: &PvPaths) -> Result<Option<Self>> {
         if !paths.db().exists() {
             return Ok(None);
         }
@@ -730,7 +730,7 @@ impl Database {
     /// Opens `pv.db` read-only when it exists and has every migration applied, so a command that
     /// only reads state writes nothing, including where `~/.pv` is read-only. `None` means the
     /// caller must use [`Database::open`] to create or migrate it.
-    pub fn open_current_read_only(paths: &PvPaths) -> Result<Option<Self>, StateError> {
+    pub fn open_current_read_only(paths: &PvPaths) -> Result<Option<Self>> {
         let Some(database) = Self::open_read_only(paths)? else {
             return Ok(None);
         };
@@ -744,7 +744,7 @@ impl Database {
     pub(crate) fn open_with_migrations(
         paths: &PvPaths,
         migrations: &[migrations::Migration],
-    ) -> Result<Self, StateError> {
+    ) -> Result<Self> {
         fs::ensure_layout(paths)?;
 
         let database_existed = paths.db().exists();
@@ -757,7 +757,7 @@ impl Database {
         Ok(Self { connection })
     }
 
-    pub fn inspect(&self) -> Result<DatabaseInspection, StateError> {
+    pub fn inspect(&self) -> Result<DatabaseInspection> {
         Ok(DatabaseInspection {
             busy_timeout_ms: self.pragma("busy_timeout")?,
             foreign_keys_enabled: self.pragma("foreign_keys")?,
@@ -773,7 +773,7 @@ impl Database {
         })
     }
 
-    pub fn start_job(&mut self, kind: &str, scope: &str) -> Result<JobRecord, StateError> {
+    pub fn start_job(&mut self, kind: &str, scope: &str) -> Result<JobRecord> {
         self.start_job_with_summary(kind, scope, None)
     }
 
@@ -782,7 +782,7 @@ impl Database {
         kind: &str,
         scope: &str,
         summary: Option<&str>,
-    ) -> Result<JobRecord, StateError> {
+    ) -> Result<JobRecord> {
         let started_at = timestamp()?;
         let transaction = self.begin_write()?;
         let job = start_job_in_transaction(&transaction, kind, scope, summary, started_at)?;
@@ -795,9 +795,9 @@ impl Database {
     pub fn record_hook_run(
         &mut self,
         scope: &str,
-        result: Result<&str, &str>,
+        result: std::result::Result<&str, &str>,
         verified: bool,
-    ) -> Result<String, StateError> {
+    ) -> Result<String> {
         let finished_at = timestamp()?;
         let (status, outcome) = terminal_job_status(result);
         let transaction = self.begin_write()?;
@@ -819,11 +819,11 @@ impl Database {
         Ok(id)
     }
 
-    pub fn complete_job(&mut self, id: &str, summary: &str) -> Result<(), StateError> {
+    pub fn complete_job(&mut self, id: &str, summary: &str) -> Result<()> {
         self.finish_job(id, Ok(summary), &[])
     }
 
-    pub fn fail_job(&mut self, id: &str, error: &str) -> Result<(), StateError> {
+    pub fn fail_job(&mut self, id: &str, error: &str) -> Result<()> {
         self.finish_job(id, Err(error), &[])
     }
 
@@ -832,9 +832,9 @@ impl Database {
     pub fn finish_job(
         &mut self,
         id: &str,
-        result: Result<&str, &str>,
+        result: std::result::Result<&str, &str>,
         subjects: &[JobDiagnosticSubject],
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         let (status, outcome) = terminal_job_status(result);
         let finished_at = timestamp()?;
         let transaction = self.connection.transaction()?;
@@ -866,7 +866,7 @@ impl Database {
         commit_job(transaction, id, subjects, outcome)
     }
 
-    pub fn fail_running_jobs(&mut self, error: &str) -> Result<usize, StateError> {
+    pub fn fail_running_jobs(&mut self, error: &str) -> Result<usize> {
         let finished_at = timestamp()?;
         self.transaction(|transaction| {
             let mut running = transaction
@@ -898,7 +898,7 @@ impl Database {
         })
     }
 
-    pub fn recent_jobs(&self) -> Result<Vec<JobRecord>, StateError> {
+    pub fn recent_jobs(&self) -> Result<Vec<JobRecord>> {
         let mut statement = self.connection.prepare(
             "SELECT id, kind, scope, status, started_at, finished_at, summary, error FROM jobs ORDER BY started_at DESC, id DESC LIMIT ?1",
         )?;
@@ -908,7 +908,7 @@ impl Database {
     }
 
     /// Reads a job by its accepted ID, including running jobs beyond the history display limit.
-    pub fn job(&self, id: &str) -> Result<Option<JobRecord>, StateError> {
+    pub fn job(&self, id: &str) -> Result<Option<JobRecord>> {
         query_optional(
             &self.connection,
             "SELECT id, kind, scope, status, started_at, finished_at, summary, error FROM jobs WHERE id = ?1",
@@ -918,7 +918,7 @@ impl Database {
     }
 
     /// Queued daemon hook runs also have running rows, so terminal runs see them before execution.
-    pub fn active_hook_job(&self, scope: &str) -> Result<Option<JobRecord>, StateError> {
+    pub fn active_hook_job(&self, scope: &str) -> Result<Option<JobRecord>> {
         query_optional(
             &self.connection,
             "SELECT id, kind, scope, status, started_at, finished_at, summary, error FROM jobs
@@ -928,7 +928,7 @@ impl Database {
         )
     }
 
-    pub fn unresolved_job_failures(&self) -> Result<Vec<UnresolvedJobFailure>, StateError> {
+    pub fn unresolved_job_failures(&self) -> Result<Vec<UnresolvedJobFailure>> {
         let jobs = self.recent_jobs()?;
         let jobs_by_id = jobs
             .iter()
@@ -985,7 +985,7 @@ impl Database {
         Ok(unresolved)
     }
 
-    fn hook_failure_is_linked(&self, subject: &JobDiagnosticSubject) -> Result<bool, StateError> {
+    fn hook_failure_is_linked(&self, subject: &JobDiagnosticSubject) -> Result<bool> {
         if let JobDiagnosticSubject::Other { kind, scope } = subject
             && kind == "hooks"
         {
@@ -1010,7 +1010,7 @@ impl Database {
         job: &JobRecord,
         subject: &JobDiagnosticSubject,
         runtime_states: &[RuntimeObservedStateRecord],
-    ) -> Result<bool, StateError> {
+    ) -> Result<bool> {
         let failure_at = job.finished_at.as_deref().unwrap_or(&job.started_at);
         let healthy_runtime = |runtime: RuntimeSubject| {
             runtime_states
@@ -1043,10 +1043,7 @@ impl Database {
         })
     }
 
-    pub fn link_project(
-        &mut self,
-        input: LinkProjectInput,
-    ) -> Result<LinkProjectResult, StateError> {
+    pub fn link_project(&mut self, input: LinkProjectInput) -> Result<LinkProjectResult> {
         validate_link_project_input(&input)?;
         let transaction = self.begin_write()?;
         let existing = project_by_path_in_connection(&transaction, &input.path)?;
@@ -1069,14 +1066,14 @@ impl Database {
     /// Unlinks a Project at the user's request. Unlinking a discovered worktree Project also stops
     /// PV from discovering that worktree again, and unlinking a source unlinks its discovered
     /// Projects too.
-    pub fn unlink_project(&mut self, project_id: &str) -> Result<(), StateError> {
+    pub fn unlink_project(&mut self, project_id: &str) -> Result<()> {
         self.unlink_project_in_transaction(project_id, false)
     }
 
     /// Unlinks a discovered worktree Project whose Git worktree is gone, and lists every
     /// allocation object it owned, on any track, for deletion. Its slug and generated names stay
     /// reserved until each object is deleted.
-    pub fn remove_discovered_project(&mut self, project_id: &str) -> Result<(), StateError> {
+    pub fn remove_discovered_project(&mut self, project_id: &str) -> Result<()> {
         self.unlink_project_in_transaction(project_id, true)
     }
 
@@ -1084,7 +1081,7 @@ impl Database {
         &mut self,
         project_id: &str,
         removed_by_git: bool,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         let transaction = self.begin_write()?;
         let project = require_project(&transaction, project_id)?;
         if removed_by_git {
@@ -1139,7 +1136,7 @@ impl Database {
     pub fn link_discovered_project(
         &mut self,
         input: LinkDiscoveredProjectInput,
-    ) -> Result<ProjectRecord, StateError> {
+    ) -> Result<ProjectRecord> {
         validate_project_path("path", &input.path)?;
         validate_project_path("config path", &input.config_path)?;
         validate_worktree_id(&input.worktree_id)?;
@@ -1175,7 +1172,7 @@ impl Database {
         project_id: &str,
         path: &Utf8Path,
         config_path: &Utf8Path,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         validate_project_path("path", path)?;
         validate_project_path("config path", config_path)?;
         let moved = self.connection.execute(
@@ -1195,10 +1192,7 @@ impl Database {
         require_project_match(project_id, moved != 0)
     }
 
-    pub fn discovered_projects(
-        &self,
-        source_project_id: &str,
-    ) -> Result<Vec<ProjectRecord>, StateError> {
+    pub fn discovered_projects(&self, source_project_id: &str) -> Result<Vec<ProjectRecord>> {
         self.connection
             .prepare(select_projects!(
                 "WHERE source_project_id = ?1 ORDER BY worktree_id"
@@ -1208,7 +1202,7 @@ impl Database {
     }
 
     /// Worktrees the user unlinked. Discovery skips them until Git drops them.
-    pub fn worktree_opt_outs(&self) -> Result<BTreeMap<String, BTreeSet<String>>, StateError> {
+    pub fn worktree_opt_outs(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
         let mut statement = self
             .connection
             .prepare("SELECT source_project_id, worktree_id FROM worktree_opt_outs")?;
@@ -1225,7 +1219,7 @@ impl Database {
         &mut self,
         source_project_id: &str,
         worktree_id: &str,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         self.connection.execute(
             "DELETE FROM worktree_opt_outs WHERE source_project_id = ?1 AND worktree_id = ?2",
             params![source_project_id, worktree_id],
@@ -1239,7 +1233,7 @@ impl Database {
         &self,
         folder: &Utf8Path,
         commands: impl IntoIterator<Item = &'a String>,
-    ) -> Result<Vec<String>, StateError> {
+    ) -> Result<Vec<String>> {
         let mut approved = self
             .connection
             .prepare("SELECT 1 FROM hook_approvals WHERE folder = ?1 AND command = ?2")?;
@@ -1260,7 +1254,7 @@ impl Database {
         &mut self,
         folder: &Utf8Path,
         commands: impl IntoIterator<Item = &'a String>,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         let approved_at = timestamp()?;
         let transaction = self.begin_write()?;
         for command in commands {
@@ -1276,7 +1270,7 @@ impl Database {
     }
 
     /// Allocation objects of removed worktree Projects that PV still has to delete.
-    pub fn pending_cleanups(&self) -> Result<Vec<PendingCleanupRecord>, StateError> {
+    pub fn pending_cleanups(&self) -> Result<Vec<PendingCleanupRecord>> {
         self.query_all(
             "SELECT resource_name, track, generated_name, last_error
             FROM pending_cleanups
@@ -1295,7 +1289,7 @@ impl Database {
     /// Forgets cleanups whose names a linked Project owns again, on its current track or as a
     /// retired allocation, so cleanup never deletes that Project's object. Only a previous PV
     /// version, which ignores the list, hands one out.
-    pub fn forget_reclaimed_cleanups(&mut self) -> Result<(), StateError> {
+    pub fn forget_reclaimed_cleanups(&mut self) -> Result<()> {
         self.connection.execute(
             "DELETE FROM pending_cleanups
             WHERE EXISTS (
@@ -1316,7 +1310,7 @@ impl Database {
     }
 
     /// Forgets a cleanup whose object is deleted, which also frees its names.
-    pub fn complete_cleanup(&mut self, cleanup: &PendingCleanupRecord) -> Result<(), StateError> {
+    pub fn complete_cleanup(&mut self, cleanup: &PendingCleanupRecord) -> Result<()> {
         self.connection.execute(
             "DELETE FROM pending_cleanups
             WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3",
@@ -1330,7 +1324,7 @@ impl Database {
         &mut self,
         cleanup: &PendingCleanupRecord,
         error: &str,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         self.connection.execute(
             "UPDATE pending_cleanups
             SET last_error = ?4
@@ -1350,15 +1344,11 @@ impl Database {
         &self,
         project_id: &str,
         primary_hostname: &str,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         validate_project_hostname_owner(&self.connection, project_id, primary_hostname)
     }
 
-    pub fn validate_project_proxy_port(
-        &self,
-        project_id: &str,
-        port: u16,
-    ) -> Result<(), StateError> {
+    pub fn validate_project_proxy_port(&self, project_id: &str, port: u16) -> Result<()> {
         validate_project_proxy_port_owner(&self.connection, project_id, port)
     }
 
@@ -1366,7 +1356,7 @@ impl Database {
         &mut self,
         project_id: &str,
         runtime: &ProjectPhpRuntimeInput,
-    ) -> Result<ProjectRecord, StateError> {
+    ) -> Result<ProjectRecord> {
         EncodedPhpRuntime::encode(Some(runtime))?.write(&self.connection, project_id)?;
 
         self.require_project(project_id)
@@ -1377,7 +1367,7 @@ impl Database {
     pub fn finalize_project_reconciliation(
         &mut self,
         input: ProjectReconciliationStateInput,
-    ) -> Result<(ProjectRecord, Option<String>), StateError> {
+    ) -> Result<(ProjectRecord, Option<String>)> {
         // Read the link under the write lock so a concurrent relink keeps its hostname and original path.
         let transaction = self.begin_write()?;
         let project = require_project(&transaction, &input.project_id)?;
@@ -1442,19 +1432,19 @@ impl Database {
         Ok((project, setup_job))
     }
 
-    pub fn project_by_id(&self, project_id: &str) -> Result<Option<ProjectRecord>, StateError> {
+    pub fn project_by_id(&self, project_id: &str) -> Result<Option<ProjectRecord>> {
         project_by_id_in_connection(&self.connection, project_id)
     }
 
-    pub fn require_project(&self, project_id: &str) -> Result<ProjectRecord, StateError> {
+    pub fn require_project(&self, project_id: &str) -> Result<ProjectRecord> {
         require_project(&self.connection, project_id)
     }
 
-    pub fn project_by_path(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>, StateError> {
+    pub fn project_by_path(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>> {
         project_by_path_in_connection(&self.connection, path)
     }
 
-    pub fn project_by_hostname(&self, hostname: &str) -> Result<Option<ProjectRecord>, StateError> {
+    pub fn project_by_hostname(&self, hostname: &str) -> Result<Option<ProjectRecord>> {
         query_optional(
             &self.connection,
             select_projects!(
@@ -1466,7 +1456,7 @@ impl Database {
         )
     }
 
-    pub fn project_by_slug(&self, slug: &str) -> Result<Option<ProjectRecord>, StateError> {
+    pub fn project_by_slug(&self, slug: &str) -> Result<Option<ProjectRecord>> {
         query_optional(
             &self.connection,
             select_projects!("WHERE project_slug = ?1"),
@@ -1478,10 +1468,7 @@ impl Database {
     /// The nearest linked Project at or above `path`, within the Git checkout holding `path`. A
     /// linked worktree, submodule or nested repository inside a linked Project never resolves to
     /// that Project.
-    pub fn nearest_project_for_path(
-        &self,
-        path: &Utf8Path,
-    ) -> Result<Option<ProjectRecord>, StateError> {
+    pub fn nearest_project_for_path(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>> {
         let checkout_root = fs::git_checkout_root(path)?;
 
         Ok(self
@@ -1492,11 +1479,11 @@ impl Database {
             .max_by_key(|project| project.path.as_str().len()))
     }
 
-    pub fn projects(&self) -> Result<Vec<ProjectRecord>, StateError> {
+    pub fn projects(&self) -> Result<Vec<ProjectRecord>> {
         self.query_all(select_projects!("ORDER BY project_slug"), project_from_row)
     }
 
-    pub fn global_php_default_track(&self) -> Result<Option<String>, StateError> {
+    pub fn global_php_default_track(&self) -> Result<Option<String>> {
         let track = self
             .connection
             .query_row(
@@ -1509,7 +1496,7 @@ impl Database {
         Ok(track)
     }
 
-    pub fn record_global_php_default_track(&mut self, track: &str) -> Result<(), StateError> {
+    pub fn record_global_php_default_track(&mut self, track: &str) -> Result<()> {
         validate_concrete_track(track)?;
 
         let updated_at = timestamp()?;
@@ -1525,7 +1512,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn initialize_global_php_default_track(&mut self, track: &str) -> Result<(), StateError> {
+    pub fn initialize_global_php_default_track(&mut self, track: &str) -> Result<()> {
         validate_concrete_track(track)?;
         self.connection.execute(
             "INSERT INTO global_php_default_track (id, track, updated_at)
@@ -1543,7 +1530,7 @@ impl Database {
         &mut self,
         project_id: &str,
         requirements: impl IntoIterator<Item = &'a ResourceTrack>,
-    ) -> Result<Vec<ResourceTrack>, StateError> {
+    ) -> Result<Vec<ResourceTrack>> {
         let requirements = requirements.into_iter().collect::<Vec<_>>();
         let mut desired_resources = BTreeSet::new();
         for requirement in &requirements {
@@ -1595,10 +1582,7 @@ impl Database {
         Ok(removed)
     }
 
-    pub fn project_managed_resources(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<ResourceTrack>, StateError> {
+    pub fn project_managed_resources(&self, project_id: &str) -> Result<Vec<ResourceTrack>> {
         project_managed_resources_in_connection(&self.connection, project_id)
     }
 
@@ -1606,7 +1590,7 @@ impl Database {
         &self,
         resource_name: &str,
         track: &str,
-    ) -> Result<Vec<ProjectRecord>, StateError> {
+    ) -> Result<Vec<ProjectRecord>> {
         validate_resource_track(resource_name, track)?;
         let mut statement = self.connection.prepare(select_projects!(
             "INNER JOIN project_managed_resources
@@ -1620,7 +1604,7 @@ impl Database {
             .collect()
     }
 
-    pub fn php_runtime_is_demanded(&self, runtime_key: &str) -> Result<bool, StateError> {
+    pub fn php_runtime_is_demanded(&self, runtime_key: &str) -> Result<bool> {
         validate_php_runtime_key(runtime_key)?;
         let mut statement = self.connection.prepare(
             "SELECT id, desired_php_track, desired_php_loaded_extensions_json
@@ -1648,7 +1632,7 @@ impl Database {
         &mut self,
         resource_name: &str,
         track: &str,
-    ) -> Result<ManagedResourceTrackRecord, StateError> {
+    ) -> Result<ManagedResourceTrackRecord> {
         validate_resource_track(resource_name, track)?;
 
         write_track_intent(
@@ -1667,7 +1651,7 @@ impl Database {
         &mut self,
         resource_name: &str,
         track: &str,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         validate_resource_track(resource_name, track)?;
 
         self.connection.execute(
@@ -1690,7 +1674,7 @@ impl Database {
     pub fn record_managed_resource_tracks_desired(
         &mut self,
         tracks: &[ResourceTrack],
-    ) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
+    ) -> Result<Vec<ManagedResourceTrackRecord>> {
         for track in tracks {
             validate_resource_track(&track.resource_name, &track.track)?;
         }
@@ -1709,7 +1693,7 @@ impl Database {
         tracks: &[ResourceTrack],
         prune: bool,
         force: bool,
-    ) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
+    ) -> Result<Vec<ManagedResourceTrackRecord>> {
         for track in tracks {
             validate_resource_track(&track.resource_name, &track.track)?;
         }
@@ -1736,7 +1720,7 @@ impl Database {
         track: &str,
         installed_version: &str,
         current_artifact_path: &Utf8Path,
-    ) -> Result<ManagedResourceTrackRecord, StateError> {
+    ) -> Result<ManagedResourceTrackRecord> {
         validate_resource_track(resource_name, track)?;
         validate_managed_resource_identity("artifact version", installed_version)?;
 
@@ -1757,7 +1741,7 @@ impl Database {
     pub fn record_managed_resource_tracks_desired_and_installed(
         &mut self,
         installs: &[ManagedResourceTrackInstallInput<'_>],
-    ) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
+    ) -> Result<Vec<ManagedResourceTrackRecord>> {
         for install in installs {
             validate_resource_track(install.resource_name, install.track)?;
             validate_managed_resource_identity("artifact version", install.installed_version)?;
@@ -1781,7 +1765,7 @@ impl Database {
         resource_name: &str,
         track: &str,
         env: &EnvContextValues,
-    ) -> Result<ManagedResourceTrackRecord, StateError> {
+    ) -> Result<ManagedResourceTrackRecord> {
         validate_resource_track(resource_name, track)?;
         let context = format!("managed resource {resource_name:?} track {track:?}");
         let env_json = serialize_env_context(&context, env)?;
@@ -1813,7 +1797,7 @@ impl Database {
         self.managed_resource_track(resource_name, track)
     }
 
-    pub fn managed_resource_tracks(&self) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
+    pub fn managed_resource_tracks(&self) -> Result<Vec<ManagedResourceTrackRecord>> {
         self.query_all(
             "SELECT resource_name, track, desired_state, installed_version,
                 current_artifact_path, env_json, usage_count, removal_prune, removal_force, updated_at
@@ -1830,7 +1814,7 @@ impl Database {
         resource_name: &str,
         track: &str,
         allocations: &[(&str, &str)],
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         validate_resource_allocation_group(resource_name, track, allocations)?;
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
@@ -1931,7 +1915,7 @@ impl Database {
         project_id: &str,
         resource_name: &str,
         track: &str,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         validate_resource_allocation_identity("resource", resource_name)?;
         validate_concrete_track(track)?;
         let updated_at = timestamp()?;
@@ -1956,7 +1940,7 @@ impl Database {
         &mut self,
         allocation: &ResourceAllocationRecord,
         env: &EnvContextValues,
-    ) -> Result<ResourceAllocationRecord, StateError> {
+    ) -> Result<ResourceAllocationRecord> {
         self.write_ready_allocation(allocation, ResourceAllocationStatus::Desired, env)
     }
 
@@ -1966,7 +1950,7 @@ impl Database {
         &mut self,
         allocation: &ResourceAllocationRecord,
         env: &EnvContextValues,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         match allocation.status {
             ResourceAllocationStatus::Desired => {}
             ResourceAllocationStatus::Ready if allocation.env != *env => {}
@@ -1981,7 +1965,7 @@ impl Database {
         allocation: &ResourceAllocationRecord,
         expected: ResourceAllocationStatus,
         env: &EnvContextValues,
-    ) -> Result<ResourceAllocationRecord, StateError> {
+    ) -> Result<ResourceAllocationRecord> {
         let ResourceAllocationRecord {
             project_id,
             resource_name,
@@ -2036,7 +2020,7 @@ impl Database {
         project_id: &str,
         resource_name: &str,
         allocation_name: &str,
-    ) -> Result<ResourceAllocationRecord, StateError> {
+    ) -> Result<ResourceAllocationRecord> {
         query_optional(
             &self.connection,
             select_allocations!("AND allocation_name = ?3"),
@@ -2054,14 +2038,11 @@ impl Database {
         &self,
         project_id: &str,
         resource_name: &str,
-    ) -> Result<Vec<ResourceAllocationRecord>, StateError> {
+    ) -> Result<Vec<ResourceAllocationRecord>> {
         project_allocations(&self.connection, project_id, resource_name)
     }
 
-    pub fn project_env_context(
-        &self,
-        project_id: &str,
-    ) -> Result<ProjectEnvStateContext, StateError> {
+    pub fn project_env_context(&self, project_id: &str) -> Result<ProjectEnvStateContext> {
         let project = self.require_project(project_id)?;
         let requirements = self.project_managed_resources(project_id)?;
         let mut resources = BTreeMap::new();
@@ -2098,7 +2079,7 @@ impl Database {
         status: ProjectEnvObservedStatus,
         message: Option<&str>,
         warnings: &[ProjectEnvWarning],
-    ) -> Result<ProjectEnvObservedStateRecord, StateError> {
+    ) -> Result<ProjectEnvObservedStateRecord> {
         validate_project_env_warnings(warnings)?;
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
@@ -2120,7 +2101,7 @@ impl Database {
     pub fn project_env_observed_state(
         &self,
         project_id: &str,
-    ) -> Result<Option<ProjectEnvObservedStateRecord>, StateError> {
+    ) -> Result<Option<ProjectEnvObservedStateRecord>> {
         query_optional(
             &self.connection,
             "SELECT subject_id, status, message, observed_at
@@ -2140,7 +2121,7 @@ impl Database {
         )
     }
 
-    fn project_env_warnings(&self, project_id: &str) -> Result<Vec<ProjectEnvWarning>, StateError> {
+    fn project_env_warnings(&self, project_id: &str) -> Result<Vec<ProjectEnvWarning>> {
         let mut statement = self.connection.prepare(
             "SELECT project_id, warning_kind, message, observed_at
              FROM project_env_observed_warnings WHERE project_id = ?1
@@ -2151,9 +2132,7 @@ impl Database {
             .collect()
     }
 
-    pub fn worktree_discovery_observations(
-        &self,
-    ) -> Result<Vec<WorktreeDiscoveryObservation>, StateError> {
+    pub fn worktree_discovery_observations(&self) -> Result<Vec<WorktreeDiscoveryObservation>> {
         let mut statement = self.connection.prepare(
             "SELECT projects.id, projects.project_slug, projects.primary_hostname, observations.status,
                 observations.message, observations.observed_at
@@ -2201,7 +2180,7 @@ impl Database {
         checkout: &Utf8Path,
         status: WorktreeDiscoveryStatus,
         issues: Vec<WorktreeDiscoveryIssue>,
-    ) -> Result<bool, StateError> {
+    ) -> Result<bool> {
         let observed_at = timestamp()?;
         let message = serde_json::to_string(&WorktreeDiscoveryMessage {
             checkout: checkout.to_owned(),
@@ -2234,7 +2213,7 @@ impl Database {
         Ok(recorded != 0)
     }
 
-    pub fn clear_worktree_discovery(&mut self, source_project_id: &str) -> Result<(), StateError> {
+    pub fn clear_worktree_discovery(&mut self, source_project_id: &str) -> Result<()> {
         self.connection.execute(
             "DELETE FROM observed_states WHERE subject_kind = ?1 AND subject_id = ?2",
             params![WORKTREE_DISCOVERY_SUBJECT_KIND, source_project_id],
@@ -2247,12 +2226,12 @@ impl Database {
         subject: RuntimeSubject,
         status: RuntimeObservedStatus,
         message: Option<&str>,
-    ) -> Result<(), StateError> {
+    ) -> Result<()> {
         let (kind, id) = subject.into_database_key()?;
         write_observation(&self.connection, kind, &id, status.as_str(), message).map(drop)
     }
 
-    pub fn runtime_observed_states(&self) -> Result<Vec<RuntimeObservedStateRecord>, StateError> {
+    pub fn runtime_observed_states(&self) -> Result<Vec<RuntimeObservedStateRecord>> {
         let mut statement = self.connection.prepare(
             "SELECT subject_kind, subject_id, status, message, observed_at
             FROM observed_states
@@ -2274,7 +2253,7 @@ impl Database {
         &mut self,
         request: PortRequest,
         is_available: impl FnMut(u16) -> bool,
-    ) -> Result<PortAssignment, StateError> {
+    ) -> Result<PortAssignment> {
         self.reserve_port(request, ExistingPort::Reuse, None, is_available)
     }
 
@@ -2282,7 +2261,7 @@ impl Database {
         &mut self,
         php_runtime_key: impl Into<String>,
         is_available: impl FnMut(u16) -> bool,
-    ) -> Result<PortAssignment, StateError> {
+    ) -> Result<PortAssignment> {
         let key = php_runtime_key.into();
         let name = format!("php worker {key:?}");
         self.reserve_port(
@@ -2294,7 +2273,7 @@ impl Database {
     }
 
     /// Both DNS sockets are already bound. Check persisted owners without probing again.
-    pub fn move_dns_port(&mut self, port: u16) -> Result<PortAssignment, StateError> {
+    pub fn move_dns_port(&mut self, port: u16) -> Result<PortAssignment> {
         let request = PortRequest::dns(port);
         self.reserve_port(request, ExistingPort::Replace, None, |_| true)
     }
@@ -2305,7 +2284,7 @@ impl Database {
         existing: ExistingPort,
         name: Option<String>,
         mut is_available: impl FnMut(u16) -> bool,
-    ) -> Result<PortAssignment, StateError> {
+    ) -> Result<PortAssignment> {
         let key = request.owner.key()?;
         let transaction = self.begin_write()?;
 
@@ -2340,7 +2319,7 @@ impl Database {
         })
     }
 
-    pub fn release_port(&mut self, owner: PortOwner) -> Result<bool, StateError> {
+    pub fn release_port(&mut self, owner: PortOwner) -> Result<bool> {
         let (sql, key) = match owner.key()? {
             PortKey::Default(key) => (
                 "DELETE FROM ports WHERE owner_kind = ?1 AND owner_id = ?2 AND owner_track = ?3",
@@ -2354,7 +2333,7 @@ impl Database {
         Ok(self.connection.execute(sql, key)? > 0)
     }
 
-    pub fn dns_port(&self) -> Result<Option<u16>, StateError> {
+    pub fn dns_port(&self) -> Result<Option<u16>> {
         Ok(self
             .assigned_ports()?
             .into_iter()
@@ -2362,7 +2341,7 @@ impl Database {
             .map(|assignment| assignment.port))
     }
 
-    pub fn assigned_ports(&self) -> Result<Vec<PortAssignment>, StateError> {
+    pub fn assigned_ports(&self) -> Result<Vec<PortAssignment>> {
         self.query_all(
             "SELECT
                 owner_kind,
@@ -2386,7 +2365,7 @@ impl Database {
         )
     }
 
-    pub fn project_config_watches(&self) -> Result<Vec<ProjectConfigWatch>, StateError> {
+    pub fn project_config_watches(&self) -> Result<Vec<ProjectConfigWatch>> {
         self.query_all(
             "SELECT id, path, source_project_id IS NOT NULL FROM projects ORDER BY id",
             |row| {
@@ -2399,11 +2378,7 @@ impl Database {
         )
     }
 
-    fn query_all<T>(
-        &self,
-        sql: &str,
-        read: impl FnMut(&Row<'_>) -> Result<T, StateError>,
-    ) -> Result<Vec<T>, StateError> {
+    fn query_all<T>(&self, sql: &str, read: impl FnMut(&Row<'_>) -> Result<T>) -> Result<Vec<T>> {
         self.connection
             .prepare(sql)?
             .query_and_then([], read)?
@@ -2418,7 +2393,7 @@ impl Database {
     pub(crate) fn transaction<T>(
         &mut self,
         operation: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T>,
-    ) -> Result<T, StateError> {
+    ) -> Result<T> {
         let transaction = self.connection.transaction()?;
         let output = operation(&transaction)?;
         transaction.commit()?;
@@ -2427,7 +2402,7 @@ impl Database {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn query_i64(&self, sql: &str) -> Result<i64, StateError> {
+    pub(crate) fn query_i64(&self, sql: &str) -> Result<i64> {
         Ok(self.connection.query_row(sql, [], |row| row.get(0))?)
     }
 
@@ -2440,7 +2415,7 @@ impl Database {
         &self,
         resource_name: &str,
         track: &str,
-    ) -> Result<ManagedResourceTrackRecord, StateError> {
+    ) -> Result<ManagedResourceTrackRecord> {
         managed_resource_track_in_connection(&self.connection, resource_name, track)
     }
 }
@@ -2449,7 +2424,7 @@ fn managed_resource_track_in_connection(
     connection: &Connection,
     resource_name: &str,
     track: &str,
-) -> Result<ManagedResourceTrackRecord, StateError> {
+) -> Result<ManagedResourceTrackRecord> {
     connection.query_row_and_then(
         "SELECT resource_name, track, desired_state, installed_version, current_artifact_path, env_json, usage_count, removal_prune, removal_force, updated_at
          FROM managed_resource_tracks WHERE resource_name = ?1 AND track = ?2",
@@ -2474,7 +2449,7 @@ impl<'a> EncodedPhpRuntime<'a> {
         }
     }
 
-    fn encode(runtime: Option<&'a ProjectPhpRuntimeInput>) -> Result<Self, StateError> {
+    fn encode(runtime: Option<&'a ProjectPhpRuntimeInput>) -> Result<Self> {
         let Some(runtime) = runtime else {
             return Ok(Self::scalar(None));
         };
@@ -2487,7 +2462,7 @@ impl<'a> EncodedPhpRuntime<'a> {
         })
     }
 
-    fn write(self, connection: &Connection, project_id: &str) -> Result<(), StateError> {
+    fn write(self, connection: &Connection, project_id: &str) -> Result<()> {
         let updated = connection.execute(
             "UPDATE projects
             SET desired_php_track = ?2,
@@ -2515,7 +2490,7 @@ fn write_observation(
     id: &str,
     status: &str,
     message: Option<&str>,
-) -> Result<String, StateError> {
+) -> Result<String> {
     let observed_at = timestamp()?;
     connection.execute(
         "INSERT INTO observed_states (subject_kind, subject_id, status, message, observed_at)
@@ -2533,7 +2508,7 @@ fn record_project_env_observed_snapshot_in_transaction(
     status: ProjectEnvObservedStatus,
     message: Option<&str>,
     warnings: &[ProjectEnvWarning],
-) -> Result<(), StateError> {
+) -> Result<()> {
     let observed_at = write_observation(
         transaction,
         PROJECT_ENV_OBSERVED_SUBJECT_KIND,
@@ -2658,7 +2633,7 @@ impl PortAssignment {
 }
 
 impl PortOwner {
-    fn key(&self) -> Result<PortKey<'_>, StateError> {
+    fn key(&self) -> Result<PortKey<'_>> {
         Ok(match self {
             Self::Dns => PortKey::Default(["dns", "dns", ""]),
             Self::PhpWorker { php_runtime_key } => {
@@ -2682,7 +2657,7 @@ impl PortOwner {
         owner_id: String,
         owner_track: String,
         owner_port: String,
-    ) -> Result<Self, StateError> {
+    ) -> Result<Self> {
         match owner_kind.as_str() {
             "dns" if owner_id == "dns" && owner_track.is_empty() && owner_port.is_empty() => {
                 Ok(Self::Dns)
@@ -2753,7 +2728,7 @@ impl RuntimeSubject {
         }
     }
 
-    fn into_database_key(self) -> Result<(&'static str, String), StateError> {
+    fn into_database_key(self) -> Result<(&'static str, String)> {
         let id = match self {
             Self::Gateway => "gateway".to_owned(),
             Self::PhpWorker { php_track } => {
@@ -2773,7 +2748,7 @@ impl RuntimeSubject {
         Ok((RUNTIME_OBSERVED_SUBJECT_KIND, id))
     }
 
-    fn from_database(subject_kind: String, subject_id: String) -> Result<Self, StateError> {
+    fn from_database(subject_kind: String, subject_id: String) -> Result<Self> {
         match subject_kind.as_str() {
             RUNTIME_OBSERVED_SUBJECT_KIND => Self::from_runtime_subject_id(subject_id),
             PHP_RUNTIME_WORKER_OBSERVED_SUBJECT_KIND => {
@@ -2790,7 +2765,7 @@ impl RuntimeSubject {
         }
     }
 
-    fn from_runtime_subject_id(subject_id: String) -> Result<Self, StateError> {
+    fn from_runtime_subject_id(subject_id: String) -> Result<Self> {
         if subject_id == "gateway" {
             return Ok(Self::Gateway);
         }
@@ -2831,7 +2806,7 @@ impl PortKey<'_> {
         }
     }
 
-    fn assignment(self, connection: &Connection) -> Result<Option<PortAssignment>, StateError> {
+    fn assignment(self, connection: &Connection) -> Result<Option<PortAssignment>> {
         let (sql, key) = match self {
             Self::Default(key) => (
                 "SELECT owner_kind, owner_id, owner_track,
@@ -2845,7 +2820,7 @@ impl PortKey<'_> {
         query_optional(connection, sql, key, port_assignment_from_row)
     }
 
-    fn save(self, transaction: Transaction<'_>, port: u16) -> Result<String, StateError> {
+    fn save(self, transaction: Transaction<'_>, port: u16) -> Result<String> {
         let updated_at = timestamp()?;
         let (sql, [first, second, third]) = match self {
             Self::Default(key) => (
@@ -2872,7 +2847,7 @@ impl PortKey<'_> {
 fn project_by_path_in_connection(
     connection: &Connection,
     path: &Utf8Path,
-) -> Result<Option<ProjectRecord>, StateError> {
+) -> Result<Option<ProjectRecord>> {
     query_optional(
         connection,
         select_projects!("WHERE path = ?1"),
@@ -2884,7 +2859,7 @@ fn project_by_path_in_connection(
 fn project_by_id_in_connection(
     connection: &Connection,
     project_id: &str,
-) -> Result<Option<ProjectRecord>, StateError> {
+) -> Result<Option<ProjectRecord>> {
     query_optional(
         connection,
         select_projects!("WHERE id = ?1"),
@@ -2893,7 +2868,7 @@ fn project_by_id_in_connection(
     )
 }
 
-fn require_project(connection: &Connection, project_id: &str) -> Result<ProjectRecord, StateError> {
+fn require_project(connection: &Connection, project_id: &str) -> Result<ProjectRecord> {
     project_by_id_in_connection(connection, project_id)?.ok_or_else(|| {
         StateError::ProjectNotFound {
             target: project_id.to_string(),
@@ -2904,14 +2879,14 @@ fn require_project(connection: &Connection, project_id: &str) -> Result<ProjectR
 fn ensure_project_exists_in_transaction(
     transaction: &Transaction<'_>,
     project_id: &str,
-) -> Result<(), StateError> {
+) -> Result<()> {
     let found = transaction
         .prepare_cached("SELECT 1 FROM projects WHERE id = ?1")?
         .exists([project_id])?;
     require_project_match(project_id, found)
 }
 
-fn require_project_match(project_id: &str, found: bool) -> Result<(), StateError> {
+fn require_project_match(project_id: &str, found: bool) -> Result<()> {
     if !found {
         return Err(StateError::ProjectNotFound {
             target: project_id.to_string(),
@@ -2924,7 +2899,7 @@ fn require_project_match(project_id: &str, found: bool) -> Result<(), StateError
 fn read_tracks(
     connection: &Connection,
     tracks: &[ResourceTrack],
-) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
+) -> Result<Vec<ManagedResourceTrackRecord>> {
     tracks
         .iter()
         .map(|track| {
@@ -2937,7 +2912,7 @@ fn require_track(
     transaction: &Transaction<'_>,
     track: &ResourceTrack,
     updated_at: &str,
-) -> Result<(), StateError> {
+) -> Result<()> {
     write_track_intent(
         transaction,
         &track.resource_name,
@@ -2959,7 +2934,7 @@ fn write_track_intent(
     prune: bool,
     force: bool,
     updated_at: &str,
-) -> Result<(), StateError> {
+) -> Result<()> {
     connection.execute(
         "INSERT INTO managed_resource_tracks (
             resource_name, track, desired_state, removal_prune, removal_force, updated_at
@@ -2991,7 +2966,7 @@ fn write_track_install(
     install: &ManagedResourceTrackInstallInput<'_>,
     set_desired: bool,
     updated_at: &str,
-) -> Result<(), StateError> {
+) -> Result<()> {
     connection.execute(
         "INSERT INTO managed_resource_tracks (
             resource_name, track, desired_state, installed_version, current_artifact_path, updated_at
@@ -3011,7 +2986,7 @@ fn write_track_install(
 fn project_managed_resources_in_connection(
     connection: &Connection,
     project_id: &str,
-) -> Result<Vec<ResourceTrack>, StateError> {
+) -> Result<Vec<ResourceTrack>> {
     let mut statement = connection.prepare(
         "SELECT project_id, resource_name, track, created_at, updated_at
         FROM project_managed_resources
@@ -3025,7 +3000,7 @@ fn project_managed_resources_in_connection(
 
 fn recalculate_managed_resource_usage_counts_in_transaction(
     transaction: &Transaction<'_>,
-) -> Result<(), StateError> {
+) -> Result<()> {
     transaction.execute(
         "UPDATE managed_resource_tracks
         SET usage_count = (
@@ -3044,7 +3019,7 @@ fn validate_resource_allocation_group(
     resource_name: &str,
     track: &str,
     allocations: &[(&str, &str)],
-) -> Result<(), StateError> {
+) -> Result<()> {
     validate_resource_allocation_identity("resource", resource_name)?;
     validate_concrete_track(track)?;
     let mut allocation_names = BTreeSet::new();
@@ -3073,7 +3048,7 @@ fn project_allocations(
     connection: &Connection,
     project_id: &str,
     resource_name: &str,
-) -> Result<Vec<ResourceAllocationRecord>, StateError> {
+) -> Result<Vec<ResourceAllocationRecord>> {
     connection
         .prepare_cached(select_allocations!("ORDER BY allocation_name"))?
         .query_and_then([project_id, resource_name], resource_allocation_from_row)?
@@ -3085,7 +3060,7 @@ fn ready_allocation_env_contexts(
     project_id: &str,
     resource_name: &str,
     track: &str,
-) -> Result<BTreeMap<String, ProjectEnvAllocationContext>, StateError> {
+) -> Result<BTreeMap<String, ProjectEnvAllocationContext>> {
     connection
         .prepare_cached(select_allocations!(
             "AND track = ?3 AND status = ?4 ORDER BY allocation_name"
@@ -3107,7 +3082,7 @@ fn ensure_name_available(
     resource_name: &str,
     track: &str,
     generated_name: &str,
-) -> Result<(), StateError> {
+) -> Result<()> {
     let exists: bool = transaction
         .prepare_cached(
             "SELECT EXISTS(
@@ -3132,7 +3107,7 @@ fn ensure_name_available(
     Ok(())
 }
 
-fn validate_project_env_warnings(warnings: &[ProjectEnvWarning]) -> Result<(), StateError> {
+fn validate_project_env_warnings(warnings: &[ProjectEnvWarning]) -> Result<()> {
     let mut identities = BTreeSet::new();
 
     for warning in warnings {
@@ -3148,7 +3123,7 @@ fn validate_project_env_warnings(warnings: &[ProjectEnvWarning]) -> Result<(), S
     Ok(())
 }
 
-fn validate_link_project_input(input: &LinkProjectInput) -> Result<(), StateError> {
+fn validate_link_project_input(input: &LinkProjectInput) -> Result<()> {
     validate_project_path("path", &input.path)?;
     validate_absolute_project_path("original path", &input.original_path)?;
     validate_project_path("config path", &input.config_path)?;
@@ -3162,17 +3137,17 @@ fn validate_link_project_input(input: &LinkProjectInput) -> Result<(), StateErro
     Ok(())
 }
 
-fn validate_project_php_track(track: &str) -> Result<(), StateError> {
+fn validate_project_php_track(track: &str) -> Result<()> {
     validate_concrete_track(track).map_err(|_error| StateError::InvalidProjectTrack {
         track: track.to_string(),
     })
 }
 
-fn validate_runtime_php_track(php_track: &str) -> Result<(), StateError> {
+fn validate_runtime_php_track(php_track: &str) -> Result<()> {
     validate_concrete_track(php_track).map_err(|_error| invalid_php_runtime(php_track))
 }
 
-fn validate_php_runtime_key(php_runtime: &str) -> Result<(), StateError> {
+fn validate_php_runtime_key(php_runtime: &str) -> Result<()> {
     let mut parts = php_runtime.split('+');
     if validate_concrete_track(parts.next().unwrap_or_default()).is_err()
         || !parts.all(identity::is_ascii_word)
@@ -3189,7 +3164,7 @@ fn invalid_php_runtime(php_runtime: &str) -> StateError {
     }
 }
 
-fn validate_absolute_project_path(kind: &'static str, path: &Utf8Path) -> Result<(), StateError> {
+fn validate_absolute_project_path(kind: &'static str, path: &Utf8Path) -> Result<()> {
     if !path.is_absolute() {
         return Err(StateError::InvalidProjectPath {
             kind,
@@ -3201,7 +3176,7 @@ fn validate_absolute_project_path(kind: &'static str, path: &Utf8Path) -> Result
     Ok(())
 }
 
-fn validate_project_path(kind: &'static str, path: &Utf8Path) -> Result<(), StateError> {
+fn validate_project_path(kind: &'static str, path: &Utf8Path) -> Result<()> {
     validate_absolute_project_path(kind, path)?;
     if path
         .components()
@@ -3217,7 +3192,7 @@ fn validate_project_path(kind: &'static str, path: &Utf8Path) -> Result<(), Stat
     Ok(())
 }
 
-fn validate_project_hostname(hostname: &str) -> Result<(), StateError> {
+fn validate_project_hostname(hostname: &str) -> Result<()> {
     identity::validate_hostname(hostname).map_err(|error| StateError::InvalidProjectHostname {
         hostname: hostname.to_owned(),
         reason: error.reason(),
@@ -3229,7 +3204,7 @@ fn link_hostname(
     project_id: &str,
     serve_as: Option<String>,
     reserved: Option<&str>,
-) -> Result<String, StateError> {
+) -> Result<String> {
     if let Some(hostname) = serve_as {
         validate_project_hostname_owner(transaction, project_id, &hostname)?;
         return Ok(hostname);
@@ -3243,7 +3218,7 @@ fn insert_project(
     project_slug: &str,
     input: LinkProjectInput,
     worktree: Option<(&str, &str)>,
-) -> Result<(), StateError> {
+) -> Result<()> {
     let serves_http = input.serve_as.is_some();
     let hostname = link_hostname(transaction, project_id, input.serve_as, None)?;
     let created_at = timestamp()?;
@@ -3280,7 +3255,7 @@ fn update_project_link(
     project: &ProjectRecord,
     input: LinkProjectInput,
     applied: Option<EncodedPhpRuntime<'_>>,
-) -> Result<LinkProjectStatus, StateError> {
+) -> Result<LinkProjectStatus> {
     let same_route = match (project.mode, &input.serve_as) {
         (ProjectMode::Served, Some(hostname)) => {
             project.primary_hostname.as_ref() == Some(hostname)
@@ -3340,7 +3315,7 @@ fn insert_project_primary_hostname(
     transaction: &Transaction<'_>,
     project_id: &str,
     hostname: &str,
-) -> Result<(), StateError> {
+) -> Result<()> {
     transaction.execute(
         "INSERT OR IGNORE INTO project_hostnames (hostname, project_id, is_primary, created_at)
         VALUES (?1, ?2, 1, ?3)",
@@ -3354,7 +3329,7 @@ fn validate_project_proxy_port_owner(
     connection: &Connection,
     project_id: &str,
     port: u16,
-) -> Result<(), StateError> {
+) -> Result<()> {
     if matches!(port, 80 | 443) {
         return Err(StateError::ProjectProxyPortReserved {
             port,
@@ -3390,7 +3365,7 @@ fn validate_project_hostname_owner(
     connection: &Connection,
     project_id: &str,
     hostname: &str,
-) -> Result<(), StateError> {
+) -> Result<()> {
     validate_project_hostname(hostname)?;
     if let Some(owner) = project_owner_for_hostname(connection, hostname)?
         && owner != project_id
@@ -3404,10 +3379,7 @@ fn validate_project_hostname_owner(
     Ok(())
 }
 
-fn project_owner_for_hostname(
-    connection: &Connection,
-    hostname: &str,
-) -> Result<Option<String>, StateError> {
+fn project_owner_for_hostname(connection: &Connection, hostname: &str) -> Result<Option<String>> {
     Ok(connection
         .query_row(
             "SELECT project_id FROM project_hostnames WHERE hostname = ?1",
@@ -3417,7 +3389,7 @@ fn project_owner_for_hostname(
         .optional()?)
 }
 
-fn generate_project_id(transaction: &Transaction<'_>) -> Result<String, StateError> {
+fn generate_project_id(transaction: &Transaction<'_>) -> Result<String> {
     let mut rng = fastrand::Rng::new();
 
     for _attempt in 0..PROJECT_ID_ATTEMPTS {
@@ -3444,7 +3416,7 @@ fn generate_project_slug(
     transaction: &Transaction<'_>,
     base: &str,
     hostname_free: bool,
-) -> Result<String, StateError> {
+) -> Result<String> {
     for attempt in 0..PROJECT_SLUG_ATTEMPTS {
         let slug = if attempt == 0 {
             base.to_string()
@@ -3477,7 +3449,7 @@ fn generate_project_slug(
     })
 }
 
-fn project_slug_base(project_path: &Utf8Path) -> Result<String, StateError> {
+fn project_slug_base(project_path: &Utf8Path) -> Result<String> {
     let Some(file_name) = project_path.file_name() else {
         return Err(StateError::InvalidProjectSlug {
             name: project_path.to_string(),
@@ -3515,7 +3487,7 @@ fn discovered_project_slug_base(source: &ProjectRecord, worktree_name: &str) -> 
 }
 
 /// PV writes worktree IDs itself, but they're read back from the user's `.git` directory.
-pub fn validate_worktree_id(worktree_id: &str) -> Result<(), StateError> {
+pub fn validate_worktree_id(worktree_id: &str) -> Result<()> {
     if worktree_id.is_empty()
         || worktree_id.len() > MAX_DNS_LABEL_LENGTH
         || !worktree_id.bytes().all(|byte| byte.is_ascii_alphanumeric())
@@ -3547,9 +3519,7 @@ fn random_project_id(rng: &mut fastrand::Rng) -> String {
     id
 }
 
-fn assigned_port_numbers_in_transaction(
-    transaction: &Transaction<'_>,
-) -> Result<BTreeSet<u16>, StateError> {
+fn assigned_port_numbers_in_transaction(transaction: &Transaction<'_>) -> Result<BTreeSet<u16>> {
     let mut statement = transaction.prepare(
         "SELECT port FROM ports
         UNION
@@ -3566,8 +3536,8 @@ fn query_optional<T>(
     connection: &Connection,
     sql: &str,
     params: impl Params,
-    read: impl FnOnce(&Row<'_>) -> Result<T, StateError>,
-) -> Result<Option<T>, StateError> {
+    read: impl FnOnce(&Row<'_>) -> Result<T>,
+) -> Result<Option<T>> {
     connection
         .prepare(sql)?
         .query(params)?
@@ -3582,7 +3552,7 @@ fn job_subject_from_row(row: &Row<'_>) -> rusqlite::Result<JobDiagnosticSubject>
     Ok(JobDiagnosticSubject::from_job_identity(&kind, &scope))
 }
 
-fn job_from_row(row: &Row<'_>) -> Result<JobRecord, StateError> {
+fn job_from_row(row: &Row<'_>) -> Result<JobRecord> {
     Ok(JobRecord {
         id: row.get(0)?,
         kind: row.get(1)?,
@@ -3595,7 +3565,7 @@ fn job_from_row(row: &Row<'_>) -> Result<JobRecord, StateError> {
     })
 }
 
-fn port_assignment_from_row(row: &Row<'_>) -> Result<PortAssignment, StateError> {
+fn port_assignment_from_row(row: &Row<'_>) -> Result<PortAssignment> {
     Ok(PortAssignment {
         owner: PortOwner::from_database(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)?,
         port: row.get(4)?,
@@ -3603,9 +3573,7 @@ fn port_assignment_from_row(row: &Row<'_>) -> Result<PortAssignment, StateError>
     })
 }
 
-fn managed_resource_track_from_row(
-    row: &Row<'_>,
-) -> Result<ManagedResourceTrackRecord, StateError> {
+fn managed_resource_track_from_row(row: &Row<'_>) -> Result<ManagedResourceTrackRecord> {
     let resource_name: String = row.get(0)?;
     let track: String = row.get(1)?;
     let installed_version: Option<String> = row.get(3)?;
@@ -3629,7 +3597,7 @@ fn managed_resource_track_from_row(
     })
 }
 
-fn project_managed_resource_from_row(row: &Row<'_>) -> Result<ResourceTrack, StateError> {
+fn project_managed_resource_from_row(row: &Row<'_>) -> Result<ResourceTrack> {
     let resource_name: String = row.get(1)?;
     let track: String = row.get(2)?;
     validate_managed_resource_identity("name", &resource_name)?;
@@ -3644,7 +3612,7 @@ fn project_managed_resource_from_row(row: &Row<'_>) -> Result<ResourceTrack, Sta
     })
 }
 
-fn resource_allocation_from_row(row: &Row<'_>) -> Result<ResourceAllocationRecord, StateError> {
+fn resource_allocation_from_row(row: &Row<'_>) -> Result<ResourceAllocationRecord> {
     let project_id: String = row.get(1)?;
     let resource_name: String = row.get(2)?;
     let track: String = row.get(3)?;
@@ -3670,7 +3638,7 @@ fn resource_allocation_from_row(row: &Row<'_>) -> Result<ResourceAllocationRecor
     })
 }
 
-fn project_env_warning_from_row(row: &Row<'_>) -> Result<ProjectEnvWarning, StateError> {
+fn project_env_warning_from_row(row: &Row<'_>) -> Result<ProjectEnvWarning> {
     let warning = ProjectEnvWarning {
         kind: row.get(1)?,
         message: row.get(2)?,
@@ -3682,9 +3650,7 @@ fn project_env_warning_from_row(row: &Row<'_>) -> Result<ProjectEnvWarning, Stat
     Ok(warning)
 }
 
-fn runtime_observed_state_from_row(
-    row: &Row<'_>,
-) -> Result<RuntimeObservedStateRecord, StateError> {
+fn runtime_observed_state_from_row(row: &Row<'_>) -> Result<RuntimeObservedStateRecord> {
     Ok(RuntimeObservedStateRecord {
         subject: RuntimeSubject::from_database(row.get(0)?, row.get(1)?)?,
         status: RuntimeObservedStatus::from_database(row.get(2)?)?,
@@ -3693,7 +3659,7 @@ fn runtime_observed_state_from_row(
     })
 }
 
-fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord, StateError> {
+fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord> {
     let id: String = row.get(0)?;
     let track = row.get(5)?;
     let requested: String = row.get(11)?;
@@ -3746,7 +3712,7 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord, StateError> {
     })
 }
 
-fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result<(), StateError> {
+fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result<()> {
     if identity::is_resource_component(value) {
         Ok(())
     } else {
@@ -3757,12 +3723,12 @@ fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result
     }
 }
 
-fn validate_resource_track(resource_name: &str, track: &str) -> Result<(), StateError> {
+fn validate_resource_track(resource_name: &str, track: &str) -> Result<()> {
     validate_managed_resource_identity("name", resource_name)?;
     validate_concrete_track(track)
 }
 
-fn validate_concrete_track(track: &str) -> Result<(), StateError> {
+fn validate_concrete_track(track: &str) -> Result<()> {
     validate_managed_resource_identity("track", track)?;
     if track == RESERVED_TRACK_NAME {
         return Err(StateError::ReservedConcreteTrack {
@@ -3773,7 +3739,7 @@ fn validate_concrete_track(track: &str) -> Result<(), StateError> {
     Ok(())
 }
 
-fn validate_resource_allocation_name(value: &str) -> Result<(), StateError> {
+fn validate_resource_allocation_name(value: &str) -> Result<()> {
     if identity::is_allocation_name(value) {
         Ok(())
     } else {
@@ -3784,10 +3750,7 @@ fn validate_resource_allocation_name(value: &str) -> Result<(), StateError> {
     }
 }
 
-fn validate_resource_allocation_identity(
-    kind: &'static str,
-    value: &str,
-) -> Result<(), StateError> {
+fn validate_resource_allocation_identity(kind: &'static str, value: &str) -> Result<()> {
     if identity::is_resource_component(value) {
         Ok(())
     } else {
@@ -3808,7 +3771,7 @@ enum PhpExtensions {
 }
 
 impl PhpExtensions {
-    fn validate(self, extensions: &[String]) -> Result<(), StateError> {
+    fn validate(self, extensions: &[String]) -> Result<()> {
         for name in extensions {
             let valid = match self {
                 Self::Loaded => identity::is_ascii_word(name),
@@ -3824,7 +3787,7 @@ impl PhpExtensions {
         Ok(())
     }
 
-    fn encode(self, extensions: &[String]) -> Result<String, StateError> {
+    fn encode(self, extensions: &[String]) -> Result<String> {
         self.validate(extensions)?;
         serde_json::to_string(extensions).map_err(|source| StateError::InvalidEnvJson {
             context: "Project PHP runtime extensions".to_string(),
@@ -3832,7 +3795,7 @@ impl PhpExtensions {
         })
     }
 
-    fn parse(self, project_id: &str, json: &str) -> Result<Vec<String>, StateError> {
+    fn parse(self, project_id: &str, json: &str) -> Result<Vec<String>> {
         if json == "[]" {
             return Ok(Vec::new());
         }
@@ -3852,7 +3815,7 @@ impl PhpExtensions {
     }
 }
 
-fn serialize_env_context(context: &str, env: &EnvContextValues) -> Result<String, StateError> {
+fn serialize_env_context(context: &str, env: &EnvContextValues) -> Result<String> {
     validate_env_context(context, env)?;
     serde_json::to_string(env).map_err(|source| StateError::InvalidEnvJson {
         context: context.to_string(),
@@ -3860,7 +3823,7 @@ fn serialize_env_context(context: &str, env: &EnvContextValues) -> Result<String
     })
 }
 
-fn parse_env_context(context: &str, env_json: &str) -> Result<EnvContextValues, StateError> {
+fn parse_env_context(context: &str, env_json: &str) -> Result<EnvContextValues> {
     let env = serde_json::from_str::<EnvContextValues>(env_json).map_err(|source| {
         StateError::InvalidEnvJson {
             context: context.to_string(),
@@ -3872,7 +3835,7 @@ fn parse_env_context(context: &str, env_json: &str) -> Result<EnvContextValues, 
     Ok(env)
 }
 
-fn validate_env_context(context: &str, env: &EnvContextValues) -> Result<(), StateError> {
+fn validate_env_context(context: &str, env: &EnvContextValues) -> Result<()> {
     for key in env.keys() {
         if key.is_empty() {
             return Err(StateError::InvalidEnvContext {
@@ -3901,7 +3864,7 @@ fn describe_port_identity(
     format!("{owner_kind} {owner_id:?} track {owner_track:?}")
 }
 
-fn configure_connection(connection: &Connection) -> Result<(), StateError> {
+fn configure_connection(connection: &Connection) -> Result<()> {
     configure_read_connection(connection)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     keep_wal_files_on_close(connection)
@@ -3910,7 +3873,7 @@ fn configure_connection(connection: &Connection) -> Result<(), StateError> {
 /// Keeps `pv.db-wal` and `pv.db-shm` when the last connection closes, instead of letting SQLite
 /// delete them. A read-only connection that can't create them, as inside an agent sandbox, can
 /// only open the database while they exist. Dropping a read-write [`Database`] empties the WAL.
-fn keep_wal_files_on_close(connection: &Connection) -> Result<(), StateError> {
+fn keep_wal_files_on_close(connection: &Connection) -> Result<()> {
     let mut persist: c_int = 1;
     // SAFETY: `handle` returns the live `sqlite3` pointer of `connection`, which stays borrowed and
     // open for this call. The schema name is a NUL-terminated literal. `SQLITE_FCNTL_PERSIST_WAL`
@@ -3931,7 +3894,7 @@ fn keep_wal_files_on_close(connection: &Connection) -> Result<(), StateError> {
     Ok(())
 }
 
-fn configure_read_connection(connection: &Connection) -> Result<(), StateError> {
+fn configure_read_connection(connection: &Connection) -> Result<()> {
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
 
@@ -3969,7 +3932,7 @@ fn prune_old_jobs(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn terminal_job_status(result: Result<&str, &str>) -> (JobStatus, &'static str) {
+fn terminal_job_status(result: std::result::Result<&str, &str>) -> (JobStatus, &'static str) {
     match result {
         Ok(_) => (JobStatus::Succeeded, "success"),
         Err(_) => (JobStatus::Failed, "failure"),
@@ -3981,7 +3944,7 @@ fn commit_job(
     id: &str,
     subjects: &[JobDiagnosticSubject],
     outcome: &str,
-) -> Result<(), StateError> {
+) -> Result<()> {
     for subject in subjects {
         insert_job_diagnostic_outcome(&transaction, id, subject, outcome)?;
     }

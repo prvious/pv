@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::PlatformError;
 use crate::managed_file::managed_file_state;
+use crate::{PlatformError, Result};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -68,11 +68,11 @@ pub fn daemon_registration_enabled(path: &Utf8Path) -> bool {
 pub fn write_daemon_registration_file(
     path: &Utf8Path,
     config: &DaemonRegistrationConfig,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     state::fs::write_sensitive_file(path, &config.render()?).map_err(registration_file_error)
 }
 
-pub fn remove_daemon_registration(path: &Utf8Path) -> Result<(), PlatformError> {
+pub fn remove_daemon_registration(path: &Utf8Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     return native::remove(path);
 
@@ -80,7 +80,7 @@ pub fn remove_daemon_registration(path: &Utf8Path) -> Result<(), PlatformError> 
     delete_registration_file(path)
 }
 
-fn delete_registration_file(path: &Utf8Path) -> Result<(), PlatformError> {
+fn delete_registration_file(path: &Utf8Path) -> Result<()> {
     state::fs::remove_file_if_exists(path).map_err(|error| registration_file_error(error.into()))
 }
 

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 
 use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
-use crate::{DaemonError, monitor, supervisor};
+use crate::{DaemonError, Result, monitor, supervisor};
 
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
 pub const DAEMON_EXIT_GRACE: Limit = Limit::new("daemon exit", Duration::from_secs(10));
@@ -31,7 +31,7 @@ pub struct DaemonProcess {
 }
 
 impl DaemonProcess {
-    pub fn wait_for_exit(&self) -> Result<(), DaemonError> {
+    pub fn wait_for_exit(&self) -> Result<()> {
         let deadline = Deadline::after(&DAEMON_EXIT_GRACE);
         while self.matches_current_process()? && !platform::process_is_zombie(self.pid)? {
             if deadline.is_expired() {
@@ -45,7 +45,7 @@ impl DaemonProcess {
         Ok(())
     }
 
-    fn matches_current_process(&self) -> Result<bool, DaemonError> {
+    fn matches_current_process(&self) -> Result<bool> {
         #[cfg(target_os = "linux")]
         if self.boot_session_id != current_boot_session_id()? {
             return Ok(false);
@@ -54,7 +54,7 @@ impl DaemonProcess {
     }
 }
 
-pub(crate) fn record_daemon_process(paths: &PvPaths) -> Result<DaemonProcess, DaemonError> {
+pub(crate) fn record_daemon_process(paths: &PvPaths) -> Result<DaemonProcess> {
     // Shared admission permits concurrent bootstraps. Listener acquisition
     // serializes publication, so repeat the early check after acquiring it.
     require_previous_daemon_exited(paths)?;
@@ -78,7 +78,7 @@ pub(crate) fn record_daemon_process(paths: &PvPaths) -> Result<DaemonProcess, Da
     Ok(record)
 }
 
-fn read_daemon_process_record(paths: &PvPaths) -> Result<Option<DaemonProcess>, DaemonError> {
+fn read_daemon_process_record(paths: &PvPaths) -> Result<Option<DaemonProcess>> {
     let path = paths.daemon_process_record();
     if fs::path_entry_exists(&path)? && !fs::path_is_file(&path)? {
         return Err(DaemonError::InvalidRuntimeRecord { path });
@@ -89,7 +89,7 @@ fn read_daemon_process_record(paths: &PvPaths) -> Result<Option<DaemonProcess>, 
         .map_err(|source| DaemonError::InvalidDaemonProcessRecord { path, source })
 }
 
-pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<(), DaemonError> {
+pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<()> {
     if let Some(record) = read_daemon_process_record(paths)?
         && record.matches_current_process()?
         && !platform::process_is_zombie(record.pid)?
@@ -104,7 +104,7 @@ pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<(), Daem
 }
 
 /// Captures the daemon before stopping registration, including one whose listener has closed.
-pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>, DaemonError> {
+pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>> {
     if let Some(record) = read_daemon_process_record(paths)?
         && record.matches_current_process()?
     {
@@ -145,10 +145,7 @@ pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>,
     })
 }
 
-fn verify_daemon_process(
-    paths: &PvPaths,
-    pid: u32,
-) -> Result<platform::ProcessIdentity, DaemonError> {
+fn verify_daemon_process(paths: &PvPaths, pid: u32) -> Result<platform::ProcessIdentity> {
     let identity = platform::inspect_process_identity(pid)?
         .ok_or(DaemonError::RuntimeProcessIdentityChanged { pid })?;
     // procfs reports the resolved executable, with " (deleted)" appended once the release is
@@ -165,7 +162,7 @@ fn verify_daemon_process(
 
 /// Stops exact recorded runtimes without opening the database.
 /// The caller must hold exclusive lifecycle admission and verify daemon termination.
-pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<(), DaemonError> {
+pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<()> {
     if !fs::path_entry_exists(paths.run())? {
         return require_runtimes_stopped(paths);
     }
@@ -205,7 +202,7 @@ pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<(), DaemonError> 
 
 /// Checks for pending monitor starts and live Postgres clusters after the daemon has stopped.
 /// The caller must hold exclusive lifecycle admission.
-pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<(), DaemonError> {
+pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<()> {
     MonitorReservation::require_none_held(paths).map_err(shutdown_reservation_error)?;
     // A monitor may have published and exited since the initial shutdown scan. Read records
     // after checking reservations, as publication precedes permission for a runtime to start.
@@ -232,7 +229,7 @@ fn shutdown_reservation_error(error: StateError) -> DaemonError {
 /// Stops the recorded Gateway, so it no longer holds ports 80 and 443 when launchd opens them for
 /// a newly loaded LaunchAgent. The caller must verify daemon termination first; the next daemon
 /// starts a fresh Gateway on the new sockets.
-pub async fn stop_recorded_gateway(paths: &PvPaths) -> Result<(), DaemonError> {
+pub async fn stop_recorded_gateway(paths: &PvPaths) -> Result<()> {
     if !fs::path_entry_exists(paths.run())? {
         return Ok(());
     }
@@ -261,7 +258,7 @@ fn remove_record_without_monitor(
     metadata_path: &Utf8Path,
     subject: &str,
     stop_proven: bool,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
         return Ok(());
     }
@@ -277,7 +274,7 @@ fn remove_record_without_monitor(
 }
 
 /// The path of every runtime's JSON record.
-fn runtime_records(paths: &PvPaths) -> Result<BTreeSet<Utf8PathBuf>, DaemonError> {
+fn runtime_records(paths: &PvPaths) -> Result<BTreeSet<Utf8PathBuf>> {
     let mut records = BTreeSet::new();
     let gateway = paths.gateway_runtime_metadata();
     if fs::path_entry_exists(&gateway)? {
@@ -304,10 +301,7 @@ fn runtime_records(paths: &PvPaths) -> Result<BTreeSet<Utf8PathBuf>, DaemonError
     Ok(records)
 }
 
-fn collect_records(
-    directory: &Utf8Path,
-    records: &mut BTreeSet<Utf8PathBuf>,
-) -> Result<(), DaemonError> {
+fn collect_records(directory: &Utf8Path, records: &mut BTreeSet<Utf8PathBuf>) -> Result<()> {
     if !fs::path_entry_exists(directory)? {
         return Ok(());
     }
@@ -323,7 +317,7 @@ fn collect_records(
     Ok(())
 }
 
-fn require_directory(path: &Utf8Path) -> Result<(), DaemonError> {
+fn require_directory(path: &Utf8Path) -> Result<()> {
     if !fs::path_is_directory(path)? {
         return Err(DaemonError::InvalidRuntimeRecord {
             path: path.to_owned(),

@@ -15,7 +15,7 @@ use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::FromDer;
 use x509_parser::prelude::X509Certificate;
 
-use crate::error::PlatformError;
+use crate::error::{PlatformError, Result};
 
 pub(crate) const PV_CA_COMMON_NAME: &str = "PV Local Development CA";
 pub(crate) const PV_CA_ORGANIZATION: &str = "PV";
@@ -70,7 +70,7 @@ pub enum CaRepairReason {
     KeyMismatch,
 }
 
-pub fn generate_local_ca() -> Result<GeneratedLocalCa, PlatformError> {
+pub fn generate_local_ca() -> Result<GeneratedLocalCa> {
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let mut distinguished_name = DistinguishedName::new();
     distinguished_name.push(DnType::CommonName, PV_CA_COMMON_NAME);
@@ -101,7 +101,7 @@ pub fn generate_project_certificate(
     primary_hostname: &str,
     ca_certificate_pem: &str,
     ca_private_key_pem: &str,
-) -> Result<GeneratedProjectCertificate, PlatformError> {
+) -> Result<GeneratedProjectCertificate> {
     let now = OffsetDateTime::now_utc();
     sign_project_certificate(
         primary_hostname,
@@ -118,7 +118,7 @@ pub fn sign_project_certificate(
     ca_private_key_pem: &str,
     not_before: OffsetDateTime,
     not_after: OffsetDateTime,
-) -> Result<GeneratedProjectCertificate, PlatformError> {
+) -> Result<GeneratedProjectCertificate> {
     let ca_key_pair = KeyPair::from_pem(ca_private_key_pem)
         .map_err(PlatformError::ProjectCertificateGeneration)?;
     let issuer = Issuer::from_ca_cert_pem(ca_certificate_pem, ca_key_pair)
@@ -197,10 +197,7 @@ pub fn project_certificate_matches(
 }
 
 impl LocalCaMetadata {
-    pub fn from_pem_pair(
-        certificate_pem: &str,
-        private_key_pem: &str,
-    ) -> Result<Self, PlatformError> {
+    pub fn from_pem_pair(certificate_pem: &str, private_key_pem: &str) -> Result<Self> {
         let certificate_der =
             certificate_der_from_pem(certificate_pem).map_err(|_| PlatformError::X509)?;
         let key_pair =
@@ -217,21 +214,18 @@ impl LocalCaMetadata {
         Ok(metadata)
     }
 
-    pub fn from_certificate_pem(certificate_pem: &str) -> Result<Self, PlatformError> {
+    pub fn from_certificate_pem(certificate_pem: &str) -> Result<Self> {
         let certificate_der =
             certificate_der_from_pem(certificate_pem).map_err(|_| PlatformError::X509)?;
         Self::from_certificate_der(&certificate_der)
     }
 
-    pub(crate) fn from_certificate_der(der: &[u8]) -> Result<Self, PlatformError> {
+    pub(crate) fn from_certificate_der(der: &[u8]) -> Result<Self> {
         let (_, certificate) = X509Certificate::from_der(der).map_err(|_| PlatformError::X509)?;
         Self::from_certificate(&certificate, der)
     }
 
-    fn from_certificate(
-        certificate: &X509Certificate<'_>,
-        der: &[u8],
-    ) -> Result<Self, PlatformError> {
+    fn from_certificate(certificate: &X509Certificate<'_>, der: &[u8]) -> Result<Self> {
         let common_name = certificate
             .subject()
             .iter_common_name()
@@ -305,9 +299,9 @@ pub(crate) fn certificate_pem(der: Vec<u8>) -> String {
     )
 }
 
-pub(crate) fn certificate_der_from_pem(certificate_pem: &str) -> Result<Vec<u8>, io::Error> {
+pub(crate) fn certificate_der_from_pem(certificate_pem: &str) -> io::Result<Vec<u8>> {
     let mut reader = Cursor::new(certificate_pem.as_bytes());
-    let certificates = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+    let certificates = rustls_pemfile::certs(&mut reader).collect::<io::Result<Vec<_>>>()?;
 
     match certificates.as_slice() {
         [certificate] => Ok(certificate.as_ref().to_vec()),
@@ -318,7 +312,7 @@ pub(crate) fn certificate_der_from_pem(certificate_pem: &str) -> Result<Vec<u8>,
     }
 }
 
-fn first_certificate_der_from_pem(certificate_pem: &str) -> Result<Vec<u8>, io::Error> {
+fn first_certificate_der_from_pem(certificate_pem: &str) -> io::Result<Vec<u8>> {
     let mut reader = Cursor::new(certificate_pem.as_bytes());
     let mut certificates = rustls_pemfile::certs(&mut reader);
 

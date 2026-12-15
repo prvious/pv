@@ -181,3 +181,5 @@ impl From<pv_fs::Error> for ConfigError {
         }
     }
 }
+
+pub type Result<T> = std::result::Result<T, ConfigError>;

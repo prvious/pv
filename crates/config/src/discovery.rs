@@ -2,7 +2,7 @@ use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::{ConfigError, ProjectConfig, ProjectConfigFile};
+use crate::{ConfigError, ProjectConfig, ProjectConfigFile, Result};
 use pv_fs::{metadata, path_entry_exists, read_to_string};
 
 impl ProjectConfigFile {
@@ -10,7 +10,7 @@ impl ProjectConfigFile {
     pub const NAMES: [&'static str; 2] = ["pv.yml", "pv.yaml"];
 
     /// Canonical directory containing the selected config path, even for a new project.
-    pub fn project_root(&self) -> Result<&Utf8Path, ConfigError> {
+    pub fn project_root(&self) -> Result<&Utf8Path> {
         self.path
             .parent()
             .ok_or_else(|| ConfigError::ProjectRootNotDirectory {
@@ -18,7 +18,7 @@ impl ProjectConfigFile {
             })
     }
 
-    pub fn read_from_root(project_root: &Utf8Path) -> Result<Self, ConfigError> {
+    pub fn read_from_root(project_root: &Utf8Path) -> Result<Self> {
         let canonical_root = canonicalize_utf8(project_root)?;
         if !metadata(&canonical_root)?.is_dir() {
             return Err(ConfigError::ProjectRootNotDirectory {
@@ -59,10 +59,7 @@ impl ProjectConfigFile {
     }
 }
 
-pub(crate) fn parse_for_root(
-    project_root: &Utf8Path,
-    content: &str,
-) -> Result<ProjectConfig, ConfigError> {
+pub(crate) fn parse_for_root(project_root: &Utf8Path, content: &str) -> Result<ProjectConfig> {
     let config = ProjectConfig::parse(content)?;
     resolve_project_env_file_path(project_root, &config)?;
 
@@ -92,7 +89,7 @@ pub(crate) fn parse_for_root(
 pub fn resolve_project_env_file_path(
     project_root: &Utf8Path,
     config: &ProjectConfig,
-) -> Result<Utf8PathBuf, ConfigError> {
+) -> Result<Utf8PathBuf> {
     let canonical_root = canonicalize_utf8(project_root)?;
     let env_file = &config.env_file;
     let target = canonical_root.join(env_file);
@@ -156,7 +153,7 @@ pub fn resolve_project_env_file_path(
     clippy::disallowed_methods,
     reason = "Project config parser owns canonical path validation"
 )]
-pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf, ConfigError> {
+pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf> {
     let path = std::fs::canonicalize(path).map_err(|source| ConfigError::Filesystem {
         path: path.to_path_buf(),
         source,

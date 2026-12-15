@@ -348,7 +348,7 @@ struct FakeOpenSslCaHost {
 
 #[cfg(target_os = "macos")]
 impl daemon::OpenSslCaHost for FakeOpenSslCaHost {
-    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
+    fn trusted_certificates(&self) -> platform::Result<Vec<KeychainCertificate>> {
         Ok(vec![self.certificate.clone()])
     }
 
@@ -356,12 +356,12 @@ impl daemon::OpenSslCaHost for FakeOpenSslCaHost {
         &self.directory
     }
 
-    fn subject_hash(&self, certificate: &Utf8Path) -> Result<String, PlatformError> {
+    fn subject_hash(&self, certificate: &Utf8Path) -> platform::Result<String> {
         self.hashes.fetch_add(1, Ordering::Relaxed);
         platform::openssl_ca_subject_hash(certificate)
     }
 
-    fn repair(&self, fingerprint: &str) -> Result<(), PlatformError> {
+    fn repair(&self, fingerprint: &str) -> platform::Result<()> {
         assert_eq!(fingerprint, self.certificate.metadata.fingerprint);
         match self.repairs.fetch_add(1, Ordering::Relaxed) {
             0 | 1 => Err(PlatformError::PrivilegedHelperUnavailable),

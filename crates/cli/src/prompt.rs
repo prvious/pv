@@ -11,7 +11,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{Output, Streams};
 
 mod theme;
@@ -71,7 +71,7 @@ pub(crate) fn confirm(
     output: &Output<'_>,
     message: &str,
     default: bool,
-) -> Result<bool, ExecuteError> {
+) -> ExecuteResult<bool> {
     let kind = PromptKind::Confirm { default };
     match ask(environment, output, message, kind)? {
         Answer::Confirmed(confirmed) => Ok(confirmed),
@@ -84,7 +84,7 @@ pub(crate) fn select(
     output: &Output<'_>,
     message: &str,
     choices: &[Choice<'_>],
-) -> Result<usize, ExecuteError> {
+) -> ExecuteResult<usize> {
     let kind = PromptKind::Select { choices };
     match ask(environment, output, message, kind)? {
         Answer::Selected(index) if index < choices.len() => Ok(index),
@@ -98,7 +98,7 @@ pub(crate) fn multiselect(
     message: &str,
     choices: &[Choice<'_>],
     selected: &[usize],
-) -> Result<Vec<usize>, ExecuteError> {
+) -> ExecuteResult<Vec<usize>> {
     let kind = PromptKind::MultiSelect { choices, selected };
     match ask(environment, output, message, kind)? {
         Answer::SelectedMany(indexes) if indexes.iter().all(|index| *index < choices.len()) => {
@@ -115,7 +115,7 @@ pub(crate) fn text(
     message: &str,
     default: &str,
     validate: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
-) -> Result<String, ExecuteError> {
+) -> ExecuteResult<String> {
     let fallback = default.to_owned();
     let kind = PromptKind::Text {
         default,
@@ -144,7 +144,7 @@ pub(crate) fn confirm_or(
     refusal: CliError,
     message: &str,
     default: bool,
-) -> Result<bool, ExecuteError> {
+) -> ExecuteResult<bool> {
     if !streams.interactive {
         return Err(refusal.into());
     }
@@ -157,7 +157,7 @@ fn ask(
     output: &Output<'_>,
     message: &str,
     kind: PromptKind<'_>,
-) -> Result<Answer, ExecuteError> {
+) -> ExecuteResult<Answer> {
     let prompt = Prompt {
         message,
         joined: output.in_flow(),

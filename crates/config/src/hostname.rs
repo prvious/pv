@@ -1,9 +1,9 @@
 use camino::Utf8Path;
 use state::identity::{HostnameError, slugify, validate_hostname};
 
-use crate::ConfigError;
+use crate::{ConfigError, Result};
 
-pub fn normalize_primary_hostname(input: &str) -> Result<String, ConfigError> {
+pub fn normalize_primary_hostname(input: &str) -> Result<String> {
     let original = input.trim();
     if original.is_empty() {
         return Err(ConfigError::InvalidHostname {
@@ -38,7 +38,7 @@ pub fn normalize_primary_hostname(input: &str) -> Result<String, ConfigError> {
     Ok(hostname)
 }
 
-pub fn hostname_from_project_path(path: &Utf8Path) -> Result<String, ConfigError> {
+pub fn hostname_from_project_path(path: &Utf8Path) -> Result<String> {
     let Some(file_name) = path.file_name() else {
         return Err(ConfigError::InvalidHostname {
             hostname: path.to_string(),

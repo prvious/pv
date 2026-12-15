@@ -19,13 +19,13 @@ use zbus::{Connection, Proxy};
 use super::{
     DNS_LISTEN_ADDRESS, PV_MARKER, ResolverConfig, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
 };
-use crate::PlatformError;
 use crate::clock::{self, Limit};
 use crate::error::integration_error;
 use crate::systemd::{
     self, is_method_error, read_owned_unit, remove_leftover_candidate, system_manager,
     uncached_proxy, unit_job, within, write_owned_unit,
 };
+use crate::{PlatformError, Result};
 
 const LINK_NAME: &str = "pv0";
 const LINK_ALIAS: &str = "Managed by PV";
@@ -110,7 +110,7 @@ struct Observation {
 }
 
 impl Observation {
-    fn require_owned(&self) -> Result<(), PlatformError> {
+    fn require_owned(&self) -> Result<()> {
         if self.ownership_conflict() {
             Err(conflict())
         } else {
@@ -118,7 +118,7 @@ impl Observation {
         }
     }
 
-    fn require_apply(&self) -> Result<(), PlatformError> {
+    fn require_apply(&self) -> Result<()> {
         self.require_owned()?;
         if self.domain_conflict() {
             Err(conflict())
@@ -242,10 +242,7 @@ pub(super) fn inspect(expected: Option<&ResolverConfig>) -> ResolverFileState {
     }
 }
 
-fn run_native<T>(
-    limit: &Limit,
-    future: impl Future<Output = Result<T, PlatformError>>,
-) -> Result<T, PlatformError> {
+fn run_native<T>(limit: &Limit, future: impl Future<Output = Result<T>>) -> Result<T> {
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -261,7 +258,7 @@ fn run_native<T>(
     })
 }
 
-async fn query_network(handle: &Handle) -> Result<Observation, PlatformError> {
+async fn query_network(handle: &Handle) -> Result<Observation> {
     Ok(Observation {
         links: query_links(handle).await?,
         addresses: handle
@@ -275,7 +272,7 @@ async fn query_network(handle: &Handle) -> Result<Observation, PlatformError> {
     })
 }
 
-async fn query_links(handle: &Handle) -> Result<Vec<LinkMessage>, PlatformError> {
+async fn query_links(handle: &Handle) -> Result<Vec<LinkMessage>> {
     handle
         .link()
         .get()
@@ -285,9 +282,9 @@ async fn query_links(handle: &Handle) -> Result<Vec<LinkMessage>, PlatformError>
         .map_err(netlink_error)
 }
 
-async fn with_netlink<T, F: Future<Output = Result<T, PlatformError>>>(
+async fn with_netlink<T, F: Future<Output = Result<T>>>(
     operation: impl FnOnce(Handle) -> F,
-) -> Result<T, PlatformError> {
+) -> Result<T> {
     let (connection, handle, _) = rtnetlink::new_connection().map_err(io_error)?;
     // Keep the original handle alive until the request has finished, so the driver
     // cannot finish normally merely because the operation dropped its own clone.
@@ -303,9 +300,7 @@ async fn with_netlink<T, F: Future<Output = Result<T, PlatformError>>>(
     }
 }
 
-async fn observe(
-    allow_resolved_activation: bool,
-) -> Result<(Connection, Observation), PlatformError> {
+async fn observe(allow_resolved_activation: bool) -> Result<(Connection, Observation)> {
     let (connection, mut observation) = observe_owned().await?;
     let resolved = resolved_manager(&connection, allow_resolved_activation)
         .await
@@ -320,7 +315,7 @@ async fn observe(
     Ok((connection, observation))
 }
 
-async fn observe_owned() -> Result<(Connection, Observation), PlatformError> {
+async fn observe_owned() -> Result<(Connection, Observation)> {
     let unit_content =
         state::fs::read_optional_to_string(Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH))?;
     let mut observation =
@@ -459,7 +454,7 @@ async fn wait_for_networkd_initialization(connection: &Connection, index: i32) -
 }
 
 /// Configures the fixed PV dummy link and its per-link resolved routing. Requires root.
-pub fn start_resolver_link(port: u16) -> Result<(), PlatformError> {
+pub fn start_resolver_link(port: u16) -> Result<()> {
     run_native(&LINK_LIMIT, async {
         let (connection, before) = observe(true).await?;
         before.require_apply()?;
@@ -562,7 +557,7 @@ async fn send_link_settings(
 
 /// Reverts resolved settings when available and deletes only the fixed PV-owned dummy link.
 /// Requires root.
-pub fn stop_resolver_link() -> Result<(), PlatformError> {
+pub fn stop_resolver_link() -> Result<()> {
     run_native(&LINK_LIMIT, async {
         let (connection, before) = observe_owned().await?;
         before.require_owned()?;
@@ -570,7 +565,7 @@ pub fn stop_resolver_link() -> Result<(), PlatformError> {
     })
 }
 
-async fn stop_link(connection: &Connection) -> Result<(), PlatformError> {
+async fn stop_link(connection: &Connection) -> Result<()> {
     with_netlink(|handle| async move {
         let current = query_network(&handle).await?;
         let Some(link) = pv_link(&current.links) else {
@@ -603,9 +598,7 @@ async fn revert_link(connection: &Connection, index: i32) -> zbus::Result<()> {
     }
 }
 
-pub(crate) fn apply_resolver_config_privileged(
-    config: &ResolverConfig,
-) -> Result<(), PlatformError> {
+pub(crate) fn apply_resolver_config_privileged(config: &ResolverConfig) -> Result<()> {
     run_native(&MUTATION_LIMIT, async {
         let path = Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH);
         let (_, before) = observe(true).await?;
@@ -622,7 +615,7 @@ pub(crate) fn apply_resolver_config_privileged(
     })
 }
 
-pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
+pub(crate) fn remove_resolver_config_privileged() -> Result<()> {
     run_native(&MUTATION_LIMIT, async {
         let path = Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH);
         let content = read_owned_unit(path)?;
@@ -648,7 +641,7 @@ pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
     })
 }
 
-async fn dns_unit_job(manager: &Proxy<'_>, operation: &str) -> Result<(), PlatformError> {
+async fn dns_unit_job(manager: &Proxy<'_>, operation: &str) -> Result<()> {
     let result = within(&JOB_LIMIT, unit_job(manager, operation, UNIT_NAME))
         .await
         .ok_or_else(|| {
@@ -664,7 +657,7 @@ async fn dns_unit_job(manager: &Proxy<'_>, operation: &str) -> Result<(), Platfo
     }
 }
 
-async fn reload_units(manager: &Proxy<'_>) -> Result<(), PlatformError> {
+async fn reload_units(manager: &Proxy<'_>) -> Result<()> {
     manager
         .call::<_, _, ()>("Reload", &())
         .await

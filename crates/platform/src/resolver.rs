@@ -5,7 +5,9 @@ use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "macos")]
 use crate::PlatformError;
+use crate::Result;
 #[cfg(target_os = "macos")]
 use crate::command::run_system_command;
 use crate::managed_file::managed_file_state;
@@ -101,17 +103,17 @@ pub fn inspect_system_resolver(expected: Option<&ResolverConfig>) -> ResolverFil
 }
 
 /// Points the system's `.test` lookups at PV's resolver on `port`, through the helper.
-pub fn apply_system_resolver(port: u16) -> Result<(), PlatformError> {
+pub fn apply_system_resolver(port: u16) -> Result<()> {
     crate::PrivilegedHelperClient.apply_dns(&ResolverConfig::new(port))
 }
 
 /// Removes PV's `.test` resolver configuration, through the helper.
-pub fn remove_system_resolver() -> Result<(), PlatformError> {
+pub fn remove_system_resolver() -> Result<()> {
     crate::PrivilegedHelperClient.remove_dns()
 }
 
 #[cfg(target_os = "macos")]
-fn owned_resolver_present(path: &Utf8Path) -> Result<bool, PlatformError> {
+fn owned_resolver_present(path: &Utf8Path) -> Result<bool> {
     match inspect_resolver_file(path, None) {
         ResolverFileState::Missing { .. } => Ok(false),
         ResolverFileState::Current { .. } | ResolverFileState::Stale { .. } => Ok(true),
@@ -125,9 +127,7 @@ fn owned_resolver_present(path: &Utf8Path) -> Result<bool, PlatformError> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn apply_resolver_config_privileged(
-    config: &ResolverConfig,
-) -> Result<(), PlatformError> {
+pub(crate) fn apply_resolver_config_privileged(config: &ResolverConfig) -> Result<()> {
     let system_path = Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH);
     owned_resolver_present(system_path)?;
     crate::helper::validate_root_owned_file_if_present(system_path)?;
@@ -158,7 +158,7 @@ pub(crate) fn apply_resolver_config_privileged(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
+pub(crate) fn remove_resolver_config_privileged() -> Result<()> {
     let system_path = Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH);
     if !owned_resolver_present(system_path)? {
         return Ok(());

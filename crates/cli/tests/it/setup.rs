@@ -265,22 +265,19 @@ impl Environment for Fixture {
         self.daemon_registration_path.clone().into_std_path_buf()
     }
 
-    fn enable_daemon_registration(
-        &self,
-        plist_path: &Utf8Path,
-    ) -> Result<(), platform::PlatformError> {
+    fn enable_daemon_registration(&self, plist_path: &Utf8Path) -> platform::Result<()> {
         self.record(format!("bootstrap {plist_path}"));
 
         Ok(())
     }
 
-    fn stop_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn stop_daemon_registration(&self) -> platform::Result<()> {
         self.record(format!("bootout {DAEMON_REGISTRATION_LABEL}"));
 
         Ok(())
     }
 
-    fn restart_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn restart_daemon_registration(&self) -> platform::Result<()> {
         self.record(format!("kickstart {DAEMON_REGISTRATION_LABEL}"));
 
         Ok(())
@@ -290,7 +287,7 @@ impl Environment for Fixture {
         platform::inspect_resolver_file(&self.system_resolver_path, expected)
     }
 
-    fn apply_system_resolver(&self, port: u16) -> Result<(), platform::PlatformError> {
+    fn apply_system_resolver(&self, port: u16) -> platform::Result<()> {
         write_fixture(
             &self.system_resolver_path,
             &ResolverConfig::new(port).render(),
@@ -300,24 +297,24 @@ impl Environment for Fixture {
         Ok(())
     }
 
-    fn remove_system_resolver(&self) -> Result<(), platform::PlatformError> {
+    fn remove_system_resolver(&self) -> platform::Result<()> {
         state::fs::remove_file_if_exists(&self.system_resolver_path)
             .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
         self.record("remove resolver");
         Ok(())
     }
 
-    fn inspect_low_ports(&self) -> Result<LowPortInspection, platform::PlatformError> {
+    fn inspect_low_ports(&self) -> platform::Result<LowPortInspection> {
         Ok(LowPortInspection {
             ports: vec![LowPortState::new(80, true), LowPortState::new(443, true)],
         })
     }
 
-    fn trusted_ca_certificates(&self) -> Result<Vec<KeychainCertificate>, platform::PlatformError> {
+    fn trusted_ca_certificates(&self) -> platform::Result<Vec<KeychainCertificate>> {
         Ok(self.certificates.borrow().clone())
     }
 
-    fn trust_system_ca(&self, certificate_path: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn trust_system_ca(&self, certificate_path: &Utf8Path) -> platform::Result<()> {
         let operation = trust_certificate(&mut self.certificates.borrow_mut(), certificate_path)?;
         self.record(operation);
         Ok(())
@@ -329,7 +326,7 @@ impl Environment for Fixture {
             .then_some(&self.openssl_ca_directory)
     }
 
-    fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {
+    fn remove_openssl_ca(&self) -> platform::Result<()> {
         let actual = self.privileged_helper_status()?.protocol_version;
         if actual != HELPER_PROTOCOL_VERSION {
             return Err(platform::PlatformError::PrivilegedHelperProtocolMismatch {
@@ -340,7 +337,7 @@ impl Environment for Fixture {
         platform::remove_openssl_ca_files(&self.openssl_ca_directory)
     }
 
-    fn untrust_system_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
+    fn untrust_system_ca(&self, fingerprint: &str) -> platform::Result<()> {
         self.remove_openssl_ca()?;
         self.certificates
             .borrow_mut()
@@ -350,7 +347,7 @@ impl Environment for Fixture {
         Ok(())
     }
 
-    fn privileged_helper_status(&self) -> Result<PrivilegedHelperStatus, platform::PlatformError> {
+    fn privileged_helper_status(&self) -> platform::Result<PrivilegedHelperStatus> {
         self.helper_status
             .borrow()
             .clone()
@@ -362,7 +359,7 @@ impl Environment for Fixture {
         candidate_path: &Utf8Path,
         prepared_directory: &Utf8Path,
         release: &HelperReleaseMetadata,
-    ) -> Result<platform::PrivilegedHelperInstallOutcome, platform::PlatformError> {
+    ) -> platform::Result<platform::PrivilegedHelperInstallOutcome> {
         let status = PrivilegedHelperStatus {
             version: release.version.clone(),
             protocol_version: release.protocol_version,
@@ -379,7 +376,7 @@ impl Environment for Fixture {
         })
     }
 
-    fn remove_privileged_helper(&self) -> Result<(), platform::PlatformError> {
+    fn remove_privileged_helper(&self) -> platform::Result<()> {
         *self.helper_status.borrow_mut() = None;
         self.record("remove helper");
 

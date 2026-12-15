@@ -1,8 +1,8 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use sha2::{Digest, Sha256};
 
-use crate::StateError;
 use crate::identity::is_ascii_word;
+use crate::{Result, StateError};
 
 // The same directories are created at setup, inspected by doctor and used to
 // derive file paths. Keep the on-disk names explicit and in inspection order.
@@ -82,7 +82,7 @@ pv_layout! {
 }
 
 impl PvPaths {
-    pub fn default_home() -> Result<Self, StateError> {
+    pub fn default_home() -> Result<Self> {
         let home = home::home_dir().ok_or(StateError::MissingHome)?;
         let home =
             Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;

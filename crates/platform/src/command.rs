@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use wait_timeout::ChildExt;
 
-use crate::PlatformError;
+use crate::{PlatformError, Result};
 
-pub(crate) fn run_system_command(program: &str, args: &[&str]) -> Result<(), PlatformError> {
+pub(crate) fn run_system_command(program: &str, args: &[&str]) -> Result<()> {
     let status = Command::new(program).args(args).status();
     let (command, status) = command_result(program, args, status)?;
     if status.success() {
@@ -20,10 +20,7 @@ pub(crate) fn run_system_command(program: &str, args: &[&str]) -> Result<(), Pla
     }
 }
 
-pub(crate) fn run_system_command_output(
-    program: &str,
-    args: &[&str],
-) -> Result<String, PlatformError> {
+pub(crate) fn run_system_command_output(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(program).args(args).output();
     let (command, output) = command_result(program, args, output)?;
     system_command_output(command, output)
@@ -34,7 +31,7 @@ pub(crate) fn run_system_command_output_with_timeout(
     args: &[&str],
     wait: Duration,
     empty_exit_code: Option<i32>,
-) -> Result<String, PlatformError> {
+) -> Result<String> {
     let output = command_output_with_timeout(program, args, wait);
     let (command, output) = command_result(program, args, output)?;
     if empty_exit_code.is_some()
@@ -47,7 +44,7 @@ pub(crate) fn run_system_command_output_with_timeout(
     system_command_output(command, output)
 }
 
-fn system_command_output(command: String, output: Output) -> Result<String, PlatformError> {
+fn system_command_output(command: String, output: Output) -> Result<String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -69,11 +66,7 @@ fn command_failure_status(output: &Output) -> String {
     }
 }
 
-fn command_result<T>(
-    program: &str,
-    args: &[&str],
-    result: io::Result<T>,
-) -> Result<(String, T), PlatformError> {
+fn command_result<T>(program: &str, args: &[&str], result: io::Result<T>) -> Result<(String, T)> {
     let command = format!("{program} {}", args.join(" "));
     match result {
         Ok(value) => Ok((command, value)),

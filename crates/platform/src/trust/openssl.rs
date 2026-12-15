@@ -16,7 +16,7 @@ use super::macos::{
 use crate::ca::{certificate_der_from_pem, certificate_pem, is_pv_ca_metadata};
 use crate::command::run_system_command_output_with_timeout;
 use crate::error::integration_error;
-use crate::{LocalCaMetadata, PlatformError};
+use crate::{LocalCaMetadata, PlatformError, Result};
 
 pub const OPENSSL_CA_DIRECTORY: &str = "/etc/ssl/certs";
 
@@ -25,7 +25,7 @@ pub fn openssl_ca_is_installed(
     directory: &Utf8Path,
     certificate: &Utf8Path,
     fingerprint: &str,
-) -> Result<bool, PlatformError> {
+) -> Result<bool> {
     let hash = openssl_ca_subject_hash(certificate)?;
     openssl_ca_is_installed_with_hash(directory, &hash, fingerprint)
 }
@@ -35,7 +35,7 @@ pub fn openssl_ca_is_installed_with_hash(
     directory: &Utf8Path,
     hash: &str,
     fingerprint: &str,
-) -> Result<bool, PlatformError> {
+) -> Result<bool> {
     Ok(matches!(
         find_slot(directory, hash, fingerprint)?,
         Slot::Current
@@ -54,7 +54,7 @@ pub(crate) fn publish(
     fingerprint: &str,
     publication: Publication,
     keychain: &impl SystemCaTrust,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     let pem = state::fs::read_to_string(certificate)?;
     let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
     let metadata = LocalCaMetadata::from_certificate_der(&der)?;
@@ -112,7 +112,7 @@ pub(crate) fn unpublish(
     directory: &Utf8Path,
     fingerprint: &str,
     keychain: &impl SystemCaTrust,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     let openssl_result = remove_openssl_ca_files(directory);
     let keychain_result = remove_ca_trust(fingerprint, keychain);
     match (openssl_result, keychain_result) {
@@ -124,7 +124,7 @@ pub(crate) fn unpublish(
 }
 
 /// Removes regular PV CA certificates from an owner-controlled OpenSSL directory.
-pub fn remove_openssl_ca_files(directory: &Utf8Path) -> Result<(), PlatformError> {
+pub fn remove_openssl_ca_files(directory: &Utf8Path) -> Result<()> {
     let Some(descriptor) = open_ca_directory(directory)? else {
         return Ok(());
     };
@@ -140,7 +140,7 @@ pub fn remove_openssl_ca_files(directory: &Utf8Path) -> Result<(), PlatformError
 }
 
 /// Lists PV CA fingerprints in regular files, including entries after gaps in the hash chain.
-pub fn openssl_ca_fingerprints(directory: &Utf8Path) -> Result<Vec<String>, PlatformError> {
+pub fn openssl_ca_fingerprints(directory: &Utf8Path) -> Result<Vec<String>> {
     let Some(descriptor) = open_ca_directory(directory)? else {
         return Ok(Vec::new());
     };
@@ -150,7 +150,7 @@ pub fn openssl_ca_fingerprints(directory: &Utf8Path) -> Result<Vec<String>, Plat
         .collect())
 }
 
-fn open_ca_directory(directory: &Utf8Path) -> Result<Option<OwnedFd>, PlatformError> {
+fn open_ca_directory(directory: &Utf8Path) -> Result<Option<OwnedFd>> {
     match fs::open(
         directory.as_str(),
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
@@ -162,10 +162,7 @@ fn open_ca_directory(directory: &Utf8Path) -> Result<Option<OwnedFd>, PlatformEr
     }
 }
 
-fn pv_ca_entries(
-    directory: &Utf8Path,
-    descriptor: &OwnedFd,
-) -> Result<Vec<(CString, String)>, PlatformError> {
+fn pv_ca_entries(directory: &Utf8Path, descriptor: &OwnedFd) -> Result<Vec<(CString, String)>> {
     let mut matches = Vec::new();
     let entries = Dir::read_from(descriptor).map_err(|error| path_error(directory, error))?;
     for entry in entries {
@@ -185,7 +182,7 @@ enum Slot {
     Free(Utf8PathBuf),
 }
 
-fn find_slot(directory: &Utf8Path, hash: &str, fingerprint: &str) -> Result<Slot, PlatformError> {
+fn find_slot(directory: &Utf8Path, hash: &str, fingerprint: &str) -> Result<Slot> {
     // OpenSSL stops at the first gap, so an otherwise matching entry after a gap is ineffective.
     for suffix in 0..=i32::MAX {
         let path = directory.join(format!("{hash}.{suffix}"));
@@ -199,7 +196,7 @@ fn find_slot(directory: &Utf8Path, hash: &str, fingerprint: &str) -> Result<Slot
     Err(integration_error("OpenSSL certificate suffixes exhausted"))
 }
 
-fn matches_fingerprint(path: &Utf8Path, fingerprint: &str) -> Result<bool, PlatformError> {
+fn matches_fingerprint(path: &Utf8Path, fingerprint: &str) -> Result<bool> {
     // PV publishes a regular PEM file. Symlinks and other directories' formats belong to others.
     if !state::fs::path_is_file(path)? {
         return Ok(false);
@@ -242,7 +239,7 @@ fn pv_ca_fingerprint_at(
     }
 }
 
-pub fn openssl_ca_subject_hash(certificate: &Utf8Path) -> Result<String, PlatformError> {
+pub fn openssl_ca_subject_hash(certificate: &Utf8Path) -> Result<String> {
     let output = run_system_command_output_with_timeout(
         "/usr/bin/openssl",
         &[
@@ -269,7 +266,7 @@ fn valid_hash(hash: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn check_directory_owner(directory: &Utf8Path, metadata: &fs::Stat) -> Result<(), PlatformError> {
+fn check_directory_owner(directory: &Utf8Path, metadata: &fs::Stat) -> Result<()> {
     if FileType::from_raw_mode(metadata.st_mode) != FileType::Directory
         || metadata.st_uid != geteuid().as_raw()
         || metadata.st_mode & 0o022 != 0
@@ -332,25 +329,20 @@ mod tests {
         fn admin_settings(
             &self,
             _certificate: &SecCertificate,
-        ) -> Result<Option<CFArray<CFType>>, PlatformError> {
+        ) -> crate::Result<Option<CFArray<CFType>>> {
             Ok(self.settings.borrow().clone())
         }
 
-        fn admin_certificates(
-            &self,
-        ) -> Result<impl Iterator<Item = SecCertificate>, PlatformError> {
+        fn admin_certificates(&self) -> crate::Result<impl Iterator<Item = SecCertificate>> {
             Ok(self.certificate.borrow().clone().into_iter())
         }
 
-        fn remove_admin_settings(
-            &self,
-            _certificate: &SecCertificate,
-        ) -> Result<(), PlatformError> {
+        fn remove_admin_settings(&self, _certificate: &SecCertificate) -> crate::Result<()> {
             self.settings.take();
             Ok(())
         }
 
-        fn delete_certificate(&self, _fingerprint: &str) -> Result<(), PlatformError> {
+        fn delete_certificate(&self, _fingerprint: &str) -> crate::Result<()> {
             if self.settings.borrow().is_some() {
                 return Err(PlatformError::Keychain(
                     "admin trust settings were not cleared before deleting the certificate"
@@ -361,7 +353,7 @@ mod tests {
             Ok(())
         }
 
-        fn apply(&self, certificate: &Utf8Path) -> Result<(), PlatformError> {
+        fn apply(&self, certificate: &Utf8Path) -> crate::Result<()> {
             if self.settings.borrow().is_some() {
                 return Err(PlatformError::Keychain(
                     "admin trust settings were not cleared before applying trust".to_owned(),

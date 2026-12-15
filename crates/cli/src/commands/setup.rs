@@ -8,13 +8,13 @@ use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ManifestPolicy, ResourceName,
     TargetPlatform, TrackName, TrackSelector,
 };
-use state::{Database, PortOwner, PvPaths, StateError, app_release};
+use state::{Database, PortOwner, PvPaths, app_release};
 
 use super::{ca, daemon as daemon_command, dns};
 use super::{pv_paths, with_resource_http_client};
 use crate::args::{SetupArgs, UninstallArgs};
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metadata_path};
 use crate::output::{Line, Mark, Output, Streams, Tone};
 use crate::progress::{DownloadProgressRenderer, step_spinner};
@@ -47,7 +47,7 @@ pub(crate) fn setup(
     args: SetupArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let linux = cfg!(target_os = "linux");
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
@@ -147,7 +147,7 @@ fn refresh_setup_artifact_manifest(
     environment: &impl Environment,
     paths: &PvPaths,
     streams: &mut Streams<'_>,
-) -> Result<SetupPlan, ExecuteError> {
+) -> ExecuteResult<SetupPlan> {
     let cache = ArtifactManifestCache::new(paths.downloads());
     let manifest_url = resources::default_artifact_manifest_url();
 
@@ -172,7 +172,7 @@ fn refresh_setup_artifact_manifest(
 fn resolve_plan(
     manifest: &ArtifactManifest,
     target_platform: TargetPlatform,
-) -> Result<SetupPlan, ExecuteError> {
+) -> ExecuteResult<SetupPlan> {
     let php_default = manifest.resolve_track(&ResourceName::new("php")?, TrackSelector::Latest);
     let mut tracks = Vec::new();
     let mut failures = Vec::new();
@@ -210,10 +210,7 @@ fn resolve_plan(
     })
 }
 
-fn install_command_shims(
-    environment: &impl Environment,
-    paths: &PvPaths,
-) -> Result<(), ExecuteError> {
+fn install_command_shims(environment: &impl Environment, paths: &PvPaths) -> ExecuteResult<()> {
     let executable = shell_quote(current_executable(environment)?.as_str());
     for name in ["php", "composer"] {
         let path = paths.bin().join(name);
@@ -231,7 +228,7 @@ pub(crate) fn uninstall(
     args: UninstallArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
 
     if args.prune
@@ -321,7 +318,7 @@ fn ensure_low_ports(
     environment: &impl Environment,
     paths: &PvPaths,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let output = &mut streams.out;
     let registration = platform::inspect_daemon_registration_file(
         &daemon_command::daemon_registration_path(environment)?,
@@ -387,8 +384,8 @@ fn run_required_step(
     label: &str,
     streams: &mut Streams<'_>,
     replay: &mut io::Result<()>,
-    command: impl FnOnce(&mut Streams<'_>) -> Result<(), ExecuteError>,
-) -> Result<(), ExecuteError> {
+    command: impl FnOnce(&mut Streams<'_>) -> ExecuteResult<()>,
+) -> ExecuteResult<()> {
     let (active, done) = match label {
         "DNS resolver setup" => (label, ".test domains configured"),
         "port setup" => ("Getting ports 80 and 443", "Ports 80 and 443 ready"),
@@ -463,7 +460,7 @@ fn ensure_privileged_helper(
     paths: &PvPaths,
     installation_authorized: bool,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     // Check again under the lifecycle lock. A new need for authentication must
     // go back through setup's confirmation and non-interactive checks.
     let (status, label, warning) =
@@ -519,7 +516,7 @@ fn ensure_privileged_helper(
 fn helper_to_install(
     environment: &impl Environment,
     paths: &PvPaths,
-) -> Result<Option<(Utf8PathBuf, HelperReleaseMetadata)>, ExecuteError> {
+) -> ExecuteResult<Option<(Utf8PathBuf, HelperReleaseMetadata)>> {
     let path = if let Some(active_version) = app_release::active_version(paths)? {
         paths.app_release_helper(&active_version)
     } else {
@@ -545,7 +542,7 @@ fn helper_to_install(
     Ok(Some((path, metadata)))
 }
 
-fn record_setup_defaults(paths: &PvPaths, plan: &SetupPlan) -> Result<bool, StateError> {
+fn record_setup_defaults(paths: &PvPaths, plan: &SetupPlan) -> state::Result<bool> {
     let mut database = Database::open(paths)?;
 
     for (name, track) in &plan.tracks {
@@ -558,7 +555,7 @@ fn record_setup_defaults(paths: &PvPaths, plan: &SetupPlan) -> Result<bool, Stat
 fn initialize_installed_php_default(
     database: &mut Database,
     plan: &SetupPlan,
-) -> Result<bool, StateError> {
+) -> state::Result<bool> {
     if database.global_php_default_track()?.is_some() {
         return Ok(true);
     }
@@ -592,7 +589,7 @@ fn edit_shell_integration(
     environment: &impl Environment,
     paths: &PvPaths,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let output = &mut streams.out;
 
     if setup.is_some_and(|args| args.no_path) {
@@ -747,7 +744,7 @@ fn edit_shell_integration(
     Ok(())
 }
 
-fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {
+fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> ExecuteResult<()> {
     state::fs::remove_daemon_socket(paths)?;
 
     let output = &mut streams.out;
@@ -768,7 +765,7 @@ fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<()
     Ok(())
 }
 
-fn prune_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {
+fn prune_state(paths: &PvPaths, streams: &mut Streams<'_>) -> ExecuteResult<()> {
     ::daemon::require_runtimes_stopped(paths)?;
     state::fs::remove_daemon_socket(paths)?;
     let output = &mut streams.out;
@@ -878,12 +875,12 @@ fn shell_name(shell: Shell) -> &'static str {
     }
 }
 
-fn current_executable(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
+fn current_executable(environment: &impl Environment) -> ExecuteResult<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(environment.current_exe()?)
         .map_err(|path| CliError::NonUtf8Path { path }.into())
 }
 
-fn backup_user_file(path: &Utf8Path) -> Result<Utf8PathBuf, ExecuteError> {
+fn backup_user_file(path: &Utf8Path) -> ExecuteResult<Utf8PathBuf> {
     let file_name = path.file_name().unwrap_or("profile");
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

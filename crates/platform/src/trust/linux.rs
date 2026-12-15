@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -10,7 +10,7 @@ use crate::command::run_system_command_output_with_timeout;
 use crate::error::integration_error;
 use crate::helper::linux as root_files;
 use crate::helper::{owner_ca_certificate_path, validate_fingerprint};
-use crate::{LocalCaMetadata, PlatformError};
+use crate::{LocalCaMetadata, PlatformError, Result};
 
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const CERTUTIL: &str = "/usr/bin/certutil";
@@ -27,7 +27,7 @@ struct SystemStore {
 }
 
 impl SystemStore {
-    fn detect() -> Result<Self, PlatformError> {
+    fn detect() -> Result<Self> {
         for store in [
             Self {
                 tool: "/usr/sbin/update-ca-certificates",
@@ -61,12 +61,12 @@ impl SystemStore {
         ))
     }
 
-    fn update(&self) -> Result<(), PlatformError> {
+    fn update(&self) -> Result<()> {
         run_system_command_output_with_timeout(self.tool, self.arguments, COMMAND_TIMEOUT, None)?;
         Ok(())
     }
 
-    fn certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
+    fn certificates(&self) -> Result<Vec<KeychainCertificate>> {
         if !fs::path_is_directory(Utf8Path::new(self.directory)).map_err(integration_error)? {
             return Ok(Vec::new());
         }
@@ -91,7 +91,7 @@ impl SystemStore {
         }
         let bundle = fs::read_to_string(Utf8Path::new(self.bundle))?;
         let certificates = rustls_pemfile::certs(&mut Cursor::new(bundle))
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<io::Result<Vec<_>>>()
             .map_err(integration_error)?;
         Ok(anchors
             .into_iter()
@@ -110,14 +110,11 @@ impl SystemStore {
     }
 }
 
-pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>, PlatformError> {
+pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>> {
     SystemStore::detect()?.certificates()
 }
 
-pub(crate) fn apply_system_ca_privileged(
-    owner_uid: u32,
-    fingerprint: &str,
-) -> Result<(), PlatformError> {
+pub(crate) fn apply_system_ca_privileged(owner_uid: u32, fingerprint: &str) -> Result<()> {
     validate_fingerprint(fingerprint)?;
     let store = SystemStore::detect()?;
     let pem = fs::read_to_string(&owner_ca_certificate_path(owner_uid)?)?;
@@ -146,7 +143,7 @@ pub(crate) fn apply_system_ca_privileged(
     }
 }
 
-pub(crate) fn untrust_system_ca_privileged(fingerprint: &str) -> Result<(), PlatformError> {
+pub(crate) fn untrust_system_ca_privileged(fingerprint: &str) -> Result<()> {
     validate_fingerprint(fingerprint)?;
     let store = SystemStore::detect()?;
     let anchor = store.anchor(fingerprint);
@@ -157,7 +154,7 @@ pub(crate) fn untrust_system_ca_privileged(fingerprint: &str) -> Result<(), Plat
     store.update()
 }
 
-fn read_anchor(path: &Utf8Path) -> Result<String, PlatformError> {
+fn read_anchor(path: &Utf8Path) -> Result<String> {
     String::from_utf8(
         root_files::read_root_file(path, 0o644)?
             .ok_or_else(|| integration_error(format!("CA file is missing: {path}")))?,
@@ -165,10 +162,7 @@ fn read_anchor(path: &Utf8Path) -> Result<String, PlatformError> {
     .map_err(integration_error)
 }
 
-fn checked_metadata(
-    pem: &str,
-    fingerprint: Option<&str>,
-) -> Result<LocalCaMetadata, PlatformError> {
+fn checked_metadata(pem: &str, fingerprint: Option<&str>) -> Result<LocalCaMetadata> {
     let metadata = LocalCaMetadata::from_certificate_pem(pem)?;
     if !is_pv_ca_metadata(&metadata)
         || fingerprint.is_some_and(|expected| metadata.fingerprint != expected)
@@ -181,10 +175,7 @@ fn checked_metadata(
 }
 
 /// Browser certificate databases prescribed by the Linux integration.
-pub fn browser_ca_databases(
-    home: &Utf8Path,
-    config_home: &Utf8Path,
-) -> Result<Vec<Utf8PathBuf>, PlatformError> {
+pub fn browser_ca_databases(home: &Utf8Path, config_home: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut databases = vec![home.join(".pki/nssdb")];
     for path in [
         home.join(".local/share/pki/nssdb"),
@@ -215,12 +206,12 @@ pub fn browser_ca_databases(
     Ok(databases)
 }
 
-fn nickname(fingerprint: &str) -> Result<String, PlatformError> {
+fn nickname(fingerprint: &str) -> Result<String> {
     validate_fingerprint(fingerprint)?;
     Ok(format!("{NICKNAME_PREFIX}{}", &fingerprint[..16]))
 }
 
-fn certutil(database: &Utf8Path, arguments: &[&str]) -> Result<String, PlatformError> {
+fn certutil(database: &Utf8Path, arguments: &[&str]) -> Result<String> {
     let location = format!("sql:{database}");
     let mut all_arguments = vec!["-d", location.as_str()];
     all_arguments.extend_from_slice(arguments);
@@ -231,7 +222,7 @@ fn certificate(
     database: &Utf8Path,
     nickname: &str,
     skip_foreign: bool,
-) -> Result<Option<LocalCaMetadata>, PlatformError> {
+) -> Result<Option<LocalCaMetadata>> {
     if !certutil(database, &["-L"])?
         .lines()
         .filter_map(|line| line.trim().rsplit_once(char::is_whitespace))
@@ -263,7 +254,7 @@ pub fn inspect_browser_ca_trust(
     database: &Utf8Path,
     metadata: &LocalCaMetadata,
 ) -> TrustDomainState {
-    let inspect = || -> Result<TrustDomainState, PlatformError> {
+    let inspect = || -> Result<TrustDomainState> {
         let fingerprint = metadata.fingerprint.clone();
         if !fs::path_is_file(&database.join("cert9.db"))? {
             return Ok(TrustDomainState::NotTrusted { fingerprint });
@@ -297,10 +288,7 @@ pub fn inspect_browser_ca_trust(
     })
 }
 
-pub fn trust_browser_ca(
-    database: &Utf8Path,
-    certificate_path: &Utf8Path,
-) -> Result<(), PlatformError> {
+pub fn trust_browser_ca(database: &Utf8Path, certificate_path: &Utf8Path) -> Result<()> {
     let pem = fs::read_to_string(certificate_path)?;
     let metadata = checked_metadata(&pem, None)?;
     let name = nickname(&metadata.fingerprint)?;
@@ -336,7 +324,7 @@ pub fn trust_browser_ca(
     Ok(())
 }
 
-pub fn untrust_browser_ca(database: &Utf8Path) -> Result<(), PlatformError> {
+pub fn untrust_browser_ca(database: &Utf8Path) -> Result<()> {
     if !fs::path_is_file(&database.join("cert9.db"))? {
         return Ok(());
     }

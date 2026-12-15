@@ -15,7 +15,7 @@ use state::{
 use crate::managed_resources::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
 };
-use crate::{DaemonError, ProcessSpec, ReadinessCheck};
+use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result};
 
 const RESOURCE_NAME: &str = "rustfs";
 const ACCESS_KEY: &str = "pv-rustfs";
@@ -46,7 +46,7 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         &self,
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ProcessSpec, DaemonError> {
+    ) -> Result<ProcessSpec> {
         let api_port = context.required_port("api")?;
         let console_port = context.required_port("console")?;
         ensure_user_dir(&context.data_dir)?;
@@ -68,10 +68,7 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         Ok(spec)
     }
 
-    fn readiness(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ReadinessCheck, DaemonError> {
+    fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
         Ok(ReadinessCheck::Http {
             host: RESOURCE_HOST.to_string(),
             port: context.required_port("api")?,
@@ -79,10 +76,7 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         })
     }
 
-    fn resource_env(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, DaemonError> {
+    fn resource_env(&self, context: &ManagedResourceRuntimeContext) -> Result<EnvContextValues> {
         rustfs_resource_env(context)
     }
 
@@ -92,7 +86,7 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         database: &mut Database,
         context: &ManagedResourceRuntimeContext,
         allocations: &[ResourceAllocationRecord],
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let client = s3_client(&context.env)?;
 
         for allocation in allocations {
@@ -110,14 +104,14 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         &self,
         context: &ManagedResourceRuntimeContext,
         generated_name: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         delete_bucket(&s3_client(&context.env)?, generated_name).await
     }
 }
 
 /// Deletes a bucket's objects one listed page at a time, then the bucket. PV never turns on
 /// versioning, so there are no object versions to delete.
-pub(super) async fn delete_bucket(client: &Client, bucket: &str) -> Result<(), DaemonError> {
+pub(super) async fn delete_bucket(client: &Client, bucket: &str) -> Result<()> {
     loop {
         let listed = match client.list_objects_v2().bucket(bucket).send().await {
             Ok(output) => output,
@@ -134,7 +128,7 @@ pub(super) async fn delete_bucket(client: &Client, bucket: &str) -> Result<(), D
             .iter()
             .filter_map(|object| object.key())
             .map(|key| ObjectIdentifier::builder().key(key).build())
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|source| rustfs_admin_error("failed to name objects to delete", source))?;
         if objects.is_empty() {
             break;
@@ -181,9 +175,7 @@ fn missing_bucket<Error: ProvideErrorMetadata, Response>(
     error.code() == Some("NoSuchBucket")
 }
 
-fn rustfs_resource_env(
-    context: &ManagedResourceRuntimeContext,
-) -> Result<EnvContextValues, DaemonError> {
+fn rustfs_resource_env(context: &ManagedResourceRuntimeContext) -> Result<EnvContextValues> {
     let api_port = context.required_port("api")?;
     let endpoint = format!("http://{RESOURCE_HOST}:{api_port}");
     let (access_key, secret_key) = if context.env.is_empty() {
@@ -209,9 +201,7 @@ fn allocation_env(bucket: &str) -> EnvContextValues {
     BTreeMap::from([("bucket".to_string(), bucket.to_string())])
 }
 
-fn process_environment(
-    resource_env: &EnvContextValues,
-) -> Result<BTreeMap<String, String>, DaemonError> {
+fn process_environment(resource_env: &EnvContextValues) -> Result<BTreeMap<String, String>> {
     Ok(BTreeMap::from([
         (
             "RUSTFS_ACCESS_KEY".to_string(),
@@ -224,7 +214,7 @@ fn process_environment(
     ]))
 }
 
-async fn ensure_bucket(client: &Client, bucket: &str) -> Result<(), DaemonError> {
+async fn ensure_bucket(client: &Client, bucket: &str) -> Result<()> {
     if let Err(error) = client.create_bucket().bucket(bucket).send().await
         && !bucket_already_exists(&error)
     {
@@ -246,7 +236,7 @@ async fn ensure_bucket(client: &Client, bucket: &str) -> Result<(), DaemonError>
     Ok(())
 }
 
-pub(super) fn s3_client(resource_env: &EnvContextValues) -> Result<Client, DaemonError> {
+pub(super) fn s3_client(resource_env: &EnvContextValues) -> Result<Client> {
     let config = Config::builder()
         .behavior_version(BehaviorVersion::latest())
         .credentials_provider(Credentials::new(
@@ -271,14 +261,14 @@ fn bucket_already_exists(error: &SdkError<CreateBucketError>) -> bool {
     })
 }
 
-fn required_env_value(env: &EnvContextValues, key: &str) -> Result<String, DaemonError> {
+fn required_env_value(env: &EnvContextValues, key: &str) -> Result<String> {
     env.get(key)
         .cloned()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| DaemonError::unexpected(format!("RustFS resource env is missing `{key}`")))
 }
 
-fn generated_secret_key() -> Result<String, DaemonError> {
+fn generated_secret_key() -> Result<String> {
     crate::random_hex()
         .map_err(|source| rustfs_admin_error("failed to generate RustFS secret key", source))
 }

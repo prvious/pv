@@ -6,8 +6,7 @@ use state::WorktreeDiscoveryIssueKind::{
     CheckoutUnreadable, GitdirMissing, GitdirUnreadable, InvalidPvId, RepeatedPvId,
 };
 use state::{
-    Database, StateError, WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation,
-    WorktreeDiscoveryStatus,
+    Database, WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
 };
 
 use crate::shell::shell_quote;
@@ -41,7 +40,7 @@ pub(super) struct DiscoveryIssue {
 }
 
 impl WorktreeDiscoveryDiagnostic {
-    pub(super) fn read(database: Option<&Database>) -> Result<Vec<Self>, StateError> {
+    pub(super) fn read(database: Option<&Database>) -> state::Result<Vec<Self>> {
         let Some(database) = database else {
             return Ok(Vec::new());
         };

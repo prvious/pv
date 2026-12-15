@@ -10,11 +10,11 @@ use camino::Utf8Path;
 use platform::{GatewayListenerError, GatewayListenerSource, GatewayListeners};
 #[cfg(target_os = "macos")]
 use platform::{
-    KeychainCertificate, NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PlatformError,
-    PrivilegedHelperClient, openssl_ca_subject_hash,
+    KeychainCertificate, NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PrivilegedHelperClient,
+    openssl_ca_subject_hash,
 };
 
-use crate::DaemonError;
+use crate::{DaemonError, Result};
 
 /// What the daemon takes from the host. `pv daemon:run` uses [`HostIntegration::production`];
 /// tests bind two test ports instead and never repair DNS.
@@ -53,17 +53,17 @@ impl HostIntegration {
 /// The macOS trust sources used by the OpenSSL health check.
 #[cfg(target_os = "macos")]
 pub trait OpenSslCaHost: std::fmt::Debug + Send + Sync {
-    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError>;
+    fn trusted_certificates(&self) -> platform::Result<Vec<KeychainCertificate>>;
     fn directory(&self) -> &Utf8Path;
-    fn subject_hash(&self, certificate: &Utf8Path) -> Result<String, PlatformError> {
+    fn subject_hash(&self, certificate: &Utf8Path) -> platform::Result<String> {
         openssl_ca_subject_hash(certificate)
     }
-    fn repair(&self, fingerprint: &str) -> Result<(), PlatformError>;
+    fn repair(&self, fingerprint: &str) -> platform::Result<()>;
 }
 
 #[cfg(target_os = "macos")]
 impl OpenSslCaHost for NativeSystemTrustInspector {
-    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
+    fn trusted_certificates(&self) -> platform::Result<Vec<KeychainCertificate>> {
         platform::trusted_ca_certificates()
     }
 
@@ -71,7 +71,7 @@ impl OpenSslCaHost for NativeSystemTrustInspector {
         Utf8Path::new(OPENSSL_CA_DIRECTORY)
     }
 
-    fn repair(&self, fingerprint: &str) -> Result<(), PlatformError> {
+    fn repair(&self, fingerprint: &str) -> platform::Result<()> {
         PrivilegedHelperClient.repair_openssl_ca(fingerprint)
     }
 }
@@ -117,7 +117,7 @@ impl GatewayListenerHolder {
     }
 
     /// Copies of the listeners for a Gateway about to start, binding them first if needed.
-    pub(crate) fn for_start(&self) -> Result<GatewayListeners, DaemonError> {
+    pub(crate) fn for_start(&self) -> Result<GatewayListeners> {
         if let Some(message) = &self.launchd_failure {
             return Err(DaemonError::GatewayListeners {
                 message: message.clone(),

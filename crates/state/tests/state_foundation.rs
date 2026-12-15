@@ -900,7 +900,7 @@ fn migrate_legacy_project(
 fn declare_app_database(
     database: &mut Database,
     project_id: &str,
-) -> Result<Vec<ResourceAllocationRecord>, StateError> {
+) -> state::Result<Vec<ResourceAllocationRecord>> {
     database.record_managed_resource_track_env_context(
         "mysql",
         "8.0",
@@ -923,7 +923,7 @@ fn declare_app_database(
 fn mark_app_database_ready(
     database: &mut Database,
     allocation: &ResourceAllocationRecord,
-) -> Result<ResourceAllocationRecord, StateError> {
+) -> state::Result<ResourceAllocationRecord> {
     database.mark_resource_allocation_ready(
         allocation,
         &env_context(&[("database", "acme_test_app_db")]),

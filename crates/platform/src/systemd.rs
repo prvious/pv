@@ -9,12 +9,12 @@ use zbus::{Connection, Proxy, connection, proxy};
 
 use crate::clock::{self, Limit};
 
-use crate::PlatformError;
 use crate::helper::linux as root_files;
+use crate::{PlatformError, Result};
 
 const PV_MARKER: &str = "# Managed by PV";
 
-pub(crate) fn read_owned_unit(path: &Utf8Path) -> Result<Option<Vec<u8>>, PlatformError> {
+pub(crate) fn read_owned_unit(path: &Utf8Path) -> Result<Option<Vec<u8>>> {
     let content = root_files::read_root_file(path, 0o644)?;
     if let Some(content) = &content
         && !std::str::from_utf8(content)
@@ -29,12 +29,12 @@ pub(crate) fn read_owned_unit(path: &Utf8Path) -> Result<Option<Vec<u8>>, Platfo
 }
 
 /// Deletes a candidate file an interrupted write left beside `path`.
-pub(crate) fn remove_leftover_candidate(path: &Utf8Path) -> Result<(), PlatformError> {
+pub(crate) fn remove_leftover_candidate(path: &Utf8Path) -> Result<()> {
     let candidate = Utf8PathBuf::from(format!("{path}.candidate"));
     state::fs::remove_file_if_exists(&candidate).map_err(Into::into)
 }
 
-pub(crate) fn write_owned_unit(path: &Utf8Path, content: &str) -> Result<(), PlatformError> {
+pub(crate) fn write_owned_unit(path: &Utf8Path, content: &str) -> Result<()> {
     read_owned_unit(path)?;
     remove_leftover_candidate(path)?;
     let candidate = Utf8PathBuf::from(format!("{path}.candidate"));

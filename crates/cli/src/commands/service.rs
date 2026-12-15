@@ -15,7 +15,7 @@ use super::{
 };
 use crate::args::{ListArgs, ServiceAction};
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{Line, Mark, Streams, Table, display_resource};
 use crate::progress::DownloadProgressRenderer;
 use crate::prompt;
@@ -51,7 +51,7 @@ impl Service {
         action: ServiceAction,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
+    ) -> ExecuteResult<()> {
         match action {
             ServiceAction::Install(track) => self.install(track, environment, streams),
             ServiceAction::Update => self.update(environment, streams),
@@ -79,7 +79,7 @@ impl Service {
         track: Option<String>,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
+    ) -> ExecuteResult<()> {
         let paths = pv_paths(environment)?;
         let selector = match track {
             Some(track) => TrackSelector::parse(track)?,
@@ -128,7 +128,7 @@ impl Service {
         self,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
+    ) -> ExecuteResult<()> {
         let paths = pv_paths(environment)?;
         let updated = download_resource(
             &paths,
@@ -168,7 +168,7 @@ impl Service {
         force: bool,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
+    ) -> ExecuteResult<()> {
         let paths = pv_paths(environment)?;
         let resource_name = ResourceName::new(self.name())?;
         let track = TrackName::new(track)?;
@@ -249,7 +249,7 @@ impl Service {
         args: ListArgs,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
+    ) -> ExecuteResult<()> {
         let paths = pv_paths(environment)?;
         let adapter = ResourceAdapter::for_target(self.name(), environment.target_platform()?)?;
         // PHP reports the full state error chain when opening its project database.
@@ -340,7 +340,7 @@ struct ResourceListTrack<'a> {
 fn track_statuses(
     database: &Database,
     resource: &str,
-) -> Result<BTreeMap<String, RuntimeObservedStatus>, ExecuteError> {
+) -> ExecuteResult<BTreeMap<String, RuntimeObservedStatus>> {
     Ok(database
         .runtime_observed_states()?
         .into_iter()
@@ -371,7 +371,7 @@ fn restart(
     track: String,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let track = TrackName::new(track)?;
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
@@ -400,7 +400,7 @@ fn restart(
 pub(super) fn open_mailpit(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let database = Database::open(&pv_paths(environment)?)?;
     let statuses = track_statuses(&database, MAILPIT.name())?;
     let url = database
@@ -418,7 +418,7 @@ pub(super) fn open_mailpit(
 pub(super) fn open_rustfs(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let database = Database::open(&pv_paths(environment)?)?;
     let mut url = None;
     for (track, status) in track_statuses(&database, RUSTFS.name())? {
@@ -443,7 +443,7 @@ fn open(
     url: Option<String>,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let name = service.display_name();
     let output = &mut streams.out;
     if let Some(url) = url {

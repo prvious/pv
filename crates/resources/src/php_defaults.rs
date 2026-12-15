@@ -13,7 +13,7 @@ pub struct PhpTrackDefaults {
     pub conf_dir: Utf8PathBuf,
 }
 
-pub fn php_track_defaults(paths: &PvPaths, track: &str) -> Result<PhpTrackDefaults, StateError> {
+pub fn php_track_defaults(paths: &PvPaths, track: &str) -> state::Result<PhpTrackDefaults> {
     if !SUPPORTED_PHP_TRACKS.contains(&track) {
         return Err(StateError::InvalidProjectTrack {
             track: track.to_owned(),
@@ -27,14 +27,14 @@ pub fn php_track_defaults(paths: &PvPaths, track: &str) -> Result<PhpTrackDefaul
     })
 }
 
-pub fn ensure_php_track_defaults(paths: &PvPaths, track: &str) -> Result<(), StateError> {
+pub fn ensure_php_track_defaults(paths: &PvPaths, track: &str) -> state::Result<()> {
     let defaults = php_track_defaults(paths, track)?;
     ensure_directory_path(&defaults.etc_dir, "etc")?;
     ensure_directory_path(&defaults.conf_dir, "conf.d")?;
     ensure_php_ini_path(&defaults.php_ini)
 }
 
-fn ensure_directory_path(path: &Utf8Path, name: &'static str) -> Result<(), StateError> {
+fn ensure_directory_path(path: &Utf8Path, name: &'static str) -> state::Result<()> {
     if fs::path_entry_exists(path)? && !fs::path_is_directory(path)? {
         return Err(StateError::Filesystem {
             path: path.to_path_buf(),
@@ -45,7 +45,7 @@ fn ensure_directory_path(path: &Utf8Path, name: &'static str) -> Result<(), Stat
     fs::ensure_user_dir(path)
 }
 
-fn ensure_php_ini_path(path: &Utf8Path) -> Result<(), StateError> {
+fn ensure_php_ini_path(path: &Utf8Path) -> state::Result<()> {
     if !fs::path_entry_exists(path)? {
         return fs::write_sensitive_file(path, PHP_TRACK_DEFAULT_INI);
     }

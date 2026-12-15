@@ -16,17 +16,14 @@ use tokio::net::{TcpListener as TokioTcpListener, TcpStream, UdpSocket as TokioU
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::{DaemonError, DaemonTask, DnsRepair, structured_log};
+use crate::{DaemonError, DaemonTask, DnsRepair, Result, structured_log};
 
 pub const DNS_TTL_SECONDS: u32 = 5;
 const DNS_TCP_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const DNS_BIND_ATTEMPTS: usize = 10;
 const UDP_PACKET_BUFFER_BYTES: usize = 512;
 
-pub(super) async fn start(
-    paths: &PvPaths,
-    dns_repair: DnsRepair,
-) -> Result<DaemonTask, DaemonError> {
+pub(super) async fn start(paths: &PvPaths, dns_repair: DnsRepair) -> Result<DaemonTask> {
     let (udp_socket, tcp_listener) = bind_assigned_dns_sockets(paths, dns_repair).await?;
     Ok(DaemonTask::spawn(|shutdown| {
         run_dns_resolver(udp_socket, tcp_listener, shutdown)
@@ -36,7 +33,7 @@ pub(super) async fn start(
 async fn bind_assigned_dns_sockets(
     paths: &PvPaths,
     dns_repair: DnsRepair,
-) -> Result<(TokioUdpSocket, TokioTcpListener), DaemonError> {
+) -> Result<(TokioUdpSocket, TokioTcpListener)> {
     let assigned = Database::open(paths)?.dns_port()?;
     if let Some(port) = assigned {
         return match bind_dns_sockets(port).await {
@@ -73,7 +70,7 @@ async fn move_dns_port(
     paths: &PvPaths,
     assigned: u16,
     bind_error: DaemonError,
-) -> Result<(TokioUdpSocket, TokioTcpListener), DaemonError> {
+) -> Result<(TokioUdpSocket, TokioTcpListener)> {
     let held = Database::open(paths)?
         .assigned_ports()?
         .into_iter()
@@ -171,7 +168,7 @@ pub(crate) async fn keep_system_resolver(paths: &PvPaths) {
     }
 }
 
-async fn bind_dns_sockets(port: u16) -> Result<(TokioUdpSocket, TokioTcpListener), DaemonError> {
+async fn bind_dns_sockets(port: u16) -> Result<(TokioUdpSocket, TokioTcpListener)> {
     let address = SocketAddrV4::new(DNS_LISTEN_ADDRESS, port);
     let udp_socket =
         TokioUdpSocket::bind(address)
@@ -200,7 +197,7 @@ fn dns_bind_error_is_addr_in_use(error: &DaemonError) -> bool {
     )
 }
 
-fn response_bytes(request: &[u8]) -> Result<Vec<u8>, DaemonError> {
+fn response_bytes(request: &[u8]) -> Result<Vec<u8>> {
     let request = Message::from_vec(request)?;
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata.recursion_desired = request.metadata.recursion_desired;
@@ -248,7 +245,7 @@ async fn run_dns_resolver(
     udp_socket: TokioUdpSocket,
     tcp_listener: TokioTcpListener,
     mut shutdown: oneshot::Receiver<()>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut udp_buffer = vec![0; UDP_PACKET_BUFFER_BYTES];
     let mut tcp_connections = JoinSet::new();
 
@@ -294,7 +291,7 @@ async fn handle_udp_datagram(socket: &TokioUdpSocket, request: &[u8], address: S
     let _send_result = socket.send_to(&response, address).await;
 }
 
-async fn handle_tcp_connection(mut stream: TcpStream) -> Result<(), DaemonError> {
+async fn handle_tcp_connection(mut stream: TcpStream) -> Result<()> {
     let mut length_prefix = [0; 2];
     stream.read_exact(&mut length_prefix).await?;
     let request_length = usize::from(u16::from_be_bytes(length_prefix));

@@ -7,10 +7,10 @@ use zbus::{Connection, Proxy};
 use super::{
     DaemonRegistrationFileState, delete_registration_file, inspect_daemon_registration_file,
 };
-use crate::PlatformError;
 use crate::clock::{self, Limit};
 use crate::error::integration_error;
 use crate::systemd;
+use crate::{PlatformError, Result};
 
 pub const DAEMON_REGISTRATION_LABEL: &str = "pv-daemon.service";
 pub const DAEMON_REGISTRATION_FILE_NAME: &str = DAEMON_REGISTRATION_LABEL;
@@ -43,7 +43,7 @@ impl DaemonRegistrationConfig {
         Self
     }
 
-    pub fn render(&self) -> Result<String, PlatformError> {
+    pub fn render(&self) -> Result<String> {
         Ok(UNIT.to_owned())
     }
 
@@ -63,7 +63,7 @@ fn registration_error(operation: &str, message: impl Display) -> PlatformError {
     PlatformError::SystemIntegration(format!("daemon registration {operation} failed: {message}"))
 }
 
-async fn manager() -> Result<Proxy<'static>, PlatformError> {
+async fn manager() -> Result<Proxy<'static>> {
     let unavailable = |error| {
         registration_error(
             "connection",
@@ -77,13 +77,13 @@ async fn manager() -> Result<Proxy<'static>, PlatformError> {
 }
 
 /// Connects to the user's systemd manager, so setup can stop before it changes anything.
-pub(crate) fn check_user_manager() -> Result<(), PlatformError> {
+pub(crate) fn check_user_manager() -> Result<()> {
     run_operation("connection", &OPERATION_TIMEOUT, async |_manager| Ok(()))
 }
 
 /// Reload systemd's view and report whether the selected fragment belongs to PV.
 /// A foreign or unreadable fragment is an error even for a stop or removal.
-async fn reload_owned_unit(manager: &Proxy<'_>) -> Result<bool, PlatformError> {
+async fn reload_owned_unit(manager: &Proxy<'_>) -> Result<bool> {
     manager.call::<_, _, ()>("Reload", &()).await?;
     let Some(unit) = systemd::load_unit(manager, DAEMON_REGISTRATION_LABEL).await? else {
         return Ok(false);
@@ -124,7 +124,7 @@ async fn reload_owned_unit(manager: &Proxy<'_>) -> Result<bool, PlatformError> {
     }
 }
 
-pub fn enable(_path: &Utf8Path) -> Result<(), PlatformError> {
+pub fn enable(_path: &Utf8Path) -> Result<()> {
     run_operation("enable", &ACTIVATION_TIMEOUT, async |manager| {
         reload_owned_unit(manager).await?;
         systemd::enable_unit(manager, DAEMON_REGISTRATION_LABEL).await?;
@@ -132,7 +132,7 @@ pub fn enable(_path: &Utf8Path) -> Result<(), PlatformError> {
     })
 }
 
-pub(super) fn remove(path: &Utf8Path) -> Result<(), PlatformError> {
+pub(super) fn remove(path: &Utf8Path) -> Result<()> {
     run_operation("remove", &OPERATION_TIMEOUT, async |manager| {
         if reload_owned_unit(manager).await? {
             systemd::disable_unit(manager, DAEMON_REGISTRATION_LABEL).await?;
@@ -143,15 +143,15 @@ pub(super) fn remove(path: &Utf8Path) -> Result<(), PlatformError> {
     })
 }
 
-pub fn restart() -> Result<(), PlatformError> {
+pub fn restart() -> Result<()> {
     run_job("RestartUnit", &ACTIVATION_TIMEOUT)
 }
 
-pub fn stop() -> Result<(), PlatformError> {
+pub fn stop() -> Result<()> {
     run_job("StopUnit", &OPERATION_TIMEOUT)
 }
 
-fn run_job(operation: &'static str, limit: &Limit) -> Result<(), PlatformError> {
+fn run_job(operation: &'static str, limit: &Limit) -> Result<()> {
     run_operation(operation, limit, async |manager| {
         let registered = reload_owned_unit(manager).await?;
         if operation == "StopUnit" && !registered {
@@ -161,7 +161,7 @@ fn run_job(operation: &'static str, limit: &Limit) -> Result<(), PlatformError> 
     })
 }
 
-async fn complete_job(manager: &Proxy<'_>, operation: &str) -> Result<(), PlatformError> {
+async fn complete_job(manager: &Proxy<'_>, operation: &str) -> Result<()> {
     let result = systemd::unit_job(manager, operation, DAEMON_REGISTRATION_LABEL).await?;
     if result == "done" {
         Ok(())
@@ -177,8 +177,8 @@ async fn complete_job(manager: &Proxy<'_>, operation: &str) -> Result<(), Platfo
 fn run_operation<T>(
     operation: &'static str,
     limit: &Limit,
-    work: impl AsyncFnOnce(&Proxy<'static>) -> Result<T, PlatformError>,
-) -> Result<T, PlatformError> {
+    work: impl AsyncFnOnce(&Proxy<'static>) -> Result<T>,
+) -> Result<T> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -51,7 +51,7 @@ use crate::supervisor::{
 };
 use crate::{
     CaddyAdminError, CaddyAdminOperation, DaemonError, GatewayListenerHolder, ProcessSpec,
-    ReadinessCheck, load_caddyfile, supervisor, wait_until_ready,
+    ReadinessCheck, Result, load_caddyfile, supervisor, wait_until_ready,
 };
 
 /// How long Caddy or FrankenPHP gets to validate a config before PV stops the validator.
@@ -111,7 +111,7 @@ pub struct RuntimeProject {
 }
 
 impl RuntimeProject {
-    fn from_record(project: ProjectRecord, render_config: bool) -> Result<Self, DaemonError> {
+    fn from_record(project: ProjectRecord, render_config: bool) -> Result<Self> {
         Ok(Self {
             primary_hostname: project.served_hostname()?.to_owned(),
             id: project.id,
@@ -148,11 +148,7 @@ impl ActiveProjectGatewayImpact<'_> {
             .is_some_and(|worker| worker.runtime_key == runtime_key)
     }
 
-    async fn reconcile_worker(
-        &self,
-        paths: &PvPaths,
-        worker: &PhpWorkerRuntimePlan,
-    ) -> Result<(), DaemonError> {
+    async fn reconcile_worker(&self, paths: &PvPaths, worker: &PhpWorkerRuntimePlan) -> Result<()> {
         reconcile_planned_worker(
             paths,
             worker,
@@ -173,7 +169,7 @@ pub async fn reconcile_project_gateway_runtimes(
     listeners: &GatewayListenerHolder,
     project_id: &str,
     phase_log: &ReconciliationPhaseLog,
-) -> Result<ProjectGatewayReconciliationOutcome, DaemonError> {
+) -> Result<ProjectGatewayReconciliationOutcome> {
     let Some(gateway_spec) = installed_gateway_spec(paths)? else {
         let JobSuccess { summary, .. } =
             reconcile_gateway_runtimes(paths, listeners, phase_log).await?;
@@ -287,7 +283,7 @@ pub async fn reconcile_gateway_runtimes(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
     phase_log: &ReconciliationPhaseLog,
-) -> Result<JobSuccess, DaemonError> {
+) -> Result<JobSuccess> {
     let failed = |start| {
         phase_log.completed(
             ReconciliationPhase::Gateway,
@@ -504,7 +500,7 @@ async fn recover_previous_gateway(
     gateway_spec: ProcessSpec,
     plan: Option<&RuntimePlan>,
     snapshot: Option<ActiveRuntimeConfigSnapshot>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let Some(snapshot) = snapshot else {
         // Prior bytes are unprovable: only a previously recorded Gateway that is now
         // definitively absent may be started from the desired plan, exactly once. A live,
@@ -569,7 +565,7 @@ async fn reconcile_planned_gateway(
     plan: &RuntimePlan,
     gateway_spec: ProcessSpec,
     preserved_fragments: Option<&ProjectFragments>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let desired = desired_gateway_config(paths, plan, preserved_fragments)
         .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
     reconcile_gateway_config(paths, listeners, gateway_spec, desired).await
@@ -580,7 +576,7 @@ async fn reconcile_gateway_config(
     listeners: &GatewayListenerHolder,
     gateway_spec: ProcessSpec,
     desired: DesiredRuntimeConfigTree,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     reconcile_runtime(
         paths,
         gateway_spec,
@@ -599,7 +595,7 @@ pub(crate) fn require_php_restart_eligible(
     paths: &PvPaths,
     database: &Database,
     track: &str,
-) -> Result<(Utf8PathBuf, Vec<String>), DaemonError> {
+) -> Result<(Utf8PathBuf, Vec<String>)> {
     let tracks = database.managed_resource_tracks()?;
     let release = installed_release(&tracks, "php", track)
         .and_then(|_| installed_release(&tracks, "frankenphp", track))
@@ -634,7 +630,7 @@ pub(crate) async fn restart_running_php_workers(
     paths: &PvPaths,
     track: &str,
     progress: ResourceRestartProgress,
-) -> Result<JobSuccess, DaemonError> {
+) -> Result<JobSuccess> {
     let mut database = Database::open(paths)?;
     let (frankenphp, keys) = match require_php_restart_eligible(paths, &database, track) {
         Ok(targets) => targets,
@@ -690,7 +686,7 @@ async fn restart_php_worker(
     database: &mut Database,
     runtime_key: &str,
     release: &Utf8Path,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let worker = active_worker_plan(database, runtime_key)?.ok_or_else(|| {
         DaemonError::unexpected(format!(
             "PHP worker {runtime_key} is missing its assigned port"
@@ -732,7 +728,7 @@ async fn reconcile_planned_worker(
     worker: &PhpWorkerRuntimePlan,
     preserved_fragments: Option<&ProjectFragments>,
     prepared: Option<(ProcessSpec, ProjectFragments)>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let subject = RuntimeSubject::php_worker(&worker.runtime_key);
     let record_error = |error| record_primary_error(paths, subject.clone(), error);
     let (spec, moved_fragments) = match prepared {
@@ -768,10 +764,7 @@ fn combined_runtime_reconciliation_error(mut failures: Vec<(String, DaemonError)
     DaemonError::RuntimeReconciliationFailures { failures }
 }
 
-fn required_worker_release(
-    paths: &PvPaths,
-    worker: &PhpWorkerRuntimePlan,
-) -> Result<Utf8PathBuf, DaemonError> {
+fn required_worker_release(paths: &PvPaths, worker: &PhpWorkerRuntimePlan) -> Result<Utf8PathBuf> {
     let read = || {
         installed_worker_release(&Database::open(paths)?, &worker.php_track)?.ok_or_else(|| {
             DaemonError::unexpected(format!(
@@ -849,7 +842,7 @@ pub async fn validate_config(
     paths: &PvPaths,
     spec: &ProcessSpec,
     config_path: &Utf8Path,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let phase = if spec.resource_name == "frankenphp" {
         "FrankenPHP config validation"
     } else {
@@ -927,7 +920,7 @@ struct ValidationGuard {
 }
 
 impl ValidationGuard {
-    fn start(paths: &PvPaths, phase: &'static str) -> Result<Self, DaemonError> {
+    fn start(paths: &PvPaths, phase: &'static str) -> Result<Self> {
         let (reaper, receiver) = mpsc::channel::<ValidationChildren>();
         std::thread::Builder::new()
             .name("pv-config-validation-reaper".to_owned())
@@ -948,7 +941,7 @@ impl ValidationGuard {
         })
     }
 
-    async fn finish(mut self) -> (Result<ExitStatus, DaemonError>, Result<(), DaemonError>) {
+    async fn finish(mut self) -> (Result<ExitStatus>, Result<()>) {
         let children = self.pending.as_mut().expect("validation owns its group");
         let child = children.child.as_mut().expect("validation started");
         let status = match clock::timeout(&CONFIG_VALIDATION_TIMEOUT, child.wait()).await {
@@ -968,7 +961,7 @@ impl ValidationGuard {
         (status, stopped)
     }
 
-    fn dispatch(&mut self) -> Result<(), DaemonError> {
+    fn dispatch(&mut self) -> Result<()> {
         let Some(mut children) = self.pending.take() else {
             return Ok(());
         };
@@ -1000,7 +993,7 @@ struct ValidationChildren {
 }
 
 impl ValidationChildren {
-    fn signal(&mut self) -> Result<(), DaemonError> {
+    fn signal(&mut self) -> Result<()> {
         let group = self.group.signal().map_err(DaemonError::from);
         // The direct child can leave the process group.
         let child = self
@@ -1012,7 +1005,7 @@ impl ValidationChildren {
         validation_results("config validation", group, child).map(drop)
     }
 
-    async fn stop(&mut self) -> Result<(), DaemonError> {
+    async fn stop(&mut self) -> Result<()> {
         let signal = self.signal();
         let child = self
             .child
@@ -1128,11 +1121,7 @@ impl ValidationChildren {
     }
 }
 
-fn validation_results<A, B>(
-    runtime: &str,
-    first: Result<A, DaemonError>,
-    second: Result<B, DaemonError>,
-) -> Result<(A, B), DaemonError> {
+fn validation_results<A, B>(runtime: &str, first: Result<A>, second: Result<B>) -> Result<(A, B)> {
     match (first, second) {
         (Ok(first), Ok(second)) => Ok((first, second)),
         (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
@@ -1140,7 +1129,7 @@ fn validation_results<A, B>(
     }
 }
 
-async fn read_child_output(output: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, DaemonError> {
+async fn read_child_output(output: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>> {
     let mut content = Vec::new();
     if let Some(mut output) = output {
         output.read_to_end(&mut content).await?;
@@ -1148,7 +1137,7 @@ async fn read_child_output(output: Option<impl AsyncRead + Unpin>) -> Result<Vec
     Ok(content)
 }
 
-fn validation_process_group_exists(process_group: Pid) -> Result<bool, DaemonError> {
+fn validation_process_group_exists(process_group: Pid) -> Result<bool> {
     #[cfg(target_os = "linux")]
     return Ok(platform::process_group_has_live_members(
         u32::try_from(process_group.as_raw_pid()).map_err(io::Error::other)?,
@@ -1185,7 +1174,7 @@ pub fn worker_process_spec(
     paths: &PvPaths,
     worker: &PhpWorkerRuntimePlan,
     artifact_root: &Utf8Path,
-) -> Result<ProcessSpec, DaemonError> {
+) -> Result<ProcessSpec> {
     Ok(ProcessSpec {
         name: format!("php-worker-{}", worker.runtime_key),
         command: frankenphp_adapter()?.executable_path(artifact_root),
@@ -1200,7 +1189,7 @@ pub fn worker_process_spec(
     })
 }
 
-pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan, DaemonError> {
+pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan> {
     Ok(plan_gateway_projects(paths, GatewayScope::System)?
         .expect("only a Project scope can request promotion to System"))
 }
@@ -1213,10 +1202,7 @@ enum GatewayScope<'a> {
 
 /// A Project scope reads only that Project's config. A valid change of mode,
 /// proxy port or worker returns None so System reconciliation can apply it.
-fn plan_gateway_projects(
-    paths: &PvPaths,
-    scope: GatewayScope<'_>,
-) -> Result<Option<RuntimePlan>, DaemonError> {
+fn plan_gateway_projects(paths: &PvPaths, scope: GatewayScope<'_>) -> Result<Option<RuntimePlan>> {
     let mut database = Database::open(paths)?;
     let mut workers = BTreeMap::new();
     let mut proxy_routes = Vec::new();
@@ -1293,7 +1279,7 @@ impl RuntimePlan {
         paths: &PvPaths,
         proxy_routes: Vec<(RuntimeProject, u16)>,
         workers: BTreeMap<String, PhpWorkerRuntimePlan>,
-    ) -> Result<Self, DaemonError> {
+    ) -> Result<Self> {
         Ok(Self {
             gateway_storage_path: gateway_storage_path(paths)?,
             proxy_routes,
@@ -1307,7 +1293,7 @@ fn project_config_for_gateway(
     database: &Database,
     project: &ProjectRecord,
     scope: GatewayScope<'_>,
-) -> Result<Option<ProjectConfig>, DaemonError> {
+) -> Result<Option<ProjectConfig>> {
     let file = ProjectConfigFile::read_from_root(&project.path)?;
     if matches!(scope, GatewayScope::Project(_)) && !file.config.serve {
         return Ok(None);
@@ -1323,7 +1309,7 @@ fn complete_targeted_runtime_plan(
     paths: &PvPaths,
     project_id: &str,
     targeted: &mut RuntimePlan,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let mut database = Database::open(paths)?;
     let gateway_dir = paths.gateway_projects_config_dir();
     let mut assigned_ports = None;
@@ -1423,7 +1409,7 @@ fn verified_active_project_gateway_impact<'a>(
     gateway_spec: &ProcessSpec,
     targeted: &'a RuntimePlan,
     project_id: &str,
-) -> Result<Option<ActiveProjectGatewayImpact<'a>>, DaemonError> {
+) -> Result<Option<ActiveProjectGatewayImpact<'a>>> {
     let file_name = project_config_file_name(project_id);
     let Some(snapshot) =
         verified_active_runtime_config(paths, gateway_spec, &paths.gateway_projects_config_dir())?
@@ -1498,7 +1484,7 @@ fn verified_active_project_gateway_impact<'a>(
 fn failed_worker_outside_target(
     paths: &PvPaths,
     active_impact: &ActiveProjectGatewayImpact<'_>,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let database = Database::open(paths)?;
     let tracked_workers = runtime_worker_tracks(paths)?;
 
@@ -1517,7 +1503,7 @@ fn failed_worker_outside_target(
 fn active_worker_plan(
     database: &Database,
     runtime_key: &str,
-) -> Result<Option<PhpWorkerRuntimePlan>, DaemonError> {
+) -> Result<Option<PhpWorkerRuntimePlan>> {
     let Some(php_track) = canonical_worker_track(runtime_key)? else {
         return Ok(None);
     };
@@ -1532,7 +1518,7 @@ fn active_worker_plan(
     }))
 }
 
-fn canonical_worker_track(runtime_key: &str) -> Result<Option<String>, DaemonError> {
+fn canonical_worker_track(runtime_key: &str) -> Result<Option<String>> {
     let mut components = runtime_key.split('+');
     let track = components.next().unwrap_or_default();
     let extensions = components.map(str::to_owned).collect::<Vec<_>>();
@@ -1543,7 +1529,7 @@ fn verified_active_worker_config(
     paths: &PvPaths,
     database: &Database,
     worker: &PhpWorkerRuntimePlan,
-) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
+) -> Result<Option<ActiveRuntimeConfigSnapshot>> {
     let spec = installed_worker_release(database, &worker.php_track).and_then(|release| {
         release
             .map(|release| worker_process_spec(paths, worker, &release))
@@ -1567,7 +1553,7 @@ fn verified_active_runtime_config(
     paths: &PvPaths,
     spec: &ProcessSpec,
     fragments_directory: &Utf8Path,
-) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
+) -> Result<Option<ActiveRuntimeConfigSnapshot>> {
     if let Some(runtime) = supervisor::verify_ownership(paths, spec)?
         && !runtime.replacement_required()
         && let Some(fingerprint) = runtime.applied_config_fingerprint()
@@ -1582,7 +1568,7 @@ fn verified_recorded_applied_runtime_config(
     paths: &PvPaths,
     spec: &ProcessSpec,
     fragments_directory: &Utf8Path,
-) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
+) -> Result<Option<ActiveRuntimeConfigSnapshot>> {
     let Some(RecordedConfigFingerprint::Applied(recorded_fingerprint)) =
         supervisor::recorded_config_fingerprint(paths, spec)?
     else {
@@ -1599,7 +1585,7 @@ fn verified_runtime_config_snapshot(
     root_path: &Utf8Path,
     fragments_directory: &Utf8Path,
     recorded_fingerprint: &str,
-) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
+) -> Result<Option<ActiveRuntimeConfigSnapshot>> {
     Ok(
         active_runtime_config_snapshot(root_path, fragments_directory)?.filter(|snapshot| {
             runtime_config_fingerprint(&snapshot.root, &snapshot.fragments) == recorded_fingerprint
@@ -1610,7 +1596,7 @@ fn verified_runtime_config_snapshot(
 fn active_runtime_config_snapshot(
     root_path: &Utf8Path,
     fragments_directory: &Utf8Path,
-) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
+) -> Result<Option<ActiveRuntimeConfigSnapshot>> {
     let Some(root) = read_active_root(root_path)? else {
         return Ok(None);
     };
@@ -1631,9 +1617,7 @@ fn active_runtime_config_snapshot(
     Ok(Some(ActiveRuntimeConfigSnapshot { root, fragments }))
 }
 
-fn persisted_project_runtime(
-    project: &ProjectRecord,
-) -> Result<Option<(String, String)>, DaemonError> {
+fn persisted_project_runtime(project: &ProjectRecord) -> Result<Option<(String, String)>> {
     let Some(track) = &project.php_runtime.track else {
         return Ok(None);
     };
@@ -1641,10 +1625,7 @@ fn persisted_project_runtime(
     Ok(Some((track.clone(), runtime_key)))
 }
 
-fn resolve_project_root(
-    project_root: &Utf8Path,
-    config: &ProjectConfig,
-) -> Result<Utf8PathBuf, DaemonError> {
+fn resolve_project_root(project_root: &Utf8Path, config: &ProjectConfig) -> Result<Utf8PathBuf> {
     if let Some(root) = &config.root {
         return Ok(project_root.join(root));
     }
@@ -1657,7 +1638,7 @@ fn resolve_project_root(
     }
 }
 
-fn gateway_storage_path(paths: &PvPaths) -> Result<Utf8PathBuf, DaemonError> {
+fn gateway_storage_path(paths: &PvPaths) -> Result<Utf8PathBuf> {
     let mut hasher = Sha256::new();
     for path in [paths.ca_certificate(), paths.ca_private_key()] {
         if let Some(content) = fs::read_optional_to_string(&path)? {
@@ -1679,7 +1660,7 @@ fn append_persisted_runtime_project(
     proxy_routes: &mut Vec<(RuntimeProject, u16)>,
     project: ProjectRecord,
     config_valid: bool,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     if project.proxy_port.is_some() && !fs::path_is_directory(&project.path)? {
         return Ok(());
     }
@@ -1745,7 +1726,7 @@ fn saved_project_upstream(
     project: &ProjectRecord,
     file_name: &str,
     gateway_fragment: &str,
-) -> Result<Option<GatewayUpstream<String>>, DaemonError> {
+) -> Result<Option<GatewayUpstream<String>>> {
     let (Some(upstream), Some(hostname)) = (
         generated_gateway_upstream(gateway_fragment),
         project.primary_hostname.as_deref(),
@@ -1793,7 +1774,7 @@ fn saved_worker_matches(
     file_name: &str,
     hostname: &str,
     port: u16,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let path = paths
         .worker_projects_config_dir(runtime_key)
         .join(file_name);
@@ -1826,7 +1807,7 @@ fn append_runtime_project(
     track: String,
     runtime_key: String,
     runtime_project: RuntimeProject,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     match projects_by_runtime_key.entry(runtime_key.clone()) {
         btree_map::Entry::Occupied(mut entry) => {
             entry.get_mut().projects.push(runtime_project);
@@ -1860,7 +1841,7 @@ fn desired_gateway_config(
     paths: &PvPaths,
     plan: &RuntimePlan,
     preserved_fragments: Option<&ProjectFragments>,
-) -> Result<DesiredRuntimeConfigTree, DaemonError> {
+) -> Result<DesiredRuntimeConfigTree> {
     let active_dir = paths.gateway_projects_config_dir();
     let mut fragments = ProjectFragments::new();
 
@@ -1891,7 +1872,7 @@ fn desired_worker_config(
     worker: &PhpWorkerRuntimePlan,
     preserved_fragments: Option<&ProjectFragments>,
     moved_fragments: ProjectFragments,
-) -> Result<DesiredRuntimeConfigTree, DaemonError> {
+) -> Result<DesiredRuntimeConfigTree> {
     let active_dir = paths.worker_projects_config_dir(&worker.runtime_key);
     let mut fragments = ProjectFragments::new();
 
@@ -1925,8 +1906,8 @@ fn render_config_tree(
     active_dir: Utf8PathBuf,
     fragments: ProjectFragments,
     import_project_configs: bool,
-    render: impl Fn(Option<&Utf8Path>) -> Result<String, DaemonError>,
-) -> Result<DesiredRuntimeConfigTree, DaemonError> {
+    render: impl Fn(Option<&Utf8Path>) -> Result<String>,
+) -> Result<DesiredRuntimeConfigTree> {
     let candidate_dir = candidate_config_dir_for(&active_dir);
     let active_content = render(import_project_configs.then_some(&active_dir))?;
     let candidate_content = render(import_project_configs.then_some(&candidate_dir))?;
@@ -1953,7 +1934,7 @@ fn prepare_worker_switch(
     worker: &PhpWorkerRuntimePlan,
     release: &Utf8Path,
     previous_gateway: Option<&ActiveRuntimeConfigSnapshot>,
-) -> Result<(ProcessSpec, ProjectFragments), DaemonError> {
+) -> Result<(ProcessSpec, ProjectFragments)> {
     let spec = worker_process_spec(paths, worker, release)?;
     let Some(snapshot) = verified_recorded_applied_runtime_config(
         paths,
@@ -2007,7 +1988,7 @@ async fn promote_runtime_config_tree(
     paths: &PvPaths,
     spec: &ProcessSpec,
     desired: &DesiredRuntimeConfigTree,
-) -> Result<PromotedConfigTree, DaemonError> {
+) -> Result<PromotedConfigTree> {
     let candidate = ConfigEntry::Fragments.guard(paths, &desired.candidate_dir);
     let result = async {
         fs::remove_dir_all_if_exists(&desired.candidate_dir)?;
@@ -2032,7 +2013,7 @@ async fn reconcile_unchanged_runtime(
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
     desired: &DesiredRuntimeConfigTree,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let config_path = &spec.config_path;
     let matching_runtime = || {
         supervisor::verify_ownership(paths, spec)
@@ -2075,7 +2056,7 @@ async fn reconcile_runtime(
     readiness: RuntimeReadinessPlan,
     desired: DesiredRuntimeConfigTree,
     gateway_listeners: Option<&GatewayListenerHolder>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     if reconcile_unchanged_runtime(paths, &spec, &readiness, &desired).await? {
         return Ok(());
     }
@@ -2152,7 +2133,7 @@ fn runtime_config_uses_admin_endpoint(config: &str, endpoint: &Utf8Path) -> bool
 async fn load_runtime_config(
     admin_endpoint: &Utf8Path,
     content: Vec<u8>,
-) -> Result<(), RuntimeTransactionError> {
+) -> std::result::Result<(), RuntimeTransactionError> {
     match load_caddyfile(admin_endpoint, content).await {
         Ok(()) => Ok(()),
         Err(
@@ -2173,7 +2154,7 @@ async fn reload_runtime(
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
     desired_fingerprint: &str,
-) -> Result<(), RuntimeTransactionError> {
+) -> std::result::Result<(), RuntimeTransactionError> {
     require_owned(spec, supervisor::verify_ownership(paths, spec)?.is_some())?;
     let active_content =
         pv_fs::read_bytes(&spec.config_path).map_err(|error| DaemonError::from(error.source))?;
@@ -2205,7 +2186,7 @@ async fn start_runtime(
     readiness: &RuntimeReadinessPlan,
     desired_fingerprint: &str,
     gateway_listeners: Option<&GatewayListenerHolder>,
-) -> Result<(), RuntimeTransactionError> {
+) -> std::result::Result<(), RuntimeTransactionError> {
     // Whatever monitor the subject still has, including one a cancelled start left with no record.
     let stopped_own_runtime = supervisor::stop_subject(paths, &spec.metadata_path).await?;
     // The Gateway's listeners are verified PV sockets, so only a worker's port can be foreign.
@@ -2260,7 +2241,7 @@ async fn wait_for_fresh_runtime(
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
     process: &ManagedProcess,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     // The admin and service probes each get their own start budget.
     let admin_readiness = async {
         wait_until_ready(&readiness.admin_endpoint, &RUNTIME_ADMIN_READINESS_TIMEOUT)
@@ -2292,7 +2273,7 @@ fn record_applied_runtime_config(
     paths: &PvPaths,
     spec: &ProcessSpec,
     fingerprint: &str,
-) -> Result<(), RuntimeTransactionError> {
+) -> std::result::Result<(), RuntimeTransactionError> {
     supervisor::record_applied_config(paths, spec, fingerprint)
         .and_then(|recorded| require_owned(spec, recorded))
         .map_err(PreservePending)
@@ -2354,7 +2335,7 @@ impl From<DaemonError> for RuntimeTransactionError {
     }
 }
 
-fn require_owned(spec: &ProcessSpec, owned: bool) -> Result<(), DaemonError> {
+fn require_owned(spec: &ProcessSpec, owned: bool) -> Result<()> {
     if owned {
         Ok(())
     } else {
@@ -2362,7 +2343,7 @@ fn require_owned(spec: &ProcessSpec, owned: bool) -> Result<(), DaemonError> {
     }
 }
 
-fn verify_runtime_ownership(paths: &PvPaths, spec: &ProcessSpec) -> Result<(), DaemonError> {
+fn verify_runtime_ownership(paths: &PvPaths, spec: &ProcessSpec) -> Result<()> {
     match supervisor::verify_ownership(paths, spec) {
         Ok(runtime) => require_owned(spec, runtime.is_some()),
         Err(error) => Err(CaddyAdminError::TaskFailed {
@@ -2446,7 +2427,7 @@ fn preserved_fragment(
     file_name: &str,
     preserved: Option<&ProjectFragments>,
     runtime: &str,
-) -> Result<Option<String>, DaemonError> {
+) -> Result<Option<String>> {
     let Some(verified) = preserved else {
         return Ok(fs::read_optional_to_string(&active_dir.join(file_name))?);
     };
@@ -2463,7 +2444,7 @@ fn preserved_fragment(
 fn active_runtime_config_matches(
     config_path: &Utf8Path,
     desired: &DesiredRuntimeConfigTree,
-) -> Result<bool, StateError> {
+) -> state::Result<bool> {
     if fs::read_to_string(config_path)? != desired.active_content {
         return Ok(false);
     }
@@ -2484,7 +2465,7 @@ fn active_runtime_config_matches(
 fn restore_generated_runtime_config(
     config_path: &Utf8Path,
     desired: &DesiredRuntimeConfigTree,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     fs::remove_dir_all_if_exists(&desired.active_dir)?;
     write_project_config_fragments(&desired.active_dir, &desired.fragments)?;
     fs::write_sensitive_file(config_path, &desired.active_content)?;
@@ -2495,7 +2476,7 @@ fn restore_generated_runtime_config(
 fn harden_generated_runtime_config(
     config_path: &Utf8Path,
     desired: &DesiredRuntimeConfigTree,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let config_directory = config_path.parent().ok_or_else(|| {
         DaemonError::unexpected(format!(
             "generated config path `{config_path}` has no parent"
@@ -2514,7 +2495,7 @@ fn harden_generated_runtime_config(
 fn write_project_config_fragments(
     directory: &Utf8Path,
     fragments: &ProjectFragments,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     if fragments.is_empty() {
         fs::ensure_user_dir(directory)?;
     }
@@ -2525,7 +2506,7 @@ fn write_project_config_fragments(
     Ok(())
 }
 
-async fn stop_worker_if_undemanded(paths: &PvPaths, runtime_key: &str) -> Result<(), DaemonError> {
+async fn stop_worker_if_undemanded(paths: &PvPaths, runtime_key: &str) -> Result<()> {
     if Database::open(paths)?.php_runtime_is_demanded(runtime_key)? {
         return Ok(());
     }
@@ -2537,11 +2518,7 @@ async fn stop_worker_if_undemanded(paths: &PvPaths, runtime_key: &str) -> Result
     .await
 }
 
-async fn stop_stale_worker(
-    paths: &PvPaths,
-    runtime_key: &str,
-    reason: &str,
-) -> Result<(), DaemonError> {
+async fn stop_stale_worker(paths: &PvPaths, runtime_key: &str, reason: &str) -> Result<()> {
     supervisor::stop_subject(paths, &paths.worker_runtime_metadata(runtime_key)).await?;
     record_runtime_observed(
         paths,
@@ -2573,7 +2550,7 @@ fn candidate_config_dir_for(directory: &Utf8Path) -> Utf8PathBuf {
     directory.with_file_name(format!("{file_name}.candidate.{process_id}.{counter}.tmp"))
 }
 
-fn runtime_worker_tracks(paths: &PvPaths) -> Result<BTreeSet<String>, DaemonError> {
+fn runtime_worker_tracks(paths: &PvPaths) -> Result<BTreeSet<String>> {
     let mut tracks = BTreeSet::new();
     let records = read_directory_paths(&paths.run().join("workers"), FileType::is_file)?;
     let configs = read_directory_paths(&paths.config().join("workers"), FileType::is_dir)?;
@@ -2597,7 +2574,7 @@ fn runtime_worker_tracks(paths: &PvPaths) -> Result<BTreeSet<String>, DaemonErro
 fn read_directory_paths(
     directory: &Utf8Path,
     include: impl Fn(&FileType) -> bool,
-) -> Result<Vec<Utf8PathBuf>, DaemonError> {
+) -> Result<Vec<Utf8PathBuf>> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2633,7 +2610,7 @@ fn runtime_cleanup_failed_error(
     }
 }
 
-fn installed_gateway_spec(paths: &PvPaths) -> Result<Option<ProcessSpec>, DaemonError> {
+fn installed_gateway_spec(paths: &PvPaths) -> Result<Option<ProcessSpec>> {
     let tracks = Database::open(paths)?.managed_resource_tracks()?;
     let Some(artifact_path) = installed_release(&tracks, "caddy", "2") else {
         return Ok(None);
@@ -2648,10 +2625,7 @@ fn installed_gateway_spec(paths: &PvPaths) -> Result<Option<ProcessSpec>, Daemon
     )))
 }
 
-fn installed_worker_release(
-    database: &Database,
-    track: &str,
-) -> Result<Option<Utf8PathBuf>, DaemonError> {
+fn installed_worker_release(database: &Database, track: &str) -> Result<Option<Utf8PathBuf>> {
     let tracks = database.managed_resource_tracks()?;
     let Some(release) = installed_release(&tracks, "frankenphp", track) else {
         return Ok(None);
@@ -2664,7 +2638,7 @@ fn record_runtime_error(
     paths: &PvPaths,
     subject: RuntimeSubject,
     error: &DaemonError,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     record_runtime_observed(
         paths,
         subject,
@@ -2694,7 +2668,7 @@ fn record_primary_error(
     }
 }
 
-fn record_runtime_reconciled(paths: &PvPaths, subject: RuntimeSubject) -> Result<(), DaemonError> {
+fn record_runtime_reconciled(paths: &PvPaths, subject: RuntimeSubject) -> Result<()> {
     record_runtime_observed(
         paths,
         subject,
@@ -2708,7 +2682,7 @@ fn record_runtime_observed(
     subject: RuntimeSubject,
     status: RuntimeObservedStatus,
     message: Option<&str>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut database = Database::open(paths)?;
     database.record_runtime_observed_snapshot(subject, status, message)?;
 
@@ -2742,7 +2716,7 @@ fn frankenphp_worker_environment(
     paths: &PvPaths,
     worker: &PhpWorkerRuntimePlan,
     artifact_root: &Utf8Path,
-) -> Result<BTreeMap<String, String>, DaemonError> {
+) -> Result<BTreeMap<String, String>> {
     let mut environment = caddy_xdg_environment(paths);
     // Persisted runtime keys can name extensions that the installed serving artifact lacks.
     let modules = if let Some((_, extensions)) = worker.runtime_key.split_once('+') {

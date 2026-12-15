@@ -14,7 +14,7 @@ use super::{
     mysql::{self, TimeZoneTables},
     postgres,
 };
-use crate::{DaemonError, ProcessSpec, ReadinessCheck, structured_log};
+use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, structured_log};
 
 const MYSQL_CONNECT_TIMEOUT: Limit = Limit::new("MySQL admin connection", Duration::from_secs(30));
 
@@ -50,7 +50,7 @@ pub(super) fn sql_env(engine: SqlEngine, port: u16, database: Option<&str>) -> E
     env
 }
 
-async fn mysql_ddl_connection(port: u16) -> Result<MySqlConnection, DaemonError> {
+async fn mysql_ddl_connection(port: u16) -> Result<MySqlConnection> {
     let mut connection = clock::timeout(
         &MYSQL_CONNECT_TIMEOUT,
         MySqlConnection::connect_with(&mysql_options(port).database("mysql")),
@@ -72,7 +72,7 @@ pub(super) enum DatabaseAction {
 }
 
 impl DatabaseAction {
-    pub(super) fn statement(self, engine: SqlEngine, name: &str) -> Result<String, DaemonError> {
+    pub(super) fn statement(self, engine: SqlEngine, name: &str) -> Result<String> {
         if !state::identity::is_ascii_word(name) {
             return Err(DaemonError::InvalidSqlIdentifier {
                 identifier: name.to_owned(),
@@ -94,18 +94,18 @@ impl DatabaseAction {
 /// bookkeeping stay in the adapter, including when a test records these operations.
 pub(super) trait SqlAdmin: Clone + Send + Sync + 'static {
     fn engine(&self) -> SqlEngine;
-    fn ping_admin(self, port: u16) -> impl Future<Output = Result<(), DaemonError>> + Send;
+    fn ping_admin(self, port: u16) -> impl Future<Output = Result<()>> + Send;
     fn ensure_time_zones(
         &self,
         port: u16,
         artifact_path: &Utf8Path,
-    ) -> impl Future<Output = Result<(), DaemonError>> + Send;
+    ) -> impl Future<Output = Result<()>> + Send;
     fn execute(
         &self,
         port: u16,
         action: DatabaseAction,
         database: &str,
-    ) -> impl Future<Output = Result<(), DaemonError>> + Send;
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
 impl SqlAdmin for SqlEngine {
@@ -113,7 +113,7 @@ impl SqlAdmin for SqlEngine {
         *self
     }
 
-    async fn ping_admin(self, port: u16) -> Result<(), DaemonError> {
+    async fn ping_admin(self, port: u16) -> Result<()> {
         match self {
             SqlEngine::Mysql => {
                 let pool = MySqlPool::connect_with(mysql_options(port)).await?;
@@ -128,11 +128,7 @@ impl SqlAdmin for SqlEngine {
         Ok(())
     }
 
-    async fn ensure_time_zones(
-        &self,
-        port: u16,
-        artifact_path: &Utf8Path,
-    ) -> Result<(), DaemonError> {
+    async fn ensure_time_zones(&self, port: u16, artifact_path: &Utf8Path) -> Result<()> {
         match self {
             Self::Postgres => Ok(()),
             Self::Mysql => {
@@ -144,12 +140,7 @@ impl SqlAdmin for SqlEngine {
         }
     }
 
-    async fn execute(
-        &self,
-        port: u16,
-        action: DatabaseAction,
-        name: &str,
-    ) -> Result<(), DaemonError> {
+    async fn execute(&self, port: u16, action: DatabaseAction, name: &str) -> Result<()> {
         let statement = sqlx::AssertSqlSafe(action.statement(*self, name)?);
         match self {
             SqlEngine::Mysql => {
@@ -221,7 +212,7 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         &self,
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let engine = self.admin.engine();
         let paths = paths.clone();
         let context = context.clone();
@@ -236,17 +227,14 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         &self,
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ProcessSpec, DaemonError> {
+    ) -> Result<ProcessSpec> {
         match self.admin.engine() {
             SqlEngine::Mysql => mysql::build_process_spec(paths, context),
             SqlEngine::Postgres => postgres::build_process_spec(paths, context),
         }
     }
 
-    fn readiness(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ReadinessCheck, DaemonError> {
+    fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
         let admin = self.admin.clone();
         let port = context.required_port(self.resource_name())?;
         let name = match admin.engine() {
@@ -258,10 +246,7 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         }))
     }
 
-    fn resource_env(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, DaemonError> {
+    fn resource_env(&self, context: &ManagedResourceRuntimeContext) -> Result<EnvContextValues> {
         Ok(sql_env(
             self.admin.engine(),
             context.required_port(self.resource_name())?,
@@ -275,7 +260,7 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         database: &mut Database,
         context: &ManagedResourceRuntimeContext,
         allocations: &[ResourceAllocationRecord],
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let port = context.required_port(self.resource_name())?;
         // Check MySQL's named zones here, including on existing data directories, so
         // health stays read-only and hosts without zone data still get their databases.
@@ -315,7 +300,7 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         &self,
         context: &ManagedResourceRuntimeContext,
         generated_name: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let port = context.required_port(self.resource_name())?;
         self.admin
             .execute(port, DatabaseAction::Drop, generated_name)

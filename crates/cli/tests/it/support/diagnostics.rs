@@ -107,7 +107,7 @@ impl DiagnosticEnvironment {
 
 impl Environment for DiagnosticEnvironment {
     /// Another web server holds port 80.
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, PlatformError> {
+    fn inspect_low_ports(&self) -> platform::Result<platform::LowPortInspection> {
         Ok(platform::LowPortInspection {
             ports: vec![
                 platform::LowPortState {
@@ -156,11 +156,11 @@ impl Environment for DiagnosticEnvironment {
     }
 
     #[cfg(target_os = "macos")]
-    fn has_custom_macos_ca_trust(&self, _certificate: &Utf8Path) -> Result<bool, PlatformError> {
+    fn has_custom_macos_ca_trust(&self, _certificate: &Utf8Path) -> platform::Result<bool> {
         Ok(self.custom_macos_ca_trust.get())
     }
 
-    fn browser_ca_databases(&self, _home: &Utf8Path) -> Result<Vec<Utf8PathBuf>, PlatformError> {
+    fn browser_ca_databases(&self, _home: &Utf8Path) -> platform::Result<Vec<Utf8PathBuf>> {
         Ok(self.browser_databases.clone())
     }
 
@@ -181,7 +181,7 @@ impl Environment for DiagnosticEnvironment {
         &self,
         database: &Utf8Path,
         _certificate: &Utf8Path,
-    ) -> Result<(), PlatformError> {
+    ) -> platform::Result<()> {
         self.operations
             .borrow_mut()
             .push(format!("browser-trust {database}"));
@@ -191,7 +191,7 @@ impl Environment for DiagnosticEnvironment {
         Ok(())
     }
 
-    fn untrust_browser_ca(&self, database: &Utf8Path) -> Result<(), PlatformError> {
+    fn untrust_browser_ca(&self, database: &Utf8Path) -> platform::Result<()> {
         self.operations
             .borrow_mut()
             .push(format!("browser-untrust {database}"));
@@ -199,7 +199,7 @@ impl Environment for DiagnosticEnvironment {
         Ok(())
     }
 
-    fn trusted_ca_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
+    fn trusted_ca_certificates(&self) -> platform::Result<Vec<KeychainCertificate>> {
         if let Some(message) = &self.keychain_error {
             return Err(PlatformError::Keychain(message.clone()));
         }
@@ -207,7 +207,7 @@ impl Environment for DiagnosticEnvironment {
         Ok(self.trusted_certificates.borrow().clone())
     }
 
-    fn trust_system_ca(&self, certificate_path: &Utf8Path) -> Result<(), PlatformError> {
+    fn trust_system_ca(&self, certificate_path: &Utf8Path) -> platform::Result<()> {
         let operation = trust_certificate(
             &mut self.trusted_certificates.borrow_mut(),
             certificate_path,
@@ -217,7 +217,7 @@ impl Environment for DiagnosticEnvironment {
     }
 
     #[cfg(target_os = "macos")]
-    fn repair_openssl_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
+    fn repair_openssl_ca(&self, fingerprint: &str) -> platform::Result<()> {
         self.operations
             .borrow_mut()
             .push(format!("repair {fingerprint}"));
@@ -225,7 +225,7 @@ impl Environment for DiagnosticEnvironment {
     }
 
     #[cfg(target_os = "macos")]
-    fn remove_openssl_ca(&self) -> Result<(), PlatformError> {
+    fn remove_openssl_ca(&self) -> platform::Result<()> {
         if self.helper_protocol_version != HELPER_PROTOCOL_VERSION {
             return Err(PlatformError::PrivilegedHelperProtocolMismatch {
                 expected: HELPER_PROTOCOL_VERSION,
@@ -241,7 +241,7 @@ impl Environment for DiagnosticEnvironment {
         Ok(())
     }
 
-    fn untrust_system_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
+    fn untrust_system_ca(&self, fingerprint: &str) -> platform::Result<()> {
         #[cfg(target_os = "macos")]
         self.remove_openssl_ca()?;
         self.trusted_certificates
@@ -254,7 +254,7 @@ impl Environment for DiagnosticEnvironment {
         Ok(())
     }
 
-    fn privileged_helper_status(&self) -> Result<PrivilegedHelperStatus, PlatformError> {
+    fn privileged_helper_status(&self) -> platform::Result<PrivilegedHelperStatus> {
         if self.helper_authentication_error.get() {
             return Err(PlatformError::PrivilegedHelperAuthentication(
                 "peer UID 502 does not match installing UID 501".to_string(),

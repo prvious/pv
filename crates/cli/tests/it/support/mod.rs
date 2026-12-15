@@ -153,7 +153,7 @@ fn without_app_version(output: &str) -> String {
 pub(crate) fn trust_certificate(
     certificates: &mut Vec<KeychainCertificate>,
     path: &Utf8Path,
-) -> Result<String, PlatformError> {
+) -> platform::Result<String> {
     let pem = state::fs::read_to_string(path)
         .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
     let metadata = LocalCaMetadata::from_certificate_pem(&pem)?;

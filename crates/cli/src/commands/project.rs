@@ -12,7 +12,7 @@ use super::project_hooks::{self, LinkHookRun};
 use super::{current_dir, pv_paths, resolve_project_path};
 use crate::args::{LinkArgs, ListArgs, OpenArgs, ProjectEnvArgs, UnlinkArgs};
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{Line, Mark, Streams, Table, Tone};
 use crate::prompt::{self, Choice};
 
@@ -21,7 +21,7 @@ pub(crate) fn link(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
     runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let original_project_path = resolve_project_path(args.path.as_deref(), environment)?;
     let config_file = ProjectConfigFile::read_from_root(&original_project_path)?;
@@ -178,7 +178,7 @@ pub(crate) fn link(
 pub(crate) fn trust_hooks(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let project_path = resolve_project_path(None, environment)?;
     let config_file = ProjectConfigFile::read_from_root(&project_path)?;
     config::validate_project_env_shape(&config_file.config)?;
@@ -217,7 +217,7 @@ fn approve_hooks(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
     question: &str,
-) -> Result<bool, ExecuteError> {
+) -> ExecuteResult<bool> {
     let folder = daemon::hook_approval_folder(project_path);
     let unapproved = database.unapproved_hook_commands(&folder, hooks.commands())?;
     if unapproved.is_empty() {
@@ -263,10 +263,7 @@ fn visible(text: &str) -> String {
 }
 
 /// Terminal hooks wait while the daemon owns this Project's hooks.
-fn refuse_concurrent_hooks(
-    database: &Database,
-    project: &ProjectRecord,
-) -> Result<(), ExecuteError> {
+fn refuse_concurrent_hooks(database: &Database, project: &ProjectRecord) -> ExecuteResult<()> {
     if project.is_held() {
         return Err(CliError::ProjectFirstReconciliationPending.into());
     }
@@ -280,7 +277,7 @@ fn refuse_concurrent_hooks(
 fn discovered_source_path(
     database: &Database,
     project: &ProjectRecord,
-) -> Result<Option<Utf8PathBuf>, ExecuteError> {
+) -> ExecuteResult<Option<Utf8PathBuf>> {
     let Some(discovered) = &project.worktree else {
         return Ok(None);
     };
@@ -293,7 +290,7 @@ pub(crate) fn unlink(
     args: UnlinkArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
     let project = resolve_project(&database, args.hostname.as_deref(), environment, None)?;
@@ -324,7 +321,7 @@ pub(crate) fn open(
     args: OpenArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let project = resolve_project(
@@ -357,7 +354,7 @@ pub(crate) fn env(
     args: ProjectEnvArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let project = resolve_project(&database, args.hostname.as_deref(), environment, None)?;
@@ -403,7 +400,7 @@ pub(crate) fn list(
     args: ListArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let mut projects = database.projects()?;
@@ -546,7 +543,7 @@ fn select_project(
     database: &Database,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ProjectRecord, ExecuteError> {
+) -> ExecuteResult<ProjectRecord> {
     let mut projects = database
         .projects()?
         .into_iter()
@@ -574,7 +571,7 @@ fn resolve_project(
     selector: Option<&str>,
     environment: &impl Environment,
     picker: Option<&mut Streams<'_>>,
-) -> Result<ProjectRecord, ExecuteError> {
+) -> ExecuteResult<ProjectRecord> {
     if let Some(selector) = selector {
         return resolve_project_selector(database, selector);
     }
@@ -589,10 +586,7 @@ fn resolve_project(
     }
 }
 
-fn resolve_project_selector(
-    database: &Database,
-    selector: &str,
-) -> Result<ProjectRecord, ExecuteError> {
+fn resolve_project_selector(database: &Database, selector: &str) -> ExecuteResult<ProjectRecord> {
     let slug_project = if selector.contains('.') {
         None
     } else {
@@ -652,7 +646,7 @@ struct ProjectListItem {
 fn project_list_status(
     database: &Database,
     project: &ProjectRecord,
-) -> Result<ProjectListStatus, ExecuteError> {
+) -> ExecuteResult<ProjectListStatus> {
     let invalid = |config, config_error: Option<String>| {
         Ok(ProjectListStatus {
             project: if config_error.is_some() {
@@ -716,7 +710,7 @@ fn project_list_status(
 fn project_list_item(
     database: &Database,
     project: ProjectRecord,
-) -> Result<ProjectListItem, ExecuteError> {
+) -> ExecuteResult<ProjectListItem> {
     let status = project_list_status(database, &project)?;
     let env_file = status.config.map(|config| config.env_file.into_string());
     let resources = database.project_managed_resources(&project.id)?;

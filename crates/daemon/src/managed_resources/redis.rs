@@ -6,7 +6,7 @@ use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 use crate::managed_resources::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
 };
-use crate::{DaemonError, ProcessSpec, ReadinessCheck};
+use crate::{ProcessSpec, ReadinessCheck, Result};
 
 /// Redis's default `databases` setting, which PV's config keeps.
 const DATABASES: u8 = 16;
@@ -38,7 +38,7 @@ impl ManagedResourceRuntimeAdapter for RedisRuntimeAdapter {
         &self,
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ProcessSpec, DaemonError> {
+    ) -> Result<ProcessSpec> {
         let port = context.required_port("redis")?;
         let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
         let data_dir = serde_json::to_string(context.data_dir.as_str())?;
@@ -61,20 +61,14 @@ set-proc-title no
         context.process_spec(paths, config_path, arguments)
     }
 
-    fn readiness(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ReadinessCheck, DaemonError> {
+    fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
         Ok(ReadinessCheck::RedisPing {
             host: RESOURCE_HOST.to_string(),
             port: context.required_port("redis")?,
         })
     }
 
-    fn resource_env(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, DaemonError> {
+    fn resource_env(&self, context: &ManagedResourceRuntimeContext) -> Result<EnvContextValues> {
         let port = context.required_port("redis")?;
 
         Ok(redis_env(port, None))
@@ -86,7 +80,7 @@ set-proc-title no
         database: &mut Database,
         context: &ManagedResourceRuntimeContext,
         allocations: &[ResourceAllocationRecord],
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let port = context.required_port("redis")?;
 
         for allocation in allocations {
@@ -101,7 +95,7 @@ set-proc-title no
         &self,
         context: &ManagedResourceRuntimeContext,
         generated_name: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         delete_prefixed_keys(context.required_port("redis")?, generated_name).await
     }
 }
@@ -109,7 +103,7 @@ set-proc-title no
 /// Deletes every key that starts with `prefix`, in each logical database: an app can keep one
 /// prefix's keys in several, as Laravel keeps its cache in database 1. Generated prefixes contain
 /// no glob characters, so the `MATCH` pattern only matches keys that start with the prefix.
-async fn delete_prefixed_keys(port: u16, prefix: &str) -> Result<(), DaemonError> {
+async fn delete_prefixed_keys(port: u16, prefix: &str) -> Result<()> {
     let pattern = format!("{prefix}*");
 
     for database in 0..DATABASES {

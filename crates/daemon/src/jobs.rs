@@ -27,7 +27,7 @@ use crate::reconciliation::{
 use crate::structured_log::{
     self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, usize_as_u64,
 };
-use crate::{DaemonError, GatewayListenerHolder};
+use crate::{DaemonError, GatewayListenerHolder, Result};
 use platform::clock::{self, Limit};
 use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, JobDownloadProgress, write_line};
 use resources::{ManagedResourceCommandError, ManagedResourceUpdate};
@@ -159,7 +159,7 @@ impl DaemonDownloadProgress {
         policy: resources::ManifestPolicy,
         commands: &resources::ManagedResourceCommands,
         client: &dyn resources::ResourceHttpClient,
-    ) -> Result<&resources::ArtifactManifest, DaemonError> {
+    ) -> Result<&resources::ArtifactManifest> {
         self.manifest_snapshot
             .get_or_init(|| commands.manifest_snapshot(policy, client, self))
             .as_ref()
@@ -261,7 +261,7 @@ pub(crate) async fn run_job(
     kind: &str,
     scope: &str,
     runtime_catalog: &RuntimeCatalog,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let paths = &queue.paths;
     let request = match QueueRequest::foreground(kind, scope) {
         Ok(request) => request,
@@ -330,6 +330,8 @@ pub(crate) async fn run_job(
     .await
 }
 
+pub(crate) type JobResult<T> = std::result::Result<T, JobError>;
+
 pub(crate) enum JobError {
     Admission(Box<DaemonError>),
     Execution {
@@ -359,7 +361,7 @@ impl JobError {
 pub(crate) fn enqueue_background_reconciliation_job(
     queue: &Arc<ReconciliationQueue>,
     scope: ReconciliationScope,
-) -> Result<Option<EnqueueResult>, DaemonError> {
+) -> Result<Option<EnqueueResult>> {
     if let ReconciliationScope::Project { id } = &scope
         && !project_exists(&queue.paths, id.as_str())?
     {
@@ -369,7 +371,7 @@ pub(crate) fn enqueue_background_reconciliation_job(
     queue.enqueue(QueueRequest::Reconcile(scope)).map(Some)
 }
 
-fn project_exists(paths: &PvPaths, project_id: &str) -> Result<bool, DaemonError> {
+fn project_exists(paths: &PvPaths, project_id: &str) -> Result<bool> {
     Ok(Database::open(paths)?.project_by_id(project_id)?.is_some())
 }
 
@@ -385,7 +387,7 @@ impl ScheduledReconciliation {
         queue: &Arc<ReconciliationQueue>,
         runtime_catalog: &RuntimeCatalog,
         mut shutdown: watch::Receiver<bool>,
-    ) -> Result<(), JobError> {
+    ) -> JobResult<()> {
         let paths = &queue.paths;
         let mut waiting_for_jobs_lock = false;
         let queued = loop {
@@ -461,7 +463,7 @@ pub(crate) async fn complete_queued_background_reconciliation_job(
     gateway_listeners: &GatewayListenerHolder,
     queued: QueuedReconciliation,
     runtime_catalog: &RuntimeCatalog,
-) -> Result<(), JobError> {
+) -> JobResult<()> {
     let running = queued.wait_for_turn().await;
 
     complete_running_background_reconciliation_job(
@@ -478,7 +480,7 @@ async fn complete_running_background_reconciliation_job(
     running: RunningReconciliation,
     runtime_catalog: &RuntimeCatalog,
     shutdown: Option<&watch::Receiver<bool>>,
-) -> Result<(), JobError> {
+) -> JobResult<()> {
     let result = complete_job(
         &running,
         runtime_catalog,
@@ -493,8 +495,8 @@ async fn complete_running_background_reconciliation_job(
 fn enqueue_foreground_reconciliation_job(
     queue: &Arc<ReconciliationQueue>,
     scope: &ReconciliationScope,
-) -> Result<EnqueueResult, DaemonError> {
-    let require_project = || -> Result<(), StateError> {
+) -> Result<EnqueueResult> {
+    let require_project = || -> state::Result<()> {
         if let ReconciliationScope::Project { id } = scope {
             Database::open(&queue.paths)?.require_project(id.as_str())?;
         }
@@ -546,7 +548,7 @@ async fn stream_foreground_job(
     runtime_catalog: &RuntimeCatalog,
     gateway_listeners: &GatewayListenerHolder,
     mut restart_database: Option<Database>,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let response = DaemonResponse::accepted("job accepted", queued.job_id());
     let accepted = if restart_database.is_some() {
         write_foreground_event(transport, &response).await
@@ -662,8 +664,8 @@ async fn stream_foreground_job(
 async fn write_job_result<Stream: AsyncWrite + Unpin>(
     transport: &mut DaemonTransport<Stream>,
     job_id: &str,
-    result: Result<String, String>,
-) -> Result<(), DaemonError> {
+    result: std::result::Result<String, String>,
+) -> Result<()> {
     let event = match &result {
         Ok(summary) => DaemonEvent::JobCompleted { job_id, summary },
         Err(error) => DaemonEvent::JobFailed { job_id, error },
@@ -783,7 +785,7 @@ where
 async fn write_foreground_event<Stream>(
     transport: &mut DaemonTransport<Stream>,
     event: &impl serde::Serialize,
-) -> Result<(), DaemonError>
+) -> Result<()>
 where
     Stream: AsyncWrite + Unpin,
 {
@@ -809,7 +811,7 @@ fn unready_established_resource_projects<'a>(
     projects: &'a [ProjectRecord],
     reconciled_resource: &str,
     reconciled_track: &str,
-) -> Result<Vec<(&'a ProjectRecord, DaemonError)>, DaemonError> {
+) -> Result<Vec<(&'a ProjectRecord, DaemonError)>> {
     let tracks = database.managed_resource_tracks()?;
     let observations = database.runtime_observed_states()?;
     let mut failures = Vec::new();
@@ -905,7 +907,7 @@ async fn complete_job(
     runtime_catalog: &RuntimeCatalog,
     gateway_listeners: &GatewayListenerHolder,
     source: JobSource<'_>,
-) -> Result<JobSuccess, JobError> {
+) -> JobResult<JobSuccess> {
     let paths = running.paths();
     let job_id = running.job_id();
     let kind = running.request().kind();
@@ -986,14 +988,14 @@ async fn complete_job(
 fn record_job_result(
     running: &RunningReconciliation,
     scope: &str,
-    result: Result<JobSuccess, DaemonError>,
+    result: Result<JobSuccess>,
     failure_subject: Option<JobDiagnosticSubject>,
-) -> Result<JobSuccess, JobError> {
+) -> JobResult<JobSuccess> {
     let paths = running.paths();
     let job_id = running.job_id();
     let kind = running.request().kind();
     let update = matches!(running.request(), QueueRequest::UpdateSystem);
-    let record = |outcome: Result<&str, &str>, subjects: &[JobDiagnosticSubject]| {
+    let record = |outcome: std::result::Result<&str, &str>, subjects: &[JobDiagnosticSubject]| {
         let recorded = Database::open(paths)
             .and_then(|mut database| database.finish_job(job_id, outcome, subjects))
             .map_err(DaemonError::from);
@@ -1059,7 +1061,7 @@ impl Reconciliation<'_> {
         &self,
         gateway_listeners: &GatewayListenerHolder,
         failure_subject: &mut Option<JobDiagnosticSubject>,
-    ) -> Result<JobSuccess, DaemonError> {
+    ) -> Result<JobSuccess> {
         *failure_subject = Some(JobDiagnosticSubject::UpdateAssessment);
         let ManagedResourceUpdateReport {
             installed_count,
@@ -1144,7 +1146,7 @@ impl Reconciliation<'_> {
         &self,
         listeners: &GatewayListenerHolder,
         update: &ManagedResourceUpdate,
-    ) -> Result<bool, DaemonError> {
+    ) -> Result<bool> {
         let rolled_back = update.rollback_caddy(self.paths)?;
         if rolled_back {
             reconcile_gateway_runtimes(self.paths, listeners, &self.progress.phase_log).await?;
@@ -1157,7 +1159,7 @@ impl Reconciliation<'_> {
         gateway_listeners: &GatewayListenerHolder,
         shutdown: Option<&watch::Receiver<bool>>,
         mut failure_subject: Option<&mut JobDiagnosticSubject>,
-    ) -> Result<JobSuccess, DaemonError> {
+    ) -> Result<JobSuccess> {
         let paths = self.paths;
         let phase_log = &self.progress.phase_log;
         // Worktree discovery links, moves, and unlinks Projects, so it runs before PV reads them.
@@ -1277,7 +1279,7 @@ impl Reconciliation<'_> {
         project_report.complete_system(paths, gateway)
     }
 
-    async fn reconcile_resource(&self, name: &str, track: &str) -> Result<JobSuccess, DaemonError> {
+    async fn reconcile_resource(&self, name: &str, track: &str) -> Result<JobSuccess> {
         let paths = self.paths;
         let phase_log = &self.progress.phase_log;
         let mut database = Database::open(paths)?;
@@ -1379,7 +1381,7 @@ impl Reconciliation<'_> {
         id: &str,
         background: bool,
         failure_subject: &mut Option<JobDiagnosticSubject>,
-    ) -> Result<JobSuccess, DaemonError> {
+    ) -> Result<JobSuccess> {
         let paths = self.paths;
         let phase_log = &self.progress.phase_log;
         if background && !project_exists(paths, id)? {
@@ -1427,10 +1429,7 @@ impl Reconciliation<'_> {
         Ok(JobSuccess { summary, coverage })
     }
 
-    async fn apply_project_env(
-        &self,
-        project_id: &str,
-    ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
+    async fn apply_project_env(&self, project_id: &str) -> Result<ProjectEnvReconciliationSummary> {
         let paths = self.paths;
         let phase_log = &self.progress.phase_log;
         let apply = async |stage| {
@@ -1494,7 +1493,7 @@ impl Reconciliation<'_> {
 
 fn finish_project_phase(
     timer: structured_log::PhaseTimer<'_>,
-    result: &Result<SystemProjectReconciliationReport, DaemonError>,
+    result: &Result<SystemProjectReconciliationReport>,
 ) {
     let (project_count, succeeded_count, failed_count) =
         result.as_ref().map_or((0, 0, 0), |report| {
@@ -1515,7 +1514,7 @@ fn finish_project_phase(
 
 fn finish_demand_discovery_phase(
     timer: structured_log::PhaseTimer<'_>,
-    result: &Result<SystemDemand, DaemonError>,
+    result: &Result<SystemDemand>,
 ) {
     let (outcome, project_count, fallback_count) = match result {
         Ok(report) if report.fallback_count > 0 => (
@@ -1535,7 +1534,7 @@ fn finish_demand_discovery_phase(
     );
 }
 
-fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool, DaemonError> {
+fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool> {
     let database = Database::open(paths)?;
     Ok(database
         .managed_resource_tracks()?
@@ -1595,11 +1594,7 @@ impl SystemProjectReconciliationReport {
         })
     }
 
-    fn complete_system(
-        self,
-        paths: &PvPaths,
-        gateway: JobSuccess,
-    ) -> Result<JobSuccess, DaemonError> {
+    fn complete_system(self, paths: &PvPaths, gateway: JobSuccess) -> Result<JobSuccess> {
         let summary = match self.summary() {
             None => gateway.summary,
             Some(projects) if gateway.summary == CADDY_NOT_INSTALLED => projects,
@@ -1626,7 +1621,7 @@ async fn reconcile_system_projects(
     demand: &SystemDemand,
     stage: ProjectApplyStage<'_>,
     skip_project_ids: &BTreeSet<&str>,
-) -> Result<SystemProjectReconciliationReport, DaemonError> {
+) -> Result<SystemProjectReconciliationReport> {
     let mut report = SystemProjectReconciliationReport {
         total: projects.len(),
         ..SystemProjectReconciliationReport::default()
@@ -1656,7 +1651,7 @@ fn verify_system_resources_after_project_application(
     catalog: &RuntimeCatalog,
     project_report: Option<&SystemProjectReconciliationReport>,
     progress: &DaemonDownloadProgress,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let database = Database::open(paths)?;
     let mut demand = BTreeSet::new();
     for project in database.projects()? {
@@ -1711,7 +1706,7 @@ pub(crate) fn record_background_reconciliation_error(
     paths: &PvPaths,
     scope: &str,
     error: &DaemonError,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let error_message = error.to_string();
     let mut database = Database::open(paths)?;
     let already_recorded = database
@@ -2804,7 +2799,7 @@ pub(crate) mod tests {
     fn env_status(
         database: &Database,
         project: &ProjectRecord,
-    ) -> Result<Option<ProjectEnvObservedStatus>, StateError> {
+    ) -> state::Result<Option<ProjectEnvObservedStatus>> {
         Ok(database
             .project_env_observed_state(&project.id)?
             .map(|state| state.status))
@@ -4463,7 +4458,7 @@ pub(crate) mod tests {
         paths: &PvPaths,
         project_id: &str,
         catalog: &RuntimeCatalog,
-    ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
+    ) -> crate::Result<ProjectEnvReconciliationSummary> {
         reconciliation(paths, catalog, "test_job", &format!("project:{project_id}"))
             .apply_project_env(project_id)
             .await
@@ -4474,7 +4469,7 @@ pub(crate) mod tests {
         listeners: &GatewayListenerHolder,
         id: &str,
         job: &str,
-    ) -> Result<JobSuccess, DaemonError> {
+    ) -> crate::Result<JobSuccess> {
         reconciliation(
             paths,
             &RuntimeCatalog::production()?,
@@ -4582,7 +4577,7 @@ pub(crate) mod tests {
         paths: &PvPaths,
         catalog: &RuntimeCatalog,
         job: &str,
-    ) -> Result<JobSuccess, DaemonError> {
+    ) -> crate::Result<JobSuccess> {
         let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
         reconciliation(paths, catalog, job, &scope.to_string())
             .reconcile_resource("mailpit", MAILPIT_TEST_TRACK)
@@ -4594,7 +4589,7 @@ pub(crate) mod tests {
         listeners: &GatewayListenerHolder,
         catalog: &RuntimeCatalog,
         job: &str,
-    ) -> Result<JobSuccess, DaemonError> {
+    ) -> crate::Result<JobSuccess> {
         reconciliation(paths, catalog, job, "system")
             .reconcile_system(listeners, None, None)
             .await
@@ -4639,7 +4634,7 @@ pub(crate) mod tests {
         listeners: &GatewayListenerHolder,
         scope: ReconciliationScope,
         catalog: &RuntimeCatalog,
-    ) -> anyhow::Result<(JobRecord, Result<(), DaemonError>)> {
+    ) -> anyhow::Result<(JobRecord, crate::Result<()>)> {
         let database = Database::open(paths)?;
         let before = database.recent_jobs()?.len();
         let request = enqueue_background_reconciliation_job(
@@ -4669,7 +4664,7 @@ pub(crate) mod tests {
     }
 
     fn installation_failure<T>(
-        result: Result<T, DaemonError>,
+        result: crate::Result<T>,
         project: &str,
         resource: &str,
         track: &str,
@@ -5059,7 +5054,7 @@ pub(crate) mod tests {
     fn refreshing_catalog(
         manifest: String,
         on_refresh: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
-    ) -> Result<RuntimeCatalog, DaemonError> {
+    ) -> crate::Result<RuntimeCatalog> {
         RuntimeCatalog::new(
             OFFLINE_MANIFEST_URL,
             ObservedClient {

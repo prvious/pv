@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
 use crate::trust::openssl;
-use crate::{LowPortInspection, PlatformError, ResolverConfig};
+use crate::{LowPortInspection, PlatformError, ResolverConfig, Result};
 #[cfg(target_os = "macos")]
 use crate::{NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY};
 
@@ -143,29 +143,29 @@ enum HelperPayload {
 pub struct PrivilegedHelperClient;
 
 impl PrivilegedHelperClient {
-    pub fn status(&self) -> Result<PrivilegedHelperStatus, PlatformError> {
+    pub fn status(&self) -> Result<PrivilegedHelperStatus> {
         match self.call(HelperOperation::Status)? {
             HelperPayload::Status(status) => Ok(status),
             payload => Err(unexpected_payload("status", &payload)),
         }
     }
 
-    pub fn apply_dns(&self, config: &ResolverConfig) -> Result<(), PlatformError> {
+    pub fn apply_dns(&self, config: &ResolverConfig) -> Result<()> {
         expect_empty(self.call(HelperOperation::DnsApply { port: config.port })?)
     }
 
-    pub fn remove_dns(&self) -> Result<(), PlatformError> {
+    pub fn remove_dns(&self) -> Result<()> {
         expect_empty(self.call(HelperOperation::DnsRemove)?)
     }
 
-    pub fn inspect_low_ports(&self) -> Result<LowPortInspection, PlatformError> {
+    pub fn inspect_low_ports(&self) -> Result<LowPortInspection> {
         match self.call(HelperOperation::LowPortInspect)? {
             HelperPayload::LowPorts(inspection) => Ok(inspection),
             payload => Err(unexpected_payload("low-port inspection", &payload)),
         }
     }
 
-    pub fn apply_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
+    pub fn apply_ca(&self, fingerprint: &str) -> Result<()> {
         validate_fingerprint(fingerprint)?;
         expect_empty(self.call(HelperOperation::CaApply {
             fingerprint: fingerprint.to_string(),
@@ -173,14 +173,14 @@ impl PrivilegedHelperClient {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn repair_openssl_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
+    pub fn repair_openssl_ca(&self, fingerprint: &str) -> Result<()> {
         validate_fingerprint(fingerprint)?;
         expect_empty(self.call(HelperOperation::CaRepairOpenSsl {
             fingerprint: fingerprint.to_string(),
         })?)
     }
 
-    pub fn remove_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
+    pub fn remove_ca(&self, fingerprint: &str) -> Result<()> {
         validate_fingerprint(fingerprint)?;
         expect_empty(self.call(HelperOperation::CaRemove {
             fingerprint: fingerprint.to_string(),
@@ -188,27 +188,27 @@ impl PrivilegedHelperClient {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn remove_openssl_ca(&self) -> Result<(), PlatformError> {
+    pub fn remove_openssl_ca(&self) -> Result<()> {
         expect_empty(self.call(HelperOperation::CaRemoveOpenSsl)?)
     }
 
     /// Linux: lets PV open ports 80 and 443, now and after every boot.
-    pub fn apply_unprivileged_ports(&self) -> Result<(), PlatformError> {
+    pub fn apply_unprivileged_ports(&self) -> Result<()> {
         expect_empty(self.call(HelperOperation::UnprivilegedPortsApply)?)
     }
 
     /// Linux: removes PV's port setting, leaving any other tool's alone.
-    pub fn remove_unprivileged_ports(&self) -> Result<(), PlatformError> {
+    pub fn remove_unprivileged_ports(&self) -> Result<()> {
         expect_empty(self.call(HelperOperation::UnprivilegedPortsRemove)?)
     }
 
-    fn call(&self, operation: HelperOperation) -> Result<HelperPayload, PlatformError> {
+    fn call(&self, operation: HelperOperation) -> Result<HelperPayload> {
         call_helper(Utf8Path::new(HELPER_SOCKET_PATH), operation)
     }
 }
 
 /// Rollback attempts independent repairs even if an earlier one failed.
-fn record_failure(errors: &mut Vec<String>, result: Result<(), PlatformError>) {
+fn record_failure(errors: &mut Vec<String>, result: Result<()>) {
     if let Err(error) = result {
         errors.push(error.to_string());
     }
@@ -218,11 +218,7 @@ fn installation_error(message: impl Into<String>) -> PlatformError {
     PlatformError::PrivilegedHelperInstallation(message.into())
 }
 
-fn stage_helper_file(
-    source: &Utf8Path,
-    destination: &str,
-    mode: &str,
-) -> Result<(), PlatformError> {
+fn stage_helper_file(source: &Utf8Path, destination: &str, mode: &str) -> Result<()> {
     let group = if cfg!(target_os = "macos") {
         "wheel"
     } else {
@@ -241,7 +237,7 @@ fn stage_helper_file(
     ])
 }
 
-fn validate_staged_executable(path: &Utf8Path, expected_sha256: &str) -> Result<(), PlatformError> {
+fn validate_staged_executable(path: &Utf8Path, expected_sha256: &str) -> Result<()> {
     validate_root_owned_regular_file(path, 0o755)?;
     let actual_sha256 = sha256_file(path)?;
     if actual_sha256 != expected_sha256 {
@@ -257,7 +253,7 @@ fn require_identity(
     owner_uid: u32,
     version: &str,
     protocol: u32,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     if status.owner_uid != owner_uid
         || status.version != version
         || status.protocol_version != protocol
@@ -274,7 +270,7 @@ fn require_identity(
     Ok(())
 }
 
-fn require_matching_helper_owner(installed_uid: u32, owner_uid: u32) -> Result<(), PlatformError> {
+fn require_matching_helper_owner(installed_uid: u32, owner_uid: u32) -> Result<()> {
     if installed_uid == owner_uid {
         return Ok(());
     }
@@ -283,10 +279,7 @@ fn require_matching_helper_owner(installed_uid: u32, owner_uid: u32) -> Result<(
     )))
 }
 
-fn validate_helper_identity(
-    helper_version: &str,
-    protocol_version: u32,
-) -> Result<(), PlatformError> {
+fn validate_helper_identity(helper_version: &str, protocol_version: u32) -> Result<()> {
     let components = helper_version.split('.').collect::<Vec<_>>();
     let valid_version = components.len() == 3
         && components.iter().all(|component| {
@@ -305,16 +298,16 @@ fn validate_helper_identity(
 
 pub(crate) const SUDO_EXECUTABLE: &str = "/usr/bin/sudo";
 
-fn run_sudo(args: &[&str]) -> Result<(), PlatformError> {
+fn run_sudo(args: &[&str]) -> Result<()> {
     crate::command::run_system_command(SUDO_EXECUTABLE, args)
 }
 
 #[cfg(target_os = "linux")]
-fn run_sudo_output(args: &[&str]) -> Result<String, PlatformError> {
+fn run_sudo_output(args: &[&str]) -> Result<String> {
     crate::command::run_system_command_output(SUDO_EXECUTABLE, args)
 }
 
-fn validate_regular_file_owned_by(path: &Utf8Path, expected_uid: u32) -> Result<(), PlatformError> {
+fn validate_regular_file_owned_by(path: &Utf8Path, expected_uid: u32) -> Result<()> {
     let metadata = pv_fs::symlink_metadata(path).map_err(|error| {
         installation_error(format!(
             "could not inspect helper candidate {path}: {}",
@@ -330,7 +323,7 @@ fn validate_regular_file_owned_by(path: &Utf8Path, expected_uid: u32) -> Result<
     Ok(())
 }
 
-fn sha256_file(path: &Utf8Path) -> Result<String, PlatformError> {
+fn sha256_file(path: &Utf8Path) -> Result<String> {
     let mut file = pv_fs::open_file(path).map_err(|error| {
         installation_error(format!(
             "could not open helper candidate {path}: {}",
@@ -344,7 +337,7 @@ fn sha256_file(path: &Utf8Path) -> Result<String, PlatformError> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn expect_empty(payload: HelperPayload) -> Result<(), PlatformError> {
+fn expect_empty(payload: HelperPayload) -> Result<()> {
     match payload {
         HelperPayload::Empty => Ok(()),
         payload => Err(unexpected_payload("mutation", &payload)),
@@ -357,10 +350,7 @@ fn unexpected_payload(operation: &str, payload: &HelperPayload) -> PlatformError
     }
 }
 
-fn call_helper(
-    socket_path: &Utf8Path,
-    operation: HelperOperation,
-) -> Result<HelperPayload, PlatformError> {
+fn call_helper(socket_path: &Utf8Path, operation: HelperOperation) -> Result<HelperPayload> {
     let mut stream = connect_helper(socket_path)?;
     #[cfg(target_os = "linux")]
     stream
@@ -409,7 +399,7 @@ fn call_helper(
     }
 }
 
-fn connect_helper(socket_path: &Utf8Path) -> Result<std::os::unix::net::UnixStream, PlatformError> {
+fn connect_helper(socket_path: &Utf8Path) -> Result<std::os::unix::net::UnixStream> {
     let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|source| {
         if matches!(
             source.kind(),
@@ -434,9 +424,7 @@ fn connect_helper(socket_path: &Utf8Path) -> Result<std::os::unix::net::UnixStre
     Ok(stream)
 }
 
-fn parse_helper_lifecycle_response(
-    response: &[u8],
-) -> Result<PrivilegedHelperStatus, PlatformError> {
+fn parse_helper_lifecycle_response(response: &[u8]) -> Result<PrivilegedHelperStatus> {
     let response = std::str::from_utf8(response).map_err(|error| {
         installation_error(format!("helper lifecycle response was not UTF-8: {error}"))
     })?;
@@ -476,7 +464,7 @@ fn parse_helper_lifecycle_response(
     })
 }
 
-fn write_message(writer: &mut impl Write, message: &impl Serialize) -> Result<(), PlatformError> {
+fn write_message(writer: &mut impl Write, message: &impl Serialize) -> Result<()> {
     let message = serde_json::to_vec(message)?;
     if message.len() > MAX_MESSAGE_BYTES {
         return Err(PlatformError::PrivilegedHelperRejected {
@@ -490,11 +478,11 @@ fn write_message(writer: &mut impl Write, message: &impl Serialize) -> Result<()
         .map_err(PlatformError::PrivilegedHelperIo)
 }
 
-fn read_message<T: for<'de> Deserialize<'de>>(reader: impl BufRead) -> Result<T, PlatformError> {
+fn read_message<T: for<'de> Deserialize<'de>>(reader: impl BufRead) -> Result<T> {
     Ok(serde_json::from_slice(&read_frame(reader)?)?)
 }
 
-fn read_frame(reader: impl BufRead) -> Result<Vec<u8>, PlatformError> {
+fn read_frame(reader: impl BufRead) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader
         .take(MAX_MESSAGE_BYTES as u64 + 1)
@@ -514,7 +502,7 @@ fn read_frame(reader: impl BufRead) -> Result<Vec<u8>, PlatformError> {
     Ok(bytes)
 }
 
-pub(crate) fn validate_fingerprint(fingerprint: &str) -> Result<(), PlatformError> {
+pub(crate) fn validate_fingerprint(fingerprint: &str) -> Result<()> {
     if fingerprint.len() == 64
         && fingerprint
             .bytes()
@@ -531,7 +519,7 @@ pub(crate) fn validate_fingerprint(fingerprint: &str) -> Result<(), PlatformErro
 fn serve_next_helper_connection(
     listener: &std::os::unix::net::UnixListener,
     metadata: &PrivilegedHelperMetadata,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     let (mut stream, _address) = listener
         .accept()
         .map_err(PlatformError::PrivilegedHelperIo)?;
@@ -547,7 +535,7 @@ fn serve_next_helper_connection(
 fn serve_helper_connection(
     stream: &mut std::os::unix::net::UnixStream,
     metadata: &PrivilegedHelperMetadata,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     stream
         .set_read_timeout(Some(HELPER_IO_TIMEOUT))
         .map_err(PlatformError::PrivilegedHelperIo)?;
@@ -565,7 +553,7 @@ fn serve_helper_connection(
     Ok(())
 }
 
-pub fn serve_privileged_helper() -> Result<(), PlatformError> {
+pub fn serve_privileged_helper() -> Result<()> {
     if !rustix::process::getuid().is_root() {
         return Err(PlatformError::PrivilegedHelperAuthentication(
             "helper must run as root".to_owned(),
@@ -612,10 +600,7 @@ fn handle_connection(
     })
 }
 
-fn authenticate_peer(
-    stream: &std::os::unix::net::UnixStream,
-    owner_uid: u32,
-) -> Result<(), PlatformError> {
+fn authenticate_peer(stream: &std::os::unix::net::UnixStream, owner_uid: u32) -> Result<()> {
     #[cfg(target_os = "macos")]
     let (peer_uid, _peer_gid) = nix::unistd::getpeereid(stream).map_err(|error| {
         PlatformError::PrivilegedHelperAuthentication(format!(
@@ -643,7 +628,7 @@ fn authenticate_peer(
 fn dispatch_request(
     request: HelperRequest,
     metadata: &PrivilegedHelperMetadata,
-) -> Result<HelperPayload, PlatformError> {
+) -> Result<HelperPayload> {
     if request.protocol_version != HELPER_PROTOCOL_VERSION {
         return Err(PlatformError::PrivilegedHelperProtocolMismatch {
             expected: HELPER_PROTOCOL_VERSION,
@@ -718,7 +703,7 @@ fn dispatch_request(
     Ok(HelperPayload::Empty)
 }
 
-pub(crate) fn owner_ca_certificate_path(owner_uid: u32) -> Result<Utf8PathBuf, PlatformError> {
+pub(crate) fn owner_ca_certificate_path(owner_uid: u32) -> Result<Utf8PathBuf> {
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(owner_uid))
         .map_err(|error| {
             PlatformError::PrivilegedHelperAuthentication(format!(
@@ -740,7 +725,7 @@ pub(crate) fn owner_ca_certificate_path(owner_uid: u32) -> Result<Utf8PathBuf, P
     Ok(home.join(".pv/certificates/ca.pem"))
 }
 
-fn read_helper_metadata() -> Result<PrivilegedHelperMetadata, PlatformError> {
+fn read_helper_metadata() -> Result<PrivilegedHelperMetadata> {
     let mode = if cfg!(target_os = "linux") {
         0o600
     } else {
@@ -750,12 +735,12 @@ fn read_helper_metadata() -> Result<PrivilegedHelperMetadata, PlatformError> {
     Ok(serde_json::from_str(&content)?)
 }
 
-fn read_root_owned_text(path: &Utf8Path, mode: u32) -> Result<String, PlatformError> {
+fn read_root_owned_text(path: &Utf8Path, mode: u32) -> Result<String> {
     validate_root_owned_regular_file(path, mode)?;
     state::fs::read_to_string(path).map_err(|error| installation_error(error.to_string()))
 }
 
-fn validate_helper_metadata(metadata: &PrivilegedHelperMetadata) -> Result<(), PlatformError> {
+fn validate_helper_metadata(metadata: &PrivilegedHelperMetadata) -> Result<()> {
     if metadata.helper_version != PRIVILEGED_HELPER_VERSION {
         return Err(installation_error(format!(
             "metadata helper version {} does not match binary version {PRIVILEGED_HELPER_VERSION}",
@@ -777,10 +762,7 @@ fn validate_helper_metadata(metadata: &PrivilegedHelperMetadata) -> Result<(), P
     Ok(())
 }
 
-fn validate_root_owned_regular_file(
-    path: &Utf8Path,
-    expected_mode: u32,
-) -> Result<(), PlatformError> {
+fn validate_root_owned_regular_file(path: &Utf8Path, expected_mode: u32) -> Result<()> {
     let metadata = pv_fs::symlink_metadata(path).map_err(|error| {
         installation_error(format!("could not inspect {path}: {}", error.source))
     })?;
@@ -797,7 +779,7 @@ fn validate_root_owned_regular_file(
     Ok(())
 }
 
-pub(crate) fn validate_high_port(label: &str, port: u16) -> Result<(), PlatformError> {
+pub(crate) fn validate_high_port(label: &str, port: u16) -> Result<()> {
     if port >= 1024 {
         return Ok(());
     }

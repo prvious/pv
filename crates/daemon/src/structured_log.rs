@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, timestamp};
 use tokio::sync::watch;
 
-use crate::DaemonError;
+use crate::Result;
 use crate::monitor::rotation;
 
 #[expect(
@@ -24,7 +24,7 @@ struct DaemonLog {
 }
 
 impl DaemonLog {
-    fn open(path: Utf8PathBuf) -> Result<Self, DaemonError> {
+    fn open(path: Utf8PathBuf) -> Result<Self> {
         let file = state::fs::open_private_append_file(&path)?;
         let metadata = file.metadata()?;
         Ok(Self {
@@ -324,7 +324,7 @@ pub(crate) fn job_recording_failed(
     job_id: &str,
     kind: &str,
     scope: &str,
-    outcome: Result<&str, &str>,
+    outcome: std::result::Result<&str, &str>,
     recording_error: &str,
 ) {
     let (event, message, detail) = match outcome {
@@ -451,7 +451,7 @@ pub(crate) fn shutdown_runtime_exited(paths: &PvPaths, subject: &str, exit: &str
         runtime_exit_line(subject, exit).and_then(|line| append_unrotated_line(paths, &line));
 }
 
-fn runtime_exit_line(subject: &str, exit: &str) -> Result<String, DaemonError> {
+fn runtime_exit_line(subject: &str, exit: &str) -> Result<String> {
     event_line(
         "info",
         "runtime",
@@ -583,7 +583,7 @@ fn append(
     event: &str,
     message: &str,
     fields: &[(&str, &str)],
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     append_line(paths, &event_line(level, target, event, message, fields)?)
 }
 
@@ -593,7 +593,7 @@ fn event_line(
     event: &str,
     message: &str,
     fields: &[(&str, &str)],
-) -> Result<String, DaemonError> {
+) -> Result<String> {
     let timestamp = timestamp()?;
     let record = [
         ("timestamp", timestamp.as_str()),
@@ -617,7 +617,7 @@ fn append_phase(
     elapsed: Duration,
     counts: &[(&str, u64)],
     fields: &[(&str, &str)],
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let mut record = Map::new();
     for (key, value) in fields {
         record.insert((*key).to_string(), Value::String((*value).to_string()));
@@ -646,7 +646,7 @@ fn record_line(record: Map<String, Value>) -> String {
     format!("{}\n", Value::Object(record))
 }
 
-fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
+fn append_line(paths: &PvPaths, line: &str) -> Result<()> {
     let path = paths.daemon_log();
     let mut cached = DAEMON_LOG
         .lock()
@@ -679,7 +679,7 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
+fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<()> {
     let mut file = state::fs::open_private_append_file(&paths.daemon_log())?;
 
     file.write_all(line.as_bytes())?;

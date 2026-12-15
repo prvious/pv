@@ -253,3 +253,5 @@ impl From<pv_fs::Error> for StateError {
         }
     }
 }
+
+pub type Result<T> = std::result::Result<T, StateError>;

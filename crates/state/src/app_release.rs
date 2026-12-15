@@ -1,24 +1,20 @@
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::{PvPaths, StateError, fs};
+use crate::{PvPaths, Result, StateError, fs};
 
-pub fn install_binary(paths: &PvPaths, version: &str, source: &Utf8Path) -> Result<(), StateError> {
+pub fn install_binary(paths: &PvPaths, version: &str, source: &Utf8Path) -> Result<()> {
     validate_app_release_version(version)?;
     install_executable(source, &paths.app_release_binary(version))
 }
 
-pub fn install_helper(
-    paths: &PvPaths,
-    version: &str,
-    source: &Utf8Path,
-) -> Result<Utf8PathBuf, StateError> {
+pub fn install_helper(paths: &PvPaths, version: &str, source: &Utf8Path) -> Result<Utf8PathBuf> {
     validate_app_release_version(version)?;
     let helper = paths.app_release_helper(version);
     install_executable(source, &helper)?;
     Ok(helper)
 }
 
-pub fn activate(paths: &PvPaths, version: &str) -> Result<(), StateError> {
+pub fn activate(paths: &PvPaths, version: &str) -> Result<()> {
     validate_app_release_version(version)?;
     let release_binary = paths.app_release_binary(version);
     if !fs::path_is_file(&release_binary)? {
@@ -35,7 +31,7 @@ pub fn activate(paths: &PvPaths, version: &str) -> Result<(), StateError> {
     Ok(())
 }
 
-pub fn active_version(paths: &PvPaths) -> Result<Option<String>, StateError> {
+pub fn active_version(paths: &PvPaths) -> Result<Option<String>> {
     let active_path = paths.active_pv_binary();
     if !fs::path_entry_exists(&active_path)? {
         return Ok(None);
@@ -59,7 +55,7 @@ pub fn active_version(paths: &PvPaths) -> Result<Option<String>, StateError> {
     Ok(Some(version.to_string()))
 }
 
-pub fn prune(paths: &PvPaths, previous_version: &str) -> Result<(), StateError> {
+pub fn prune(paths: &PvPaths, previous_version: &str) -> Result<()> {
     validate_app_release_version(previous_version)?;
     let Some(active_version) = active_version(paths)? else {
         return Ok(());
@@ -78,14 +74,14 @@ pub fn prune(paths: &PvPaths, previous_version: &str) -> Result<(), StateError> 
     Ok(())
 }
 
-pub fn remove(paths: &PvPaths, version: &str) -> Result<(), StateError> {
+pub fn remove(paths: &PvPaths, version: &str) -> Result<()> {
     validate_app_release_version(version)?;
     let release_path = paths.app_releases_dir().join(version);
     fs::remove_dir_all_if_exists(&release_path)?;
     Ok(())
 }
 
-fn install_executable(source: &Utf8Path, destination: &Utf8Path) -> Result<(), StateError> {
+fn install_executable(source: &Utf8Path, destination: &Utf8Path) -> Result<()> {
     fs::copy_file_atomically(source, destination)?;
     fs::secure_executable_file(destination)
 }
@@ -104,7 +100,7 @@ pub fn version_components(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
-fn validate_app_release_version(version: &str) -> Result<(), StateError> {
+fn validate_app_release_version(version: &str) -> Result<()> {
     version_components(version)
         .map(drop)
         .ok_or_else(|| StateError::InvalidAppReleaseVersion {

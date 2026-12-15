@@ -19,7 +19,7 @@ use tokio_rustls::TlsConnector;
 use crate::monitor::{
     self, LiveRuntime, MonitorCleanup, MonitorExit, MonitorStart, MonitorState, MonitorStop,
 };
-use crate::{DaemonError, structured_log};
+use crate::{DaemonError, Result, structured_log};
 
 const ADMIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -138,7 +138,7 @@ pub struct OwnedRuntime {
 
 pub struct AdminProbe {
     name: String,
-    check: Box<dyn Fn() -> BoxFuture<'static, Result<(), DaemonError>> + Send + Sync>,
+    check: Box<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>,
 }
 
 impl fmt::Debug for AdminProbe {
@@ -215,7 +215,7 @@ struct RuntimeMetadata {
 }
 
 /// Starts `spec`'s runtime under a new monitor, run by the installed `pv`, and records it.
-pub async fn start(paths: &PvPaths, spec: &ProcessSpec) -> Result<ManagedProcess, DaemonError> {
+pub async fn start(paths: &PvPaths, spec: &ProcessSpec) -> Result<ManagedProcess> {
     start_with_listeners(paths, spec, None).await
 }
 
@@ -225,7 +225,7 @@ pub async fn start_gateway(
     paths: &PvPaths,
     spec: &ProcessSpec,
     listeners: &platform::GatewayListeners,
-) -> Result<ManagedProcess, DaemonError> {
+) -> Result<ManagedProcess> {
     start_with_listeners(paths, spec, Some(listeners)).await
 }
 
@@ -233,7 +233,7 @@ async fn start_with_listeners(
     paths: &PvPaths,
     spec: &ProcessSpec,
     listeners: Option<&platform::GatewayListeners>,
-) -> Result<ManagedProcess, DaemonError> {
+) -> Result<ManagedProcess> {
     state::fs::ensure_layout(paths)?;
     let subject = monitor_subject(paths, &spec.metadata_path)?;
     // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
@@ -298,10 +298,7 @@ async fn start_with_listeners(
 }
 
 /// Whether a monitor for `metadata_path`'s subject still runs its runtime, recorded or not.
-pub(crate) fn subject_runtime_is_live(
-    paths: &PvPaths,
-    metadata_path: &Utf8Path,
-) -> Result<bool, DaemonError> {
+pub(crate) fn subject_runtime_is_live(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<bool> {
     let subject = monitor_subject(paths, metadata_path)?;
 
     Ok(monitor::live_runtime(paths, &subject)?.is_some())
@@ -310,10 +307,7 @@ pub(crate) fn subject_runtime_is_live(
 /// Stops `subject`'s monitored runtime for disable or uninstall, by its usual stop. Postgres
 /// counts as stopped only once it has exited 0: its backends can leave its process group,
 /// and the postmaster exits successfully only after they have.
-pub(crate) async fn stop_monitored_for_shutdown(
-    paths: &PvPaths,
-    subject: &str,
-) -> Result<bool, DaemonError> {
+pub(crate) async fn stop_monitored_for_shutdown(paths: &PvPaths, subject: &str) -> Result<bool> {
     let Some(instance) = monitor::recorded_monitor_instance(paths, subject)? else {
         return Ok(false);
     };
@@ -331,7 +325,7 @@ pub(crate) async fn stop_monitored_for_shutdown(
 /// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
 /// record beside it, one whose runtime has exited, and one that died. Returns whether there
 /// was one.
-pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<bool, DaemonError> {
+pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<bool> {
     let subject = monitor_subject(paths, metadata_path)?;
     let blocked = |source| DaemonError::RuntimeReplacementBlocked {
         subject: subject.clone(),
@@ -378,7 +372,7 @@ pub(crate) fn require_no_unmonitored_runtime(
     paths: &PvPaths,
     metadata_path: &Utf8Path,
     subject: &str,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     if let Some(PostgresLock::Live(path)) = postgres_lock(paths, subject)? {
         return Err(DaemonError::UnprovenPostgresLock { path });
     }
@@ -404,7 +398,7 @@ pub(crate) fn require_no_unmonitored_runtime(
     Ok(())
 }
 
-fn postgres_lock(paths: &PvPaths, subject: &str) -> Result<Option<PostgresLock>, DaemonError> {
+fn postgres_lock(paths: &PvPaths, subject: &str) -> Result<Option<PostgresLock>> {
     let Some(track) = subject.strip_prefix("resources/postgres/") else {
         return Ok(None);
     };
@@ -412,10 +406,7 @@ fn postgres_lock(paths: &PvPaths, subject: &str) -> Result<Option<PostgresLock>,
 }
 
 /// The runtime `spec` describes, if its monitor still runs it as recorded.
-pub fn verify_ownership(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-) -> Result<Option<OwnedRuntime>, DaemonError> {
+pub fn verify_ownership(paths: &PvPaths, spec: &ProcessSpec) -> Result<Option<OwnedRuntime>> {
     let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
         return Ok(None);
     };
@@ -430,7 +421,7 @@ pub fn verify_ownership(
 pub(crate) fn recorded_config_fingerprint(
     paths: &PvPaths,
     spec: &ProcessSpec,
-) -> Result<Option<RecordedConfigFingerprint>, DaemonError> {
+) -> Result<Option<RecordedConfigFingerprint>> {
     let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
         return Ok(None);
     };
@@ -451,14 +442,11 @@ pub fn mark_replacement_required(
     paths: &PvPaths,
     spec: &ProcessSpec,
     desired_config_fingerprint: &str,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     set_config_application_state(paths, spec, true, None, Some(desired_config_fingerprint))
 }
 
-pub fn clear_replacement_required(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-) -> Result<bool, DaemonError> {
+pub fn clear_replacement_required(paths: &PvPaths, spec: &ProcessSpec) -> Result<bool> {
     set_config_application_state(paths, spec, false, None, None)
 }
 
@@ -466,7 +454,7 @@ pub fn record_applied_config(
     paths: &PvPaths,
     spec: &ProcessSpec,
     fingerprint: &str,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     set_config_application_state(paths, spec, false, Some(fingerprint), Some(fingerprint))
 }
 
@@ -474,7 +462,7 @@ pub(crate) fn record_restored_config(
     paths: &PvPaths,
     spec: &ProcessSpec,
     fingerprint: &str,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     set_config_application_state(paths, spec, false, Some(fingerprint), None)
 }
 
@@ -484,7 +472,7 @@ fn set_config_application_state(
     replacement_required: bool,
     applied_config_fingerprint: Option<&str>,
     desired_config_fingerprint: Option<&str>,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let Some(mut metadata) = read_runtime_metadata(&spec.metadata_path)? else {
         return Ok(false);
     };
@@ -509,10 +497,7 @@ fn set_config_application_state(
 
 /// The runtime recorded at `metadata_path`, if its monitor still runs it, whatever its
 /// current spec.
-pub fn adopt_recorded(
-    paths: &PvPaths,
-    metadata_path: &Utf8Path,
-) -> Result<Option<OwnedRuntime>, DaemonError> {
+pub fn adopt_recorded(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<Option<OwnedRuntime>> {
     let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
         return Ok(None);
     };
@@ -524,7 +509,7 @@ fn owned_runtime(
     paths: &PvPaths,
     metadata_path: &Utf8Path,
     metadata: RuntimeMetadata,
-) -> Result<Option<OwnedRuntime>, DaemonError> {
+) -> Result<Option<OwnedRuntime>> {
     let Some((subject, live)) = owned_monitor(paths, metadata_path, &metadata)? else {
         return Ok(None);
     };
@@ -550,7 +535,7 @@ fn owned_monitor(
     paths: &PvPaths,
     metadata_path: &Utf8Path,
     metadata: &RuntimeMetadata,
-) -> Result<Option<(String, LiveRuntime)>, DaemonError> {
+) -> Result<Option<(String, LiveRuntime)>> {
     let Some(instance) = &metadata.monitor_instance else {
         return Ok(None);
     };
@@ -567,7 +552,7 @@ impl ManagedProcess {
 
     /// Whether the runtime has exited. An identity lookup never finds an exited process, so a
     /// changed identity is enough; the monitor keeps the exit status.
-    pub fn has_exited(&self) -> Result<bool, DaemonError> {
+    pub fn has_exited(&self) -> Result<bool> {
         let Some(start_identity) = self.start_identity else {
             return Ok(true);
         };
@@ -575,7 +560,7 @@ impl ManagedProcess {
         Ok(platform::inspect_process_start_identity(self.pid)? != Some(start_identity))
     }
 
-    pub async fn stop(self, grace_period: Duration) -> Result<(), DaemonError> {
+    pub async fn stop(self, grace_period: Duration) -> Result<()> {
         stop_monitored_runtime(
             &self.paths,
             &self.subject,
@@ -590,9 +575,9 @@ impl ManagedProcess {
 pub(crate) async fn wait_for_started_runtime_readiness(
     process: &ManagedProcess,
     runtime_name: &str,
-    readiness: impl Future<Output = Result<(), DaemonError>>,
+    readiness: impl Future<Output = Result<()>>,
     process_exit_poll_interval: Duration,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     tokio::pin!(readiness);
     loop {
         let failure = tokio::select! {
@@ -644,7 +629,7 @@ impl OwnedRuntime {
         self.desired_config_fingerprint != self.applied_config_fingerprint
     }
 
-    pub async fn stop(self, grace_period: Duration) -> Result<(), DaemonError> {
+    pub async fn stop(self, grace_period: Duration) -> Result<()> {
         stop_monitored_runtime(
             &self.paths,
             &self.subject,
@@ -658,14 +643,14 @@ impl OwnedRuntime {
 
 /// Probe at least once. Bounded probes keep the last completed error if the budget
 /// cuts off a retry. A probe allowed the whole budget reports its own timeout.
-pub(crate) async fn poll_readiness<E, F: Future<Output = Result<(), String>>>(
+pub(crate) async fn poll_readiness<E, F: Future<Output = std::result::Result<(), String>>>(
     budget: &Limit,
     probe_limit: Option<&Limit>,
     interval: Duration,
-    mut before_probe: impl FnMut() -> Result<(), E>,
+    mut before_probe: impl FnMut() -> std::result::Result<(), E>,
     mut probe: impl FnMut() -> F,
     timed_out: impl FnOnce(Option<String>) -> E,
-) -> Result<(), E> {
+) -> std::result::Result<(), E> {
     let deadline = Deadline::after(budget);
     let limit = probe_limit.unwrap_or(budget);
     let mut last_error = None;
@@ -694,7 +679,7 @@ pub(crate) async fn poll_readiness<E, F: Future<Output = Result<(), String>>>(
 impl ReadinessCheck {
     pub(crate) fn admin(
         name: impl Into<String>,
-        check: impl Fn() -> BoxFuture<'static, Result<(), DaemonError>> + Send + Sync + 'static,
+        check: impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
     ) -> Self {
         Self::Admin(AdminProbe {
             name: name.into(),
@@ -702,16 +687,16 @@ impl ReadinessCheck {
         })
     }
 
-    pub async fn wait(&self, budget: &Limit) -> Result<(), DaemonError> {
+    pub async fn wait(&self, budget: &Limit) -> Result<()> {
         self.wait_while(budget, || Ok(()), Self::name).await
     }
 
     pub(crate) async fn wait_while(
         &self,
         budget: &Limit,
-        before_probe: impl FnMut() -> Result<(), DaemonError>,
+        before_probe: impl FnMut() -> Result<()>,
         describe: impl FnOnce(&Self) -> String,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let (probe_limit, interval) = match self {
             Self::Admin(_) => (None, ADMIN_POLL_INTERVAL),
             _ => (Some(&READINESS_PROBE_TIMEOUT), READINESS_POLL_INTERVAL),
@@ -764,7 +749,7 @@ impl ReadinessCheck {
         matches!(clock::timeout(limit, self.probe_once()).await, Ok(Ok(())))
     }
 
-    pub(crate) async fn probe_once(&self) -> Result<(), DaemonError> {
+    pub(crate) async fn probe_once(&self) -> Result<()> {
         match self {
             Self::Admin(probe) => (probe.check)().await,
             Self::Tcp { host, port } => check_tcp_once(host, *port).await,
@@ -840,7 +825,7 @@ async fn check_identity_response<Stream>(
     server_name: &str,
     path: &str,
     expected_body: &str,
-) -> Result<(), DaemonError>
+) -> Result<()>
 where
     Stream: AsyncRead + AsyncWrite + Unpin,
 {
@@ -866,7 +851,7 @@ fn http_response_has_success_body(response: &[u8], expected_body: &[u8]) -> bool
     http_status_is_success(response, response.len()) && body == expected_body
 }
 
-async fn check_tcp_once(host: &str, port: u16) -> Result<(), DaemonError> {
+async fn check_tcp_once(host: &str, port: u16) -> Result<()> {
     let _stream = TcpStream::connect((host, port)).await?;
 
     Ok(())
@@ -876,12 +861,10 @@ fn http_status_is_success(response: &[u8], bytes: usize) -> bool {
     bytes >= 10 && (response.starts_with(b"HTTP/1.1 2") || response.starts_with(b"HTTP/1.0 2"))
 }
 
-fn tls_client_config(
-    ca_certificate_path: &Utf8Path,
-) -> Result<Arc<rustls::ClientConfig>, DaemonError> {
+fn tls_client_config(ca_certificate_path: &Utf8Path) -> Result<Arc<rustls::ClientConfig>> {
     let certificate_pem = fs::read_to_string(ca_certificate_path)?;
     let mut reader = certificate_pem.as_bytes();
-    let certificates = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+    let certificates = rustls_pemfile::certs(&mut reader).collect::<io::Result<Vec<_>>>()?;
     let mut root_store = rustls::RootCertStore::empty();
     let (added, _ignored) = root_store.add_parsable_certificates(certificates);
     if added == 0 {
@@ -902,7 +885,7 @@ fn tls_client_config(
     ))
 }
 
-fn process_group_pid(pid: u32) -> Result<Pid, DaemonError> {
+fn process_group_pid(pid: u32) -> Result<Pid> {
     let raw_pid =
         i32::try_from(pid).map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
 
@@ -914,7 +897,7 @@ fn process_group_pid(pid: u32) -> Result<Pid, DaemonError> {
     })
 }
 
-fn signal_process_group(pid: u32, signal: Signal) -> Result<(), DaemonError> {
+fn signal_process_group(pid: u32, signal: Signal) -> Result<()> {
     let process_group = process_group_pid(pid)?;
     match kill_process_group(process_group, signal) {
         // macOS answers EPERM, not ESRCH, when no member can take a signal: each is an
@@ -931,8 +914,8 @@ pub(crate) async fn stop_process_group(
     pid: u32,
     stop: MonitorStop,
     postgres: bool,
-    leader_still_owned: impl Fn() -> Result<bool, DaemonError>,
-) -> Result<(), DaemonError> {
+    leader_still_owned: impl Fn() -> Result<bool>,
+) -> Result<()> {
     let signal = match stop.signal {
         StopSignal::Terminate => Signal::TERM,
         StopSignal::Interrupt => Signal::INT,
@@ -978,10 +961,7 @@ pub(crate) async fn stop_process_group(
     .into())
 }
 
-pub(crate) async fn wait_for_process_group_exit(
-    pid: u32,
-    limit: &Limit,
-) -> Result<bool, DaemonError> {
+pub(crate) async fn wait_for_process_group_exit(pid: u32, limit: &Limit) -> Result<bool> {
     let deadline = Deadline::after(limit);
 
     while !deadline.is_expired() {
@@ -997,10 +977,7 @@ pub(crate) async fn wait_for_process_group_exit(
 
 /// The monitor subject of the runtime recorded at `metadata_path`: the record's path under
 /// `run/` without its extension, such as `gateway`, `workers/php-8.4` or `resources/redis/7`.
-pub(crate) fn monitor_subject(
-    paths: &PvPaths,
-    metadata_path: &Utf8Path,
-) -> Result<String, DaemonError> {
+pub(crate) fn monitor_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<String> {
     metadata_path
         .strip_prefix(paths.run())
         .ok()
@@ -1046,7 +1023,7 @@ async fn stop_monitored_runtime(
     instance: &str,
     grace_period: Option<Duration>,
     log_exit: fn(&PvPaths, &str, &str),
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let postgres = subject_resource_name(subject) == "postgres";
     match stop_monitor_instance(paths, subject, instance, grace_period).await? {
         MonitorStopped::Stopped(state) if postgres && state.exit != Some(MonitorExit::Code(0)) => {
@@ -1093,7 +1070,7 @@ async fn stop_monitor_instance(
     subject: &str,
     instance: &str,
     grace_period: Option<Duration>,
-) -> Result<MonitorStopped, DaemonError> {
+) -> Result<MonitorStopped> {
     if monitor::recorded_monitor_instance(paths, subject)?.as_deref() != Some(instance) {
         return Ok(MonitorStopped::Gone);
     }
@@ -1145,11 +1122,7 @@ pub(crate) fn exit_description(exit: Option<MonitorExit>) -> String {
     }
 }
 
-fn write_runtime_metadata(
-    spec: &ProcessSpec,
-    pid: u32,
-    monitor_instance: &str,
-) -> Result<(), DaemonError> {
+fn write_runtime_metadata(spec: &ProcessSpec, pid: u32, monitor_instance: &str) -> Result<()> {
     let started_at = timestamp()?;
     let metadata = RuntimeMetadata {
         name: spec.name.clone(),
@@ -1175,7 +1148,7 @@ fn write_runtime_metadata(
     Ok(())
 }
 
-fn read_runtime_metadata(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, DaemonError> {
+fn read_runtime_metadata(path: &Utf8Path) -> Result<Option<RuntimeMetadata>> {
     let Some(content) = fs::read_optional_to_string(path)? else {
         return Ok(None);
     };
@@ -1183,7 +1156,7 @@ fn read_runtime_metadata(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, Dae
     Ok(Some(serde_json::from_str(&content)?))
 }
 
-fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, DaemonError> {
+fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetadata>> {
     match read_runtime_metadata(path) {
         Err(DaemonError::Json(_)) => Ok(None),
         result => result,
@@ -1196,7 +1169,7 @@ pub(crate) enum PostgresLock {
     Stale,
 }
 
-pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>, DaemonError> {
+pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>> {
     let path = data.join("postmaster.pid");
     let Some(content) = fs::read_optional_to_string(&path)? else {
         return Ok(None);
@@ -1224,11 +1197,11 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
     Ok(Some(PostgresLock::Stale))
 }
 
-fn process_group_has_exited(pid: u32) -> Result<bool, DaemonError> {
+fn process_group_has_exited(pid: u32) -> Result<bool> {
     Ok(!platform::process_group_has_live_members(pid)?)
 }
 
-pub(crate) fn reap_process_if_child(pid: u32) -> Result<(), DaemonError> {
+pub(crate) fn reap_process_if_child(pid: u32) -> Result<()> {
     let process = process_group_pid(pid)?;
     match waitpid(Some(process), WaitOptions::NOHANG) {
         Ok(_) | Err(rustix::io::Errno::CHILD) => Ok(()),

@@ -11,8 +11,8 @@ use state::{
     ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
 };
 
-use crate::DaemonError;
 use crate::ReadinessCheck;
+use crate::Result;
 use crate::gateway::{gateway_readiness_check, worker_readiness_check};
 use crate::hooks::DaemonHooks;
 use crate::managed_resources::RuntimeCatalog;
@@ -60,7 +60,7 @@ pub(crate) struct RuntimeHealthScanError {
 struct DesiredRuntimeProbe {
     subject: RuntimeSubject,
     scopes: BTreeSet<ReconciliationScope>,
-    readiness: Result<Option<Box<ReadinessCheck>>, String>,
+    readiness: std::result::Result<Option<Box<ReadinessCheck>>, String>,
 }
 
 /// Schedules three quick recovery attempts before returning to the periodic scan cadence.
@@ -127,7 +127,7 @@ impl RuntimeRecoveryBackoff {
         paths: &PvPaths,
         scan: &RuntimeHealthScan,
         now: Instant,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let mut reset_subjects = Vec::new();
         for observation in &scan.observations {
             if !observation.healthy {
@@ -194,7 +194,7 @@ impl RuntimeRecoveryBackoff {
         &self,
         paths: &PvPaths,
         scan: &RuntimeHealthScan,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let subjects = scan
             .observations
             .iter()
@@ -273,7 +273,7 @@ pub(crate) async fn scan_runtime_health(
     runtime_catalog: Arc<RuntimeCatalog>,
     hooks: Option<Arc<DaemonHooks>>,
     gateway_ports: (u16, u16),
-) -> Result<RuntimeHealthScan, DaemonError> {
+) -> Result<RuntimeHealthScan> {
     let (probes, mut scan) = tokio::task::spawn_blocking(move || {
         collect_runtime_health_probes(&paths, &runtime_catalog, hooks.as_deref(), gateway_ports)
     })
@@ -296,7 +296,7 @@ fn collect_runtime_health_probes(
     runtime_catalog: &RuntimeCatalog,
     hooks: Option<&DaemonHooks>,
     (gateway_http_port, gateway_https_port): (u16, u16),
-) -> Result<(Vec<DesiredRuntimeProbe>, RuntimeHealthScan), DaemonError> {
+) -> Result<(Vec<DesiredRuntimeProbe>, RuntimeHealthScan)> {
     let Some(database) = Database::open_read_only(paths)? else {
         return Ok(Default::default());
     };
@@ -434,7 +434,7 @@ fn collect_runtime_health_probes(
 pub(crate) fn collect_project_tls_health(
     paths: &PvPaths,
     projects: &[ProjectRecord],
-) -> Result<RuntimeHealthScan, DaemonError> {
+) -> Result<RuntimeHealthScan> {
     let ca_certificate_pem = state::fs::read_to_string(&paths.ca_certificate())?;
     // Do not enqueue renewal work that cannot read the signing key.
     state::fs::read_to_string(&paths.ca_private_key())?;
@@ -472,8 +472,8 @@ fn recorded_readiness(
     metadata_path: &Utf8Path,
     artifact_root: Option<&Utf8Path>,
     requires_applied_config: bool,
-    readiness: Result<Option<ReadinessCheck>, DaemonError>,
-) -> Result<Option<Box<ReadinessCheck>>, String> {
+    readiness: Result<Option<ReadinessCheck>>,
+) -> std::result::Result<Option<Box<ReadinessCheck>>, String> {
     let current = if let Some(root) = artifact_root
         && let Some(runtime) =
             supervisor::adopt_recorded(paths, metadata_path).map_err(|error| error.to_string())?

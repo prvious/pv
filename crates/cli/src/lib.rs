@@ -18,7 +18,7 @@ use clap::Parser;
 use clap::error::ErrorKind;
 pub use environment::{Environment, ProcessEnvironment, Terminals};
 pub use error::CliError;
-use error::ExecuteError;
+use error::{ExecuteError, ExecuteResult};
 pub use helper_release::HelperReleaseMetadata;
 use output::{Presentation, Streams, Surface};
 pub use prompt::{Answer, Choice, Prompt, PromptKind, Validator};
@@ -64,7 +64,7 @@ where
 }
 
 fn finish_execution(
-    result: Result<ExitCode, ExecuteError>,
+    result: ExecuteResult<ExitCode>,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode> {
     let terminal_hint = match &result {

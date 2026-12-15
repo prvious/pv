@@ -7,7 +7,7 @@ use state::PvPaths;
 
 use super::pv_paths;
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{Line, Output, Streams};
 
 const RECONCILE_KIND: &str = "reconcile";
@@ -23,7 +23,7 @@ pub(super) fn start(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
     reason: StartReason,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
     let config = DaemonRegistrationConfig::for_paths(&paths);
@@ -81,7 +81,7 @@ pub(super) fn start(
 pub(crate) fn disable(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let path = daemon_registration_path(environment)?;
     let state = editable_registration(&path, None, &mut streams.err)?;
     let paths = pv_paths(environment)?;
@@ -113,7 +113,7 @@ pub(crate) fn disable(
 pub(crate) fn unload_and_wait_for_daemon(
     environment: &impl Environment,
     paths: &PvPaths,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let daemon = environment.daemon_process_for_stop(paths)?;
     stop_daemon_registration_if_loaded(environment)?;
     // Startup can publish the daemon identity while the registration is stopping.
@@ -137,7 +137,7 @@ fn editable_registration(
     path: &Utf8Path,
     config: Option<&DaemonRegistrationConfig>,
     stderr: &mut Output<'_>,
-) -> Result<Registration, ExecuteError> {
+) -> ExecuteResult<Registration> {
     let state = platform::inspect_daemon_registration_file(path, config);
     let message = match state {
         Registration::Conflict { path } => {
@@ -159,7 +159,7 @@ fn editable_registration(
     Err(ExecuteError::Reported)
 }
 
-fn stop_daemon_registration_if_loaded(environment: &impl Environment) -> Result<(), ExecuteError> {
+fn stop_daemon_registration_if_loaded(environment: &impl Environment) -> ExecuteResult<()> {
     match environment.stop_daemon_registration() {
         Ok(()) => Ok(()),
         Err(error) if daemon_registration_is_already_stopped(&error) => Ok(()),
@@ -184,7 +184,7 @@ fn daemon_registration_is_already_stopped(error: &platform::PlatformError) -> bo
 
 pub(super) fn daemon_registration_path(
     environment: &impl Environment,
-) -> Result<Utf8PathBuf, ExecuteError> {
+) -> ExecuteResult<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(environment.daemon_registration_path())
         .map_err(|path| CliError::NonUtf8Path { path }.into())
 }
@@ -197,7 +197,7 @@ pub(super) fn restart_daemon_without_reconciliation(
     paths: &PvPaths,
     daemon_registration_path: &Utf8Path,
     protocol: ProtocolCheck,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     unload_and_wait_for_daemon(environment, paths)?;
     environment.enable_daemon_registration(daemon_registration_path)?;
     state::fs::remove_file_if_exists(&paths.daemon_startup_error())?;

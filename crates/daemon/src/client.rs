@@ -6,7 +6,7 @@ use serde_json::Value;
 use state::PvPaths;
 use tokio::io::AsyncRead;
 
-use crate::{DaemonError, ipc};
+use crate::{DaemonError, Result, ipc};
 use protocol::{
     DaemonCommand, DaemonRequest, DaemonResponse, ManagedResourceUpdateCheck, PROTOCOL_VERSION,
     ResponseStatus, write_line,
@@ -49,16 +49,14 @@ pub async fn run_job(
     kind: &str,
     scope: &str,
     events: &mut impl JobEventHandler,
-) -> Result<CompletedJob, DaemonError> {
+) -> Result<CompletedJob> {
     let (id, mut transport) = start_job(paths, kind, scope).await?;
     events.job_accepted(&id);
     let summary = read_job_completion(&mut transport, &id, events).await?;
     Ok(CompletedJob { id, summary })
 }
 
-pub async fn managed_resource_update_check(
-    paths: &PvPaths,
-) -> Result<ManagedResourceUpdateCheck, DaemonError> {
+pub async fn managed_resource_update_check(paths: &PvPaths) -> Result<ManagedResourceUpdateCheck> {
     let (response, _) = request(
         paths,
         DaemonCommand::ManagedResourceUpdateCheck,
@@ -71,18 +69,14 @@ pub async fn managed_resource_update_check(
 }
 
 /// Return the accepted job ID without waiting for completion.
-pub async fn submit_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String, DaemonError> {
+pub async fn submit_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String> {
     let (id, _) = start_job(paths, kind, scope).await?;
     Ok(id)
 }
 
 type Transport = protocol::DaemonTransport<ipc::LocalStream>;
 
-async fn start_job(
-    paths: &PvPaths,
-    kind: &str,
-    scope: &str,
-) -> Result<(String, Transport), DaemonError> {
+async fn start_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<(String, Transport)> {
     let command = DaemonCommand::RunJob {
         kind: kind.to_owned(),
         scope: scope.to_owned(),
@@ -101,10 +95,7 @@ pub enum ProtocolCheck {
     AllowMismatch,
 }
 
-pub async fn wait_until_healthy(
-    paths: &PvPaths,
-    protocol: ProtocolCheck,
-) -> Result<(), DaemonError> {
+pub async fn wait_until_healthy(paths: &PvPaths, protocol: ProtocolCheck) -> Result<()> {
     let deadline = Deadline::after(&DAEMON_HEALTH_TIMEOUT);
 
     loop {
@@ -118,7 +109,7 @@ pub async fn wait_until_healthy(
     }
 }
 
-pub async fn health(paths: &PvPaths) -> Result<(), DaemonError> {
+pub async fn health(paths: &PvPaths) -> Result<()> {
     request(paths, DaemonCommand::Health, ProtocolCheck::Current)
         .await
         .map(drop)
@@ -128,7 +119,7 @@ async fn request(
     paths: &PvPaths,
     command: DaemonCommand,
     protocol: ProtocolCheck,
-) -> Result<(DaemonResponse, Transport), DaemonError> {
+) -> Result<(DaemonResponse, Transport)> {
     let expected = match command {
         DaemonCommand::RunJob { .. } => ResponseStatus::Accepted,
         _ => ResponseStatus::Ok,
@@ -201,7 +192,7 @@ async fn read_job_completion<Stream>(
     transport: &mut protocol::DaemonTransport<Stream>,
     expected_job_id: &str,
     events: &mut impl JobEventHandler,
-) -> Result<String, DaemonError>
+) -> Result<String>
 where
     Stream: AsyncRead + Unpin,
 {
@@ -225,7 +216,7 @@ fn parse_job_event(
     line: &str,
     expected_job_id: &str,
     events: &mut impl JobEventHandler,
-) -> Result<Option<String>, DaemonError> {
+) -> Result<Option<String>> {
     let value: Value = serde_json::from_str(line)?;
     let line_type = value["type"]
         .as_str()

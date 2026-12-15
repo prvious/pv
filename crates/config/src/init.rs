@@ -5,7 +5,9 @@ use resources::php_defaults::SUPPORTED_PHP_TRACKS;
 use serde_json::Value as JsonValue;
 
 use crate::discovery::parse_for_root;
-use crate::{ConfigError, PhpConfig, ProjectConfig, ProjectConfigFile, validate_project_env_shape};
+use crate::{
+    ConfigError, PhpConfig, ProjectConfig, ProjectConfigFile, Result, validate_project_env_shape,
+};
 use pv_fs::{metadata, path_entry_exists, read_optional_to_string, read_to_string};
 
 /// Client settings rather than connection keys. An inherited value, such as a project-wide AWS
@@ -73,7 +75,7 @@ impl ProjectInitResourceName {
     }
 }
 
-pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitDetection, ConfigError> {
+pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitDetection> {
     let config_file = ProjectConfigFile::read_from_root(project_root)?;
     let project_root = config_file.project_root()?;
     let env = read_env_shape(project_root)?;
@@ -166,7 +168,7 @@ pub fn default_project_init_selection(detection: &ProjectInitDetection) -> Proje
 pub fn render_project_init_config(
     detection: &ProjectInitDetection,
     selection: &ProjectInitSelection,
-) -> Result<ProjectConfig, ConfigError> {
+) -> Result<ProjectConfig> {
     let mut config = detection.config_file.config.clone();
     if config.proxy_port.is_none() {
         config.php.get_or_insert_with(PhpConfig::default).version = Some(selection.php.clone());
@@ -196,7 +198,7 @@ pub fn render_project_init_config(
     Ok(config)
 }
 
-fn read_json_file(path: &Utf8Path) -> Result<Option<JsonValue>, ConfigError> {
+fn read_json_file(path: &Utf8Path) -> Result<Option<JsonValue>> {
     let Some(contents) = read_optional_to_string(path)? else {
         return Ok(None);
     };
@@ -208,7 +210,7 @@ fn read_json_file(path: &Utf8Path) -> Result<Option<JsonValue>, ConfigError> {
         })
 }
 
-fn read_env_shape(project_root: &Utf8Path) -> Result<BTreeMap<String, String>, ConfigError> {
+fn read_env_shape(project_root: &Utf8Path) -> Result<BTreeMap<String, String>> {
     for name in [".env.example", ".env"] {
         let path = project_root.join(name);
         if path_entry_exists(&path)? {
@@ -218,7 +220,7 @@ fn read_env_shape(project_root: &Utf8Path) -> Result<BTreeMap<String, String>, C
     Ok(BTreeMap::new())
 }
 
-fn read_env_file(path: &Utf8Path) -> Result<BTreeMap<String, String>, ConfigError> {
+fn read_env_file(path: &Utf8Path) -> Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
     let contents = read_to_string(path)?;
     for line in contents.lines() {
@@ -241,10 +243,7 @@ fn trim_env_value(value: &str) -> &str {
     value.trim_matches('"').trim_matches('\'')
 }
 
-fn is_laravel_project(
-    project_root: &Utf8Path,
-    composer: Option<&JsonValue>,
-) -> Result<bool, ConfigError> {
+fn is_laravel_project(project_root: &Utf8Path, composer: Option<&JsonValue>) -> Result<bool> {
     if !package_has_key(composer, "require", "laravel/framework")
         || !path_entry_exists(&project_root.join("artisan"))?
     {

@@ -9,7 +9,7 @@ use resources::TrackSelector;
 use super::resolve_project_path;
 use crate::args::InitArgs;
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{Line, Mark, Output, Streams};
 use crate::prompt::{self, Choice};
 
@@ -19,7 +19,7 @@ pub(crate) fn run(
     args: InitArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let project_root = resolve_project_path(args.path.as_deref(), environment)?;
     let detection = detect_project_init(&project_root)?;
     let selection = default_project_init_selection(&detection);
@@ -84,7 +84,7 @@ fn finish_written(
     output: &mut Output<'_>,
     path: &Utf8Path,
     include_vite_tls: bool,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     if output.surface.decorated {
         output.flow_end(
             Mark::Done,
@@ -107,7 +107,7 @@ fn finish_written(
     Ok(())
 }
 
-fn cancelled(output: &mut Output<'_>) -> Result<(), ExecuteError> {
+fn cancelled(output: &mut Output<'_>) -> ExecuteResult<()> {
     output.flow_end(Mark::Failure, "pv init cancelled; no files changed.")?;
     Err(ExecuteError::Reported)
 }
@@ -115,7 +115,7 @@ fn cancelled(output: &mut Output<'_>) -> Result<(), ExecuteError> {
 fn write_resource_checklist(
     output: &mut Output<'_>,
     selection: &ProjectInitSelection,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     output.flow_step(
         Mark::Done,
         if output.surface.decorated {
@@ -141,7 +141,7 @@ fn edit(
     mut selection: ProjectInitSelection,
     environment: &impl Environment,
     output: &Output<'_>,
-) -> Result<ProjectConfig, ExecuteError> {
+) -> ExecuteResult<ProjectConfig> {
     if detection.config_file.config.proxy_port.is_none() {
         selection.php = prompt::text(
             environment,
@@ -176,7 +176,7 @@ fn edit_resources(
     selection: &mut ProjectInitSelection,
     environment: &impl Environment,
     output: &Output<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let available = available_resources(selection);
     let choices = available
         .iter()
@@ -284,7 +284,7 @@ fn write_detection_summary(
     detection: &ProjectInitDetection,
     selection: &ProjectInitSelection,
     brief: bool,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     if !brief {
         let summary = if detection.signals.is_empty() {
             "No framework-specific Project signals detected.".to_owned()

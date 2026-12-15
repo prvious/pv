@@ -13,7 +13,7 @@ use state::{
 use super::pv_paths;
 use crate::args::DoctorArgs;
 use crate::environment::Environment;
-use crate::error::ExecuteError;
+use crate::error::{ExecuteError, ExecuteResult};
 use crate::helper_release::HelperReleaseMetadata;
 use crate::output::{Line, Mark, Output, Streams, Tone};
 
@@ -29,7 +29,7 @@ pub(crate) fn run(
     args: DoctorArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let report = DoctorReport::read(environment)?;
     if args.json {
         streams.out.json(&report)?;
@@ -57,7 +57,7 @@ struct DoctorSection {
 }
 
 impl DoctorReport {
-    fn read(environment: &impl Environment) -> Result<Self, ExecuteError> {
+    fn read(environment: &impl Environment) -> ExecuteResult<Self> {
         let paths = pv_paths(environment)?;
         let database = Database::open_read_only(&paths)?;
         let daemon_registration_path = super::daemon::daemon_registration_path(environment)?;
@@ -145,7 +145,7 @@ impl DoctorReport {
         self.checks().filter(|check| check.status == status).count()
     }
 
-    fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+    fn write(&self, output: &mut Output<'_>) -> ExecuteResult<()> {
         let decorated = output.surface.decorated;
         let name_width = self
             .checks()
@@ -470,7 +470,7 @@ fn daemon_socket_check(paths: &PvPaths, registration: &DaemonRegistrationFileSta
 fn dns_check(
     environment: &impl Environment,
     database: Option<&Database>,
-) -> Result<DoctorCheck, ExecuteError> {
+) -> ExecuteResult<DoctorCheck> {
     let fail = |message| DoctorCheck::fail("DNS config", message, "pv setup");
     let Some(port) = super::dns::assigned_dns_port(database)? else {
         return Ok(fail("no DNS port is assigned"));
@@ -579,7 +579,7 @@ fn ca_check(
     }
 }
 
-fn recent_jobs_check(database: Option<&Database>) -> Result<DoctorCheck, ExecuteError> {
+fn recent_jobs_check(database: Option<&Database>) -> ExecuteResult<DoctorCheck> {
     let Some(database) = database else {
         return Ok(DoctorCheck::missing_database("Recent jobs"));
     };
@@ -644,7 +644,7 @@ fn repair_for_job_subject(subject: &JobDiagnosticSubject) -> String {
 fn ports_check(
     environment: &impl Environment,
     database: Option<&Database>,
-) -> Result<DoctorCheck, ExecuteError> {
+) -> ExecuteResult<DoctorCheck> {
     const NAME: &str = "Ports 80 and 443";
     #[cfg(target_os = "linux")]
     match environment.inspect_unprivileged_ports() {
@@ -726,7 +726,7 @@ fn ports_check(
     .with_detail(conflicts.join(" ")))
 }
 
-fn runtime_states_check(database: Option<&Database>) -> Result<DoctorCheck, ExecuteError> {
+fn runtime_states_check(database: Option<&Database>) -> ExecuteResult<DoctorCheck> {
     let Some(database) = database else {
         return Ok(DoctorCheck::missing_database("Runtime states"));
     };
@@ -783,7 +783,7 @@ fn manifest_cache_check(paths: &PvPaths) -> DoctorCheck {
 fn worktree_discovery_checks(
     database: Option<&Database>,
     last_known: bool,
-) -> Result<Vec<DoctorCheck>, ExecuteError> {
+) -> ExecuteResult<Vec<DoctorCheck>> {
     let mut checks = Vec::new();
     for source in WorktreeDiscoveryDiagnostic::read(database)? {
         let status = match source.status {

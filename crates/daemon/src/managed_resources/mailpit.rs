@@ -5,7 +5,7 @@ use state::{EnvContextValues, PvPaths};
 use crate::managed_resources::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
 };
-use crate::{DaemonError, ProcessSpec, ReadinessCheck};
+use crate::{ProcessSpec, ReadinessCheck, Result};
 
 #[derive(Clone, Debug)]
 pub(crate) struct MailpitRuntimeAdapter;
@@ -27,7 +27,7 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
         &self,
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ProcessSpec, DaemonError> {
+    ) -> Result<ProcessSpec> {
         let smtp = format!("{RESOURCE_HOST}:{}", context.required_port("smtp")?);
         let listen = format!("{RESOURCE_HOST}:{}", context.required_port("dashboard")?);
         state::fs::ensure_user_dir(&context.data_dir)?;
@@ -49,10 +49,7 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
         )
     }
 
-    fn readiness(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ReadinessCheck, DaemonError> {
+    fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
         Ok(ReadinessCheck::Http {
             host: RESOURCE_HOST.to_string(),
             port: context.required_port("dashboard")?,
@@ -60,10 +57,7 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
         })
     }
 
-    fn resource_env(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, DaemonError> {
+    fn resource_env(&self, context: &ManagedResourceRuntimeContext) -> Result<EnvContextValues> {
         let smtp_port = context.required_port("smtp")?;
         let dashboard_port = context.required_port("dashboard")?;
 

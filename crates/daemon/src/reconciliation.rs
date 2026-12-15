@@ -10,10 +10,10 @@ use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::DaemonError;
 use crate::hooks::DaemonHooks;
 use crate::structured_log;
 use crate::watcher::ProjectConfigWatcher;
+use crate::{DaemonError, Result};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ReconciliationScope {
@@ -50,7 +50,7 @@ pub(crate) enum QueueRequest {
 }
 
 impl QueueRequest {
-    pub(crate) fn foreground(kind: &str, scope: &str) -> Result<Self, String> {
+    pub(crate) fn foreground(kind: &str, scope: &str) -> std::result::Result<Self, String> {
         match (kind, scope) {
             ("reconcile", _) => scope
                 .parse()
@@ -181,10 +181,7 @@ impl ReconciliationQueue {
         }
     }
 
-    pub(crate) fn enqueue(
-        self: &Arc<Self>,
-        request: QueueRequest,
-    ) -> Result<EnqueueResult, DaemonError> {
+    pub(crate) fn enqueue(self: &Arc<Self>, request: QueueRequest) -> Result<EnqueueResult> {
         self.enqueue_with(request, |kind, scope| {
             Ok(Database::open(&self.paths)?.start_job(kind, scope)?)
         })
@@ -193,8 +190,8 @@ impl ReconciliationQueue {
     pub(crate) fn enqueue_with(
         self: &Arc<Self>,
         request: QueueRequest,
-        create_job: impl FnOnce(&str, &str) -> Result<JobRecord, DaemonError>,
-    ) -> Result<EnqueueResult, DaemonError> {
+        create_job: impl FnOnce(&str, &str) -> Result<JobRecord>,
+    ) -> Result<EnqueueResult> {
         let mut state = self.state();
         // A running reconciliation may have read stale inputs, so keep one trailing job.
         // Coalesce active restarts too, so a duplicate cannot restart the same service twice.
@@ -368,7 +365,9 @@ impl ReconciliationJob {
 }
 
 impl ReconciliationScope {
-    pub fn project(id: impl Into<String>) -> Result<Self, ReconciliationScopeParseError> {
+    pub fn project(
+        id: impl Into<String>,
+    ) -> std::result::Result<Self, ReconciliationScopeParseError> {
         let id = ReconciliationScopeComponent(id.into());
         id.check("id", 2, || format!("project:{id}"))?;
         Ok(Self::Project { id })
@@ -377,7 +376,7 @@ impl ReconciliationScope {
     pub fn resource(
         name: impl Into<String>,
         track: impl Into<String>,
-    ) -> Result<Self, ReconciliationScopeParseError> {
+    ) -> std::result::Result<Self, ReconciliationScopeParseError> {
         let name = ReconciliationScopeComponent(name.into());
         let track = ReconciliationScopeComponent(track.into());
         let scope = || format!("resource:{name}:{track}");
@@ -406,7 +405,7 @@ impl ReconciliationScopeComponent {
         component: &'static str,
         expected: usize,
         scope: impl FnOnce() -> String,
-    ) -> Result<(), ReconciliationScopeParseError> {
+    ) -> std::result::Result<(), ReconciliationScopeParseError> {
         if self.0.is_empty() {
             return Err(ReconciliationScopeParseError::EmptyComponent {
                 scope: scope(),
@@ -452,7 +451,7 @@ impl fmt::Display for ReconciliationScope {
 impl FromStr for ReconciliationScope {
     type Err = ReconciliationScopeParseError;
 
-    fn from_str(scope: &str) -> Result<Self, Self::Err> {
+    fn from_str(scope: &str) -> std::result::Result<Self, Self::Err> {
         let mut parts = scope.split(':');
         match (parts.next(), parts.next(), parts.next()) {
             (Some("system"), None, _) => Ok(Self::System),

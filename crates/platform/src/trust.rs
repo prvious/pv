@@ -13,8 +13,10 @@ use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 
 use crate::LocalCaMetadata;
+#[cfg(target_os = "macos")]
+use crate::PlatformError;
+use crate::Result;
 use crate::ca::is_pv_ca_metadata;
-use crate::error::PlatformError;
 
 #[cfg(target_os = "macos")]
 use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
@@ -62,7 +64,7 @@ pub struct NativeSystemTrustInspector;
 
 pub fn inspect_system_ca_trust(
     local: Option<&LocalCaMetadata>,
-    inspect: impl FnOnce() -> Result<Vec<KeychainCertificate>, PlatformError>,
+    inspect: impl FnOnce() -> Result<Vec<KeychainCertificate>>,
 ) -> TrustDomainState {
     let Some(local) = local else {
         return TrustDomainState::Unknown {
@@ -127,18 +129,18 @@ pub fn trusted_pv_ca_fingerprints(certificates: Vec<KeychainCertificate>) -> Vec
     fingerprints.into_iter().collect()
 }
 
-pub fn trust_system_ca(certificate_path: &Utf8Path) -> Result<(), PlatformError> {
+pub fn trust_system_ca(certificate_path: &Utf8Path) -> Result<()> {
     let certificate_pem = state::fs::read_to_string(certificate_path)?;
     let metadata = LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
     crate::PrivilegedHelperClient.apply_ca(&metadata.fingerprint)
 }
 
-pub fn untrust_system_ca(fingerprint: &str) -> Result<(), PlatformError> {
+pub fn untrust_system_ca(fingerprint: &str) -> Result<()> {
     crate::PrivilegedHelperClient.remove_ca(fingerprint)
 }
 
 #[cfg(target_os = "macos")]
-pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>, PlatformError> {
+pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>> {
     let trust_settings = TrustSettings::new(Domain::Admin);
     let mut certificates = Vec::new();
 
@@ -175,11 +177,11 @@ pub fn inspect_browser_ca_trust(_: &Utf8Path, _: &LocalCaMetadata) -> TrustDomai
 }
 
 #[cfg(target_os = "macos")]
-pub fn trust_browser_ca(_: &Utf8Path, _: &Utf8Path) -> Result<(), PlatformError> {
+pub fn trust_browser_ca(_: &Utf8Path, _: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-pub fn untrust_browser_ca(_: &Utf8Path) -> Result<(), PlatformError> {
+pub fn untrust_browser_ca(_: &Utf8Path) -> Result<()> {
     Ok(())
 }

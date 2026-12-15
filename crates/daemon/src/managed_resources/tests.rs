@@ -2420,7 +2420,7 @@ fn runtime_project(config: &str) -> Result<(Utf8TempDir, PvPaths, RuntimeGuard, 
     Ok((tempdir, paths, runtimes, project))
 }
 
-async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> Result<(), DaemonError> {
+async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> crate::Result<()> {
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
     reconcile_project_env(paths, project_id, &catalog).await?;
     Ok(())
@@ -2432,10 +2432,7 @@ async fn reconcile_with_rustfs(paths: &PvPaths, project_id: &str) -> Result<()> 
     Ok(())
 }
 
-async fn reconcile_with_unready_mailpit(
-    paths: &PvPaths,
-    project_id: &str,
-) -> Result<(), DaemonError> {
+async fn reconcile_with_unready_mailpit(paths: &PvPaths, project_id: &str) -> crate::Result<()> {
     clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_STARTUP_TIMEOUT);
     reconcile_with_mailpit(paths, project_id).await
 }
@@ -2611,7 +2608,7 @@ fn seed_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> 
 async fn reconcile_system_resources(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
-) -> Result<(), DaemonError> {
+) -> crate::Result<()> {
     super::reconcile_system_resources(paths, catalog, &BTreeSet::new(), download_progress(paths))
         .await
 }
@@ -2836,7 +2833,7 @@ impl ManagedResourceRuntimeAdapter for Arc<ReadinessWaveGate> {
         &self,
         _paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<(), DaemonError> {
+    ) -> crate::Result<()> {
         if self.preparation_track == Some(context.track.as_str()) {
             self.preparation.pause().await;
         }
@@ -2847,7 +2844,7 @@ impl ManagedResourceRuntimeAdapter for Arc<ReadinessWaveGate> {
         &self,
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ProcessSpec, DaemonError> {
+    ) -> crate::Result<ProcessSpec> {
         let track = Database::open(paths)?
             .managed_resource_track(&context.resource_name, &context.track)?;
         assert!(track.env.contains_key("host"));
@@ -2858,10 +2855,7 @@ impl ManagedResourceRuntimeAdapter for Arc<ReadinessWaveGate> {
         context.process_spec(paths, config_path, Vec::new())
     }
 
-    fn readiness(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ReadinessCheck, DaemonError> {
+    fn readiness(&self, context: &ManagedResourceRuntimeContext) -> crate::Result<ReadinessCheck> {
         let track = context.track.clone();
         let gate = Arc::clone(self);
         Ok(ReadinessCheck::admin(format!("mysql:{track}"), move || {
@@ -2880,7 +2874,7 @@ impl ManagedResourceRuntimeAdapter for Arc<ReadinessWaveGate> {
     fn resource_env(
         &self,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, DaemonError> {
+    ) -> crate::Result<EnvContextValues> {
         Ok(sql_env(
             SqlEngine::Mysql,
             context.required_port("mysql")?,
@@ -2894,7 +2888,7 @@ impl ManagedResourceRuntimeAdapter for Arc<ReadinessWaveGate> {
         _database: &mut Database,
         context: &ManagedResourceRuntimeContext,
         _allocations: &[ResourceAllocationRecord],
-    ) -> Result<(), DaemonError> {
+    ) -> crate::Result<()> {
         assert_eq!(
             self.record_phase(&context.track, "allocated"),
             Some("ready")

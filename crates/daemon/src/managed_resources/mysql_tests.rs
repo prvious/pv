@@ -189,16 +189,12 @@ impl SqlAdmin for Arc<RecordingMysqlAdmin> {
         SqlEngine::Mysql
     }
 
-    async fn ping_admin(self, port: u16) -> Result<(), DaemonError> {
+    async fn ping_admin(self, port: u16) -> crate::Result<()> {
         TcpStream::connect((RESOURCE_HOST, port)).await?;
         Ok(())
     }
 
-    async fn ensure_time_zones(
-        &self,
-        _port: u16,
-        artifact_path: &Utf8Path,
-    ) -> Result<(), DaemonError> {
+    async fn ensure_time_zones(&self, _port: u16, artifact_path: &Utf8Path) -> crate::Result<()> {
         self.0.lock().await.ensure_time_zones(artifact_path).await
     }
 
@@ -207,7 +203,7 @@ impl SqlAdmin for Arc<RecordingMysqlAdmin> {
         _port: u16,
         action: DatabaseAction,
         database: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> crate::Result<()> {
         let mut session = self.0.lock().await;
         session.record(database, action.statement(SqlEngine::Mysql, database)?);
         if let Some(name) = session.rejected_allocation
@@ -222,12 +218,12 @@ impl SqlAdmin for Arc<RecordingMysqlAdmin> {
 }
 
 impl TimeZoneTables for RecordedSession {
-    async fn has_time_zones(&mut self) -> Result<bool, DaemonError> {
+    async fn has_time_zones(&mut self) -> crate::Result<bool> {
         self.record("mysql", TIME_ZONE_QUERY.to_owned());
         Ok(self.zones_loaded)
     }
 
-    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError> {
+    async fn import_time_zones(&mut self, converter: &Utf8Path) -> crate::Result<()> {
         self.record("mysql", format!("{converter} {ZONEINFO}"));
         if self.import_fails {
             return Err(io::Error::other("no zone data").into());

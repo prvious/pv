@@ -45,7 +45,7 @@ impl Environment for LinuxEnvironment {
             .into_std_path_buf())
     }
 
-    fn enable_daemon_registration(&self, _path: &Utf8Path) -> Result<(), PlatformError> {
+    fn enable_daemon_registration(&self, _path: &Utf8Path) -> platform::Result<()> {
         self.operations.borrow_mut().push("enable");
         if self.fail_next_enable.replace(false) {
             return Err(PlatformError::SystemIntegration(
@@ -55,19 +55,19 @@ impl Environment for LinuxEnvironment {
         Ok(())
     }
 
-    fn restart_daemon_registration(&self) -> Result<(), PlatformError> {
+    fn restart_daemon_registration(&self) -> platform::Result<()> {
         self.operations.borrow_mut().push("restart");
         Err(PlatformError::SystemIntegration(
             "fixture stopped before health".to_owned(),
         ))
     }
 
-    fn stop_daemon_registration(&self) -> Result<(), PlatformError> {
+    fn stop_daemon_registration(&self) -> platform::Result<()> {
         self.operations.borrow_mut().push("stop");
         Ok(())
     }
 
-    fn remove_daemon_registration(&self, path: &Utf8Path) -> Result<(), PlatformError> {
+    fn remove_daemon_registration(&self, path: &Utf8Path) -> platform::Result<()> {
         self.operations.borrow_mut().push("remove");
         fs::remove_file(path).map_err(|error| PlatformError::DaemonRegistrationFile(error.into()))
     }
@@ -75,11 +75,11 @@ impl Environment for LinuxEnvironment {
     fn daemon_process_for_stop(
         &self,
         _paths: &PvPaths,
-    ) -> Result<Option<daemon::DaemonProcess>, daemon::DaemonError> {
+    ) -> daemon::Result<Option<daemon::DaemonProcess>> {
         Ok(None)
     }
 
-    fn check_linux_setup_host(&self) -> Result<(), PlatformError> {
+    fn check_linux_setup_host(&self) -> platform::Result<()> {
         Err(PlatformError::SystemIntegration(
             "fixture host has no active systemd-resolved".to_owned(),
         ))
@@ -93,19 +93,19 @@ impl Environment for LinuxEnvironment {
         self.resolver.clone()
     }
 
-    fn apply_system_resolver(&self, port: u16) -> Result<(), PlatformError> {
+    fn apply_system_resolver(&self, port: u16) -> platform::Result<()> {
         panic!("read-only inspection tried to set the DNS port to {port}")
     }
 
-    fn remove_system_resolver(&self) -> Result<(), PlatformError> {
+    fn remove_system_resolver(&self) -> platform::Result<()> {
         panic!("read-only inspection tried to remove the DNS configuration")
     }
 
-    fn privileged_helper_status(&self) -> Result<platform::PrivilegedHelperStatus, PlatformError> {
+    fn privileged_helper_status(&self) -> platform::Result<platform::PrivilegedHelperStatus> {
         Err(PlatformError::PrivilegedHelperUnavailable)
     }
 
-    fn trusted_ca_certificates(&self) -> Result<Vec<platform::KeychainCertificate>, PlatformError> {
+    fn trusted_ca_certificates(&self) -> platform::Result<Vec<platform::KeychainCertificate>> {
         Ok(Vec::new())
     }
 }

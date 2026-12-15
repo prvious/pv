@@ -1,5 +1,5 @@
-use crate::PlatformError;
+use crate::{PlatformError, Result};
 
-pub fn open_url(url: &str) -> Result<(), PlatformError> {
+pub fn open_url(url: &str) -> Result<()> {
     webbrowser::open(url).map_err(PlatformError::BrowserOpen)
 }

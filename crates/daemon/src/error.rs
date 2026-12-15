@@ -308,9 +308,6 @@ pub enum DaemonError {
     #[error("file watcher error: {0}")]
     Watch(#[from] notify::Error),
 
-    #[error("process `{name}` started without an observable pid")]
-    MissingProcessId { name: String },
-
     #[error("process `{name}` started without observable identity for pid {pid}")]
     MissingProcessIdentity { name: String, pid: u32 },
 
@@ -462,3 +459,5 @@ fn managed_resource_partial_update_summary(update: &ManagedResourceUpdate) -> St
         installs.join(", ")
     )
 }
+
+pub type Result<T> = std::result::Result<T, DaemonError>;

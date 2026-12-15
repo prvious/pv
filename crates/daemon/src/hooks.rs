@@ -13,8 +13,8 @@ use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::DaemonError;
 use crate::reconciliation::ReconciliationDebouncer;
+use crate::{DaemonError, Result};
 use crate::{structured_log, worktrees};
 
 const CONCURRENCY: usize = 4;
@@ -122,7 +122,7 @@ impl DaemonHooks {
         worktree_id: &str,
         project_path: &Utf8Path,
         hooks: ProjectHooks,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let mut database = Database::open(&self.paths)?;
         let source = database.require_project(source_project_id)?;
         let scope = worktree_scope(source_project_id, worktree_id);
@@ -169,7 +169,7 @@ impl DaemonHooks {
         project_id: &str,
         job_id: String,
         hooks: ProjectHooks,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let mut database = Database::open(&self.paths)?;
         let log = self.paths.project_hook_log(project_id);
         if let Some(project) = database.project_by_id(project_id)?
@@ -208,7 +208,7 @@ impl DaemonHooks {
     }
 
     /// Waits for obsolete runs to finish or report cleanup failure before allocation cleanup.
-    pub(crate) async fn stop_obsolete(&self) -> Result<(), DaemonError> {
+    pub(crate) async fn stop_obsolete(&self) -> Result<()> {
         loop {
             let notified = self.changed.notified();
             let pending = self.cancel_obsolete()?;
@@ -219,7 +219,7 @@ impl DaemonHooks {
         }
     }
 
-    fn cancel_obsolete(&self) -> Result<bool, DaemonError> {
+    fn cancel_obsolete(&self) -> Result<bool> {
         let mut state = self.state();
         if state.queued.is_empty() && state.active.is_empty() && state.prepares.is_empty() {
             return Ok(false);
@@ -284,7 +284,7 @@ impl DaemonHooks {
         database: &mut Database,
         scope: &str,
         summary: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let Some(prepare) = state.prepares.get(scope) else {
             return Ok(());
         };
@@ -307,7 +307,7 @@ impl DaemonHooks {
         Ok(())
     }
 
-    fn ready_to_run(&self, run: &mut HookRun) -> Result<bool, DaemonError> {
+    fn ready_to_run(&self, run: &mut HookRun) -> Result<bool> {
         let mut database = Database::open(&self.paths)?;
         let current = if let Some(project_id) = &run.project_id {
             database
@@ -439,7 +439,7 @@ impl DaemonHooks {
         self.changed.notify_waiters();
     }
 
-    fn complete(&self, run: &HookRun, outcome: &Result<(), HookError>) {
+    fn complete(&self, run: &HookRun, outcome: &std::result::Result<(), HookError>) {
         let mut state = self.state();
         state.active.remove(&run.scope);
         self.changed.notify_waiters();
@@ -471,7 +471,7 @@ impl DaemonHooks {
         self.record_outcome(run, outcome);
     }
 
-    fn record_outcome(&self, run: &HookRun, outcome: &Result<(), HookError>) {
+    fn record_outcome(&self, run: &HookRun, outcome: &std::result::Result<(), HookError>) {
         let message = match outcome {
             Ok(()) => format!("{} hooks completed (log: {})", run.phase(), run.log),
             Err(error) => {
@@ -523,7 +523,7 @@ pub(crate) fn hooks_approved(
     database: &Database,
     project_path: &Utf8Path,
     hooks: &ProjectHooks,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let folder = worktrees::hook_approval_folder(project_path);
 
     Ok(database
@@ -535,7 +535,7 @@ fn worktree_scope(source: &str, worktree: &str) -> String {
     format!("worktree:{source}:{worktree}")
 }
 
-async fn execute(paths: &PvPaths, run: &HookRun) -> Result<(), HookError> {
+async fn execute(paths: &PvPaths, run: &HookRun) -> std::result::Result<(), HookError> {
     structured_log::job_started(paths, &run.job_id, "hooks", &run.scope);
     // Create/truncate the log even if environment capture fails before the first command.
     state::fs::write_sensitive_file(&run.log, "")?;
@@ -566,7 +566,7 @@ async fn execute(paths: &PvPaths, run: &HookRun) -> Result<(), HookError> {
     .await
 }
 
-pub(crate) fn delete_log(path: &Utf8Path) -> Result<(), DaemonError> {
+pub(crate) fn delete_log(path: &Utf8Path) -> Result<()> {
     state::fs::remove_file_if_exists(path).map_err(DaemonError::from)
 }
 

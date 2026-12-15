@@ -5,7 +5,7 @@ use platform::hooks::{self, HookCommandContext, HookEnvironment, HookError, Hook
 use state::{Database, JobStatus, ProjectRecord, PvPaths, RuntimeLifecycleLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::Streams;
 
 /// One terminal invocation captures its environment once across prepare and setup.
@@ -24,7 +24,7 @@ impl<'a> LinkHookRun<'a> {
         project_path: &'a Utf8Path,
         source_path: Option<Utf8PathBuf>,
         admission: Option<RuntimeLifecycleLock>,
-    ) -> Result<Self, ExecuteError> {
+    ) -> ExecuteResult<Self> {
         Ok(Self {
             paths,
             project_path,
@@ -48,7 +48,7 @@ impl<'a> LinkHookRun<'a> {
         phase: &'static str,
         commands: &[String],
         streams: &mut Streams<'_>,
-    ) -> Result<Result<(), ExecuteError>, ExecuteError> {
+    ) -> ExecuteResult<ExecuteResult<()>> {
         // Release shared admission for the whole hook list, including environment capture.
         let had_admission = self.admission.take().is_some();
         let result = self.runtime.block_on(async {
@@ -107,7 +107,7 @@ impl<'a> LinkHookRun<'a> {
         Ok(result)
     }
 
-    fn resume(&mut self, had_admission: bool) -> Result<(), ExecuteError> {
+    fn resume(&mut self, had_admission: bool) -> ExecuteResult<()> {
         if had_admission {
             self.admission = Some(
                 RuntimeLifecycleLock::acquire_shared(self.paths)
@@ -125,7 +125,7 @@ impl<'a> LinkHookRun<'a> {
         &self,
         job_id: &str,
         streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
+    ) -> ExecuteResult<()> {
         streams
             .out
             .line(&format!("Waiting for reconciliation {job_id} before setup"))?;
@@ -138,7 +138,7 @@ impl<'a> LinkHookRun<'a> {
         project: &ProjectRecord,
         streams: &mut Streams<'_>,
         hooks_enabled: bool,
-    ) -> Result<Option<String>, ExecuteError> {
+    ) -> ExecuteResult<Option<String>> {
         let request = super::request_project_reconciliation_async(self.paths, project, streams);
         if hooks_enabled {
             self.interruptible("reconciliation", request)
@@ -150,8 +150,8 @@ impl<'a> LinkHookRun<'a> {
     fn interruptible<T>(
         &self,
         phase: &'static str,
-        operation: impl Future<Output = Result<T, ExecuteError>>,
-    ) -> Result<T, ExecuteError> {
+        operation: impl Future<Output = ExecuteResult<T>>,
+    ) -> ExecuteResult<T> {
         self.runtime.block_on(async {
             tokio::select! {
                 biased;
@@ -165,7 +165,7 @@ impl<'a> LinkHookRun<'a> {
     }
 }
 
-async fn wait_for_reconciliation_job(paths: &PvPaths, job_id: &str) -> Result<(), ExecuteError> {
+async fn wait_for_reconciliation_job(paths: &PvPaths, job_id: &str) -> ExecuteResult<()> {
     let database = Database::open(paths)?;
     loop {
         let job = database
@@ -190,9 +190,9 @@ async fn wait_for_reconciliation_job(paths: &PvPaths, job_id: &str) -> Result<()
 pub(super) fn finish_run(
     paths: &PvPaths,
     project: &ProjectRecord,
-    result: Result<(), ExecuteError>,
+    result: ExecuteResult<()>,
     verified: bool,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let error = result.as_ref().err().map(ToString::to_string);
     let outcome = match error.as_deref() {
         Some(error) => Err(error),

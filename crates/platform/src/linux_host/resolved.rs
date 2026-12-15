@@ -6,15 +6,15 @@ use tokio::runtime::Builder;
 use zbus::Connection;
 use zbus::zvariant::OwnedObjectPath;
 
-use crate::PlatformError;
 use crate::clock::{self, Limit};
 use crate::systemd;
+use crate::{PlatformError, Result};
 
 const INSPECTION: Limit = Limit::new("resolved stub inspection", Duration::from_secs(10));
 const STUB_ADDRESS: &str = "127.0.0.53";
 
 /// Checks that systemd-resolved is running.
-pub(super) fn check_active() -> Result<(), PlatformError> {
+pub(super) fn check_active() -> Result<()> {
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
@@ -42,7 +42,7 @@ async fn active_state() -> zbus::Result<String> {
 
 /// Checks systemd-resolved is running and `/etc/resolv.conf` asks its stub first, so `.test`
 /// lookups reach it.
-pub(super) fn check_stub() -> Result<(), PlatformError> {
+pub(super) fn check_stub() -> Result<()> {
     check_active()?;
     let content = fs::read_to_string(Utf8Path::new("/etc/resolv.conf")).map_err(resolved_error)?;
     let first_nameserver = content.lines().find_map(|line| {

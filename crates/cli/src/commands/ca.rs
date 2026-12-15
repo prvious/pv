@@ -7,13 +7,13 @@ use state::PvPaths;
 
 use super::pv_paths;
 use crate::environment::Environment;
-use crate::error::ExecuteError;
+use crate::error::{ExecuteError, ExecuteResult};
 use crate::output::{Line, Mark, Output, Streams};
 
 pub(crate) fn status(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
     let local_metadata = local_state.metadata();
@@ -37,7 +37,7 @@ pub(crate) fn status(
 pub(crate) fn trust(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let (metadata, generated_fingerprint) = ensure_local_ca(&paths)?;
     let trust_state = trust_state(environment, Some(&metadata));
@@ -66,7 +66,7 @@ pub(crate) fn trust(
         return Err(ExecuteError::Reported);
     }
 
-    let mut install = |previous: Option<(&str, &str)>| -> Result<(), ExecuteError> {
+    let mut install = |previous: Option<(&str, &str)>| -> ExecuteResult<()> {
         if let Some((_, fingerprint)) = previous {
             environment.untrust_system_ca(fingerprint)?;
         }
@@ -129,7 +129,7 @@ pub(super) fn untrust(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
     reason: UntrustReason,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
     let output = &mut streams.out;
@@ -171,7 +171,7 @@ fn untrust_local_ca(
     paths: &PvPaths,
     local_state: &CaFileState,
     output: &mut Output<'_>,
-) -> Result<bool, ExecuteError> {
+) -> ExecuteResult<bool> {
     let local_metadata = local_state.metadata().cloned();
     #[cfg(target_os = "macos")]
     let local_metadata = local_metadata.or_else(|| {
@@ -245,7 +245,7 @@ fn remove_openssl_ca_if_needed(
     environment: &impl Environment,
     paths: &PvPaths,
     fingerprint: Option<&str>,
-) -> Result<(), platform::PlatformError> {
+) -> platform::Result<()> {
     let openssl_ca_present = match environment.openssl_ca_directory() {
         Some(directory) => !platform::openssl_ca_fingerprints(directory)?.is_empty(),
         None => false,
@@ -266,7 +266,7 @@ pub(crate) fn local_ca(paths: &PvPaths) -> CaFileState {
     platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key())
 }
 
-fn ensure_local_ca(paths: &PvPaths) -> Result<(LocalCaMetadata, Option<String>), ExecuteError> {
+fn ensure_local_ca(paths: &PvPaths) -> ExecuteResult<(LocalCaMetadata, Option<String>)> {
     if let CaFileState::Current(metadata) = local_ca(paths) {
         return Ok((metadata, None));
     }
@@ -476,7 +476,7 @@ pub(crate) fn browser_ca_reports(
     environment: &impl Environment,
     paths: &PvPaths,
     metadata: Option<&LocalCaMetadata>,
-) -> Result<Vec<BrowserCaReport>, ExecuteError> {
+) -> ExecuteResult<Vec<BrowserCaReport>> {
     let Some(metadata) = metadata else {
         return Ok(Vec::new());
     };

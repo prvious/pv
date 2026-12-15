@@ -12,7 +12,7 @@ use state::{Database, PvPaths};
 use super::pv_paths;
 use crate::args::LogsArgs;
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteResult};
 use crate::output::{Output, Streams, Tone};
 
 const MAX_LINE_COUNT: usize = 5000;
@@ -21,7 +21,7 @@ pub(crate) fn run(
     args: LogsArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let line_count = line_count(args.lines)?;
     let paths = pv_paths(environment)?;
     let selection = select_sources(&args, &paths)?;
@@ -37,7 +37,7 @@ pub(crate) fn run(
     Ok(())
 }
 
-fn line_count(lines: i64) -> Result<usize, ExecuteError> {
+fn line_count(lines: i64) -> ExecuteResult<usize> {
     if lines < 0 {
         return Err(CliError::InvalidLogLineCount.into());
     }
@@ -74,7 +74,7 @@ impl LogSource {
     }
 }
 
-fn select_sources(args: &LogsArgs, paths: &PvPaths) -> Result<LogSelection, ExecuteError> {
+fn select_sources(args: &LogsArgs, paths: &PvPaths) -> ExecuteResult<LogSelection> {
     if args.all {
         let mut sources = default_sources(paths);
         sources.extend(gateway_sources(paths));
@@ -171,7 +171,7 @@ fn resolve_resource_track(
     paths: &PvPaths,
     resource_name: &str,
     requested_track: Option<&str>,
-) -> Result<String, ExecuteError> {
+) -> ExecuteResult<String> {
     if let Some(track) = requested_track {
         if TrackSelector::is_reserved_alias(track) {
             return super::cached_default_track(paths, resource_name);
@@ -206,7 +206,7 @@ fn write_initial_tail(
     selection: &LogSelection,
     line_count: usize,
     output: &mut Output<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     // Read all sources before printing so a later error never leaves a partial report.
     let mut tails = Vec::new();
     for source in &selection.sources {
@@ -242,7 +242,7 @@ fn write_initial_tail(
     Ok(())
 }
 
-fn tail_lines(paths: Vec<Utf8PathBuf>, count: usize) -> Result<Vec<String>, ExecuteError> {
+fn tail_lines(paths: Vec<Utf8PathBuf>, count: usize) -> ExecuteResult<Vec<String>> {
     let mut lines = Vec::new();
     if count == 0 {
         return Ok(lines);
@@ -260,7 +260,7 @@ fn tail_lines(paths: Vec<Utf8PathBuf>, count: usize) -> Result<Vec<String>, Exec
     Ok(lines)
 }
 
-fn rotated_log_paths(active_path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, ExecuteError> {
+fn rotated_log_paths(active_path: &Utf8Path) -> ExecuteResult<Vec<Utf8PathBuf>> {
     let (Some(parent), Some(file_name)) = (active_path.parent(), active_path.file_name()) else {
         return Ok(Vec::new());
     };
@@ -323,7 +323,7 @@ impl LogFollower {
         sources: &[LogSource],
         color_enabled: bool,
         stdout: &mut dyn Write,
-    ) -> Result<Self, ExecuteError> {
+    ) -> ExecuteResult<Self> {
         let (sender, events) = mpsc::channel();
         let mut watcher = notify::recommended_watcher(sender)?;
         let mut logs = Vec::new();
@@ -351,7 +351,7 @@ impl LogFollower {
     }
 
     /// Wait for one file event. A closed watcher ends the stream.
-    fn write_next(&mut self, stdout: &mut dyn Write) -> Result<bool, ExecuteError> {
+    fn write_next(&mut self, stdout: &mut dyn Write) -> ExecuteResult<bool> {
         let Ok(event) = self.events.recv() else {
             return Ok(false);
         };
@@ -389,7 +389,7 @@ struct FollowedLog {
 
 impl FollowedLog {
     /// Follows `source` from its current end.
-    fn new(source: &LogSource, prefix: String) -> Result<Self, ExecuteError> {
+    fn new(source: &LogSource, prefix: String) -> ExecuteResult<Self> {
         let (Some(directory), Some(file_name)) =
             (source.active_path.parent(), source.active_path.file_name())
         else {
@@ -415,7 +415,7 @@ impl FollowedLog {
         })
     }
 
-    fn write_new_lines(&mut self, stdout: &mut dyn Write) -> Result<(), ExecuteError> {
+    fn write_new_lines(&mut self, stdout: &mut dyn Write) -> ExecuteResult<()> {
         for line in self
             .read_new_lines()?
             .split_inclusive(|byte| *byte == b'\n')
@@ -428,7 +428,7 @@ impl FollowedLog {
     }
 
     /// Drains complete lines from the open log before switching to its replacement.
-    fn read_new_lines(&mut self) -> Result<Vec<u8>, ExecuteError> {
+    fn read_new_lines(&mut self) -> ExecuteResult<Vec<u8>> {
         if let Some(file) = &self.file {
             let metadata = file.metadata()?;
             if state::fs::file_identity(&self.path)?
@@ -452,7 +452,7 @@ impl FollowedLog {
     }
 
     /// Returns complete lines with their newlines as stored. Service monitors truncate in place.
-    fn read_open_file(&mut self) -> Result<Vec<u8>, ExecuteError> {
+    fn read_open_file(&mut self) -> ExecuteResult<Vec<u8>> {
         let Some(file) = &mut self.file else {
             return Ok(Vec::new());
         };

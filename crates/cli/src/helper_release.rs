@@ -3,7 +3,7 @@ use platform::PrivilegedHelperStatus;
 use resources::app_update;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteResult};
 
 const HELPER_METADATA_FILE_NAME: &str = "pv-helper.json";
 
@@ -16,7 +16,7 @@ pub struct HelperReleaseMetadata {
 }
 
 impl HelperReleaseMetadata {
-    pub(crate) fn read(helper_path: &Utf8Path) -> Result<Self, ExecuteError> {
+    pub(crate) fn read(helper_path: &Utf8Path) -> ExecuteResult<Self> {
         let metadata_path = metadata_path(helper_path);
         let content = state::fs::read_to_string(&metadata_path)?;
         let metadata = serde_json::from_str::<Self>(&content)
@@ -26,7 +26,7 @@ impl HelperReleaseMetadata {
         Ok(metadata)
     }
 
-    pub(crate) fn write(&self, helper_path: &Utf8Path) -> Result<(), ExecuteError> {
+    pub(crate) fn write(&self, helper_path: &Utf8Path) -> ExecuteResult<()> {
         let metadata_path = metadata_path(helper_path);
         self.validate(&metadata_path)?;
         let mut content = serde_json::to_string_pretty(self)?;

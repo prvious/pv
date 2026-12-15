@@ -16,9 +16,6 @@ pub enum PlatformError {
     #[error("could not generate Project TLS certificate: {0}")]
     ProjectCertificateGeneration(#[source] rcgen::Error),
 
-    #[error("could not parse PEM file: {0}")]
-    Pem(#[from] io::Error),
-
     #[error("could not parse X.509 certificate")]
     X509,
 
@@ -138,3 +135,5 @@ impl From<zbus::Error> for PlatformError {
         Self::SystemIntegration(format!("D-Bus call failed: {error}"))
     }
 }
+
+pub type Result<T> = std::result::Result<T, PlatformError>;

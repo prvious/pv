@@ -13,7 +13,7 @@ use crate::managed_resources::sql;
 use crate::managed_resources::{
     ManagedResourceRuntimeContext, RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT,
 };
-use crate::{DaemonError, ProcessSpec};
+use crate::{DaemonError, ProcessSpec, Result};
 
 /// Written before the user include, so the user's settings file overrides them. Eight worktrees
 /// running Pest with 14 parallel processes each peaked at 224 connections (#574).
@@ -44,7 +44,7 @@ pub(super) async fn check_restart_config(
     context: &ManagedResourceRuntimeContext,
     spec: &ProcessSpec,
     progress: &ResourceRestartProgress,
-) -> Result<Option<String>, DaemonError> {
+) -> Result<Option<String>> {
     progress.log("Checking PostgreSQL configuration").await;
     let user_config = postgres_user_config(paths, &context.track);
     let output = clock::timeout(
@@ -135,7 +135,7 @@ pub(super) async fn warn_on_unapplied_settings(
 async fn query_settings<Row>(
     context: &ManagedResourceRuntimeContext,
     query: &'static str,
-) -> Result<Vec<Row>, String>
+) -> std::result::Result<Vec<Row>, String>
 where
     Row: for<'row> FromRow<'row, PgRow> + Send + Unpin,
 {
@@ -159,7 +159,7 @@ where
 pub(super) fn prepare_runtime(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     ensure_postgres_user_config(paths, &context.track)?;
     initialize_data_dir_if_missing(paths, context)?;
     let config = postgres_config(paths, context);
@@ -174,7 +174,7 @@ pub(super) fn prepare_runtime(
 pub(super) fn build_process_spec(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
-) -> Result<ProcessSpec, DaemonError> {
+) -> Result<ProcessSpec> {
     let arguments = postgres_arguments(context)?;
     let config = postgres_config(paths, context);
 
@@ -191,7 +191,7 @@ pub(super) fn build_process_spec(
 fn initialize_data_dir_if_missing(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     if state::fs::read_optional_to_string(&context.data_dir.join("PG_VERSION"))?.is_some() {
         return Ok(());
     }
@@ -205,10 +205,7 @@ fn initialize_data_dir_if_missing(
         .and(state::fs::remove_file_if_exists(&password_file).map_err(DaemonError::from))
 }
 
-fn run_initdb(
-    context: &ManagedResourceRuntimeContext,
-    password_file: &Utf8Path,
-) -> Result<(), DaemonError> {
+fn run_initdb(context: &ManagedResourceRuntimeContext, password_file: &Utf8Path) -> Result<()> {
     let output = Command::new(context.artifact_path.join("bin/initdb"))
         .args([
             "-D",
@@ -243,7 +240,7 @@ fn run_initdb(
     )))
 }
 
-fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<String>, DaemonError> {
+fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<String>> {
     let data_dir = &context.data_dir;
     let port = context.required_port("postgres")?;
     let settings = [

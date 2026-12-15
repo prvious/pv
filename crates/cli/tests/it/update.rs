@@ -164,7 +164,7 @@ mod update_tests {
         fn daemon_process_for_stop(
             &self,
             _paths: &PvPaths,
-        ) -> Result<Option<daemon::DaemonProcess>, daemon::DaemonError> {
+        ) -> daemon::Result<Option<daemon::DaemonProcess>> {
             // The protocol fixture has no separate daemon process to unload.
             Ok(None)
         }
@@ -215,10 +215,7 @@ mod update_tests {
             Some(&self.client)
         }
 
-        fn enable_daemon_registration(
-            &self,
-            plist_path: &Utf8Path,
-        ) -> Result<(), platform::PlatformError> {
+        fn enable_daemon_registration(&self, plist_path: &Utf8Path) -> platform::Result<()> {
             self.operations
                 .borrow_mut()
                 .push(format!("bootstrap {plist_path}"));
@@ -226,7 +223,7 @@ mod update_tests {
             Ok(())
         }
 
-        fn stop_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+        fn stop_daemon_registration(&self) -> platform::Result<()> {
             self.operations
                 .borrow_mut()
                 .push(format!("bootout {DAEMON_REGISTRATION_LABEL}"));
@@ -240,7 +237,7 @@ mod update_tests {
             Ok(())
         }
 
-        fn restart_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+        fn restart_daemon_registration(&self) -> platform::Result<()> {
             self.operations
                 .borrow_mut()
                 .push(format!("kickstart {DAEMON_REGISTRATION_LABEL}"));
@@ -251,9 +248,7 @@ mod update_tests {
             Ok(())
         }
 
-        fn privileged_helper_status(
-            &self,
-        ) -> Result<PrivilegedHelperStatus, platform::PlatformError> {
+        fn privileged_helper_status(&self) -> platform::Result<PrivilegedHelperStatus> {
             if self.helper_protocol_mismatch {
                 return Err(platform::PlatformError::PrivilegedHelperProtocolMismatch {
                     expected: platform::HELPER_PROTOCOL_VERSION,
@@ -272,7 +267,7 @@ mod update_tests {
             candidate_path: &Utf8Path,
             _prepared_directory: &Utf8Path,
             release: &HelperReleaseMetadata,
-        ) -> Result<platform::PrivilegedHelperInstallOutcome, platform::PlatformError> {
+        ) -> platform::Result<platform::PrivilegedHelperInstallOutcome> {
             assert_eq!(
                 sha256(&fs_err::read(candidate_path).unwrap()),
                 release.sha256
@@ -317,7 +312,7 @@ mod update_tests {
             })
         }
 
-        fn remove_privileged_helper(&self) -> Result<(), platform::PlatformError> {
+        fn remove_privileged_helper(&self) -> platform::Result<()> {
             self.helper_status.replace(None);
             self.operations
                 .borrow_mut()

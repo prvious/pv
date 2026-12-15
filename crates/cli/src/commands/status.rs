@@ -14,7 +14,7 @@ use state::{
 use super::pv_paths;
 use crate::args::StatusArgs;
 use crate::environment::Environment;
-use crate::error::ExecuteError;
+use crate::error::{ExecuteError, ExecuteResult};
 use crate::output::{Line, Mark, Output, Streams, Table, Tone};
 
 use super::worktree_discovery::{
@@ -25,7 +25,7 @@ pub(crate) fn run(
     args: StatusArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let snapshot = StatusSnapshot::read(environment)?;
     if args.json {
         streams.out.json(&snapshot)?;
@@ -58,7 +58,7 @@ struct StatusSnapshot {
 }
 
 impl StatusSnapshot {
-    fn read(environment: &impl Environment) -> Result<Self, ExecuteError> {
+    fn read(environment: &impl Environment) -> ExecuteResult<Self> {
         let paths = pv_paths(environment)?;
         let database = Database::open_read_only(&paths)?;
         let daemon = DaemonStatus::read(environment, &paths)?;
@@ -116,7 +116,7 @@ impl StatusSnapshot {
         self.overall == "failed"
     }
 
-    fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+    fn write(&self, output: &mut Output<'_>) -> ExecuteResult<()> {
         let decorated = output.surface.decorated;
         output.report_heading("status", Some("PV status"))?;
         let gateway = self.runtimes.iter().find(|runtime| {
@@ -258,7 +258,7 @@ impl StatusSnapshot {
         (mark, summary)
     }
 
-    fn write_integrations(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+    fn write_integrations(&self, output: &mut Output<'_>) -> ExecuteResult<()> {
         let decorated = output.surface.decorated;
         output.section("Integrations")?;
         for (name, state, mark) in [
@@ -300,7 +300,7 @@ impl StatusSnapshot {
         Ok(())
     }
 
-    fn write_resources(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+    fn write_resources(&self, output: &mut Output<'_>) -> ExecuteResult<()> {
         output.section("Managed Resources")?;
         if self.managed_resources.is_empty() {
             output.section_row(Mark::Idle, "none")?;
@@ -339,7 +339,7 @@ impl StatusSnapshot {
         Ok(())
     }
 
-    fn write_worktree_discovery(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+    fn write_worktree_discovery(&self, output: &mut Output<'_>) -> ExecuteResult<()> {
         if self.worktree_discovery.is_empty() {
             return Ok(());
         }
@@ -405,7 +405,7 @@ fn write_observation(
     row: Line,
     message: Option<&str>,
     fallback: &str,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     if output.surface.decorated {
         output.status(mark, row)?;
         if let Some(message) = message {
@@ -431,7 +431,7 @@ struct DaemonStatus {
 }
 
 impl DaemonStatus {
-    fn read(environment: &impl Environment, paths: &PvPaths) -> Result<Self, ExecuteError> {
+    fn read(environment: &impl Environment, paths: &PvPaths) -> ExecuteResult<Self> {
         let daemon_registration_path = super::daemon::daemon_registration_path(environment)?;
         let registration =
             platform::inspect_daemon_registration_file(&daemon_registration_path, None);
@@ -487,7 +487,7 @@ impl IntegrationStatuses {
         environment: &impl Environment,
         paths: &PvPaths,
         database: Option<&Database>,
-    ) -> Result<Self, ExecuteError> {
+    ) -> ExecuteResult<Self> {
         let dns_port = super::dns::assigned_dns_port(database)?;
         let system_resolver =
             environment.inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
@@ -598,7 +598,7 @@ impl JobStatusSummary {
 
 fn runtime_statuses(
     database: &Database,
-) -> Result<(Vec<ManagedResourceStatus>, Vec<RuntimeStatus>), ExecuteError> {
+) -> ExecuteResult<(Vec<ManagedResourceStatus>, Vec<RuntimeStatus>)> {
     let mut by_track = BTreeMap::new();
     let mut runtimes = Vec::new();
     for state in database.runtime_observed_states()? {
@@ -640,7 +640,7 @@ fn runtime_statuses(
     Ok((resources, runtimes))
 }
 
-fn project_statuses(database: &Database) -> Result<Vec<ProjectStatus>, ExecuteError> {
+fn project_statuses(database: &Database) -> ExecuteResult<Vec<ProjectStatus>> {
     let mut statuses = Vec::new();
     for project in database.projects()? {
         let observed = database.project_env_observed_state(&project.id)?;

@@ -68,7 +68,7 @@ impl Environment for TestEnvironment {
     fn daemon_process_for_stop(
         &self,
         paths: &PvPaths,
-    ) -> Result<Option<daemon::DaemonProcess>, daemon::DaemonError> {
+    ) -> daemon::Result<Option<daemon::DaemonProcess>> {
         // Protocol fixtures serve replies in this test process. Native process
         // fixtures publish a record and exercise the real ownership checks.
         if state::fs::path_entry_exists(&paths.daemon_process_record())? {
@@ -94,10 +94,7 @@ impl Environment for TestEnvironment {
         self.plist.clone().into_std_path_buf()
     }
 
-    fn enable_daemon_registration(
-        &self,
-        plist_path: &Utf8Path,
-    ) -> Result<(), platform::PlatformError> {
+    fn enable_daemon_registration(&self, plist_path: &Utf8Path) -> platform::Result<()> {
         if let Some(pid) = self.bootstrap_requires_daemon_exit
             && platform::inspect_process_start_identity(pid)?.is_some()
             && !platform::process_is_zombie(pid)?
@@ -113,7 +110,7 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
-    fn stop_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn stop_daemon_registration(&self) -> platform::Result<()> {
         if let Some((path, record)) = &self.bootout_daemon_record {
             state::fs::write_sensitive_file(path, record)
                 .map_err(|error| platform::PlatformError::LaunchAgent(error.to_string()))?;
@@ -134,7 +131,7 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
-    fn restart_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn restart_daemon_registration(&self) -> platform::Result<()> {
         self.operations
             .borrow_mut()
             .push(format!("kickstart {DAEMON_REGISTRATION_LABEL}"));

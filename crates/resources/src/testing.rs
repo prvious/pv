@@ -9,7 +9,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use state::{StateError, fs};
+use state::fs;
 use tar::{Builder, EntryType, Header};
 
 use crate::{
@@ -59,7 +59,7 @@ pub fn write_php_extensions(
     artifact: &Utf8Path,
     directory: &str,
     names: &[&str],
-) -> std::result::Result<(), StateError> {
+) -> state::Result<()> {
     let mut modules = Vec::new();
     for &name in names {
         let path = format!("{directory}/{name}.so");

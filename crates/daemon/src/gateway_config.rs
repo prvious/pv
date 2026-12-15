@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use camino::{Utf8Path, Utf8PathBuf};
 use state::{PvPaths, fs};
 
-use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError, structured_log};
+use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError, Result, structured_log};
 
 static CANDIDATE_CONFIG_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const GATEWAY_HEALTH_HOSTNAME: &str = "pv-gateway.localhost";
@@ -40,7 +40,7 @@ pub fn render_gateway_config(
     paths: &PvPaths,
     storage_path: &Utf8Path,
     projects_dir: Option<&Utf8Path>,
-) -> Result<String, DaemonError> {
+) -> Result<String> {
     let admin = admin_endpoint(&paths.gateway_admin_socket())?;
     let error_log = file_log(&paths.gateway_error_log())?;
     let storage = quoted_caddyfile_token(storage_path.as_str())?;
@@ -100,7 +100,7 @@ pub fn render_php_worker_config(
     admin_socket: &Utf8Path,
     port: u16,
     projects_dir: Option<&Utf8Path>,
-) -> Result<String, DaemonError> {
+) -> Result<String> {
     let admin = admin_endpoint(admin_socket)?;
     let response = worker_health_response(port);
     let import = project_import(projects_dir)?;
@@ -119,7 +119,7 @@ http://{WORKER_HEALTH_HOSTNAME}:{port} {{
     ))
 }
 
-fn project_import(projects_dir: Option<&Utf8Path>) -> Result<String, DaemonError> {
+fn project_import(projects_dir: Option<&Utf8Path>) -> Result<String> {
     let Some(dir) = projects_dir else {
         return Ok(String::new());
     };
@@ -131,7 +131,7 @@ pub fn render_gateway_project_config(
     paths: &PvPaths,
     primary_hostname: &str,
     upstream: GatewayUpstream,
-) -> Result<String, DaemonError> {
+) -> Result<String> {
     let sites = gateway_sites(primary_hostname, upstream)?;
     let log = file_log(&paths.gateway_access_log())?;
     let handler = match upstream {
@@ -161,7 +161,7 @@ pub fn render_php_worker_project_config(
     primary_hostname: &str,
     root: &Utf8Path,
     port: u16,
-) -> Result<String, DaemonError> {
+) -> Result<String> {
     let sites = worker_sites(primary_hostname, port)?;
     let root = quoted_caddyfile_token(root.as_str())?;
     Ok(format!(
@@ -171,11 +171,11 @@ pub fn render_php_worker_project_config(
 
 // Corrupt text cannot be used for rollback. Missing fragments after a directory
 // listing still signal an I/O error, while an absent root is normal on first use.
-pub(super) fn read_active_root(path: &Utf8Path) -> Result<Option<String>, pv_fs::Error> {
+pub(super) fn read_active_root(path: &Utf8Path) -> pv_fs::Result<Option<String>> {
     Ok(pv_fs::optional(read_active_fragment(path))?.flatten())
 }
 
-pub(super) fn read_active_fragment(path: &Utf8Path) -> Result<Option<String>, pv_fs::Error> {
+pub(super) fn read_active_fragment(path: &Utf8Path) -> pv_fs::Result<Option<String>> {
     match fs::read_to_string(path) {
         Err(error) if error.source.kind() == io::ErrorKind::InvalidData => Ok(None),
         result => result.map(Some),
@@ -189,8 +189,8 @@ pub(super) async fn promote_validated_config_tree(
     active_content: &str,
     active_dir: &Utf8Path,
     candidate_dir: &Utf8Path,
-    validate: impl AsyncFnOnce(&Utf8Path) -> Result<(), DaemonError>,
-) -> Result<PromotedConfigTree, DaemonError> {
+    validate: impl AsyncFnOnce(&Utf8Path) -> Result<()>,
+) -> Result<PromotedConfigTree> {
     let candidate_path = temporary_config_path(path, "candidate");
     let candidate = ConfigEntry::Root.guard(paths, &candidate_path);
     let previous_root_content = read_active_root(path)?;
@@ -241,7 +241,7 @@ impl PromotedConfigTree {
         }
     }
 
-    pub(crate) fn cleanup(self) -> Result<(), String> {
+    pub(crate) fn cleanup(self) -> std::result::Result<(), String> {
         match (self.fragments.cleanup(), self.root.cleanup()) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => {
@@ -253,7 +253,7 @@ impl PromotedConfigTree {
         }
     }
 
-    pub(crate) fn rollback(self) -> Result<(), DaemonError> {
+    pub(crate) fn rollback(self) -> Result<()> {
         match (self.fragments.rollback(), self.root.rollback()) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -286,7 +286,7 @@ impl ConfigEntry {
         }
     }
 
-    fn remove(self, path: &Utf8Path) -> Result<(), DaemonError> {
+    fn remove(self, path: &Utf8Path) -> Result<()> {
         match self {
             Self::Root => fs::remove_file_if_exists(path),
             Self::Fragments => fs::remove_dir_all_if_exists(path).map(drop),
@@ -309,7 +309,7 @@ impl PromotedConfig {
         kind: ConfigEntry,
         active_path: &Utf8Path,
         candidate_path: &Utf8Path,
-    ) -> Result<Self, DaemonError> {
+    ) -> Result<Self> {
         let backup_path = temporary_config_path(active_path, "previous");
         let active_existed = active_path.exists();
         let mut previous_contents_readable = true;
@@ -344,7 +344,7 @@ impl PromotedConfig {
         })
     }
 
-    fn cleanup(self) -> Result<(), String> {
+    fn cleanup(self) -> std::result::Result<(), String> {
         if self.active_existed {
             self.kind
                 .remove(&self.backup_path)
@@ -353,7 +353,7 @@ impl PromotedConfig {
         Ok(())
     }
 
-    fn rollback(self) -> Result<(), DaemonError> {
+    fn rollback(self) -> Result<()> {
         self.kind.remove(&self.active_path)?;
         if self.active_existed {
             rename_config(&self.backup_path, &self.active_path)?;
@@ -366,7 +366,7 @@ pub(crate) fn gateway_project_sites_match(
     fragment: &str,
     primary_hostname: &str,
     upstream: GatewayUpstream,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let sites = gateway_sites(primary_hostname, upstream)?;
     Ok(project_sites_match(fragment, &sites))
 }
@@ -375,7 +375,7 @@ pub(crate) fn worker_project_sites_match(
     fragment: &str,
     primary_hostname: &str,
     port: u16,
-) -> Result<bool, DaemonError> {
+) -> Result<bool> {
     let sites = worker_sites(primary_hostname, port)?;
     Ok(project_sites_match(fragment, &sites))
 }
@@ -447,7 +447,7 @@ fn project_directive_has_rendered_shape(directive: &str) -> bool {
     !quoted
 }
 
-fn gateway_sites(primary: &str, upstream: GatewayUpstream) -> Result<String, DaemonError> {
+fn gateway_sites(primary: &str, upstream: GatewayUpstream) -> Result<String> {
     let (primary, wildcard) = project_site_hostnames(primary)?;
     Ok(match upstream {
         GatewayUpstream::Php(_) => format!("{primary}, {wildcard}"),
@@ -455,12 +455,12 @@ fn gateway_sites(primary: &str, upstream: GatewayUpstream) -> Result<String, Dae
     })
 }
 
-fn worker_sites(primary: &str, port: u16) -> Result<String, DaemonError> {
+fn worker_sites(primary: &str, port: u16) -> Result<String> {
     let (primary, wildcard) = project_site_hostnames(primary)?;
     Ok(format!("http://{primary}:{port}, http://{wildcard}:{port}"))
 }
 
-fn project_site_hostnames(primary_hostname: &str) -> Result<(&str, String), DaemonError> {
+fn project_site_hostnames(primary_hostname: &str) -> Result<(&str, String)> {
     if primary_hostname.is_empty() {
         return Err(DaemonError::unexpected(
             "gateway config requires a primary hostname per route",
@@ -472,7 +472,7 @@ fn project_site_hostnames(primary_hostname: &str) -> Result<(&str, String), Daem
     Ok((primary_hostname, format!("*.{primary_hostname}")))
 }
 
-fn quoted_caddyfile_token(value: &str) -> Result<String, DaemonError> {
+fn quoted_caddyfile_token(value: &str) -> Result<String> {
     if value.chars().any(char::is_control) {
         return Err(DaemonError::unexpected(format!(
             "Caddyfile token contains a control character: {value:?}"
@@ -484,7 +484,7 @@ fn quoted_caddyfile_token(value: &str) -> Result<String, DaemonError> {
     Ok(format!("\"{escaped}\""))
 }
 
-fn file_log(path: &Utf8Path) -> Result<String, DaemonError> {
+fn file_log(path: &Utf8Path) -> Result<String> {
     let path = quoted_caddyfile_token(path.as_str())?;
     Ok(format!(
         "    log {{
@@ -499,7 +499,7 @@ fn file_log(path: &Utf8Path) -> Result<String, DaemonError> {
     ))
 }
 
-fn admin_endpoint(path: &Utf8Path) -> Result<String, DaemonError> {
+fn admin_endpoint(path: &Utf8Path) -> Result<String> {
     quoted_caddyfile_token(&format!("unix/{path}|0600"))
 }
 
@@ -520,7 +520,7 @@ pub(super) struct CandidateConfigGuard<'a> {
 }
 
 impl CandidateConfigGuard<'_> {
-    pub(super) fn finish<T>(mut self, result: Result<T, DaemonError>) -> Result<T, DaemonError> {
+    pub(super) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
         if result.is_err()
             && let Err(cleanup) = self.entry.remove(self.path)
         {
@@ -554,7 +554,7 @@ impl Drop for CandidateConfigGuard<'_> {
     }
 }
 
-fn rename_config(from: &Utf8Path, to: &Utf8Path) -> Result<(), DaemonError> {
+fn rename_config(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
     pv_fs::rename(from, to).map_err(|error| error.source.into())
 }
 
@@ -566,7 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_attempts_root_and_fragment_backups_independently()
-    -> Result<(), Box<dyn std::error::Error>> {
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         for (root_fails, fragments_fail) in [(false, true), (true, false), (true, true)] {
             let (tempdir, paths) = test_home()?;
             let root_config = tempdir.path().join("Caddyfile");

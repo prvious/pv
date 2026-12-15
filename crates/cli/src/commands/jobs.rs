@@ -3,14 +3,14 @@ use state::{Database, JobStatus};
 use super::pv_paths;
 use crate::args::JobsArgs;
 use crate::environment::Environment;
-use crate::error::ExecuteError;
+use crate::error::ExecuteResult;
 use crate::output::{Line, Mark, Streams, Table};
 
 pub(crate) fn run(
     args: JobsArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let jobs = match Database::open_read_only(&paths)? {
         Some(database) => database.recent_jobs()?,

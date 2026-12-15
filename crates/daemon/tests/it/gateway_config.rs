@@ -8,7 +8,7 @@ use daemon::gateway_config::{
 use insta::assert_snapshot;
 use state::PvPaths;
 
-fn gateway(paths: &PvPaths) -> Result<String, DaemonError> {
+fn gateway(paths: &PvPaths) -> daemon::Result<String> {
     render_gateway_config(
         paths,
         &paths.certificates().join("caddy"),
@@ -16,7 +16,7 @@ fn gateway(paths: &PvPaths) -> Result<String, DaemonError> {
     )
 }
 
-fn worker(paths: &PvPaths) -> Result<String, DaemonError> {
+fn worker(paths: &PvPaths) -> daemon::Result<String> {
     render_php_worker_config(
         &paths.worker_admin_socket("8.4"),
         45001,

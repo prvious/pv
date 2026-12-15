@@ -20,9 +20,9 @@ use super::{
     validate_fingerprint, validate_helper_identity, validate_regular_file_owned_by,
     validate_staged_executable,
 };
-use crate::PlatformError;
 use crate::clock::{self, Limit};
 use crate::systemd::{self, within};
+use crate::{PlatformError, Result};
 
 pub const HELPER_EXECUTABLE_PATH: &str = "/usr/local/libexec/pv/pv-helper";
 pub const HELPER_METADATA_PATH: &str = "/var/lib/pv/helper.json";
@@ -71,7 +71,7 @@ struct PreviousState {
     enabled: bool,
 }
 
-pub(super) fn helper_listener() -> Result<UnixListener, PlatformError> {
+pub(super) fn helper_listener() -> Result<UnixListener> {
     let mut descriptors = listenfd::ListenFd::from_env();
     if descriptors.len() != 1 {
         return Err(installation_error(format!(
@@ -99,7 +99,7 @@ fn rollback_path(path: &str) -> Utf8PathBuf {
     Utf8PathBuf::from(format!("{path}.rollback"))
 }
 
-fn exists(path: &str) -> Result<bool, PlatformError> {
+fn exists(path: &str) -> Result<bool> {
     state::fs::path_entry_exists(Utf8Path::new(path))
         .map_err(|error| installation_error(error.to_string()))
 }
@@ -110,7 +110,7 @@ pub fn install_privileged_helper(
     expected_sha256: &str,
     helper_version: &str,
     protocol_version: u32,
-) -> Result<PrivilegedHelperInstallOutcome, PlatformError> {
+) -> Result<PrivilegedHelperInstallOutcome> {
     let owner_uid = non_root_caller()?;
     validate_regular_file_owned_by(candidate, owner_uid)?;
     validate_helper_identity(helper_version, protocol_version)?;
@@ -140,7 +140,7 @@ pub fn install_privileged_helper(
 }
 
 /// Reports whether any of the fixed Linux helper installation paths remains.
-fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
+fn installed_helper_artifacts_present() -> Result<bool> {
     for path in [
         EXECUTABLE_DIRECTORY,
         WORK_DIRECTORY,
@@ -157,7 +157,7 @@ fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
 
 /// Stops the helper and deletes every file it left, transaction leftovers included, the way
 /// macOS boots out the LaunchDaemon and removes its files.
-pub fn remove_privileged_helper() -> Result<(), PlatformError> {
+pub fn remove_privileged_helper() -> Result<()> {
     let owner_uid = non_root_caller()?;
     if !installed_helper_artifacts_present()? {
         return Ok(());
@@ -192,7 +192,7 @@ pub fn remove_privileged_helper() -> Result<(), PlatformError> {
 }
 
 /// Checks the installed helper belongs to `owner_uid`, from the socket unit anyone can read.
-fn require_socket_owner(owner_uid: u32) -> Result<(), PlatformError> {
+fn require_socket_owner(owner_uid: u32) -> Result<()> {
     let Some(unit) = read_root_file(Utf8Path::new(SOCKET_UNIT_PATH), 0o644)? else {
         return if exists(HELPER_EXECUTABLE_PATH)? {
             Err(installation_error(
@@ -214,7 +214,7 @@ fn require_socket_owner(owner_uid: u32) -> Result<(), PlatformError> {
     }
 }
 
-fn non_root_caller() -> Result<u32, PlatformError> {
+fn non_root_caller() -> Result<u32> {
     let uid = getuid();
     if uid.is_root() {
         Err(installation_error(
@@ -226,9 +226,7 @@ fn non_root_caller() -> Result<u32, PlatformError> {
 }
 
 /// Installs the root-staged candidate as root. A committed install may return a cleanup warning.
-pub fn run_privileged_helper_lifecycle(
-    owner_uid: u32,
-) -> Result<PrivilegedHelperInstallOutcome, PlatformError> {
+pub fn run_privileged_helper_lifecycle(owner_uid: u32) -> Result<PrivilegedHelperInstallOutcome> {
     if !getuid().is_root() || !geteuid().is_root() {
         return Err(PlatformError::PrivilegedHelperAuthentication(
             "helper lifecycle must run as root".to_owned(),
@@ -292,7 +290,7 @@ async fn transact(
     candidate: &[u8],
     previous: &PreviousState,
     enablement_attempted: &mut bool,
-) -> Result<PrivilegedHelperStatus, PlatformError> {
+) -> Result<PrivilegedHelperStatus> {
     for (unit, _) in UNITS {
         job(manager, "StopUnit", unit).await?;
     }
@@ -393,11 +391,7 @@ async fn rollback(
     }
 }
 
-async fn reset_stopped_unit(
-    manager: &Proxy<'_>,
-    unit: &str,
-    path: &str,
-) -> Result<(), PlatformError> {
+async fn reset_stopped_unit(manager: &Proxy<'_>, unit: &str, path: &str) -> Result<()> {
     if unit_active(manager, unit, path).await? {
         return Err(installation_error(format!(
             "helper unit {unit} is still active during cleanup"
@@ -406,7 +400,7 @@ async fn reset_stopped_unit(
     bounded_call("ResetFailedUnit", systemd::reset_failed_unit(manager, unit)).await
 }
 
-async fn manager() -> Result<Proxy<'static>, PlatformError> {
+async fn manager() -> Result<Proxy<'static>> {
     within(&HELPER_SYSTEMD_TIMEOUT, systemd::system_manager())
         .await
         .ok_or_else(|| installation_error("systemd system manager connection timed out"))?
@@ -416,7 +410,7 @@ async fn manager() -> Result<Proxy<'static>, PlatformError> {
 async fn inspect_previous(
     manager: &Proxy<'_>,
     metadata: Option<PrivilegedHelperMetadata>,
-) -> Result<PreviousState, PlatformError> {
+) -> Result<PreviousState> {
     let mut files = Vec::new();
     for (path, mode) in ARTIFACTS {
         let Some(content) = read_root_file(Utf8Path::new(path), mode)? else {
@@ -451,11 +445,7 @@ async fn inspect_previous(
     })
 }
 
-async fn unit_active(
-    manager: &Proxy<'_>,
-    name: &str,
-    expected_path: &str,
-) -> Result<bool, PlatformError> {
+async fn unit_active(manager: &Proxy<'_>, name: &str, expected_path: &str) -> Result<bool> {
     within(&HELPER_SYSTEMD_TIMEOUT, async {
         let Some(unit) = systemd::load_unit(manager, name).await.map_err(bus_error)? else {
             return Ok(false);
@@ -488,21 +478,18 @@ async fn unit_active(
     .ok_or_else(|| installation_error("helper unit inspection timed out"))?
 }
 
-async fn bounded_call<R>(
-    method: &str,
-    call: impl Future<Output = zbus::Result<R>>,
-) -> Result<R, PlatformError> {
+async fn bounded_call<R>(method: &str, call: impl Future<Output = zbus::Result<R>>) -> Result<R> {
     within(&HELPER_SYSTEMD_TIMEOUT, call)
         .await
         .ok_or_else(|| installation_error(format!("systemd {method} timed out")))?
         .map_err(bus_error)
 }
 
-async fn reload(manager: &Proxy<'_>) -> Result<(), PlatformError> {
+async fn reload(manager: &Proxy<'_>) -> Result<()> {
     bounded_call("Reload", manager.call("Reload", &())).await
 }
 
-async fn enable(manager: &Proxy<'_>) -> Result<(), PlatformError> {
+async fn enable(manager: &Proxy<'_>) -> Result<()> {
     bounded_call(
         "EnableUnitFiles",
         systemd::enable_unit(manager, SOCKET_UNIT),
@@ -510,7 +497,7 @@ async fn enable(manager: &Proxy<'_>) -> Result<(), PlatformError> {
     .await
 }
 
-async fn disable(manager: &Proxy<'_>) -> Result<(), PlatformError> {
+async fn disable(manager: &Proxy<'_>) -> Result<()> {
     if exists(SOCKET_UNIT_PATH)? {
         bounded_call(
             "DisableUnitFiles",
@@ -521,7 +508,7 @@ async fn disable(manager: &Proxy<'_>) -> Result<(), PlatformError> {
     Ok(())
 }
 
-async fn job(manager: &Proxy<'_>, operation: &str, unit: &str) -> Result<(), PlatformError> {
+async fn job(manager: &Proxy<'_>, operation: &str, unit: &str) -> Result<()> {
     let result = within(
         &HELPER_JOB_TIMEOUT,
         systemd::unit_job(manager, operation, unit),
@@ -538,7 +525,7 @@ async fn job(manager: &Proxy<'_>, operation: &str, unit: &str) -> Result<(), Pla
     }
 }
 
-async fn wait_for_ready(owner_uid: u32) -> Result<PrivilegedHelperStatus, PlatformError> {
+async fn wait_for_ready(owner_uid: u32) -> Result<PrivilegedHelperStatus> {
     let original_uid = geteuid();
     if original_uid.as_raw() != owner_uid {
         set_thread_res_uid(None, Some(Uid::from_raw(owner_uid)), None)
@@ -596,7 +583,7 @@ async fn wait_for_ready(owner_uid: u32) -> Result<PrivilegedHelperStatus, Platfo
 
 /// Puts back a file the transaction moved aside, or removes one it created. A file that existed
 /// but has no rollback copy was never moved, because an early step failed.
-pub(crate) fn restore_file(path: &Utf8Path, mode: u32, existed: bool) -> Result<(), PlatformError> {
+pub(crate) fn restore_file(path: &Utf8Path, mode: u32, existed: bool) -> Result<()> {
     let backup = rollback_path(path.as_str());
     if exists(backup.as_str())? {
         read_root_file(&backup, mode)?;
@@ -608,7 +595,7 @@ pub(crate) fn restore_file(path: &Utf8Path, mode: u32, existed: bool) -> Result<
     remove_file(path)
 }
 
-pub(crate) fn read_root_file(path: &Utf8Path, mode: u32) -> Result<Option<Vec<u8>>, PlatformError> {
+pub(crate) fn read_root_file(path: &Utf8Path, mode: u32) -> Result<Option<Vec<u8>>> {
     let descriptor = match open(
         path.as_std_path(),
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
@@ -636,7 +623,7 @@ pub(crate) fn read_root_file(path: &Utf8Path, mode: u32) -> Result<Option<Vec<u8
     clippy::disallowed_methods,
     reason = "root helper sets fixed installation directory modes"
 )]
-fn ensure_root_directory(path: &Utf8Path, mode: u32) -> Result<(), PlatformError> {
+fn ensure_root_directory(path: &Utf8Path, mode: u32) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(mode)
@@ -646,7 +633,7 @@ fn ensure_root_directory(path: &Utf8Path, mode: u32) -> Result<(), PlatformError
         .map_err(PlatformError::PrivilegedHelperIo)
 }
 
-pub(crate) fn acquire_lock(path: &Utf8Path) -> Result<RootFile, PlatformError> {
+pub(crate) fn acquire_lock(path: &Utf8Path) -> Result<RootFile> {
     let descriptor = open(
         path.as_std_path(),
         OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -669,11 +656,7 @@ pub(crate) fn acquire_lock(path: &Utf8Path) -> Result<RootFile, PlatformError> {
     Ok(file)
 }
 
-pub(crate) fn write_root_file(
-    path: &Utf8Path,
-    content: &[u8],
-    mode: u32,
-) -> Result<(), PlatformError> {
+pub(crate) fn write_root_file(path: &Utf8Path, content: &[u8], mode: u32) -> Result<()> {
     // Create exclusively from pinned bytes instead of promoting a shared staging candidate,
     // which another foreground caller may replace.
     let descriptor = open(
@@ -689,20 +672,20 @@ pub(crate) fn write_root_file(
         .map_err(PlatformError::PrivilegedHelperIo)
 }
 
-pub(crate) fn rename(source: &Utf8Path, destination: &Utf8Path) -> Result<(), PlatformError> {
+pub(crate) fn rename(source: &Utf8Path, destination: &Utf8Path) -> Result<()> {
     state::fs::rename(source, destination).map_err(|error| installation_error(error.to_string()))
 }
-fn remove_file(path: &Utf8Path) -> Result<(), PlatformError> {
+fn remove_file(path: &Utf8Path) -> Result<()> {
     state::fs::remove_file_if_exists(path).map_err(|error| installation_error(error.to_string()))
 }
-fn clear_transaction_files() -> Result<(), PlatformError> {
+fn clear_transaction_files() -> Result<()> {
     remove_file(Utf8Path::new(CANDIDATE_PATH))?;
     for (path, _) in ARTIFACTS {
         remove_file(&rollback_path(path))?;
     }
     Ok(())
 }
-fn remove_empty_root_directory(path: &Utf8Path) -> Result<(), PlatformError> {
+fn remove_empty_root_directory(path: &Utf8Path) -> Result<()> {
     unlinkat(CWD, path.as_std_path(), AtFlags::REMOVEDIR).map_err(|error| {
         installation_error(format!(
             "could not remove empty helper directory {path}: {error}"

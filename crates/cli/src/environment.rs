@@ -69,26 +69,26 @@ pub trait Environment {
         platform::daemon_registration_path(&self.home_dir().unwrap_or_default())
     }
 
-    fn enable_daemon_registration(&self, path: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn enable_daemon_registration(&self, path: &Utf8Path) -> platform::Result<()> {
         platform::enable_daemon_registration(path)
     }
 
-    fn stop_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn stop_daemon_registration(&self) -> platform::Result<()> {
         platform::stop_daemon_registration()
     }
 
-    fn remove_daemon_registration(&self, path: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn remove_daemon_registration(&self, path: &Utf8Path) -> platform::Result<()> {
         platform::remove_daemon_registration(path)
     }
 
     fn daemon_process_for_stop(
         &self,
         paths: &state::PvPaths,
-    ) -> Result<Option<daemon::DaemonProcess>, daemon::DaemonError> {
+    ) -> daemon::Result<Option<daemon::DaemonProcess>> {
         daemon::daemon_process_for_stop(paths)
     }
 
-    fn restart_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn restart_daemon_registration(&self) -> platform::Result<()> {
         platform::restart_daemon_registration()
     }
 
@@ -106,24 +106,24 @@ pub trait Environment {
         }
     }
 
-    fn apply_system_resolver(&self, _port: u16) -> Result<(), platform::PlatformError> {
+    fn apply_system_resolver(&self, _port: u16) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
-    fn remove_system_resolver(&self) -> Result<(), platform::PlatformError> {
+    fn remove_system_resolver(&self) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
     #[cfg(target_os = "linux")]
-    fn check_linux_setup_host(&self) -> Result<(), platform::PlatformError> {
+    fn check_linux_setup_host(&self) -> platform::Result<()> {
         platform::check_linux_setup_host()
     }
 
-    fn check_linux_resolved_stub(&self) -> Result<(), platform::PlatformError> {
+    fn check_linux_resolved_stub(&self) -> platform::Result<()> {
         Ok(())
     }
 
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
+    fn inspect_low_ports(&self) -> platform::Result<platform::LowPortInspection> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
@@ -136,12 +136,12 @@ pub trait Environment {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply_unprivileged_ports(&self) -> Result<(), platform::PlatformError> {
+    fn apply_unprivileged_ports(&self) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
     #[cfg(target_os = "linux")]
-    fn remove_unprivileged_ports(&self) -> Result<(), platform::PlatformError> {
+    fn remove_unprivileged_ports(&self) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
@@ -151,22 +151,15 @@ pub trait Environment {
     }
 
     #[cfg(target_os = "macos")]
-    fn has_custom_macos_ca_trust(
-        &self,
-        _certificate: &Utf8Path,
-    ) -> Result<bool, platform::PlatformError> {
+    fn has_custom_macos_ca_trust(&self, _certificate: &Utf8Path) -> platform::Result<bool> {
         Ok(false)
     }
 
-    fn trusted_ca_certificates(
-        &self,
-    ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
+    fn trusted_ca_certificates(&self) -> platform::Result<Vec<platform::KeychainCertificate>> {
         platform::trusted_ca_certificates()
     }
 
-    fn privileged_helper_status(
-        &self,
-    ) -> Result<platform::PrivilegedHelperStatus, platform::PlatformError> {
+    fn privileged_helper_status(&self) -> platform::Result<platform::PrivilegedHelperStatus> {
         platform::PrivilegedHelperClient.status()
     }
 
@@ -175,7 +168,7 @@ pub trait Environment {
         candidate_path: &Utf8Path,
         prepared_directory: &Utf8Path,
         release: &HelperReleaseMetadata,
-    ) -> Result<platform::PrivilegedHelperInstallOutcome, platform::PlatformError> {
+    ) -> platform::Result<platform::PrivilegedHelperInstallOutcome> {
         platform::install_privileged_helper(
             candidate_path,
             prepared_directory,
@@ -185,14 +178,11 @@ pub trait Environment {
         )
     }
 
-    fn remove_privileged_helper(&self) -> Result<(), platform::PlatformError> {
+    fn remove_privileged_helper(&self) -> platform::Result<()> {
         platform::remove_privileged_helper()
     }
 
-    fn browser_ca_databases(
-        &self,
-        _home: &Utf8Path,
-    ) -> Result<Vec<Utf8PathBuf>, platform::PlatformError> {
+    fn browser_ca_databases(&self, _home: &Utf8Path) -> platform::Result<Vec<Utf8PathBuf>> {
         Ok(Vec::new())
     }
 
@@ -208,29 +198,29 @@ pub trait Environment {
         &self,
         database: &Utf8Path,
         certificate: &Utf8Path,
-    ) -> Result<(), platform::PlatformError> {
+    ) -> platform::Result<()> {
         platform::trust_browser_ca(database, certificate)
     }
 
-    fn untrust_browser_ca(&self, database: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn untrust_browser_ca(&self, database: &Utf8Path) -> platform::Result<()> {
         platform::untrust_browser_ca(database)
     }
 
-    fn trust_system_ca(&self, certificate_path: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn trust_system_ca(&self, certificate_path: &Utf8Path) -> platform::Result<()> {
         platform::trust_system_ca(certificate_path)
     }
 
     #[cfg(target_os = "macos")]
-    fn repair_openssl_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
+    fn repair_openssl_ca(&self, fingerprint: &str) -> platform::Result<()> {
         platform::PrivilegedHelperClient.repair_openssl_ca(fingerprint)
     }
 
     #[cfg(target_os = "macos")]
-    fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {
+    fn remove_openssl_ca(&self) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
-    fn untrust_system_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
+    fn untrust_system_ca(&self, fingerprint: &str) -> platform::Result<()> {
         platform::untrust_system_ca(fingerprint)
     }
 
@@ -248,7 +238,7 @@ pub struct ProcessEnvironment;
 
 impl Environment for ProcessEnvironment {
     #[cfg(target_os = "macos")]
-    fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {
+    fn remove_openssl_ca(&self) -> platform::Result<()> {
         platform::PrivilegedHelperClient.remove_openssl_ca()
     }
 
@@ -258,23 +248,17 @@ impl Environment for ProcessEnvironment {
     }
 
     #[cfg(target_os = "macos")]
-    fn has_custom_macos_ca_trust(
-        &self,
-        certificate: &Utf8Path,
-    ) -> Result<bool, platform::PlatformError> {
+    fn has_custom_macos_ca_trust(&self, certificate: &Utf8Path) -> platform::Result<bool> {
         platform::has_custom_macos_ca_trust(certificate)
     }
 
     #[cfg(target_os = "linux")]
-    fn check_linux_resolved_stub(&self) -> Result<(), platform::PlatformError> {
+    fn check_linux_resolved_stub(&self) -> platform::Result<()> {
         platform::check_linux_resolved_stub()
     }
 
     #[cfg(target_os = "linux")]
-    fn browser_ca_databases(
-        &self,
-        home: &Utf8Path,
-    ) -> Result<Vec<Utf8PathBuf>, platform::PlatformError> {
+    fn browser_ca_databases(&self, home: &Utf8Path) -> platform::Result<Vec<Utf8PathBuf>> {
         let config_home = self
             .var_os("XDG_CONFIG_HOME")
             .and_then(|path| Utf8PathBuf::from_path_buf(path.into()).ok())
@@ -283,7 +267,7 @@ impl Environment for ProcessEnvironment {
         platform::browser_ca_databases(home, &config_home)
     }
 
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
+    fn inspect_low_ports(&self) -> platform::Result<platform::LowPortInspection> {
         platform::PrivilegedHelperClient.inspect_low_ports()
     }
 
@@ -294,11 +278,11 @@ impl Environment for ProcessEnvironment {
         platform::inspect_system_resolver(expected)
     }
 
-    fn apply_system_resolver(&self, port: u16) -> Result<(), platform::PlatformError> {
+    fn apply_system_resolver(&self, port: u16) -> platform::Result<()> {
         platform::apply_system_resolver(port)
     }
 
-    fn remove_system_resolver(&self) -> Result<(), platform::PlatformError> {
+    fn remove_system_resolver(&self) -> platform::Result<()> {
         platform::remove_system_resolver()
     }
 
@@ -308,12 +292,12 @@ impl Environment for ProcessEnvironment {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply_unprivileged_ports(&self) -> Result<(), platform::PlatformError> {
+    fn apply_unprivileged_ports(&self) -> platform::Result<()> {
         platform::PrivilegedHelperClient.apply_unprivileged_ports()
     }
 
     #[cfg(target_os = "linux")]
-    fn remove_unprivileged_ports(&self) -> Result<(), platform::PlatformError> {
+    fn remove_unprivileged_ports(&self) -> platform::Result<()> {
         platform::PrivilegedHelperClient.remove_unprivileged_ports()
     }
 

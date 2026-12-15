@@ -37,7 +37,7 @@ pub use daemon_registration::{
     remove_daemon_registration, restart_daemon_registration, stop_daemon_registration,
     write_daemon_registration_file,
 };
-pub use error::PlatformError;
+pub use error::{PlatformError, Result};
 pub use gateway_listeners::{
     GATEWAY_HTTP_PORT, GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_PORT, GATEWAY_HTTPS_SOCKET,
     GatewayListenerError, GatewayListenerSource, GatewayListeners,

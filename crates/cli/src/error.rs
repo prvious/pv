@@ -80,9 +80,6 @@ pub enum CliError {
     )]
     UnsupportedDetectedShell { shell: String },
 
-    #[error("{command} is routed, but Managed Resource installs start after PV-023")]
-    DeferredCommand { command: &'static str },
-
     #[error("path is not valid UTF-8: {path:?}")]
     NonUtf8Path { path: std::path::PathBuf },
 
@@ -116,11 +113,6 @@ pub enum CliError {
 
     #[error("Project `{project}` is resource-only and cannot be opened")]
     ResourceOnlyProjectCannotOpen { project: String },
-
-    #[error(
-        "artifact manifest cache is unavailable at `{path}`; setup cannot plan default Managed Resources"
-    )]
-    MissingSetupArtifactManifest { path: String },
 
     #[error(
         "PHP track `{track}` has {usage_count} active Project/global default selection(s); use --force to remove it anyway"
@@ -303,3 +295,5 @@ impl From<pv_fs::Error> for ExecuteError {
         Self::State(error.into())
     }
 }
+
+pub(crate) type ExecuteResult<T> = std::result::Result<T, ExecuteError>;

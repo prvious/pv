@@ -14,7 +14,7 @@ pub use env::{
     format_env_value, format_project_env, render_project_env, transform_managed_env_block,
     validate_managed_env_block, validate_project_env_shape, write_project_env_file,
 };
-pub use error::ConfigError;
+pub use error::{ConfigError, Result};
 pub use hostname::{hostname_from_project_path, normalize_primary_hostname};
 pub use init::{
     ProjectInitDetection, ProjectInitResourceDetection, ProjectInitResourceName,

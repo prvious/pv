@@ -2,17 +2,17 @@ use std::io;
 
 use camino::Utf8Path;
 use platform::{ResolverConfig, ResolverFileState};
-use state::{Database, PortOwner, PortRequest, StateError};
+use state::{Database, PortOwner, PortRequest};
 
 use super::pv_paths;
 use crate::environment::Environment;
-use crate::error::ExecuteError;
+use crate::error::{ExecuteError, ExecuteResult};
 use crate::output::{Line, Mark, Output, Streams};
 
 pub(crate) fn status(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let dns_port = assigned_dns_port(Database::open_read_only(&paths)?.as_ref())?;
     let system_state =
@@ -35,7 +35,7 @@ pub(crate) fn status(
 pub(crate) fn configure(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
     let assigned = database.dns_port()?;
@@ -100,7 +100,7 @@ pub(crate) fn configure(
 pub(crate) fn remove(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> ExecuteResult<()> {
     let output = &mut streams.out;
 
     match environment.inspect_system_resolver(None) {
@@ -148,10 +148,7 @@ pub(crate) fn remove(
 }
 
 /// Releases a DNS port this run assigned, so a failed setup leaves `pv.db` as it found it.
-fn release_new_dns_port(
-    database: &mut Database,
-    assigned: Option<u16>,
-) -> Result<(), ExecuteError> {
+fn release_new_dns_port(database: &mut Database, assigned: Option<u16>) -> ExecuteResult<()> {
     if assigned.is_none() {
         database.release_port(PortOwner::Dns)?;
     }
@@ -210,6 +207,6 @@ fn write_resolver_state(
 }
 
 /// The DNS port PV's resolver listens on, from `pv.db`.
-pub(super) fn assigned_dns_port(database: Option<&Database>) -> Result<Option<u16>, StateError> {
+pub(super) fn assigned_dns_port(database: Option<&Database>) -> state::Result<Option<u16>> {
     database.map_or(Ok(None), Database::dns_port)
 }

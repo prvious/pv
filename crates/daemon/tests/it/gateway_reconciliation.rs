@@ -194,14 +194,14 @@ impl TestGateway {
         ))
     }
 
-    async fn reconcile(&self) -> Result<String, DaemonError> {
+    async fn reconcile(&self) -> daemon::Result<String> {
         reconcile_installed_gateway(&self.paths, &self.listeners).await
     }
 
     async fn target_project(
         &self,
         id: &str,
-    ) -> Result<ProjectGatewayReconciliationOutcome, DaemonError> {
+    ) -> daemon::Result<ProjectGatewayReconciliationOutcome> {
         let log = ReconciliationPhaseLog::new(
             &self.paths,
             "targeted-gateway-test",
@@ -211,7 +211,7 @@ impl TestGateway {
         reconcile_project_gateway_runtimes(&self.paths, &self.listeners, id, &log).await
     }
 
-    async fn reconcile_project(&self, id: &str) -> Result<(), DaemonError> {
+    async fn reconcile_project(&self, id: &str) -> daemon::Result<()> {
         assert!(
             matches!(
                 self.target_project(id).await?,
@@ -222,7 +222,7 @@ impl TestGateway {
         Ok(())
     }
 
-    async fn reconcile_promoted_project(&self, id: &str) -> Result<String, DaemonError> {
+    async fn reconcile_promoted_project(&self, id: &str) -> daemon::Result<String> {
         assert!(
             matches!(
                 self.target_project(id).await?,
@@ -270,7 +270,7 @@ impl TestGateway {
 
     async fn reject_load<T: Debug>(
         &self,
-        reconcile: impl Future<Output = Result<T, DaemonError>>,
+        reconcile: impl Future<Output = daemon::Result<T>>,
     ) -> Result<()> {
         pv_fake::write_gateway_control(
             &self.paths.gateway_root_config(),
@@ -653,7 +653,7 @@ async fn gateway_reconciliation_stops_before_workers_if_caddy_two_is_missing_or_
     guard.cleanup().await
 }
 
-type FreshStartupFailure = fn(&Result<String, DaemonError>) -> bool;
+type FreshStartupFailure = fn(&daemon::Result<String>) -> bool;
 
 #[tokio::test]
 async fn gateway_reconciliation_rolls_back_after_fresh_startup_failure() -> Result<()> {

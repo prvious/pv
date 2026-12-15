@@ -45,7 +45,7 @@ fn main() -> ExitCode {
 }
 
 /// The clock is process-local. Let the test advance the monitor's clock after observing a signal.
-fn start_clock_driver(paths: &PvPaths) -> Result<(), DaemonError> {
+fn start_clock_driver(paths: &PvPaths) -> daemon::Result<()> {
     let directory = paths.home().join("pv-monitor-clock");
     if !state::fs::path_is_directory(&directory)? {
         return Ok(());

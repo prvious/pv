@@ -708,7 +708,7 @@ async fn held_rotation_still_lets_the_monitor_exit() -> Result<()> {
 /// Kills the monitor once it pauses at `point`, then returns what the controller saw.
 async fn kill_monitor_at(
     point: MonitorPause,
-) -> Result<(Harness, InstalledFake, Result<MonitorState, DaemonError>)> {
+) -> Result<(Harness, InstalledFake, daemon::Result<MonitorState>)> {
     let harness = Harness::with_hooks(MonitorHooks {
         pauses: vec![point],
         ..MonitorHooks::default()
@@ -781,7 +781,7 @@ impl Harness {
         )
     }
 
-    async fn start(&self, start: MonitorStart) -> Result<MonitorState, DaemonError> {
+    async fn start(&self, start: MonitorStart) -> daemon::Result<MonitorState> {
         daemon::start_monitor(&self.paths, &self.monitor, start, None).await
     }
 

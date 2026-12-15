@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use camino::Utf8PathBuf;
 use rusqlite::Connection;
 
-use crate::{PvPaths, StateError, fs};
+use crate::{PvPaths, Result, StateError, fs};
 
 const MIGRATION_BACKUP_RETENTION: usize = 5;
 
-pub(crate) fn database(paths: &PvPaths, connection: &Connection) -> Result<(), StateError> {
+pub(crate) fn database(paths: &PvPaths, connection: &Connection) -> Result<()> {
     let path = unique_backup_path(paths)?;
     connection.execute("VACUUM main INTO ?1", [path.as_str()])?;
     fs::secure_sensitive_file(&path)?;
@@ -20,7 +20,7 @@ pub(crate) fn database(paths: &PvPaths, connection: &Connection) -> Result<(), S
     Ok(())
 }
 
-fn unique_backup_path(paths: &PvPaths) -> Result<Utf8PathBuf, StateError> {
+fn unique_backup_path(paths: &PvPaths) -> Result<Utf8PathBuf> {
     let format = time::macros::format_description!("[year][month][day]-[hour][minute][second]");
     let timestamp = time::OffsetDateTime::now_utc().format(format)?;
     let next = migration_backups(paths)?
@@ -45,9 +45,7 @@ fn unique_backup_path(paths: &PvPaths) -> Result<Utf8PathBuf, StateError> {
 }
 
 /// Only PV backup names participate in retention. Order ties by their numeric suffix.
-pub(crate) fn migration_backups(
-    paths: &PvPaths,
-) -> Result<BTreeMap<(String, usize), String>, StateError> {
+pub(crate) fn migration_backups(paths: &PvPaths) -> Result<BTreeMap<(String, usize), String>> {
     let mut backups = BTreeMap::new();
     for entry in pv_fs::read_dir(paths.root())? {
         if let Ok(name) = entry?.file_name().into_string()

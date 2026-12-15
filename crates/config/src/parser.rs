@@ -6,15 +6,15 @@ use yaml_serde::{Mapping, Value};
 
 use crate::env::{EnvPart, TLS_PLACEHOLDERS, env_parts, is_env_key};
 use crate::{
-    AllocationConfig, ConfigError, PhpConfig, ProjectConfig, ProjectHooks, ResourceConfig,
+    AllocationConfig, ConfigError, PhpConfig, ProjectConfig, ProjectHooks, ResourceConfig, Result,
 };
 
 impl ProjectConfig {
-    pub fn to_yaml(&self) -> Result<String, ConfigError> {
+    pub fn to_yaml(&self) -> Result<String> {
         Ok(yaml_serde::to_string(self)?)
     }
 
-    pub fn parse(source: &str) -> Result<Self, ConfigError> {
+    pub fn parse(source: &str) -> Result<Self> {
         if source.trim().is_empty() {
             return Ok(Self::default());
         }
@@ -32,7 +32,7 @@ impl ProjectConfig {
     }
 }
 
-fn parse_project_mapping(mapping: Mapping) -> Result<ProjectConfig, ConfigError> {
+fn parse_project_mapping(mapping: Mapping) -> Result<ProjectConfig> {
     let mut config = ProjectConfig::default();
 
     for (key, value) in mapping {
@@ -92,7 +92,7 @@ fn parse_project_mapping(mapping: Mapping) -> Result<ProjectConfig, ConfigError>
     Ok(config)
 }
 
-fn parse_hooks(value: Value) -> Result<ProjectHooks, ConfigError> {
+fn parse_hooks(value: Value) -> Result<ProjectHooks> {
     let Value::Mapping(mapping) = value else {
         return Err(invalid_type("hooks", "a mapping", &value));
     };
@@ -109,10 +109,7 @@ fn parse_hooks(value: Value) -> Result<ProjectHooks, ConfigError> {
     Ok(hooks)
 }
 
-fn parse_resource_config(
-    descriptor: &ResourceDescriptor,
-    value: Value,
-) -> Result<ResourceConfig, ConfigError> {
+fn parse_resource_config(descriptor: &ResourceDescriptor, value: Value) -> Result<ResourceConfig> {
     let resource = descriptor.name;
     let mut config = ResourceConfig::default();
     for (key, value) in optional_mapping(resource, value)? {
@@ -150,7 +147,7 @@ fn parse_allocations(
     descriptor: &ResourceDescriptor,
     kind: ResourceAllocationKind,
     value: Value,
-) -> Result<BTreeMap<String, AllocationConfig>, ConfigError> {
+) -> Result<BTreeMap<String, AllocationConfig>> {
     let resource = descriptor.name;
     let field = format!("{resource}.allocations");
     let mut allocations = BTreeMap::new();
@@ -188,7 +185,7 @@ fn parse_allocations(
     Ok(allocations)
 }
 
-fn relative_path(field: &str, value: Value) -> Result<Utf8PathBuf, ConfigError> {
+fn relative_path(field: &str, value: Value) -> Result<Utf8PathBuf> {
     let path = Utf8PathBuf::from(non_empty_string(field, value)?);
     let mut depth = 0_u32;
     for component in path.components() {
@@ -217,7 +214,7 @@ fn parse_env_mapping(
     field: &str,
     allowed: &[&str],
     value: Value,
-) -> Result<BTreeMap<String, String>, ConfigError> {
+) -> Result<BTreeMap<String, String>> {
     let mut env = BTreeMap::new();
 
     for (key, value) in optional_mapping(field, value)? {
@@ -245,14 +242,14 @@ fn parse_env_mapping(
     Ok(env)
 }
 
-fn non_empty_string(field: &str, value: Value) -> Result<String, ConfigError> {
+fn non_empty_string(field: &str, value: Value) -> Result<String> {
     let Value::String(text) = value else {
         return Err(invalid_type(field, "a string", &value));
     };
     non_empty(field, text)
 }
 
-fn non_empty_string_or_number(field: &str, value: Value) -> Result<String, ConfigError> {
+fn non_empty_string_or_number(field: &str, value: Value) -> Result<String> {
     match value {
         Value::String(text) => non_empty(field, text),
         Value::Number(number) => Ok(number.to_string()),
@@ -260,7 +257,7 @@ fn non_empty_string_or_number(field: &str, value: Value) -> Result<String, Confi
     }
 }
 
-fn non_empty(field: &str, scalar: String) -> Result<String, ConfigError> {
+fn non_empty(field: &str, scalar: String) -> Result<String> {
     if scalar.trim().is_empty() {
         return Err(ConfigError::EmptyField {
             field: field.to_string(),
@@ -270,7 +267,7 @@ fn non_empty(field: &str, scalar: String) -> Result<String, ConfigError> {
     Ok(scalar)
 }
 
-fn php_config(value: Value) -> Result<PhpConfig, ConfigError> {
+fn php_config(value: Value) -> Result<PhpConfig> {
     let Value::Mapping(mapping) = value else {
         return php_track_field("php", value).map(PhpConfig::version);
     };
@@ -288,7 +285,7 @@ fn php_config(value: Value) -> Result<PhpConfig, ConfigError> {
     Ok(config)
 }
 
-fn php_track_field(field: &str, value: Value) -> Result<String, ConfigError> {
+fn php_track_field(field: &str, value: Value) -> Result<String> {
     let track = non_empty_string_or_number(field, value)?;
     TrackSelector::parse(track.clone()).map_err(|source| ConfigError::InvalidPhpTrack {
         track: track.clone(),
@@ -298,7 +295,7 @@ fn php_track_field(field: &str, value: Value) -> Result<String, ConfigError> {
     Ok(track)
 }
 
-fn string_sequence(field: &str, value: Value) -> Result<Vec<String>, ConfigError> {
+fn string_sequence(field: &str, value: Value) -> Result<Vec<String>> {
     let Value::Sequence(sequence) = value else {
         return Err(invalid_type(field, "a sequence", &value));
     };
@@ -308,7 +305,7 @@ fn string_sequence(field: &str, value: Value) -> Result<Vec<String>, ConfigError
         .collect()
 }
 
-fn resource_track(resource: &str, value: Value) -> Result<String, ConfigError> {
+fn resource_track(resource: &str, value: Value) -> Result<String> {
     let field = format!("{resource}.version");
     let track = non_empty_string_or_number(&field, value)?;
     TrackSelector::parse(track.clone()).map_err(|source| ConfigError::InvalidResourceTrack {
@@ -320,7 +317,7 @@ fn resource_track(resource: &str, value: Value) -> Result<String, ConfigError> {
     Ok(track)
 }
 
-fn string_key(value: Value) -> Result<String, ConfigError> {
+fn string_key(value: Value) -> Result<String> {
     match value {
         Value::String(key) => Ok(key),
         other => Err(invalid_type("mapping key", "a string", &other)),
@@ -335,7 +332,7 @@ fn invalid_type(field: &str, expected: &'static str, value: &Value) -> ConfigErr
     }
 }
 
-fn optional_mapping(field: &str, value: Value) -> Result<Mapping, ConfigError> {
+fn optional_mapping(field: &str, value: Value) -> Result<Mapping> {
     match value {
         Value::Null => Ok(Mapping::new()),
         Value::Mapping(mapping) => Ok(mapping),
@@ -343,11 +340,7 @@ fn optional_mapping(field: &str, value: Value) -> Result<Mapping, ConfigError> {
     }
 }
 
-fn validate_env_placeholders(
-    field: &str,
-    allowed: &[&str],
-    value: &str,
-) -> Result<(), ConfigError> {
+fn validate_env_placeholders(field: &str, allowed: &[&str], value: &str) -> Result<()> {
     for part in env_parts(field, value) {
         let EnvPart::Placeholder(name) = part? else {
             continue;
@@ -379,7 +372,7 @@ fn validate_env_placeholders(
 
 /// Checks a Project config allocation name: a lowercase ASCII letter followed
 /// by lowercase letters, digits, `_`, or `-`.
-pub fn validate_allocation_name(allocation: &str) -> Result<(), ConfigError> {
+pub fn validate_allocation_name(allocation: &str) -> Result<()> {
     if state::identity::is_allocation_name(allocation) {
         Ok(())
     } else {
