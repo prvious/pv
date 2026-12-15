@@ -41,7 +41,9 @@ use crate::jobs::{JobSuccess, ResourceRestartProgress};
 use crate::project_env::{
     record_project_env_failure, resolve_project_php_runtime, validate_project_config_for_gateway,
 };
-use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog};
+use crate::structured_log::{
+    self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, usize_as_u64,
+};
 use crate::supervisor::{
     ManagedProcess, READINESS_PROBE_TIMEOUT, RUNTIME_READINESS_CONCURRENCY_LIMIT,
     RecordedConfigFingerprint, probe_readiness_once, runtime_exited_before_readiness_error,
@@ -599,30 +601,21 @@ async fn reconcile_gateway_config(
     record_runtime_reconciled(paths, RuntimeSubject::Gateway)
 }
 
+/// Both admission and execution check the installed pair and all running workers.
+/// Current Project config may be invalid, so use the workers PV actually owns.
 pub(crate) fn require_php_restart_eligible(
     paths: &PvPaths,
     database: &Database,
     track: &str,
-) -> Result<(), DaemonError> {
-    php_restart_pair(database, track)?;
-    php_restart_worker_keys(paths, track)?;
-    Ok(())
-}
-
-fn php_restart_pair(database: &Database, track: &str) -> Result<Utf8PathBuf, DaemonError> {
+) -> Result<(Utf8PathBuf, Vec<String>), DaemonError> {
     let tracks = database.managed_resource_tracks()?;
-    let not_installed = || ManagedResourceCommandError::TrackNotInstalled {
-        resource: "php".to_owned(),
-        track: track.to_owned(),
-    };
-    installed_release(&tracks, "php", track).ok_or_else(not_installed)?;
-    Ok(installed_release(&tracks, "frankenphp", track)
-        .ok_or_else(not_installed)?
-        .to_owned())
-}
+    let release = installed_release(&tracks, "php", track)
+        .and_then(|_| installed_release(&tracks, "frankenphp", track))
+        .ok_or_else(|| ManagedResourceCommandError::TrackNotInstalled {
+            resource: "php".to_owned(),
+            track: track.to_owned(),
+        })?;
 
-/// Select the track's live, PV-owned workers even when current Project config is invalid.
-fn php_restart_worker_keys(paths: &PvPaths, track: &str) -> Result<Vec<String>, DaemonError> {
     let mut running = Vec::new();
     for runtime_key in runtime_worker_tracks(paths)? {
         let worker_track = runtime_key
@@ -645,7 +638,7 @@ fn php_restart_worker_keys(paths: &PvPaths, track: &str) -> Result<Vec<String>, 
             track: track.to_owned(),
         });
     }
-    Ok(running)
+    Ok((release.to_owned(), running))
 }
 
 pub(crate) async fn restart_running_php_workers(
@@ -653,9 +646,9 @@ pub(crate) async fn restart_running_php_workers(
     track: &str,
     progress: ResourceRestartProgress,
 ) -> Result<JobSuccess, DaemonError> {
-    let database = Database::open(paths)?;
-    let frankenphp = match php_restart_pair(&database, track) {
-        Ok(frankenphp) => frankenphp,
+    let mut database = Database::open(paths)?;
+    let (frankenphp, keys) = match require_php_restart_eligible(paths, &database, track) {
+        Ok(targets) => targets,
         Err(DaemonError::ManagedResourceCommand(
             ManagedResourceCommandError::TrackNotInstalled { .. },
         )) => {
@@ -667,7 +660,6 @@ pub(crate) async fn restart_running_php_workers(
         }
         Err(error) => return Err(error),
     };
-    let keys = php_restart_worker_keys(paths, track)?;
     frankenphp_adapter()?.validate_installation(&frankenphp)?;
     progress.log(format!(
         "warning: Requests to Projects on PHP track {track} may receive a 502 Bad Gateway while their workers restart."
@@ -680,7 +672,9 @@ pub(crate) async fn restart_running_php_workers(
                 "Restarting PHP worker {runtime_key} and waiting for readiness"
             ))
             .await;
-        if let Err(source) = restart_php_worker(paths, &runtime_key, &frankenphp).await {
+        if let Err(source) =
+            restart_php_worker(paths, &mut database, &runtime_key, &frankenphp).await
+        {
             let error = DaemonError::PhpWorkerRestartFailed {
                 log: paths.worker_log(&runtime_key),
                 runtime_key: runtime_key.clone(),
@@ -704,10 +698,11 @@ pub(crate) async fn restart_running_php_workers(
 
 async fn restart_php_worker(
     paths: &PvPaths,
+    database: &mut Database,
     runtime_key: &str,
     release: &Utf8Path,
 ) -> Result<(), DaemonError> {
-    let worker = active_worker_plan(&Database::open(paths)?, runtime_key)?.ok_or_else(|| {
+    let worker = active_worker_plan(database, runtime_key)?.ok_or_else(|| {
         DaemonError::unexpected(format!(
             "PHP worker {runtime_key} is missing its assigned port"
         ))
@@ -735,12 +730,12 @@ async fn restart_php_worker(
     .map_err(|failure| match failure {
         Rollback { error, .. } | PreservePending(error) => error,
     })?;
-    record_runtime_observed(
-        paths,
+    database.record_runtime_observed_snapshot(
         RuntimeSubject::php_worker(runtime_key),
         RuntimeObservedStatus::Running,
         Some("PHP worker is ready"),
-    )
+    )?;
+    Ok(())
 }
 
 async fn reconcile_planned_worker(
@@ -803,10 +798,6 @@ fn required_worker_release(
             error,
         )
     })
-}
-
-fn usize_as_u64(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 /// The Gateway is ready once it answers its health route over HTTP and HTTPS, with a certificate

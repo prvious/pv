@@ -24,7 +24,9 @@ use crate::reconciliation::{
     EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
     RunningReconciliation,
 };
-use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog};
+use crate::structured_log::{
+    self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, usize_as_u64,
+};
 use crate::{DaemonError, GatewayListenerHolder};
 use platform::clock::{self, Limit};
 use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, JobDownloadProgress, write_line};
@@ -92,43 +94,26 @@ impl JobSuccess {
     }
 }
 
-struct FailedUpdateJob {
-    error: Box<DaemonError>,
-    subject: JobDiagnosticSubject,
-}
-
-impl FailedUpdateJob {
-    fn new(error: DaemonError, subject: JobDiagnosticSubject) -> Self {
-        Self {
-            error: Box::new(error),
-            subject,
-        }
-    }
-
-    fn with_blocked_tracks(self, blocked_tracks: String) -> Self {
-        if blocked_tracks.is_empty() {
-            return self;
-        }
-        Self::new(
-            DaemonError::ManagedResourceUpdateWithBlockedTracks {
-                source: self.error,
-                blocked_tracks,
-            },
-            self.subject,
-        )
-    }
-}
-
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct DaemonDownloadProgress {
     sender: Option<Sender<ForegroundJobEvent>>,
-    phase_log: Option<Arc<ReconciliationPhaseLog>>,
+    phase_log: Arc<ReconciliationPhaseLog>,
     manifest_snapshot: Arc<OnceLock<resources::Result<resources::ArtifactManifest>>>,
     install_failures: Arc<Mutex<BTreeMap<String, String>>>,
     suppress_operation_phases: bool,
 }
 
 impl DaemonDownloadProgress {
+    fn new(log: ReconciliationPhaseLog, sender: Option<Sender<ForegroundJobEvent>>) -> Self {
+        Self {
+            sender,
+            phase_log: Arc::new(log),
+            manifest_snapshot: Arc::default(),
+            install_failures: Arc::default(),
+            suppress_operation_phases: false,
+        }
+    }
+
     pub(crate) fn set_install_failure(&self, label: String, failure: Option<String>) {
         let mut failures = self
             .install_failures
@@ -201,22 +186,16 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
     }
 
     fn operation_started(&self, operation: resources::ResourceOperation<'_>) {
-        let Some(phase_log) = &self.phase_log else {
-            return;
-        };
-        phase_log.report_progress(resource_operation_phase(operation));
+        self.phase_log
+            .report_progress(resource_operation_phase(operation));
     }
 
     fn manifest_warning(&self, warning: &str) {
-        if let Some(phase_log) = &self.phase_log {
-            phase_log.artifact_manifest_warning(warning);
-        }
+        self.phase_log.artifact_manifest_warning(warning);
     }
 
     fn operation_finished(&self, event: resources::ResourceOperationEvent<'_>) {
-        let Some(phase_log) = &self.phase_log else {
-            return;
-        };
+        let phase_log = &self.phase_log;
         if self.suppress_operation_phases {
             // The owning phase already times this work, but a cached-manifest fallback still
             // has to be reported, so it is recorded as a plain diagnostic instead.
@@ -302,14 +281,12 @@ pub(crate) async fn run_job(
                 } else {
                     require_resource_restart_eligible(paths, &database, name, track)?;
                 }
-                let job = database.start_job(kind, scope)?;
-                structured_log::job_started(paths, &job.id, kind, scope);
-                Ok(job.id)
+                Ok(database.start_job(kind, scope)?)
             });
             restart_database = Some(database);
             result
         }
-        _ => queue.enqueue(request.clone()),
+        _ => queue.enqueue(request),
     };
     let queued = match admission {
         Ok(EnqueueResult::Queued(queued)) => queued,
@@ -505,13 +482,8 @@ async fn complete_running_background_reconciliation_job(
     let result = complete_job(
         &running,
         runtime_catalog,
-        None,
-        ReconciliationJobOptions {
-            gateway_listeners,
-            discard_obsolete_project: true,
-            hooks: running.hooks(),
-            shutdown,
-        },
+        gateway_listeners,
+        JobSource::Background(shutdown),
     )
     .await;
     running.finish();
@@ -522,29 +494,18 @@ fn enqueue_foreground_reconciliation_job(
     queue: &Arc<ReconciliationQueue>,
     scope: &ReconciliationScope,
 ) -> Result<EnqueueResult, DaemonError> {
-    require_project_scope_exists(&queue.paths, scope)?;
-    let result = queue.enqueue(QueueRequest::Reconcile(scope.clone()))?;
-    if matches!(&result, EnqueueResult::Coalesced(_)) {
-        require_project_scope_exists(&queue.paths, scope)?;
-    }
-
-    Ok(result)
-}
-
-fn require_project_scope_exists(
-    paths: &PvPaths,
-    scope: &ReconciliationScope,
-) -> Result<(), DaemonError> {
-    if let ReconciliationScope::Project { id } = scope
-        && !project_exists(paths, id.as_str())?
-    {
-        return Err(StateError::ProjectNotFound {
-            target: id.to_string(),
+    let require_project = || -> Result<(), StateError> {
+        if let ReconciliationScope::Project { id } = scope {
+            Database::open(&queue.paths)?.require_project(id.as_str())?;
         }
-        .into());
+        Ok(())
+    };
+    require_project()?;
+    let result = queue.enqueue(QueueRequest::Reconcile(scope.clone()))?;
+    if matches!(result, EnqueueResult::Coalesced(_)) {
+        require_project()?;
     }
-
-    Ok(())
+    Ok(result)
 }
 
 async fn wait_for_foreground_turn<Stream>(
@@ -648,11 +609,8 @@ async fn stream_foreground_job(
         complete_job(
             &running,
             runtime_catalog,
-            streaming.then_some((sender, phase_sender)),
-            ReconciliationJobOptions {
-                hooks: running.hooks(),
-                ..ReconciliationJobOptions::new(gateway_listeners)
-            },
+            gateway_listeners,
+            JobSource::Foreground(streaming.then_some((sender, phase_sender))),
         )
         .await
         .map_err(JobError::into_error)
@@ -843,126 +801,6 @@ where
     }
 }
 
-async fn apply_update(
-    paths: &PvPaths,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-    phase_log: &ReconciliationPhaseLog,
-    options: ReconciliationJobOptions<'_>,
-) -> Result<JobSuccess, FailedUpdateJob> {
-    let gateway_listeners = options.gateway_listeners;
-    let assessment_failure =
-        |error| FailedUpdateJob::new(error, JobDiagnosticSubject::UpdateAssessment);
-    let ManagedResourceUpdateReport {
-        installed_count,
-        update,
-        failure,
-    } = crate::managed_resources::update_installed_with_progress(
-        paths.clone(),
-        runtime_catalog,
-        progress.clone(),
-    )
-    .await
-    .map_err(assessment_failure)?;
-
-    let blocked_tracks = update.blocked_tracks.join("; ");
-    let updated_count = update.installs.len();
-    if updated_count == 0 {
-        if let Some(error) = failure {
-            return Err(assessment_failure(error).with_blocked_tracks(blocked_tracks));
-        }
-        let summary = if !blocked_tracks.is_empty() {
-            blocked_tracks
-        } else if installed_count == 0 {
-            "none installed".to_owned()
-        } else {
-            "current".to_owned()
-        };
-        return Ok(JobSuccess {
-            summary,
-            coverage: Vec::new(),
-        });
-    }
-
-    // Even a partial update can leave running processes on replaced artifacts.
-    let mut subject = JobDiagnosticSubject::SystemReconciliation;
-    let reconciliation = complete_system_reconciliation_with_progress(
-        paths,
-        runtime_catalog,
-        progress,
-        phase_log,
-        options,
-        Some(&mut subject),
-    )
-    .await;
-    if let Some(source) = failure {
-        let mut error = DaemonError::ManagedResourcePartialUpdateFailed {
-            update,
-            source: Box::new(source),
-        };
-        if let Err(reconciliation) = reconciliation {
-            error = DaemonError::PartialUpdateReconciliationFailed {
-                source: Box::new(error),
-                reconciliation: Box::new(reconciliation),
-            };
-        }
-        return Err(assessment_failure(error).with_blocked_tracks(blocked_tracks));
-    }
-
-    let mut completed = match reconciliation {
-        Ok(completed) => completed,
-        Err(error) => {
-            return Err(compensate_caddy_update_failure(
-                paths,
-                gateway_listeners,
-                &update,
-                error,
-                subject,
-                phase_log,
-            )
-            .await
-            .with_blocked_tracks(blocked_tracks));
-        }
-    };
-    completed.summary = format!(
-        "updated {updated_count} artifact(s); reconciled: {}",
-        completed.summary
-    );
-    if !blocked_tracks.is_empty() {
-        completed.summary.push_str("; ");
-        completed.summary.push_str(&blocked_tracks);
-    }
-    Ok(completed)
-}
-
-async fn compensate_caddy_update_failure(
-    paths: &PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    update: &ManagedResourceUpdate,
-    original_error: DaemonError,
-    subject: JobDiagnosticSubject,
-    phase_log: &ReconciliationPhaseLog,
-) -> FailedUpdateJob {
-    let recovery = match update.rollback_caddy(paths) {
-        Ok(false) => return FailedUpdateJob::new(original_error, subject),
-        Ok(true) => reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await,
-        Err(error) => Err(error.into()),
-    };
-    match recovery {
-        Ok(_) if subject == JobDiagnosticSubject::GatewayRuntime => {
-            FailedUpdateJob::new(original_error, JobDiagnosticSubject::UpdateAssessment)
-        }
-        Ok(_) => FailedUpdateJob::new(original_error, subject),
-        Err(error) => FailedUpdateJob::new(
-            DaemonError::CaddyUpdateCompensationFailed {
-                source: Box::new(original_error),
-                compensation: Box::new(error),
-            },
-            subject,
-        ),
-    }
-}
-
 /// Refuse drifted dependencies and established resources that are not ready.
 /// New demands without allocations or environment values can still be provisioned.
 fn unready_established_resource_projects<'a>(
@@ -1050,142 +888,44 @@ fn unready_established_resource_projects<'a>(
     Ok(failures)
 }
 
-async fn complete_managed_resource_reconciliation_with_options(
-    paths: &PvPaths,
-    name: &str,
-    track: &str,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-    phase_log: &ReconciliationPhaseLog,
-    hooks: Option<&DaemonHooks>,
-) -> Result<JobSuccess, DaemonError> {
-    let mut database = Database::open(paths)?;
-    let dependent_projects = database.projects_demanding_managed_resource_track(name, track)?;
-    let strict_failures =
-        unready_established_resource_projects(paths, &database, &dependent_projects, name, track)?;
-    let mut skip_projects = BTreeSet::new();
-    for (project, error) in &strict_failures {
-        // Keep the original cause when the recheck finds an already failed Project.
-        if database
-            .project_env_observed_state(&project.id)?
-            .is_none_or(|observed| observed.status != ProjectEnvObservedStatus::Failed)
-        {
-            record_project_env_failure(&mut database, &project.id, &error.to_string())?;
-        }
-        skip_projects.insert(project.id.as_str());
-    }
-
-    let record_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
-    let record_result = reconcile_system_projects(
-        paths,
-        &database.projects()?,
-        &mut database,
-        runtime_catalog,
-        &SystemDemand::default(),
-        ProjectApplyStage::RecordRequirements,
-        &skip_projects,
-    )
-    .await;
-    finish_project_phase(record_timer, &record_result);
-    record_result?;
-
-    let subject = format!("{name}:{track}");
-    let resources_timer = phase_log.start(ReconciliationPhase::Resources, &subject);
-    let resources_result = reconcile_persisted_resource_track(
-        paths,
-        &mut database,
-        name,
-        track,
-        runtime_catalog,
-        &dependent_projects,
-        progress.suppressing_operation_phases(),
-    )
-    .await;
-    resources_timer.finish(
-        match resources_result {
-            Ok((false, _)) => PhaseOutcome::Skipped,
-            Ok((true, _)) => PhaseOutcome::Succeeded,
-            Err(_) => PhaseOutcome::Failed,
-        },
-        &[("resource_count", 1)],
-    );
-    let (_, resource_failures) = resources_result?;
-    for (project_id, error) in &resource_failures {
-        record_project_env_failure(&mut database, project_id, &error.to_string())?;
-        skip_projects.insert(project_id.as_str());
-    }
-
-    let project_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
-    // The staged apply covers established dependents only: Projects that never
-    // demanded this track have no persisted state for it, and recording their
-    // requirements above must not pull them into this scope's apply.
-    let project_result = reconcile_system_projects(
-        paths,
-        &dependent_projects,
-        &mut database,
-        runtime_catalog,
-        &SystemDemand::default(),
-        ProjectApplyStage::CompleteStagedApply(hooks),
-        &skip_projects,
-    )
-    .await;
-    finish_project_phase(project_timer, &project_result);
-    let mut project_report = project_result?;
-    for (project, error) in strict_failures {
-        project_report.fail(project, error);
-    }
-    let resource = format!("Managed Resource {name} track {track} reconciled");
-    let summary = match project_report.summary() {
-        Some(projects) => format!("{resource}; {projects}"),
-        None => resource,
-    };
-    let mut coverage = vec![JobDiagnosticSubject::Resource(ResourceTrack::new(
-        name, track,
-    ))];
-    coverage.extend(project_report.into_project_coverage());
-
-    Ok(JobSuccess { summary, coverage })
-}
-
-struct ReconciliationJobOptions<'a> {
-    gateway_listeners: &'a GatewayListenerHolder,
-    discard_obsolete_project: bool,
-    hooks: Option<&'a DaemonHooks>,
-    /// The startup job's shutdown signal; only the system scope reads it.
-    shutdown: Option<&'a watch::Receiver<bool>>,
-}
-
-impl<'a> ReconciliationJobOptions<'a> {
-    fn new(gateway_listeners: &'a GatewayListenerHolder) -> Self {
-        Self {
-            gateway_listeners,
-            discard_obsolete_project: false,
-            hooks: None,
-            shutdown: None,
-        }
-    }
+enum JobSource<'a> {
+    // A disconnected foreground job still runs, without a subscriber.
+    Foreground(
+        Option<(
+            Sender<ForegroundJobEvent>,
+            watch::Sender<Vec<ReconciliationPhase>>,
+        )>,
+    ),
+    // Only the startup system reconciliation observes shutdown during execution.
+    Background(Option<&'a watch::Receiver<bool>>),
 }
 
 async fn complete_job(
     running: &RunningReconciliation,
     runtime_catalog: &RuntimeCatalog,
-    subscriber: Option<(
-        Sender<ForegroundJobEvent>,
-        watch::Sender<Vec<ReconciliationPhase>>,
-    )>,
-    options: ReconciliationJobOptions<'_>,
+    gateway_listeners: &GatewayListenerHolder,
+    source: JobSource<'_>,
 ) -> Result<JobSuccess, JobError> {
     let paths = running.paths();
     let job_id = running.job_id();
     let kind = running.request().kind();
     let update = matches!(running.request(), QueueRequest::UpdateSystem);
-    let gateway_listeners = options.gateway_listeners;
+    let background = matches!(source, JobSource::Background(_));
+    let (subscriber, shutdown) = match source {
+        JobSource::Foreground(subscriber) => (subscriber, None),
+        JobSource::Background(shutdown) => (None, shutdown),
+    };
     let scope = running.scope();
     let scope_text = scope.to_string();
     let (sender, phases) = subscriber.unzip();
-    let phase_log = Arc::new(
-        ReconciliationPhaseLog::new(paths, job_id, kind, &scope_text).with_progress(phases),
-    );
+    let log = ReconciliationPhaseLog::new(paths, job_id, kind, &scope_text).with_progress(phases);
+    let job = Reconciliation {
+        paths,
+        catalog: runtime_catalog,
+        hooks: running.hooks(),
+        progress: DaemonDownloadProgress::new(log, sender),
+    };
+    let phase_log = &job.progress.phase_log;
     phase_log.completed(
         ReconciliationPhase::Queue,
         "job",
@@ -1193,56 +933,28 @@ async fn complete_job(
         running.queue_wait(),
         &[],
     );
-    let progress = DaemonDownloadProgress {
-        sender,
-        phase_log: Some(Arc::clone(&phase_log)),
-        ..DaemonDownloadProgress::default()
-    };
     let mut failure_subject = None;
     let result = match scope.effective() {
         ReconciliationScope::System if update => {
-            apply_update(paths, runtime_catalog, progress, &phase_log, options)
+            job.apply_update(gateway_listeners, &mut failure_subject)
                 .await
-                .map_err(|failure| {
-                    failure_subject = Some(failure.subject);
-                    *failure.error
-                })
         }
         ReconciliationScope::System => {
-            complete_system_reconciliation_with_progress(
-                paths,
-                runtime_catalog,
-                progress,
-                &phase_log,
-                options,
-                None,
-            )
-            .await
+            job.reconcile_system(gateway_listeners, shutdown, None)
+                .await
         }
         ReconciliationScope::Resource { name, .. } if gateway_runtime_resource(name.as_str()) => {
-            reconcile_gateway_runtimes(paths, gateway_listeners, &phase_log).await
+            reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await
         }
         ReconciliationScope::Resource { name, track } => {
-            complete_managed_resource_reconciliation_with_options(
-                paths,
-                name.as_str(),
-                track.as_str(),
-                runtime_catalog,
-                progress,
-                &phase_log,
-                options.hooks,
-            )
-            .await
+            job.reconcile_resource(name.as_str(), track.as_str()).await
         }
         ReconciliationScope::Project { id } => {
-            complete_project_reconciliation_with_options(
-                paths,
+            job.reconcile_project(
+                gateway_listeners,
                 id.as_str(),
-                runtime_catalog,
-                progress,
-                &phase_log,
+                background,
                 &mut failure_subject,
-                options,
             )
             .await
         }
@@ -1262,7 +974,7 @@ async fn complete_job(
             &[
                 (
                     "total_execution_ms",
-                    duration_milliseconds(running.execution_elapsed()),
+                    structured_log::elapsed_milliseconds(running.execution_elapsed()),
                 ),
                 ("coverage_count", usize_as_u64(coverage_count)),
             ],
@@ -1334,200 +1046,450 @@ fn record_job_result(
     Err(failed(error, recording_error))
 }
 
-async fn complete_system_reconciliation_with_progress(
-    paths: &PvPaths,
-    runtime_catalog: &RuntimeCatalog,
+/// An update or a promoted project continues the same job, sharing its manifest and phases.
+struct Reconciliation<'a> {
+    paths: &'a PvPaths,
+    catalog: &'a RuntimeCatalog,
+    hooks: Option<&'a DaemonHooks>,
     progress: DaemonDownloadProgress,
-    phase_log: &ReconciliationPhaseLog,
-    options: ReconciliationJobOptions<'_>,
-    mut failure_subject: Option<&mut JobDiagnosticSubject>,
-) -> Result<JobSuccess, DaemonError> {
-    let gateway_listeners = options.gateway_listeners;
-    // Worktree discovery links, moves, and unlinks Projects, so it runs before PV reads them.
-    if let Some(context) = options.hooks {
-        context.stop_obsolete().await?;
-    }
-    crate::worktrees::discover_worktrees(paths, options.hooks)?;
-    let discovery_timer = phase_log.start(ReconciliationPhase::DemandDiscovery, "linked_projects");
-    let discovery_result = SystemDemand::discover(paths);
-    finish_demand_discovery_phase(discovery_timer, &discovery_result);
-    let mut demand = discovery_result?;
-
-    let install = async |demand: &SystemDemand, progress: &DaemonDownloadProgress| {
-        let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
-        let result = reconcile_system_resources(
-            paths,
-            runtime_catalog,
-            &demand.tracks,
-            progress.clone().suppressing_operation_phases(),
-        )
-        .await;
-        timer.finish(PhaseOutcome::from_succeeded(result.is_ok()), &[]);
-        result
-    };
-    let mut resources_progress = progress.clone();
-    let mut resources_result = install(&demand, &resources_progress).await;
-    // Retry the install once before applying the Projects. No Project Apply downloads, so a
-    // retry after one could never recover the apply that needed the artifact. The retry is its
-    // own timed phase and suppresses nested operation records, so the log stays coherent. If it
-    // still fails, the later read-only check decides whether current applied demand still needs it.
-    // Skip the retry when shutdown was already requested: a second blocking download would
-    // hold the shutdown drain with no one left to consume its result.
-    let shutdown_requested = options.shutdown.is_some_and(|shutdown| *shutdown.borrow());
-    if resources_result.is_err() && !shutdown_requested {
-        resources_progress = progress.retrying_manifest_snapshot();
-        resources_result = install(&demand, &resources_progress).await;
-    }
-    if demand.discover_new_projects(paths)? {
-        resources_result = install(&demand, &resources_progress).await;
-    }
-    let mut database = Database::open(paths)?;
-    let projects = database.projects()?;
-    let project_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
-    let project_result = reconcile_system_projects(
-        paths,
-        &projects,
-        &mut database,
-        runtime_catalog,
-        &demand,
-        ProjectApplyStage::CompleteStagedApply(options.hooks),
-        &BTreeSet::new(),
-    )
-    .await;
-    finish_project_phase(project_timer, &project_result);
-    drop(database);
-    let cleanup_result = stop_undemanded_system_resource_runtimes(paths, runtime_catalog).await;
-    if resources_result.is_err()
-        || project_result
-            .as_ref()
-            .is_ok_and(|report| !report.failures.is_empty())
-    {
-        resources_result = verify_system_resources_after_project_application(
-            paths,
-            runtime_catalog,
-            project_result.as_ref().ok(),
-            &progress,
-        );
-    }
-    if let Some(subject) = failure_subject.as_deref_mut() {
-        *subject = JobDiagnosticSubject::GatewayRuntime;
-    }
-    let gateway_result = reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await;
-    // The Gateway now runs without removed worktrees' routes, so their data can go. Cleanup keeps
-    // its failures on the cleanup list instead of failing this job.
-    if gateway_result.is_ok() {
-        // Git or a terminal unlink may have changed since discovery's initial barrier.
-        // A stopped group, not a removed Project row, admits allocation deletion.
-        if let Some(context) = options.hooks {
-            context.stop_obsolete().await?;
-        }
-        if let Err(error) =
-            crate::managed_resources::clean_up_removed_allocations(paths, runtime_catalog).await
-        {
-            structured_log::worktree_cleanup_failed(paths, &error.to_string());
-        }
-    }
-    let (project_report, gateway) = match (
-        resources_result,
-        project_result,
-        cleanup_result,
-        gateway_result,
-    ) {
-        (Ok(()), Ok(project_report), Ok(()), Ok(gateway)) => (project_report, gateway),
-        (resources, projects, cleanup, gateway) => {
-            // Project failures alone narrow successful coverage. Include them when another
-            // phase fails the job, preserving the order in which the phases ran.
-            let mut failures = Vec::new();
-            failures.extend(resources.err());
-            match projects {
-                Ok(report) => failures.extend(report.failures),
-                Err(error) => failures.push(error),
-            }
-            failures.extend(cleanup.err());
-            if !failures.is_empty()
-                && let Some(subject) = failure_subject
-            {
-                *subject = JobDiagnosticSubject::SystemReconciliation;
-            }
-            failures.extend(gateway.err());
-            return Err(combined_system_reconciliation_error(failures));
-        }
-    };
-    if let Some(subject) = failure_subject {
-        *subject = JobDiagnosticSubject::SystemReconciliation;
-    }
-    project_report.complete_system(paths, gateway)
 }
 
-async fn complete_project_reconciliation_with_options(
-    paths: &PvPaths,
-    id: &str,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-    phase_log: &ReconciliationPhaseLog,
-    failure_subject: &mut Option<JobDiagnosticSubject>,
-    options: ReconciliationJobOptions<'_>,
-) -> Result<JobSuccess, DaemonError> {
-    if options.discard_obsolete_project && !project_exists(paths, id)? {
-        phase_log.skipped(ReconciliationPhase::ProjectApply, id, &[]);
-        return Ok(JobSuccess {
-            summary: "Project was removed before background reconciliation; skipped".to_owned(),
-            coverage: Vec::new(),
-        });
-    }
-    let gateway_listeners = options.gateway_listeners;
-    let project_result = reconcile_project_env_and_missing_resources_with_progress(
-        paths,
-        id,
-        runtime_catalog,
-        progress.clone(),
-        phase_log,
-        options.hooks,
-    )
-    .await;
-    let project_env_summary = match project_result {
-        Ok(summary) => summary,
-        Err(project_error) => {
-            return match reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await {
-                Ok(_summary) => Err(project_error),
-                Err(gateway_error) => Err(combined_system_reconciliation_error(vec![
-                    project_error,
-                    gateway_error,
-                ])),
+impl Reconciliation<'_> {
+    async fn apply_update(
+        &self,
+        gateway_listeners: &GatewayListenerHolder,
+        failure_subject: &mut Option<JobDiagnosticSubject>,
+    ) -> Result<JobSuccess, DaemonError> {
+        *failure_subject = Some(JobDiagnosticSubject::UpdateAssessment);
+        let ManagedResourceUpdateReport {
+            installed_count,
+            update,
+            failure,
+        } = crate::managed_resources::update_installed_with_progress(
+            self.paths.clone(),
+            self.catalog,
+            self.progress.clone(),
+        )
+        .await?;
+
+        let blocked_tracks = update.blocked_tracks.join("; ");
+        let updated_count = update.installs.len();
+        if updated_count == 0 {
+            if let Some(error) = failure {
+                return Err(with_blocked_tracks(error, blocked_tracks));
+            }
+            let summary = if !blocked_tracks.is_empty() {
+                blocked_tracks
+            } else if installed_count == 0 {
+                "none installed".to_owned()
+            } else {
+                "current".to_owned()
             };
+            return Ok(JobSuccess {
+                summary,
+                coverage: Vec::new(),
+            });
         }
-    };
-    let gateway_outcome =
-        reconcile_project_gateway_runtimes(paths, gateway_listeners, id, phase_log).await?;
-    let (gateway_summary, gateway_evaluated) = match gateway_outcome {
-        ProjectGatewayReconciliationOutcome::Reconciled {
-            summary,
-            gateway_evaluated,
-        } => (summary, gateway_evaluated),
-        ProjectGatewayReconciliationOutcome::PromoteSystem => {
-            *failure_subject = Some(JobDiagnosticSubject::SystemReconciliation);
-            return complete_system_reconciliation_with_progress(
-                paths,
-                runtime_catalog,
-                progress,
-                phase_log,
-                options,
-                None,
-            )
+
+        // Even a partial update can leave running processes on replaced artifacts.
+        let mut subject = JobDiagnosticSubject::SystemReconciliation;
+        let reconciliation = self
+            .reconcile_system(gateway_listeners, None, Some(&mut subject))
             .await;
+        if let Some(source) = failure {
+            let mut error = DaemonError::ManagedResourcePartialUpdateFailed {
+                update,
+                source: Box::new(source),
+            };
+            if let Err(reconciliation) = reconciliation {
+                error = DaemonError::PartialUpdateReconciliationFailed {
+                    source: Box::new(error),
+                    reconciliation: Box::new(reconciliation),
+                };
+            }
+            return Err(with_blocked_tracks(error, blocked_tracks));
         }
-    };
-    let summary = if gateway_summary == CADDY_NOT_INSTALLED {
-        project_env_summary.message.to_string()
-    } else {
-        format!("{}; {gateway_summary}", project_env_summary.message)
-    };
-    let mut coverage = vec![JobDiagnosticSubject::Project(id.to_owned())];
-    if gateway_evaluated {
-        coverage.push(JobDiagnosticSubject::GatewayRuntime);
+
+        let mut completed = match reconciliation {
+            Ok(completed) => completed,
+            Err(mut error) => {
+                match self.recover_caddy(gateway_listeners, &update).await {
+                    Ok(true) if subject == JobDiagnosticSubject::GatewayRuntime => {
+                        subject = JobDiagnosticSubject::UpdateAssessment;
+                    }
+                    Err(compensation) => {
+                        error = DaemonError::CaddyUpdateCompensationFailed {
+                            source: Box::new(error),
+                            compensation: Box::new(compensation),
+                        };
+                    }
+                    Ok(_) => {}
+                }
+                *failure_subject = Some(subject);
+                return Err(with_blocked_tracks(error, blocked_tracks));
+            }
+        };
+        completed.summary = format!(
+            "updated {updated_count} artifact(s); reconciled: {}",
+            completed.summary
+        );
+        if !blocked_tracks.is_empty() {
+            completed.summary.push_str("; ");
+            completed.summary.push_str(&blocked_tracks);
+        }
+        Ok(completed)
     }
 
-    Ok(JobSuccess { summary, coverage })
+    async fn recover_caddy(
+        &self,
+        listeners: &GatewayListenerHolder,
+        update: &ManagedResourceUpdate,
+    ) -> Result<bool, DaemonError> {
+        let rolled_back = update.rollback_caddy(self.paths)?;
+        if rolled_back {
+            reconcile_gateway_runtimes(self.paths, listeners, &self.progress.phase_log).await?;
+        }
+        Ok(rolled_back)
+    }
+
+    async fn reconcile_system(
+        &self,
+        gateway_listeners: &GatewayListenerHolder,
+        shutdown: Option<&watch::Receiver<bool>>,
+        mut failure_subject: Option<&mut JobDiagnosticSubject>,
+    ) -> Result<JobSuccess, DaemonError> {
+        let paths = self.paths;
+        let phase_log = &self.progress.phase_log;
+        // Worktree discovery links, moves, and unlinks Projects, so it runs before PV reads them.
+        if let Some(context) = self.hooks {
+            context.stop_obsolete().await?;
+        }
+        crate::worktrees::discover_worktrees(paths, self.hooks)?;
+        let discovery_timer =
+            phase_log.start(ReconciliationPhase::DemandDiscovery, "linked_projects");
+        let discovery_result = SystemDemand::discover(paths);
+        finish_demand_discovery_phase(discovery_timer, &discovery_result);
+        let mut demand = discovery_result?;
+
+        let install = async |demand: &SystemDemand, progress: &DaemonDownloadProgress| {
+            let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
+            let result = reconcile_system_resources(
+                paths,
+                self.catalog,
+                &demand.tracks,
+                progress.clone().suppressing_operation_phases(),
+            )
+            .await;
+            timer.finish(PhaseOutcome::from_succeeded(result.is_ok()), &[]);
+            result
+        };
+        let mut resources_progress = self.progress.clone();
+        let mut resources_result = install(&demand, &resources_progress).await;
+        // Retry the install once before applying the Projects. No Project Apply downloads, so a
+        // retry after one could never recover the apply that needed the artifact. The retry is its
+        // own timed phase and suppresses nested operation records, so the log stays coherent. If it
+        // still fails, the later read-only check decides whether current applied demand still needs it.
+        // Skip the retry when shutdown was already requested: a second blocking download would
+        // hold the shutdown drain with no one left to consume its result.
+        let shutdown_requested = shutdown.is_some_and(|shutdown| *shutdown.borrow());
+        if resources_result.is_err() && !shutdown_requested {
+            resources_progress = self.progress.retrying_manifest_snapshot();
+            resources_result = install(&demand, &resources_progress).await;
+        }
+        if demand.discover_new_projects(paths)? {
+            resources_result = install(&demand, &resources_progress).await;
+        }
+        let mut database = Database::open(paths)?;
+        let projects = database.projects()?;
+        let project_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
+        let project_result = reconcile_system_projects(
+            paths,
+            &projects,
+            &mut database,
+            self.catalog,
+            &demand,
+            ProjectApplyStage::CompleteStagedApply(self.hooks),
+            &BTreeSet::new(),
+        )
+        .await;
+        finish_project_phase(project_timer, &project_result);
+        drop(database);
+        let cleanup_result = stop_undemanded_system_resource_runtimes(paths, self.catalog).await;
+        if resources_result.is_err()
+            || project_result
+                .as_ref()
+                .is_ok_and(|report| !report.failures.is_empty())
+        {
+            resources_result = verify_system_resources_after_project_application(
+                paths,
+                self.catalog,
+                project_result.as_ref().ok(),
+                &self.progress,
+            );
+        }
+        if let Some(subject) = failure_subject.as_deref_mut() {
+            *subject = JobDiagnosticSubject::GatewayRuntime;
+        }
+        let gateway_result = reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await;
+        // The Gateway now runs without removed worktrees' routes, so their data can go. Cleanup keeps
+        // its failures on the cleanup list instead of failing this job.
+        if gateway_result.is_ok() {
+            // Git or a terminal unlink may have changed since discovery's initial barrier.
+            // A stopped group, not a removed Project row, admits allocation deletion.
+            if let Some(context) = self.hooks {
+                context.stop_obsolete().await?;
+            }
+            if let Err(error) =
+                crate::managed_resources::clean_up_removed_allocations(paths, self.catalog).await
+            {
+                structured_log::worktree_cleanup_failed(paths, &error.to_string());
+            }
+        }
+        let (project_report, gateway) = match (
+            resources_result,
+            project_result,
+            cleanup_result,
+            gateway_result,
+        ) {
+            (Ok(()), Ok(project_report), Ok(()), Ok(gateway)) => (project_report, gateway),
+            (resources, projects, cleanup, gateway) => {
+                // Project failures alone narrow successful coverage. Include them when another
+                // phase fails the job, preserving the order in which the phases ran.
+                let mut failures = Vec::new();
+                failures.extend(resources.err());
+                match projects {
+                    Ok(report) => failures.extend(report.failures),
+                    Err(error) => failures.push(error),
+                }
+                failures.extend(cleanup.err());
+                if !failures.is_empty()
+                    && let Some(subject) = failure_subject
+                {
+                    *subject = JobDiagnosticSubject::SystemReconciliation;
+                }
+                failures.extend(gateway.err());
+                return Err(combined_system_reconciliation_error(failures));
+            }
+        };
+        if let Some(subject) = failure_subject {
+            *subject = JobDiagnosticSubject::SystemReconciliation;
+        }
+        project_report.complete_system(paths, gateway)
+    }
+
+    async fn reconcile_resource(&self, name: &str, track: &str) -> Result<JobSuccess, DaemonError> {
+        let paths = self.paths;
+        let phase_log = &self.progress.phase_log;
+        let mut database = Database::open(paths)?;
+        let dependent_projects = database.projects_demanding_managed_resource_track(name, track)?;
+        let strict_failures = unready_established_resource_projects(
+            paths,
+            &database,
+            &dependent_projects,
+            name,
+            track,
+        )?;
+        let mut skip_projects = BTreeSet::new();
+        for (project, error) in &strict_failures {
+            // Keep the original cause when the recheck finds an already failed Project.
+            if database
+                .project_env_observed_state(&project.id)?
+                .is_none_or(|observed| observed.status != ProjectEnvObservedStatus::Failed)
+            {
+                record_project_env_failure(&mut database, &project.id, &error.to_string())?;
+            }
+            skip_projects.insert(project.id.as_str());
+        }
+
+        let record_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
+        let record_result = reconcile_system_projects(
+            paths,
+            &database.projects()?,
+            &mut database,
+            self.catalog,
+            &SystemDemand::default(),
+            ProjectApplyStage::RecordRequirements,
+            &skip_projects,
+        )
+        .await;
+        finish_project_phase(record_timer, &record_result);
+        record_result?;
+
+        let subject = format!("{name}:{track}");
+        let resources_timer = phase_log.start(ReconciliationPhase::Resources, &subject);
+        let resources_result = reconcile_persisted_resource_track(
+            paths,
+            &mut database,
+            name,
+            track,
+            self.catalog,
+            &dependent_projects,
+            self.progress.clone().suppressing_operation_phases(),
+        )
+        .await;
+        resources_timer.finish(
+            match resources_result {
+                Ok((false, _)) => PhaseOutcome::Skipped,
+                Ok((true, _)) => PhaseOutcome::Succeeded,
+                Err(_) => PhaseOutcome::Failed,
+            },
+            &[("resource_count", 1)],
+        );
+        let (_, resource_failures) = resources_result?;
+        for (project_id, error) in &resource_failures {
+            record_project_env_failure(&mut database, project_id, &error.to_string())?;
+            skip_projects.insert(project_id.as_str());
+        }
+
+        let project_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
+        // The staged apply covers established dependents only: Projects that never
+        // demanded this track have no persisted state for it, and recording their
+        // requirements above must not pull them into this scope's apply.
+        let project_result = reconcile_system_projects(
+            paths,
+            &dependent_projects,
+            &mut database,
+            self.catalog,
+            &SystemDemand::default(),
+            ProjectApplyStage::CompleteStagedApply(self.hooks),
+            &skip_projects,
+        )
+        .await;
+        finish_project_phase(project_timer, &project_result);
+        let mut project_report = project_result?;
+        for (project, error) in strict_failures {
+            project_report.fail(project, error);
+        }
+        let resource = format!("Managed Resource {name} track {track} reconciled");
+        let summary = match project_report.summary() {
+            Some(projects) => format!("{resource}; {projects}"),
+            None => resource,
+        };
+        let mut coverage = vec![JobDiagnosticSubject::Resource(ResourceTrack::new(
+            name, track,
+        ))];
+        coverage.extend(project_report.into_project_coverage());
+
+        Ok(JobSuccess { summary, coverage })
+    }
+
+    async fn reconcile_project(
+        &self,
+        gateway_listeners: &GatewayListenerHolder,
+        id: &str,
+        background: bool,
+        failure_subject: &mut Option<JobDiagnosticSubject>,
+    ) -> Result<JobSuccess, DaemonError> {
+        let paths = self.paths;
+        let phase_log = &self.progress.phase_log;
+        if background && !project_exists(paths, id)? {
+            phase_log.skipped(ReconciliationPhase::ProjectApply, id, &[]);
+            return Ok(JobSuccess {
+                summary: "Project was removed before background reconciliation; skipped".to_owned(),
+                coverage: Vec::new(),
+            });
+        }
+        let project_result = self.apply_project_env(id).await;
+        let project_env_summary = match project_result {
+            Ok(summary) => summary,
+            Err(project_error) => {
+                return match reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await {
+                    Ok(_summary) => Err(project_error),
+                    Err(gateway_error) => Err(combined_system_reconciliation_error(vec![
+                        project_error,
+                        gateway_error,
+                    ])),
+                };
+            }
+        };
+        let gateway_outcome =
+            reconcile_project_gateway_runtimes(paths, gateway_listeners, id, phase_log).await?;
+        let (gateway_summary, gateway_evaluated) = match gateway_outcome {
+            ProjectGatewayReconciliationOutcome::Reconciled {
+                summary,
+                gateway_evaluated,
+            } => (summary, gateway_evaluated),
+            ProjectGatewayReconciliationOutcome::PromoteSystem => {
+                *failure_subject = Some(JobDiagnosticSubject::SystemReconciliation);
+                return self.reconcile_system(gateway_listeners, None, None).await;
+            }
+        };
+        let summary = if gateway_summary == CADDY_NOT_INSTALLED {
+            project_env_summary.message.to_string()
+        } else {
+            format!("{}; {gateway_summary}", project_env_summary.message)
+        };
+        let mut coverage = vec![JobDiagnosticSubject::Project(id.to_owned())];
+        if gateway_evaluated {
+            coverage.push(JobDiagnosticSubject::GatewayRuntime);
+        }
+
+        Ok(JobSuccess { summary, coverage })
+    }
+
+    async fn apply_project_env(
+        &self,
+        project_id: &str,
+    ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
+        let paths = self.paths;
+        let phase_log = &self.progress.phase_log;
+        let apply = async |stage| {
+            let timer = phase_log.start(ReconciliationPhase::ProjectApply, project_id);
+            let result = async {
+                apply_project_env(
+                    paths,
+                    &mut Database::open(paths)?,
+                    project_id,
+                    self.catalog,
+                    &SystemDemand::default(),
+                    stage,
+                )
+                .await
+            }
+            .await;
+            timer.finish(
+                PhaseOutcome::from_succeeded(result.is_ok()),
+                &[("project_count", 1)],
+            );
+            result
+        };
+        let recorded = apply(ProjectApplyStage::RecordRequirements).await?;
+        let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
+        let progress = self.progress.clone().suppressing_operation_phases();
+        let installed = install_missing_resource_tracks(
+            paths,
+            self.catalog,
+            &recorded.recorded_tracks,
+            progress.clone(),
+        )
+        .await?;
+
+        // The system repair can fail on an unrelated track. Still apply this Project
+        // and keep its error primary if both fail.
+        let mut repair = Ok(());
+        let outcome = if recorded.requested_php_extensions
+            && missing_gateway_runtime_resource(paths)?
+        {
+            repair =
+                reconcile_system_resources(paths, self.catalog, &BTreeSet::new(), progress).await;
+            PhaseOutcome::from_succeeded(repair.is_ok())
+        } else if installed {
+            PhaseOutcome::Succeeded
+        } else {
+            PhaseOutcome::Skipped
+        };
+        timer.finish(outcome, &[]);
+
+        let applied = apply(ProjectApplyStage::CompleteStagedApply(self.hooks)).await;
+        match (applied, repair) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(source), Err(repair)) => Err(DaemonError::ProjectApplyAfterResourceRepairFailed {
+                source: Box::new(source),
+                repair: Box::new(repair),
+            }),
+        }
+    }
 }
 
 fn finish_project_phase(
@@ -1571,100 +1533,6 @@ fn finish_demand_discovery_phase(
             ("fallback_count", usize_as_u64(fallback_count)),
         ],
     );
-}
-
-fn duration_milliseconds(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-fn usize_as_u64(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
-}
-
-#[cfg(test)]
-pub(crate) async fn reconcile_project_env(
-    paths: &PvPaths,
-    project_id: &str,
-    runtime_catalog: &RuntimeCatalog,
-) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
-    reconcile_project_env_and_missing_resources_with_progress(
-        paths,
-        project_id,
-        runtime_catalog,
-        DaemonDownloadProgress::default(),
-        &ReconciliationPhaseLog::new(
-            paths,
-            "test_job",
-            "reconcile",
-            &format!("project:{project_id}"),
-        ),
-        None,
-    )
-    .await
-}
-
-async fn reconcile_project_env_and_missing_resources_with_progress(
-    paths: &PvPaths,
-    project_id: &str,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-    phase_log: &ReconciliationPhaseLog,
-    hooks: Option<&DaemonHooks>,
-) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
-    let apply = async |stage| {
-        let timer = phase_log.start(ReconciliationPhase::ProjectApply, project_id);
-        let result = async {
-            apply_project_env(
-                paths,
-                &mut Database::open(paths)?,
-                project_id,
-                runtime_catalog,
-                &SystemDemand::default(),
-                stage,
-            )
-            .await
-        }
-        .await;
-        timer.finish(
-            PhaseOutcome::from_succeeded(result.is_ok()),
-            &[("project_count", 1)],
-        );
-        result
-    };
-    let recorded = apply(ProjectApplyStage::RecordRequirements).await?;
-    let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
-    let progress = progress.suppressing_operation_phases();
-    let installed = install_missing_resource_tracks(
-        paths,
-        runtime_catalog,
-        &recorded.recorded_tracks,
-        progress.clone(),
-    )
-    .await?;
-
-    // The system repair can fail on an unrelated track. Still apply this Project
-    // and keep its error primary if both fail.
-    let mut repair = Ok(());
-    let outcome = if recorded.requested_php_extensions && missing_gateway_runtime_resource(paths)? {
-        repair =
-            reconcile_system_resources(paths, runtime_catalog, &BTreeSet::new(), progress).await;
-        PhaseOutcome::from_succeeded(repair.is_ok())
-    } else if installed {
-        PhaseOutcome::Succeeded
-    } else {
-        PhaseOutcome::Skipped
-    };
-    timer.finish(outcome, &[]);
-
-    let applied = apply(ProjectApplyStage::CompleteStagedApply(hooks)).await;
-    match (applied, repair) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(error),
-        (Err(source), Err(repair)) => Err(DaemonError::ProjectApplyAfterResourceRepairFailed {
-            source: Box::new(source),
-            repair: Box::new(repair),
-        }),
-    }
 }
 
 fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool, DaemonError> {
@@ -1804,6 +1672,17 @@ fn verify_system_resources_after_project_application(
     verify_system_resource_installations(paths, &database, catalog, demand, progress)
 }
 
+fn with_blocked_tracks(error: DaemonError, blocked_tracks: String) -> DaemonError {
+    if blocked_tracks.is_empty() {
+        error
+    } else {
+        DaemonError::ManagedResourceUpdateWithBlockedTracks {
+            source: Box::new(error),
+            blocked_tracks,
+        }
+    }
+}
+
 fn combined_system_reconciliation_error(mut failures: Vec<DaemonError>) -> DaemonError {
     if failures.len() == 1 {
         failures.remove(0)
@@ -1909,17 +1788,16 @@ pub(crate) mod tests {
     use super::{
         DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL, FOREGROUND_JOB_PROGRESS_BUFFER,
         FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJobEvent, JobDownloadProgress, JobError,
-        JobSuccess, ReconciliationJobOptions, RuntimeCatalog, ScheduledReconciliation,
-        apply_project_env, complete_managed_resource_reconciliation_with_options,
-        complete_project_reconciliation_with_options,
-        complete_queued_background_reconciliation_job,
-        complete_system_reconciliation_with_progress, enqueue_background_reconciliation_job,
-        enqueue_foreground_reconciliation_job, reconcile_project_env, reconcile_system_projects,
+        JobSuccess, Reconciliation, RuntimeCatalog, ScheduledReconciliation, apply_project_env,
+        complete_queued_background_reconciliation_job, enqueue_background_reconciliation_job,
+        enqueue_foreground_reconciliation_job, reconcile_system_projects,
         record_background_reconciliation_error, run_job, stop_undemanded_system_resource_runtimes,
         stream_progress, unready_established_resource_projects, wait_for_background_turn,
         wait_for_foreground_turn, write_job_result,
     };
-    use crate::project_env::{ProjectApplyStage, SystemDemand, discover_project_demand};
+    use crate::project_env::{
+        ProjectApplyStage, ProjectEnvReconciliationSummary, SystemDemand, discover_project_demand,
+    };
     use crate::reconciliation::tests::queued;
     use crate::reconciliation::{
         EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
@@ -3101,7 +2979,7 @@ pub(crate) mod tests {
             &paths,
             &catalog,
             None,
-            &DaemonDownloadProgress::default(),
+            &download_progress(&paths),
         );
 
         assert!(
@@ -4569,21 +4447,49 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    fn reconciliation<'a>(
+        paths: &'a PvPaths,
+        catalog: &'a RuntimeCatalog,
+        job: &str,
+        scope: &str,
+    ) -> Reconciliation<'a> {
+        let log = ReconciliationPhaseLog::new(paths, job, "reconcile", scope);
+        Reconciliation {
+            paths,
+            catalog,
+            hooks: None,
+            progress: DaemonDownloadProgress::new(log, None),
+        }
+    }
+
+    pub(crate) fn download_progress(paths: &PvPaths) -> DaemonDownloadProgress {
+        let log = ReconciliationPhaseLog::new(paths, "test_job", "reconcile", "system");
+        DaemonDownloadProgress::new(log, None)
+    }
+
+    pub(crate) async fn reconcile_project_env(
+        paths: &PvPaths,
+        project_id: &str,
+        catalog: &RuntimeCatalog,
+    ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
+        reconciliation(paths, catalog, "test_job", &format!("project:{project_id}"))
+            .apply_project_env(project_id)
+            .await
+    }
+
     async fn reconcile_linked_project(
         paths: &PvPaths,
         listeners: &GatewayListenerHolder,
         id: &str,
         job: &str,
     ) -> Result<JobSuccess, DaemonError> {
-        complete_project_reconciliation_with_options(
+        reconciliation(
             paths,
-            id,
             &RuntimeCatalog::production()?,
-            DaemonDownloadProgress::default(),
-            &ReconciliationPhaseLog::new(paths, job, "reconcile", &format!("project:{id}")),
-            &mut None,
-            ReconciliationJobOptions::new(listeners),
+            job,
+            &format!("project:{id}"),
         )
+        .reconcile_project(listeners, id, false, &mut None)
         .await
     }
 
@@ -4686,16 +4592,9 @@ pub(crate) mod tests {
         job: &str,
     ) -> Result<JobSuccess, DaemonError> {
         let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
-        complete_managed_resource_reconciliation_with_options(
-            paths,
-            "mailpit",
-            MAILPIT_TEST_TRACK,
-            catalog,
-            DaemonDownloadProgress::default(),
-            &ReconciliationPhaseLog::new(paths, job, "reconcile", &scope.to_string()),
-            None,
-        )
-        .await
+        reconciliation(paths, catalog, job, &scope.to_string())
+            .reconcile_resource("mailpit", MAILPIT_TEST_TRACK)
+            .await
     }
 
     async fn reconcile_system(
@@ -4704,15 +4603,9 @@ pub(crate) mod tests {
         catalog: &RuntimeCatalog,
         job: &str,
     ) -> Result<JobSuccess, DaemonError> {
-        complete_system_reconciliation_with_progress(
-            paths,
-            catalog,
-            DaemonDownloadProgress::default(),
-            &ReconciliationPhaseLog::new(paths, job, "reconcile", "system"),
-            ReconciliationJobOptions::new(listeners),
-            None,
-        )
-        .await
+        reconciliation(paths, catalog, job, "system")
+            .reconcile_system(listeners, None, None)
+            .await
     }
 
     fn queue_system(queue: &Arc<ReconciliationQueue>) -> anyhow::Result<QueuedReconciliation> {

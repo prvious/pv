@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use camino::Utf8Path;
-use insta::assert_debug_snapshot;
+use insta::{Settings, assert_debug_snapshot};
 use pv_fake::Persona;
 use state::testing::test_home;
 use state::{Database, ProjectRecord, PvPaths, ResourceTrack};
@@ -74,12 +74,8 @@ async fn mysql_refreshes_allocation_port_and_drops_only_the_named_database() -> 
     adapter
         .delete_allocation(&context, &ready.generated_name)
         .await?;
-    assert_mysql_snapshot(
-        tempdir.path(),
-        port,
-        "mysql_refreshes_allocation_port_and_drops_only_the_named_database",
-        (admin.take_operations().await, allocations),
-    );
+    let observed = (admin.take_operations().await, allocations);
+    mysql_settings(tempdir.path(), port).bind(|| assert_debug_snapshot!(observed));
     Ok(())
 }
 
@@ -95,27 +91,23 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     // A failed import must not stop the allocation that follows it.
     for zones in ["unavailable", "empty", "populated"] {
         admin.0.lock().await.import_fails = zones == "unavailable";
-        crate::jobs::reconcile_project_env(&paths, &project.id, &catalog).await?;
+        crate::jobs::tests::reconcile_project_env(&paths, &project.id, &catalog).await?;
         operations.push((zones, admin.take_operations().await));
     }
     let metadata = paths.resource_runtime_metadata("mysql", MYSQL_TRACK);
     let database = Database::open(&paths)?;
     let ports = database.assigned_ports()?;
     let port = ports[0].port;
-    assert_mysql_snapshot(
-        tempdir.path(),
-        port,
-        "mysql_reconciliation_creates_database_allocation_and_renders_env",
-        (
-            operations,
-            read_dotenv(&project)?,
-            database.managed_resource_track("mysql", MYSQL_TRACK)?,
-            ports,
-            database.resource_allocations(&project.id, "mysql")?,
-            database.runtime_observed_states()?,
-            runtime_metadata(&metadata)?,
-        ),
+    let observed = (
+        operations,
+        read_dotenv(&project)?,
+        database.managed_resource_track("mysql", MYSQL_TRACK)?,
+        ports,
+        database.resource_allocations(&project.id, "mysql")?,
+        database.runtime_observed_states()?,
+        runtime_metadata(&metadata)?,
     );
+    mysql_settings(tempdir.path(), port).bind(|| assert_debug_snapshot!(observed));
     runtimes.cleanup().await?;
     assert!(!state::fs::path_entry_exists(&metadata)?);
     Ok(())
@@ -154,16 +146,11 @@ pub(super) fn seed_mysql_fixture_artifact(paths: &PvPaths, track: &str) -> Resul
     Ok(())
 }
 
-fn assert_mysql_snapshot(
-    tempdir: &Utf8Path,
-    port: u16,
-    name: &'static str,
-    snapshot: impl std::fmt::Debug,
-) {
+fn mysql_settings(tempdir: &Utf8Path, port: u16) -> Settings {
     let mut settings = runtime_settings(tempdir, &[(port, "<mysql_port>")]);
     settings.add_filter("/private<tempdir>", "<tempdir>");
     settings.add_filter(r#"id: "allocation_[0-9]{6}""#, r#"id: "<allocation_id>""#);
-    settings.bind(|| assert_debug_snapshot!(name, snapshot));
+    settings
 }
 
 #[derive(Default)]

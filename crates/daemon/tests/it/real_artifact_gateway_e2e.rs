@@ -47,12 +47,11 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
         state::php_runtime_key(php_track, &["apcu".to_owned()])?,
     ];
     let gateway_listeners = crate::host::test_gateway_listeners()?;
-    preserve_gateway_request_result(
-        verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await,
-        daemon::stop_recorded_runtimes(&paths)
-            .await
-            .map_err(Into::into),
-        || real_artifact_diagnostics(&paths, &worker_runtime_keys),
+    let request = verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await;
+    let cleanup = daemon::stop_recorded_runtimes(&paths).await;
+    pv_fake::propagate_after_cleanup(
+        request.with_context(|| real_artifact_diagnostics(&paths, &worker_runtime_keys)),
+        cleanup.context("gateway runtime cleanup failed"),
     )
 }
 
@@ -136,9 +135,12 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
     }.await;
     let shutdown = daemon.shutdown().await;
     let stop = daemon::stop_recorded_runtimes(&paths).await;
-    preserve_gateway_request_result(request, shutdown.and(stop).map_err(Into::into), || {
-        real_artifact_diagnostics(&paths, &[])
-    })
+    let cleanup =
+        pv_fake::propagate_after_cleanup(shutdown.map_err(Into::into), stop.map_err(Into::into));
+    pv_fake::propagate_after_cleanup(
+        request.with_context(|| real_artifact_diagnostics(&paths, &[])),
+        cleanup.context("gateway runtime cleanup failed"),
+    )
 }
 
 async fn reconcile(paths: &PvPaths, scope: &str) -> Result<daemon::CompletedJob> {
@@ -200,24 +202,6 @@ async fn verify_worker_routing(
     }
 
     Ok(())
-}
-
-fn preserve_gateway_request_result<T>(
-    request: Result<T>,
-    cleanup: Result<()>,
-    diagnostics: impl FnOnce() -> String,
-) -> Result<T> {
-    match (request, cleanup) {
-        (Ok(response), Ok(())) => Ok(response),
-        (Ok(_response), Err(cleanup_error)) => {
-            Err(cleanup_error.context("gateway runtime cleanup failed"))
-        }
-        (Err(error), Ok(())) => Err(error.context(diagnostics())),
-        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
-            "{}\ngateway runtime cleanup also failed: {cleanup_error:#}",
-            diagnostics()
-        ))),
-    }
 }
 
 fn real_artifact_diagnostics(paths: &PvPaths, worker_runtime_keys: &[String]) -> String {

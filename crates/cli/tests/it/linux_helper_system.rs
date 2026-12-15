@@ -86,14 +86,7 @@ fn with_helper_fixture(exercise: fn(&mut HelperFixture, &Utf8Path) -> Result<()>
         processes: Vec::new(),
     };
     let result = exercise(&mut fixture, &helper);
-    let cleanup = fixture.cleanup();
-    match (result, cleanup) {
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("cleanup also failed: {cleanup:#}")))
-        }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    pv_fake::propagate_after_cleanup(result, fixture.cleanup())
 }
 
 struct HelperFixture {

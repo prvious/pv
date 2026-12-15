@@ -687,7 +687,11 @@ fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError>
     Ok(())
 }
 
-fn elapsed_milliseconds(elapsed: Duration) -> u64 {
+pub(crate) fn usize_as_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn elapsed_milliseconds(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -697,9 +701,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use serde_json::Value;
-
     use state::testing::test_home;
+
+    use crate::test_host::daemon_log_events;
 
     use super::{PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, job_started};
 
@@ -754,10 +758,7 @@ mod tests {
             });
         });
 
-        let events = state::fs::read_to_string(&paths.daemon_log())?
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?;
+        let events = daemon_log_events(&paths)?;
         assert_eq!(events.len(), events_per_writer * 2);
         for event in ["job_started", "reconciliation_phase_completed"] {
             assert_eq!(
@@ -795,10 +796,7 @@ mod tests {
             &[],
         );
 
-        let events = state::fs::read_to_string(&paths.daemon_log())?
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?;
+        let events = daemon_log_events(&paths)?;
         assert_eq!(events.len(), 4);
         assert_eq!(events[0]["event"], "reconciliation_phase_completed");
         assert_eq!(events[0]["job_id"], "job_1");

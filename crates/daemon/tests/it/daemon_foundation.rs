@@ -2,10 +2,10 @@
 use crate::daemon_fixture::JOB_STATUS_WAIT_TIMEOUT;
 use crate::daemon_fixture::{
     JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, advance_to_health_recovery, job_request,
-    open_request, propagate_after_cleanup, request_lines, request_lines_from_bytes,
-    seed_foundation_caddy, seed_foundation_caddy_with, seed_php_pair, seed_worker_port,
-    start_without_adapters, wait_for_finished_job, wait_for_job_scope_status,
-    wait_for_succeeded_job_count, wait_for_succeeded_job_scope,
+    open_request, request_lines, request_lines_from_bytes, seed_foundation_caddy,
+    seed_foundation_caddy_with, seed_php_pair, seed_worker_port, start_without_adapters,
+    wait_for_finished_job, wait_for_job_scope_status, wait_for_succeeded_job_count,
+    wait_for_succeeded_job_scope,
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project,
@@ -25,7 +25,9 @@ use platform::clock::{self, real};
 #[cfg(target_os = "macos")]
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError};
 use protocol::DaemonResponse;
-use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
+use pv_fake::{
+    EventKind, FakeSettings, InstalledFake, Pause, Persona, propagate_after_cleanup, write_fixture,
+};
 use resources::ResourceHttpClient;
 use resources::testing::{
     FixtureArtifact, MANIFEST_URL, ObservedClient, Request, ScriptedClient,

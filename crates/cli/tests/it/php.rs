@@ -447,14 +447,11 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
         daemon::stop_recorded_runtimes(&paths).await
     }
     .await;
-    let cleanup = shutdown.and(stop_runtimes);
-    match (outcome, cleanup) {
-        (outcome, Ok(())) => outcome,
-        (Ok(()), Err(error)) => Err(error.into()),
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("daemon cleanup also failed: {cleanup:#}")))
-        }
-    }
+    let cleanup = pv_fake::propagate_after_cleanup(
+        shutdown.map_err(Into::into),
+        stop_runtimes.map_err(Into::into),
+    );
+    pv_fake::propagate_after_cleanup(outcome, cleanup)
 }
 
 async fn wait_for_php_reconciliation(paths: &PvPaths, id: &str) -> anyhow::Result<JobRecord> {

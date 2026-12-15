@@ -40,6 +40,20 @@ pub use port::{port, ports, seed_dns_port, seed_resource_port};
 pub use rustix::process::Signal;
 pub use tcp_holder::{TcpHolder, TcpHolderConfig};
 
+/// Return the fixture result after cleanup, keeping both errors if both failed.
+pub fn propagate_after_cleanup<T>(
+    result: anyhow::Result<T>,
+    cleanup: anyhow::Result<()>,
+) -> anyhow::Result<T> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("fixture cleanup also failed: {cleanup:#}")))
+        }
+    }
+}
+
 /// A direct child of a test. Kill and reap it even when the test returns early.
 pub struct ChildGuard(pub Child);
 

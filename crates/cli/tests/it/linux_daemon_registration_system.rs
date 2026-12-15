@@ -52,14 +52,7 @@ fn systemd_user_registration_preserves_monitors_and_refuses_foreign_units() -> R
         monitor_record: None,
     };
     let result = exercise_registration(&mut fixture, &binary);
-    let cleanup = fixture.cleanup();
-    match (result, cleanup) {
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("cleanup also failed: {cleanup:#}")))
-        }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    pv_fake::propagate_after_cleanup(result, fixture.cleanup())
 }
 
 fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -> Result<()> {

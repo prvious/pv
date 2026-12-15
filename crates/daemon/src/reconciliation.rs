@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use platform::clock;
-use state::{Database, JobsLock, PvPaths};
+use state::{Database, JobRecord, JobsLock, PvPaths};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -186,17 +186,14 @@ impl ReconciliationQueue {
         request: QueueRequest,
     ) -> Result<EnqueueResult, DaemonError> {
         self.enqueue_with(request, |kind, scope| {
-            let paths = &self.paths;
-            let job = Database::open(paths)?.start_job(kind, scope)?;
-            structured_log::job_started(paths, &job.id, kind, scope);
-            Ok(job.id)
+            Ok(Database::open(&self.paths)?.start_job(kind, scope)?)
         })
     }
 
     pub(crate) fn enqueue_with(
         self: &Arc<Self>,
         request: QueueRequest,
-        create_job_id: impl FnOnce(&str, &str) -> Result<String, DaemonError>,
+        create_job: impl FnOnce(&str, &str) -> Result<JobRecord, DaemonError>,
     ) -> Result<EnqueueResult, DaemonError> {
         let mut state = self.state();
         // A running reconciliation may have read stale inputs, so keep one trailing job.
@@ -214,9 +211,13 @@ impl ReconciliationQueue {
             if state.jobs_lock.is_none() {
                 state.jobs_lock = Some(JobsLock::acquire(&self.paths)?);
             }
-            let job_id = create_job_id(request.kind(), &request.scope().to_string())
+            let record = create_job(request.kind(), &request.scope().to_string())
                 .inspect_err(|_| release_jobs_lock_if_idle(&mut state))?;
-            let job = ReconciliationJob { request, job_id };
+            structured_log::job_started(&self.paths, &record.id, &record.kind, &record.scope);
+            let job = ReconciliationJob {
+                request,
+                job_id: record.id,
+            };
             state.queued.push_back(job.clone());
             self.notify.notify_waiters();
             EnqueueResult::Queued(QueuedReconciliation {

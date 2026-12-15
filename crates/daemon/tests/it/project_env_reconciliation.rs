@@ -4,8 +4,7 @@ use std::os::unix::fs::MetadataExt;
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
-    job_request, propagate_after_cleanup, request_lines, start_without_adapters,
-    wait_for_job_scope_status, wait_for_jobs,
+    job_request, request_lines, start_without_adapters, wait_for_job_scope_status, wait_for_jobs,
 };
 use crate::host::{
     link_named_project, link_project, read_dotenv, read_optional_dotenv, write_project_certificate,
@@ -18,7 +17,7 @@ use config::ProjectConfigFile;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock;
-use pv_fake::{Persona, write_fixture};
+use pv_fake::{Persona, propagate_after_cleanup, write_fixture};
 use resources::testing::{manifest_with_resources, write_php_extensions};
 use serde_json::Value;
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
@@ -157,15 +156,13 @@ postgres:
         "# >>> PV MANAGED\nAPP_NAME=resource-project\nDATABASE_URL=postgres://root:secret@127.0.0.1:3306/acme_test_app_db\nRESOURCE_URL=postgres://root:secret@127.0.0.1:3306\n# <<< PV MANAGED\n"
     );
 
-    assert_project_snapshot(
-        &project,
-        "resource_only_project_uses_custom_env_file_and_no_php_worker",
-        (
-            lines,
-            reconciled,
-            database.project_env_observed_state(&project.id)?,
-        ),
-    )
+    let _settings = project_settings(&project).bind_to_scope();
+    assert_debug_snapshot!((
+        lines,
+        reconciled,
+        database.project_env_observed_state(&project.id)?,
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -192,16 +189,14 @@ postgres:
 
     assert_eq!(reconciled.mode, ProjectMode::Served);
     assert_eq!(reconciled.primary_hostname.as_deref(), Some("acme.test"));
-    assert_project_snapshot(
-        &project,
-        "invalid_resource_only_transition_preserves_served_mode",
-        (
-            lines,
-            reconciled,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &project)?,
-        ),
-    )
+    let _settings = project_settings(&project).bind_to_scope();
+    assert_debug_snapshot!((
+        lines,
+        reconciled,
+        database.project_env_observed_state(&project.id)?,
+        latest_job(&database, &project)?,
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -309,16 +304,14 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
     // A new `.env` holds secrets, so only its owner may read it.
     assert_eq!(file_mode(&project.path.join(".env"))?, 0o600);
 
-    assert_project_snapshot(
-        &project,
-        "root_only_env_rendering_writes_dotenv_and_records_rendered_state",
-        (
-            lines,
-            read_dotenv(&project)?,
-            database.project_env_observed_state(&project.id)?,
-            project_jobs,
-        ),
-    )
+    let _settings = project_settings(&project).bind_to_scope();
+    assert_debug_snapshot!((
+        lines,
+        read_dotenv(&project)?,
+        database.project_env_observed_state(&project.id)?,
+        project_jobs,
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -585,18 +578,16 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
     let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
 
-    assert_project_snapshot(
-        &project,
-        "project_env_reconciliation_uses_project_root_not_config_path_for_dotenv",
-        (
-            lines,
-            read_dotenv(&project)?,
-            state::fs::read_to_string(&original_path.join(".env"))?,
-            state::fs::read_to_string(&stored_config_path)?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &project)?,
-        ),
-    )
+    let _settings = project_settings(&project).bind_to_scope();
+    assert_debug_snapshot!((
+        lines,
+        read_dotenv(&project)?,
+        state::fs::read_to_string(&original_path.join(".env"))?,
+        state::fs::read_to_string(&stored_config_path)?,
+        database.project_env_observed_state(&project.id)?,
+        latest_job(&database, &project)?,
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -929,11 +920,9 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
         ));
     }
 
-    assert_project_snapshot(
-        &project,
-        "removing_env_mappings_restores_commented_assignments",
-        stages,
-    )
+    let _settings = project_settings(&project).bind_to_scope();
+    assert_debug_snapshot!(stages);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1032,20 +1021,18 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
         "invalid Project config must preserve the last rendered .env block"
     );
 
-    assert_project_snapshot(
-        &project,
-        "invalid_config_failure_rolls_back_resource_state_mutations",
-        (
-            initial_lines,
-            invalid_lines,
-            managed_resources_after,
-            allocations_after,
-            database.resource_allocations(&project.id, "redis")?,
-            dotenv_after,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &project)?,
-        ),
-    )
+    let _settings = project_settings(&project).bind_to_scope();
+    assert_debug_snapshot!((
+        initial_lines,
+        invalid_lines,
+        managed_resources_after,
+        allocations_after,
+        database.resource_allocations(&project.id, "redis")?,
+        dotenv_after,
+        database.project_env_observed_state(&project.id)?,
+        latest_job(&database, &project)?,
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1066,16 +1053,16 @@ async fn unmapped_project_keeps_existing_dotenv() -> Result<()> {
         let lines = run_project_reconciliation(&paths, &project).await?;
         let database = Database::open(&paths)?;
 
-        assert_project_snapshot(
-            &project,
+        let _settings = project_settings(&project).bind_to_scope();
+        assert_debug_snapshot!(
             snapshot,
             (
                 lines,
                 read_dotenv(&project)?,
                 database.project_env_observed_state(&project.id)?,
                 latest_job(&database, &project)?,
-            ),
-        )?;
+            )
+        );
     }
     Ok(())
 }
@@ -1144,8 +1131,8 @@ async fn assert_postgres_reconciliation(
     let lines = run_project_reconciliation(paths, project).await?;
     let database = Database::open(paths)?;
 
-    assert_project_snapshot(
-        project,
+    let _settings = project_settings(project).bind_to_scope();
+    assert_debug_snapshot!(
         snapshot,
         (
             lines,
@@ -1154,8 +1141,9 @@ async fn assert_postgres_reconciliation(
             database.resource_allocations(&project.id, "postgres")?,
             database.project_env_observed_state(&project.id)?,
             latest_job(&database, project)?,
-        ),
-    )
+        )
+    );
+    Ok(())
 }
 
 async fn run_project_reconciliation(
@@ -1317,17 +1305,12 @@ fn latest_job(database: &Database, project: &ProjectRecord) -> Result<JobRecord>
         .ok_or_else(|| anyhow!("missing job for scope {scope}"))
 }
 
-fn assert_project_snapshot(
-    project: &ProjectRecord,
-    name: &'static str,
-    snapshot: impl std::fmt::Debug,
-) -> Result<()> {
+fn project_settings(project: &ProjectRecord) -> Settings {
     let mut settings = Settings::clone_current();
     settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
     settings.add_filter(&project.id, "<project_id>");
     let root = project.path.parent().unwrap();
     settings.add_filter(&regex::escape(root.as_str()), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_debug_snapshot!(name, snapshot));
-    Ok(())
+    settings
 }

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
 use pv_fake::Persona;
@@ -409,15 +409,7 @@ async fn run_contract<Held>(
     .with_context(|| runtime_log(&log_path));
 
     // Hold any client returned by the check through the monitored stop.
-    match (checked, runtimes.cleanup().await) {
-        (Ok(_), Ok(())) => {}
-        (Err(error), Err(cleanup)) => {
-            return Err(anyhow!(
-                "{error:#}; fixture cleanup also failed: {cleanup:#}"
-            ));
-        }
-        (Err(error), _) | (_, Err(error)) => return Err(error),
-    }
+    pv_fake::propagate_after_cleanup(checked, runtimes.cleanup().await)?;
     ensure!(
         !state::fs::path_entry_exists(&metadata_path)?,
         "runtime metadata remains after stop"

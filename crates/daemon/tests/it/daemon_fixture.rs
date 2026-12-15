@@ -102,16 +102,6 @@ pub(super) async fn start_without_adapters(
     )
 }
 
-pub(super) fn propagate_after_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
-    match (result, cleanup) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("fixture cleanup also failed: {cleanup:#}")))
-        }
-    }
-}
-
 pub(super) async fn advance_to_health_recovery(clock: &clock::FakeClock) -> Result<()> {
     // The first scan records the failure, the second runs the scheduled retry.
     clock
