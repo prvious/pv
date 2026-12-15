@@ -53,7 +53,16 @@ pub enum TrackSelector {
 
 impl ResourceName {
     pub fn is_php_pair_member(&self) -> bool {
-        matches!(self.as_str(), "php" | "frankenphp")
+        self.php_pair_index().is_some()
+    }
+
+    /// Matches the order returned by [`crate::ArtifactManifest::select_php_pair`].
+    pub(crate) fn php_pair_index(&self) -> Option<usize> {
+        match self.as_str() {
+            "php" => Some(0),
+            "frankenphp" => Some(1),
+            _ => None,
+        }
     }
 }
 

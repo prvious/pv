@@ -1,7 +1,8 @@
 use crate::catalog_resource;
 use crate::daemon_fixture::{
-    advance_to_health_recovery, seed_foundation_caddy, seed_foundation_caddy_with,
-    start_without_adapters, wait_for_finished_job, wait_for_jobs,
+    advance_to_health_recovery, seed_foundation_caddy, seed_foundation_caddy_with, seed_frankenphp,
+    seed_php_cli, seed_php_pair, seed_worker_port, start_without_adapters, wait_for_finished_job,
+    wait_for_jobs,
 };
 use crate::host::{
     RuntimeGuard, process_is_alive, reconcile_installed_gateway, reconciliation_phase_events,
@@ -28,7 +29,7 @@ use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::{FakeSettings, GatewayListeners, Persona, write_fixture};
 use pv_fs::{file_mode, set_mode};
-use resources::testing::{manifest_with_resources, write_php_extensions};
+use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::{Value, json};
 use state::testing::{
@@ -1806,16 +1807,11 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
     let peer = create_project_with_config(tempdir.path(), "peer", "php: 8.3\n")?;
     let sql_project = link_project_record(&paths, &sql, "sql.test", Some("8.4"))?;
     let peer_project = link_project_record(&paths, &peer, "peer.test", Some("8.3"))?;
-    seed_installed_php_with_extensions(&paths, "8.4", &["redis", "pdo_sqlsrv"])?;
+    seed_php_cli(&paths, "8.4", &["redis", "pdo_sqlsrv"])?;
     let sql_release = tempdir.path().join("old-frankenphp-84-release");
-    seed_installed_frankenphp_with_extensions(
-        &paths,
-        "8.4",
-        &sql_release,
-        &["redis", "pdo_sqlsrv"],
-    )?;
+    seed_frankenphp(&paths, "8.4", &sql_release, &["redis", "pdo_sqlsrv"])?;
     let peer_release = tempdir.path().join("frankenphp-83-release");
-    seed_installed_frankenphp_with_extensions(&paths, "8.3", &peer_release, &[])?;
+    seed_frankenphp(&paths, "8.3", &peer_release, &[])?;
 
     let sql_runtime_key = "8.4+pdo_sqlsrv+redis";
     let mut database = Database::open(&paths)?;
@@ -1839,7 +1835,7 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
 
     write_fixture(&sql.join("pv.yml"), "php: [\n")?;
     let new_release = tempdir.path().join("new-frankenphp-84-release");
-    seed_installed_frankenphp_with_extensions(&paths, "8.4", &new_release, &["redis"])?;
+    seed_frankenphp(&paths, "8.4", &new_release, &["redis"])?;
     stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
 
     gateway.reconcile_promoted_project(&peer_project.id).await?;
@@ -1881,9 +1877,9 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
     database
         .replace_project_php_runtime(&project.project.id, &php_runtime_input("8.4", &["redis"]))?;
     drop(database);
-    seed_installed_php_with_extensions(&paths, "8.4", &["redis"])?;
+    seed_php_cli(&paths, "8.4", &["redis"])?;
     let release = tempdir.path().join("frankenphp-release");
-    seed_installed_frankenphp_with_extensions(&paths, "8.4", &release, &[])?;
+    seed_frankenphp(&paths, "8.4", &release, &[])?;
     let validation_error = project_config_error(&project.project.path)?;
 
     // Without a saved route, the invalid Project has no worker to reconstruct.
@@ -2571,14 +2567,9 @@ async fn gateway_runtime_plan_groups_projects_by_php_track_and_extensions() -> R
     seed_worker_port(&mut database, "8.4+redis")?;
     seed_worker_port(&mut database, "8.4+redis+xdebug")?;
     drop(database);
-    seed_installed_php_with_extensions(&paths, "8.4", &["redis", "xdebug", "pdo_sqlsrv"])?;
+    seed_php_cli(&paths, "8.4", &["redis", "xdebug", "pdo_sqlsrv"])?;
     let release = tempdir.path().join("frankenphp-release");
-    seed_installed_frankenphp_with_extensions(
-        &paths,
-        "8.4",
-        &release,
-        &["redis", "xdebug", "imagick"],
-    )?;
+    seed_frankenphp(&paths, "8.4", &release, &["redis", "xdebug", "imagick"])?;
 
     gateway.reconcile().await?;
 
@@ -2877,13 +2868,6 @@ fn fake_admin_current_bytes(config_path: &Utf8Path) -> Result<Vec<u8>> {
     Ok(fs_err::read(path)?)
 }
 
-fn seed_worker_port(database: &mut Database, key: &str) -> Result<u16> {
-    let port = pv_fake::port()?;
-    Ok(database
-        .assign_port(PortRequest::php_worker(key, port), |_| true)?
-        .port)
-}
-
 fn link_project_record(
     paths: &PvPaths,
     project_root: &Utf8Path,
@@ -2897,49 +2881,6 @@ fn link_project_record(
             desired_php_track,
         ))?
         .project)
-}
-
-fn seed_php_pair(paths: &PvPaths, track: &str, extensions: &[&str]) -> Result<()> {
-    let release = seed_installed_php_with_extensions(paths, track, extensions)?;
-    seed_installed_frankenphp_with_extensions(paths, track, &release, extensions)
-}
-
-fn seed_installed_php_with_extensions(
-    paths: &PvPaths,
-    track: &str,
-    extensions: &[&str],
-) -> Result<Utf8PathBuf> {
-    let release = paths.home().join(format!("{track}-php-release"));
-    write_fixture(&release.join("bin/php"), "#!/bin/sh\n")?;
-    record_extension_artifact(paths, "php", track, &release, extensions)?;
-    Ok(release)
-}
-
-fn seed_installed_frankenphp_with_extensions(
-    paths: &PvPaths,
-    track: &str,
-    release: &Utf8Path,
-    extensions: &[&str],
-) -> Result<()> {
-    pv_fake::install(&release.join("bin/frankenphp"), Persona::FrankenPhp)?;
-    record_extension_artifact(paths, "frankenphp", track, release, extensions)
-}
-
-fn record_extension_artifact(
-    paths: &PvPaths,
-    resource: &str,
-    track: &str,
-    release: &Utf8Path,
-    extensions: &[&str],
-) -> Result<()> {
-    write_php_extensions(release, &format!("lib/{resource}/extensions"), extensions)?;
-    Database::open(paths)?.record_managed_resource_track_installed(
-        resource,
-        track,
-        "8.4.8-pv1",
-        release,
-    )?;
-    Ok(())
 }
 
 fn link_php_project(

@@ -535,7 +535,7 @@ mod tests {
     use platform::clock::{self, real};
     use pv_fake::Persona;
     use state::testing::{project_input, test_database, test_home};
-    use state::{Database, ManagedResourceDesiredState, PortRequest, ResourceTrack};
+    use state::{Database, PortRequest, ResourceTrack};
     use state::{
         PvPaths,
         RuntimeObservedStatus::{Failed, Running},
@@ -826,11 +826,7 @@ mod tests {
         let mut database = Database::open(&paths)?;
         link_runtime_project(&mut database, tempdir.path(), "health", "8.4")?;
         for (resource, track) in [("caddy", "1"), ("caddy", "2"), ("frankenphp", "8.4")] {
-            database.record_managed_resource_track_desired(
-                resource,
-                track,
-                ManagedResourceDesiredState::Installed,
-            )?;
+            database.request_managed_resource_install(resource, track)?;
         }
         // Having the wrong track installed can't make an incomplete gateway ready.
         database.record_managed_resource_track_installed(

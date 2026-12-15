@@ -617,12 +617,8 @@ pub(crate) async fn update_installed_with_progress(
         let artifact_adapters = artifact_adapters?;
         let snapshot =
             progress.manifest_snapshot(ManifestPolicy::LatestOnly, &commands, client.as_ref())?;
-        let update_result = commands.update_all_installed(
-            &artifact_adapters,
-            &snapshot,
-            client.as_ref(),
-            &progress,
-        );
+        let update_result =
+            commands.update_all_installed(&artifact_adapters, snapshot, client.as_ref(), &progress);
         let (update, failure) = match update_result {
             Ok(update) => (update, None),
             Err(ManagedResourceCommandError::PartialUpdate { source, update }) => {
@@ -657,11 +653,7 @@ pub(crate) async fn reconcile_system_resources(
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
     let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_desired(
-        "caddy",
-        "2",
-        ManagedResourceDesiredState::Installed,
-    )?;
+    database.request_managed_resource_install("caddy", "2")?;
 
     stop_undemanded_catalog_runtimes(paths, &mut database, catalog, demanded_tracks).await?;
 
@@ -831,7 +823,7 @@ impl DesiredResourceInstall {
     fn resolve<'a>(
         &'a self,
         commands: &ManagedResourceCommands,
-        manifest: &'a resources::ArtifactManifestRefresh,
+        manifest: &'a resources::ArtifactManifest,
     ) -> Result<ResolvedInstall<'a>, DaemonError> {
         Ok(match self {
             Self::PhpPair(track) => {
@@ -994,7 +986,7 @@ fn install_missing_desired_resource_tracks_blocking(
         .map(|install| {
             let label = install.label();
             let result = install
-                .resolve(&commands, &manifest_snapshot)
+                .resolve(&commands, manifest_snapshot)
                 .inspect_err(|error| {
                     progress.set_install_failure(label.clone(), Some(error.to_string()));
                 });

@@ -165,6 +165,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
         if from_cache {
             drop(prefetch());
         }
+        assert_eq!(client.byte_request_count(), usize::from(from_cache));
         let batch = prefetch();
         let archive = downloaded_archive(&paths)?;
         assert_eq!(fs_err::read(&archive)?, artifact.bytes);
@@ -184,7 +185,6 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
             fs::read_to_string(&install.current_artifact_path().join("bin/redis-server"))?;
 
         assert_eq!(installed_content, "fake resource original", "{home}");
-        assert_eq!(install.downloaded_from_cache, from_cache);
         assert_eq!(client.byte_request_count(), 1);
         assert_eq!(fs::path_entry_exists(&archive)?, symlinked);
     }
@@ -266,7 +266,7 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
         Ok(())
     })?;
     let retried = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    assert!(retried.downloaded_from_cache);
+    assert!(retried.current_artifact_path().join("bin/caddy").is_file());
     assert_eq!(client.byte_request_count(), 1);
     assert_eq!(
         fs::read_dir_paths(paths.downloads())?,
@@ -1046,7 +1046,8 @@ fn php_pair_removal_is_atomic_and_requires_force_when_in_use() -> Result<()> {
     let refused = || -> Result<_> {
         let before = database.managed_resource_tracks()?;
         let error = commands
-            .uninstall_php_pair(
+            .uninstall(
+                installed.resource_name(),
                 installed.track(),
                 ManagedResourceUninstallOptions::default(),
             )
@@ -1061,7 +1062,8 @@ fn php_pair_removal_is_atomic_and_requires_force_when_in_use() -> Result<()> {
     set_usage_count(&paths, "frankenphp", "8.4", 2)?;
     let busy_worker = refused()?;
 
-    commands.uninstall_php_pair(
+    commands.uninstall(
+        installed.resource_name(),
         installed.track(),
         ManagedResourceUninstallOptions {
             prune: true,

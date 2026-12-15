@@ -5,9 +5,7 @@ expression: "(updated.installs, listed_after_update, manifest_refreshes_during_u
 (
     [
         ManagedResourceInstall {
-            manifest_source: Latest,
             revoked_latest: None,
-            downloaded_from_cache: false,
             download_path: None,
             artifact_install: ArtifactInstall {
                 resource_name: ResourceName("php"),
@@ -20,9 +18,7 @@ expression: "(updated.installs, listed_after_update, manifest_refreshes_during_u
             },
         },
         ManagedResourceInstall {
-            manifest_source: Latest,
             revoked_latest: None,
-            downloaded_from_cache: false,
             download_path: None,
             artifact_install: ArtifactInstall {
                 resource_name: ResourceName("frankenphp"),
@@ -37,9 +33,7 @@ expression: "(updated.installs, listed_after_update, manifest_refreshes_during_u
             },
         },
         ManagedResourceInstall {
-            manifest_source: Latest,
             revoked_latest: None,
-            downloaded_from_cache: false,
             download_path: None,
             artifact_install: ArtifactInstall {
                 resource_name: ResourceName("php"),
@@ -54,9 +48,7 @@ expression: "(updated.installs, listed_after_update, manifest_refreshes_during_u
             },
         },
         ManagedResourceInstall {
-            manifest_source: Latest,
             revoked_latest: None,
-            downloaded_from_cache: false,
             download_path: None,
             artifact_install: ArtifactInstall {
                 resource_name: ResourceName("frankenphp"),

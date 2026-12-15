@@ -4,9 +4,7 @@ expression: "(installed, install_progress.events(), reinstalled, updated,\nupdat
 ---
 (
     ManagedResourceInstall {
-        manifest_source: Latest,
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("redis"),
@@ -34,9 +32,7 @@ expression: "(installed, install_progress.events(), reinstalled, updated,\nupdat
         "install redis:7.2:7.2.5-pv1 Succeeded, executable: file",
     ],
     ManagedResourceInstall {
-        manifest_source: Latest,
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("redis"),
@@ -53,9 +49,7 @@ expression: "(installed, install_progress.events(), reinstalled, updated,\nupdat
     ManagedResourceUpdate {
         installs: [
             ManagedResourceInstall {
-                manifest_source: Latest,
                 revoked_latest: None,
-                downloaded_from_cache: false,
                 download_path: None,
                 artifact_install: ArtifactInstall {
                     resource_name: ResourceName("redis"),

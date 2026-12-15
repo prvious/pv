@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,16 @@ use crate::{
 };
 
 pub const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
+
+/// Expected package layout, independent of the production adapters.
+pub fn fixture_executable(resource: &str) -> Utf8PathBuf {
+    match resource {
+        "mysql" => "bin/mysqld".into(),
+        "redis" => "bin/redis-server".into(),
+        "composer" => "composer.phar".into(),
+        name => Utf8Path::new("bin").join(name),
+    }
+}
 
 /// Files expected alongside the Postgres and initdb executables, in validation order.
 /// Keep the fixture independent of the runtime adapter's platform mapping.

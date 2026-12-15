@@ -804,11 +804,7 @@ fn managed_resource_install_and_removal_batches_are_atomic() -> Result<()> {
 
     database.record_managed_resource_tracks_removal_intent(&[php], true, true)?;
     let removed = database.managed_resource_tracks()?;
-    database.record_managed_resource_track_desired(
-        "php",
-        "8.4",
-        ManagedResourceDesiredState::Installed,
-    )?;
+    database.request_managed_resource_install("php", "8.4")?;
     let reinstalled = database.managed_resource_tracks()?;
     let _settings = state_snapshot_settings().bind_to_scope();
     assert_debug_snapshot!((installed, removed, reinstalled));
@@ -1365,11 +1361,7 @@ fn resource_state_apis_reject_latest_tracks() -> Result<()> {
     let latest = ResourceTrack::new("mysql", "latest");
     for error in [
         database
-            .record_managed_resource_track_desired(
-                "mysql",
-                "latest",
-                ManagedResourceDesiredState::Installed,
-            )
+            .request_managed_resource_install("mysql", "latest")
             .unwrap_err(),
         database
             .replace_project_managed_resources(&project.id, &[latest])
@@ -1662,16 +1654,15 @@ fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
 fn managed_resource_track_writes_reject_invalid_identities() -> Result<()> {
     let (_tempdir, _, mut database) = test_database()?;
 
-    let installed = ManagedResourceDesiredState::Installed;
     let release = Utf8Path::new("/Users/example/.pv/resources/redis/7.2/releases/7.2.5-pv1");
     for (result, expected_kind, expected_value) in [
         (
-            database.record_managed_resource_track_desired(".", "7.2", installed),
+            database.request_managed_resource_install(".", "7.2"),
             "name",
             ".",
         ),
         (
-            database.record_managed_resource_track_desired("redis", "..", installed),
+            database.request_managed_resource_install("redis", ".."),
             "track",
             "..",
         ),

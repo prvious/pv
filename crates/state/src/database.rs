@@ -1647,11 +1647,10 @@ impl Database {
         Ok(false)
     }
 
-    pub fn record_managed_resource_track_desired(
+    pub fn request_managed_resource_install(
         &mut self,
         resource_name: &str,
         track: &str,
-        desired_state: ManagedResourceDesiredState,
     ) -> Result<ManagedResourceTrackRecord, StateError> {
         validate_resource_track(resource_name, track)?;
 
@@ -1659,7 +1658,7 @@ impl Database {
             &self.connection,
             resource_name,
             track,
-            Some(desired_state),
+            Some(ManagedResourceDesiredState::Installed),
             false,
             false,
             &timestamp()?,

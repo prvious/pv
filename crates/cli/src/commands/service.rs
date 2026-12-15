@@ -210,42 +210,35 @@ impl Service {
         } else {
             format!("Queued removal for {} track ", self.display_name())
         };
-        let displayed = match self {
-            Self::Php => {
-                commands.uninstall_php_pair(&track, options)?;
-                output.success(Line::field(&summary, &track))?;
-                if !decorated {
-                    output.success(Line::field("Queued removal for FrankenPHP track ", &track))?;
+        commands.uninstall(&resource_name, &track, options)?;
+        let displayed = output.success(Line::field(&summary, &track));
+        if matches!(self, Self::Php) {
+            displayed?;
+            if !decorated {
+                output.success(Line::field("Queued removal for FrankenPHP track ", &track))?;
+            }
+            return super::request_system_reconciliation(&paths, streams);
+        }
+        let displayed = displayed.and_then(|()| {
+            let prefix = if decorated { "·  " } else { "" };
+            match (self, prune) {
+                (Self::Composer, true) => {}
+                (Self::Composer, false) => {
+                    output.detail(format!("{prefix}home and cache preserved"))?
                 }
-                Ok(())
+                (_, true) => output.detail(format!("{prefix}data will be pruned"))?,
+                (_, false) => {
+                    let data_path = paths.resource_data_dir(self.name(), track.as_str());
+                    if data_path.exists() {
+                        output.detail(Line::field(
+                            &format!("{prefix}data preserved under "),
+                            data_path,
+                        ))?;
+                    }
+                }
             }
-            Self::Composer | Self::Backing(..) => {
-                commands.uninstall(&resource_name, &track, options)?;
-                output
-                    .success(Line::field(&summary, &track))
-                    .and_then(|()| {
-                        let prefix = if decorated { "·  " } else { "" };
-                        match (self, prune) {
-                            (Self::Composer, true) => return Ok(()),
-                            (Self::Composer, false) => {
-                                return output.detail(format!("{prefix}home and cache preserved"));
-                            }
-                            (_, true) => {
-                                return output.detail(format!("{prefix}data will be pruned"));
-                            }
-                            (_, false) => {}
-                        }
-                        let data_path = paths.resource_data_dir(self.name(), track.as_str());
-                        if data_path.exists() {
-                            output.detail(Line::field(
-                                &format!("{prefix}data preserved under "),
-                                data_path,
-                            ))?;
-                        }
-                        Ok(())
-                    })
-            }
-        };
+            Ok(())
+        });
         super::request_system_reconciliation(&paths, streams)?;
         displayed?;
         Ok(())

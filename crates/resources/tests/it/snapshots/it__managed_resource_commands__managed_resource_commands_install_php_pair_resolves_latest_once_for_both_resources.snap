@@ -9,9 +9,7 @@ expression: "(defaults, installed.php, installed.frankenphp, commands.list(None)
         conf_dir: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/etc/conf.d",
     },
     ManagedResourceInstall {
-        manifest_source: Latest,
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("php"),
@@ -24,9 +22,7 @@ expression: "(defaults, installed.php, installed.frankenphp, commands.list(None)
         },
     },
     ManagedResourceInstall {
-        manifest_source: Latest,
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("frankenphp"),

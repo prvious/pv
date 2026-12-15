@@ -4,9 +4,7 @@ expression: "(installed, updated, listed_after_update, byte_downloads_during_upd
 ---
 (
     ManagedResourceInstall {
-        manifest_source: Latest,
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("composer"),
@@ -21,9 +19,7 @@ expression: "(installed, updated, listed_after_update, byte_downloads_during_upd
     ManagedResourceUpdate {
         installs: [
             ManagedResourceInstall {
-                manifest_source: Latest,
                 revoked_latest: None,
-                downloaded_from_cache: false,
                 download_path: None,
                 artifact_install: ArtifactInstall {
                     resource_name: ResourceName("composer"),

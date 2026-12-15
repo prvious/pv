@@ -6,9 +6,7 @@ expression: "(updated, listed_after_update, manifest_request_count,)"
     ManagedResourceUpdate {
         installs: [
             ManagedResourceInstall {
-                manifest_source: Latest,
                 revoked_latest: None,
-                downloaded_from_cache: false,
                 download_path: None,
                 artifact_install: ArtifactInstall {
                     resource_name: ResourceName("redis"),
@@ -23,9 +21,7 @@ expression: "(updated, listed_after_update, manifest_request_count,)"
                 },
             },
             ManagedResourceInstall {
-                manifest_source: Latest,
                 revoked_latest: None,
-                downloaded_from_cache: false,
                 download_path: None,
                 artifact_install: ArtifactInstall {
                     resource_name: ResourceName("redis"),

@@ -285,7 +285,7 @@ impl PhpExtensionModule {
             resource: resource.to_owned(),
             reason,
         };
-        let relative_path = extension_path(&raw.name, raw.path).map_err(invalid)?;
+        validate_extension_path(&raw.name, &raw.path).map_err(invalid)?;
         let load_kind = PhpExtensionLoadKind::parse(&raw.load_kind).ok_or_else(|| {
             invalid(format!(
                 "invalid PHP extension load kind `{}`",
@@ -295,19 +295,19 @@ impl PhpExtensionModule {
         Ok(Self {
             name: raw.name,
             load_kind,
-            relative_path,
+            relative_path: raw.path.into(),
         })
     }
 }
 
-pub(crate) fn extension_path(name: &str, path: String) -> std::result::Result<Utf8PathBuf, String> {
+pub(crate) fn validate_extension_path(name: &str, path: &str) -> std::result::Result<(), String> {
     if !valid_extension_name(name) {
         return Err(format!("invalid PHP extension name `{name}`"));
     }
-    if !valid_artifact_path(&path) {
+    if !valid_artifact_path(path) {
         return Err(format!("invalid PHP extension path `{path}`"));
     }
-    Ok(path.into())
+    Ok(())
 }
 
 fn resources_error_from_state(error: StateError, resource: &str) -> ResourcesError {

@@ -7,11 +7,13 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use resources::testing::{FixtureArtifact, single_track};
+use resources::testing::{FixtureArtifact, fixture_executable, single_track};
 use rustix::fs::{Mode, fchmod};
 use serde_json::Value;
 use state::{Database, PvPaths, fs};
 use tar::Builder;
+
+use crate::test_host::write_postgres_support_files;
 
 pub(crate) struct TestArtifact {
     pub(crate) archive: Vec<u8>,
@@ -21,9 +23,13 @@ pub(crate) struct TestArtifact {
 }
 
 impl TestArtifact {
-    pub(crate) fn stub(name: &str, track: &str, version: &str, executable: &str) -> Result<Self> {
+    pub(crate) fn stub(name: &str, track: &str, version: &str) -> Result<Self> {
         let root = tempdir()?;
-        write_stub(&root.path().join(executable))?;
+        write_stub(&root.path().join(fixture_executable(name)))?;
+        if name == "postgres" {
+            pv_fake::write_fixture(&root.path().join("bin/initdb"), "#!/bin/sh\nexit 0\n")?;
+            write_postgres_support_files(root.path())?;
+        }
         Self::from_directory(name, track, version, root.path())
     }
 

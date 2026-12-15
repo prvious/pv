@@ -123,8 +123,7 @@ impl FailedUpdateJob {
 pub(crate) struct DaemonDownloadProgress {
     sender: Option<Sender<ForegroundJobEvent>>,
     phase_log: Option<Arc<ReconciliationPhaseLog>>,
-    manifest_snapshot:
-        Arc<OnceLock<Result<Arc<resources::ArtifactManifestRefresh>, resources::ResourcesError>>>,
+    manifest_snapshot: Arc<OnceLock<resources::Result<resources::ArtifactManifest>>>,
     install_failures: Arc<Mutex<BTreeMap<String, String>>>,
     suppress_operation_phases: bool,
 }
@@ -175,15 +174,11 @@ impl DaemonDownloadProgress {
         policy: resources::ManifestPolicy,
         commands: &resources::ManagedResourceCommands,
         client: &dyn resources::ResourceHttpClient,
-    ) -> Result<Arc<resources::ArtifactManifestRefresh>, DaemonError> {
+    ) -> Result<&resources::ArtifactManifest, DaemonError> {
         self.manifest_snapshot
-            .get_or_init(|| {
-                commands
-                    .manifest_snapshot(policy, client, self)
-                    .map(Arc::new)
-            })
-            .clone()
-            .map_err(|error| resources::ManagedResourceCommandError::from(error).into())
+            .get_or_init(|| commands.manifest_snapshot(policy, client, self))
+            .as_ref()
+            .map_err(|error| resources::ManagedResourceCommandError::from(error.clone()).into())
     }
 }
 
@@ -2792,11 +2787,7 @@ pub(crate) mod tests {
         )?;
         let failed = link_named_project(&paths, tempdir.path(), "failed", MAILPIT_PROJECT)?;
         let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_desired(
-            "mailpit",
-            MAILPIT_TEST_TRACK,
-            ManagedResourceDesiredState::Installed,
-        )?;
+        database.request_managed_resource_install("mailpit", MAILPIT_TEST_TRACK)?;
         drop(database);
         let catalog =
             RuntimeCatalog::new(OFFLINE_MANIFEST_URL, ScriptedClient::serving(manifest, []))?
@@ -2841,7 +2832,7 @@ pub(crate) mod tests {
             &paths.resources().join("mailpit/1.0/current/bin/mailpit"),
             Persona::Mailpit,
         )?;
-        let artifact = TestArtifact::stub("mailpit", "1.1", "1.1.0-pv1", "bin/mailpit")?;
+        let artifact = TestArtifact::stub("mailpit", "1.1", "1.1.0-pv1")?;
         let manifest = manifest(&[artifact.resource]);
         write_fixture(&paths.downloads().join("manifest.json"), &manifest)?;
         let catalog =
@@ -3046,12 +3037,8 @@ pub(crate) mod tests {
         for replacement in [false, true] {
             let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
             seed_installed_caddy(&paths)?;
-            let artifact = TestArtifact::stub(
-                "mailpit",
-                MAILPIT_TEST_TRACK,
-                MAILPIT_TEST_ARTIFACT_VERSION,
-                "bin/mailpit",
-            )?;
+            let artifact =
+                TestArtifact::stub("mailpit", MAILPIT_TEST_TRACK, MAILPIT_TEST_ARTIFACT_VERSION)?;
             let manifest = manifest(&[artifact.resource]);
             write_fixture(&paths.downloads().join("manifest.json"), &manifest)?;
             let project = link_named_project(&paths, tempdir.path(), "project", MAILPIT_PROJECT)?;
@@ -3363,11 +3350,7 @@ pub(crate) mod tests {
     -> anyhow::Result<()> {
         let (tempdir, paths, mut database) = test_database()?;
         // Desired but missing, and unrelated to the scope, so it must not be installed here.
-        database.record_managed_resource_track_desired(
-            "redis",
-            "8.8",
-            state::ManagedResourceDesiredState::Installed,
-        )?;
+        database.request_managed_resource_install("redis", "8.8")?;
         let linked = link_named_project(&paths, tempdir.path(), "project", "serve: false\n")?;
         database.replace_project_managed_resources(
             &linked.id,
@@ -3524,11 +3507,7 @@ pub(crate) mod tests {
                 Err("prior gateway reconciliation failure"),
                 &[JobDiagnosticSubject::GatewayRuntime],
             )?;
-            database.record_managed_resource_track_desired(
-                "php",
-                PHP_TEST_TRACK,
-                state::ManagedResourceDesiredState::Installed,
-            )?;
+            database.request_managed_resource_install("php", PHP_TEST_TRACK)?;
 
             (system_failure.id, gateway_failure.id)
         };
@@ -3554,7 +3533,7 @@ pub(crate) mod tests {
         let php_track = database.managed_resource_track("php", PHP_TEST_TRACK)?;
         assert_eq!(
             php_track.desired_state,
-            state::ManagedResourceDesiredState::Installed
+            ManagedResourceDesiredState::Installed
         );
         assert!(php_track.current_artifact_path.is_none());
         assert!(!state::fs::path_entry_exists(
@@ -3703,11 +3682,7 @@ pub(crate) mod tests {
             OFFLINE_MANIFEST_URL,
             ScriptedClient::serving(manifest, [(composer.url, composer.archive)]),
         )?;
-        Database::open(&paths)?.record_managed_resource_track_desired(
-            "composer",
-            "3",
-            ManagedResourceDesiredState::Installed,
-        )?;
+        Database::open(&paths)?.request_managed_resource_install("composer", "3")?;
         let (job, _) =
             foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
         assert_eq!(job.status, JobStatus::Failed);
@@ -3751,7 +3726,7 @@ pub(crate) mod tests {
     -> anyhow::Result<()> {
         let (_tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_installed_caddy(&paths)?;
-        let caddy = TestArtifact::stub("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", "bin/caddy")?;
+        let caddy = TestArtifact::stub("caddy", CADDY_TEST_TRACK, "2.11.5-pv1")?;
         let client =
             ScriptedClient::serving(manifest(&[caddy.resource]), [(caddy.url, caddy.archive)]);
         let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client)?;
@@ -3795,13 +3770,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn foreground_system_reconciliation_streams_manifest_and_setup_download_before_completion()
     -> anyhow::Result<()> {
-        let (_tempdir, paths) = test_home()?;
+        let (tempdir, paths) = test_home()?;
         record_composer_demand(&paths)?;
-        let composer = TestArtifact::stub(
+        // Missing composer.phar deliberately fails the install after the download.
+        let release = tempdir.path().join("composer");
+        write_stub(&release.join("bin/composer"))?;
+        let composer = TestArtifact::from_directory(
             "composer",
             COMPOSER_TEST_TRACK,
             COMPOSER_TEST_ARTIFACT_VERSION,
-            "bin/composer",
+            &release,
         )?;
         let (job, events) = held_download_events(
             &paths,
@@ -3878,12 +3856,8 @@ pub(crate) mod tests {
     async fn foreground_project_reconciliation_streams_download_progress() -> anyhow::Result<()> {
         let (tempdir, paths) = test_home()?;
         let project = link_named_project(&paths, tempdir.path(), "project", MAILPIT_CONFIG)?;
-        let mailpit = TestArtifact::stub(
-            "mailpit",
-            MAILPIT_TEST_TRACK,
-            MAILPIT_TEST_ARTIFACT_VERSION,
-            "bin/mailpit",
-        )?;
+        let mailpit =
+            TestArtifact::stub("mailpit", MAILPIT_TEST_TRACK, MAILPIT_TEST_ARTIFACT_VERSION)?;
         let scope = ReconciliationScope::project(project.id)?;
         let (_job, events) =
             held_download_events(&paths, QueueRequest::Reconcile(scope), None, mailpit).await?;
@@ -3900,7 +3874,7 @@ pub(crate) mod tests {
     async fn foreground_update_streams_progress_for_follow_up_reconciliation_downloads()
     -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
-        let mailpit = TestArtifact::stub("mailpit", "1.0", "1.0.1-pv1", "bin/mailpit")?;
+        let mailpit = TestArtifact::stub("mailpit", "1.0", "1.0.1-pv1")?;
         let composer = composer_update()?;
         seed_installed_mailpit(&paths)?;
         record_composer_demand(&paths)?;
@@ -5080,20 +5054,11 @@ pub(crate) mod tests {
     }
 
     fn composer_update() -> anyhow::Result<TestArtifact> {
-        TestArtifact::stub(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            "2.8.1-pv1",
-            "composer.phar",
-        )
+        TestArtifact::stub("composer", COMPOSER_TEST_TRACK, "2.8.1-pv1")
     }
 
     fn record_composer_demand(paths: &PvPaths) -> anyhow::Result<()> {
-        Database::open(paths)?.record_managed_resource_track_desired(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            ManagedResourceDesiredState::Installed,
-        )?;
+        Database::open(paths)?.request_managed_resource_install("composer", COMPOSER_TEST_TRACK)?;
         Ok(())
     }
 

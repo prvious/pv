@@ -3,7 +3,9 @@ use std::io::{self, Write};
 
 use camino::{Utf8Path, Utf8PathBuf};
 pub(crate) use resources::testing::ScriptedClient;
-use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
+use resources::testing::{
+    FixtureArtifact, fixture_executable, manifest_with_resources, single_track,
+};
 use state::{Database, ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PvPaths, fs};
 
 pub(crate) const REPORT_TRACKS: [(&str, &str, &str); 6] = [
@@ -64,12 +66,7 @@ pub(crate) fn prepare_existing_release(
     artifact: &FixtureArtifact,
 ) -> anyhow::Result<()> {
     let release = release_path(home, track, artifact);
-    let executable = match artifact.resource_name.as_str() {
-        "mysql" => release.join("bin/mysqld"),
-        "redis" => release.join("bin/redis-server"),
-        "composer" => release.join("composer.phar"),
-        name => release.join("bin").join(name),
-    };
+    let executable = release.join(fixture_executable(&artifact.resource_name));
     pv_fake::write_fixture(&executable, "fixture executable\n")
 }
 

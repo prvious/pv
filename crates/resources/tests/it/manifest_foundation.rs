@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use insta::assert_debug_snapshot;
 use resources::testing::{FixtureArtifact, manifest_document, single_track};
 use resources::{
-    ArtifactManifest, ArtifactPlatform, ArtifactVersion, PhpExtensionLoadKind, ResourceName,
-    ResourcesError, Sha256Digest, TargetPlatform, TrackName, TrackSelector,
+    ArtifactManifest, ArtifactPlatform, ArtifactVersion, ResourceName, ResourcesError,
+    Sha256Digest, TargetPlatform, TrackName, TrackSelector,
 };
 use serde_json::{Value, json};
 
@@ -165,7 +165,7 @@ fn manifest_rejects_invalid_artifact_urls() {
 
 #[test]
 fn manifest_rejects_invalid_manifests() -> Result<()> {
-    // Control: the PHP manifest the php_extensions cases mutate parses, keeping metadata order.
+    // Both extension load kinds must be accepted before mutating this manifest.
     let mut artifact = FixtureArtifact::new("php", "8.4.20-pv1", "darwin-arm64");
     let extensions = json!([
         {"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"},
@@ -173,25 +173,13 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
     ]);
     artifact.entry["php_extensions"] = extensions.clone();
     let php_document = manifest_document(&[single_track("php", "8.4", &[&artifact])]);
-    let php_manifest = ArtifactManifest::parse(&php_document.to_string())?;
+    let php_manifest = ArtifactManifest::parse_strict(&php_document.to_string())?;
     let php = php_manifest.select_latest(
         &ResourceName::new("php")?,
         &TrackName::new("8.4")?,
         TargetPlatform::new("darwin-arm64")?,
     )?;
-    let php_extensions = php
-        .artifact
-        .php_extensions()
-        .iter()
-        .map(|module| (module.name.as_str(), module.load_kind))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        php_extensions,
-        [
-            ("redis", PhpExtensionLoadKind::Extension),
-            ("xdebug", PhpExtensionLoadKind::ZendExtension),
-        ]
-    );
+    assert_eq!(php.artifact.artifact_version().as_str(), "8.4.20-pv1");
 
     let mut errors = Vec::new();
     let mut check = |name, mut document: Value, change: fn(&mut Value)| {

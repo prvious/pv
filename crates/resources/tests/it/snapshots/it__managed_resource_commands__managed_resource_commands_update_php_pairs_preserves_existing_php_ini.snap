@@ -4,9 +4,7 @@ expression: updated.installs
 ---
 [
     ManagedResourceInstall {
-        manifest_source: Latest,
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("php"),
@@ -21,9 +19,7 @@ expression: updated.installs
         },
     },
     ManagedResourceInstall {
-        manifest_source: Latest,
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("frankenphp"),

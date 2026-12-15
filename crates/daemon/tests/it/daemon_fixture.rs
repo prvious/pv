@@ -1,17 +1,70 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use camino::Utf8Path;
 use daemon::{HostIntegration, RunningDaemon, RuntimeCatalog};
 use platform::clock::{self, real};
-use pv_fake::{FakeSettings, InstalledFake, Persona};
+use pv_fake::{FakeSettings, InstalledFake, Persona, write_fixture};
+use resources::testing::write_php_extensions;
 use serde_json::{Value, json};
-use state::{Database, JobRecord, JobStatus, PvPaths};
+use state::{Database, JobRecord, JobStatus, PortRequest, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 
 pub(super) const JOB_STATUS_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const JOB_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(super) const REQUEST_LINES_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn seed_worker_port(database: &mut Database, key: &str) -> Result<u16> {
+    let port = pv_fake::port()?;
+    Ok(database
+        .assign_port(PortRequest::php_worker(key, port), |_| true)?
+        .port)
+}
+
+pub(super) fn seed_php_pair(
+    paths: &PvPaths,
+    track: &str,
+    extensions: &[&str],
+) -> Result<InstalledFake> {
+    seed_php_cli(paths, track, extensions)?;
+    let release = paths.home().join(format!("{track}-frankenphp-release"));
+    seed_frankenphp(paths, track, &release, extensions)
+}
+
+pub(super) fn seed_php_cli(paths: &PvPaths, track: &str, extensions: &[&str]) -> Result<()> {
+    let release = paths.home().join(format!("{track}-php-release"));
+    write_fixture(&release.join("bin/php"), "#!/bin/sh\n")?;
+    record_extension_artifact(paths, "php", track, &release, extensions)
+}
+
+pub(super) fn seed_frankenphp(
+    paths: &PvPaths,
+    track: &str,
+    release: &Utf8Path,
+    extensions: &[&str],
+) -> Result<InstalledFake> {
+    let fake = pv_fake::install(&release.join("bin/frankenphp"), Persona::FrankenPhp)?;
+    record_extension_artifact(paths, "frankenphp", track, release, extensions)?;
+    Ok(fake)
+}
+
+fn record_extension_artifact(
+    paths: &PvPaths,
+    resource: &str,
+    track: &str,
+    release: &Utf8Path,
+    extensions: &[&str],
+) -> Result<()> {
+    write_php_extensions(release, &format!("lib/{resource}/extensions"), extensions)?;
+    Database::open(paths)?.record_managed_resource_track_installed(
+        resource,
+        track,
+        "8.4.8-pv1",
+        release,
+    )?;
+    Ok(())
+}
 
 pub(super) fn seed_foundation_caddy(paths: &PvPaths) -> Result<InstalledFake> {
     seed_foundation_caddy_with(paths, FakeSettings::default())

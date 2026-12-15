@@ -11,8 +11,8 @@ use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
     DOWNLOAD_RETRY_BACKOFF, ManifestArtifact,
     ManifestPolicy::{AllowCached, LatestOnly},
-    ResourceHttpClient, ResourceName, ResourcesError, TargetPlatform, TrackName,
-    UreqResourceHttpClient,
+    NoDownloadProgress, ResourceHttpClient, ResourceName, ResourcesError, TargetPlatform,
+    TrackName, UreqResourceHttpClient,
 };
 use serde_json::Value;
 use state::fs::read_dir_paths;
@@ -117,16 +117,15 @@ fn artifact_downloader_caches_verified_artifacts_by_manifest_checksum() -> Resul
         .with_bytes(ARTIFACT_BYTES)
         .with_bytes(ARTIFACT_BYTES);
     let progress = RecordingDownloadProgress::default();
-    let downloaded = downloader.download_with_progress(&artifact, &client, &progress)?;
-    assert!(!downloaded.is_from_cache());
+    let downloaded = downloader.download(&artifact, &client, &progress)?;
+    assert_eq!(client.byte_request_count(), 1);
     assert_debug_snapshot!(
         "artifact_downloader_reports_download_progress_events",
         progress.events()
     );
 
-    let cached = downloader.download(&artifact, &client)?;
+    let cached = downloader.download(&artifact, &client, &NoDownloadProgress)?;
     assert_eq!(client.byte_request_count(), 1);
-    assert!(cached.is_from_cache());
     assert_eq!(downloaded.path(), cached.path());
     assert_debug_snapshot!(cached.path().file_name());
     assert_eq!(
@@ -136,8 +135,7 @@ fn artifact_downloader_caches_verified_artifacts_by_manifest_checksum() -> Resul
     );
 
     fs_err::write(cached.path(), b"old corrupt cache")?;
-    let replacement = downloader.download(&artifact, &client)?;
-    assert!(!replacement.is_from_cache());
+    let replacement = downloader.download(&artifact, &client, &NoDownloadProgress)?;
     assert_eq!(client.byte_request_count(), 2);
     assert_eq!(replacement.path(), cached.path());
     assert_eq!(fs_err::read(cached.path())?, ARTIFACT_BYTES);
@@ -171,7 +169,7 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
 
     let artifact = redis_artifact()?;
     let client = ScriptedClient::default().with_bytes(ARTIFACT_BYTES);
-    ArtifactDownloader::new(&downloads_dir).download(&artifact, &client)?;
+    ArtifactDownloader::new(&downloads_dir).download(&artifact, &client, &NoDownloadProgress)?;
 
     assert!(!old.exists());
     assert!(recent.exists());
@@ -193,14 +191,20 @@ fn artifact_downloader_skips_expiry_in_a_symlinked_download_directory() -> Resul
     let client = ScriptedClient::default()
         .with_bytes(ARTIFACT_BYTES)
         .with_bytes(ARTIFACT_BYTES);
-    let archive = ArtifactDownloader::new(&target).download(&artifact, &client)?;
+    let archive =
+        ArtifactDownloader::new(&target).download(&artifact, &client, &NoDownloadProgress)?;
     state::fs::open_private_append_file(archive.path())?
         .set_modified(clock::system_time() - Duration::from_secs(8 * 24 * 60 * 60))?;
     state::fs::symlink_file(&target, &downloads_dir)?;
 
-    let cached = ArtifactDownloader::new(&downloads_dir).download(&artifact, &client)?;
+    let cached = ArtifactDownloader::new(&downloads_dir).download(
+        &artifact,
+        &client,
+        &NoDownloadProgress,
+    )?;
 
-    assert!(cached.is_from_cache());
+    assert_eq!(client.byte_request_count(), 1);
+    assert_eq!(fs_err::read(cached.path())?, ARTIFACT_BYTES);
     assert!(archive.path().exists());
 
     Ok(())
@@ -244,7 +248,7 @@ fn artifact_downloader_deletes_bad_downloads_and_reports_checksum_mismatch() -> 
     let downloader = ArtifactDownloader::new(&downloads_dir);
     let artifact = redis_artifact()?;
     let client = ScriptedClient::default().with_bytes(b"tampered");
-    assert_debug_snapshot!(downloader.download(&artifact, &client));
+    assert_debug_snapshot!(downloader.download(&artifact, &client, &NoDownloadProgress));
     assert_eq!(client.byte_request_count(), 1);
     assert!(read_dir_paths(&downloads_dir)?.is_empty());
 
@@ -293,13 +297,14 @@ fn artifact_downloader_retries_transient_failures_only() -> Result<()> {
             let client = ScriptedClient::default()
                 .with_download_error(error)
                 .with_bytes(ARTIFACT_BYTES);
-            let result = downloader.download(&artifact, &client).map(|downloaded| {
-                (
-                    downloaded.is_from_cache(),
-                    downloaded.path().file_name().map(str::to_owned),
-                )
-            });
-
+            let result = downloader
+                .download(&artifact, &client, &NoDownloadProgress)
+                .map(|downloaded| downloaded.path().file_name().map(str::to_owned));
+            assert_eq!(
+                client.byte_request_count(),
+                if retries { 2 } else { 1 },
+                "{name}"
+            );
             (name, result)
         })
         .collect::<Vec<_>>();

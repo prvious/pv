@@ -3,7 +3,7 @@ use crate::http::parse_https_url;
 use crate::identity::{
     ArtifactVersion, PublishedAt, PvVersion, ResourceName, Sha256Digest, TrackName, TrackSelector,
 };
-use crate::php_extensions::{PhpExtensionLoadKind, PhpExtensionModule, extension_path};
+use crate::php_extensions::{PhpExtensionLoadKind, validate_extension_path};
 use crate::platform::{ArtifactPlatform, TargetPlatform};
 use crate::registry;
 use serde::Deserialize;
@@ -63,11 +63,9 @@ pub struct ManifestArtifact {
     track: TrackName,
     metadata: ManifestArtifactMetadata,
     upstream_version: String,
-    pv_build_revision: String,
     url: String,
     sha256: Sha256Digest,
     size: u64,
-    php_extensions: Vec<PhpExtensionModule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +127,8 @@ struct RawArtifact {
     #[serde(rename = "artifact_version")]
     _artifact_version: String,
     upstream_version: String,
-    pv_build_revision: String,
+    #[serde(rename = "pv_build_revision")]
+    _pv_build_revision: String,
     url: String,
     sha256: String,
     size: u64,
@@ -289,12 +288,9 @@ impl ArtifactManifest {
         let resource = self.resource(resource)?;
         let track = resource.track(track.as_str())?;
 
-        Ok(track
-            .artifact_metadata()
-            .filter(|artifact| {
-                &artifact.artifact_version == artifact_version && artifact.platform.matches(target)
-            })
-            .max_by_key(|artifact| artifact.platform.is_exact()))
+        Ok(track.artifact_metadata().find(|artifact| {
+            &artifact.artifact_version == artifact_version && artifact.platform.matches(target)
+        }))
     }
 
     pub fn resolve_track(
@@ -558,15 +554,9 @@ impl ManifestTrack {
         resource: &str,
         target: TargetPlatform,
     ) -> Result<ManifestSelection<'_>> {
-        let candidates = self.platform_selected_candidates(target);
-        let installable = self.best_candidate(
-            resource,
-            target,
-            candidates
-                .iter()
-                .copied()
-                .filter(|artifact| !artifact.revocation_state().is_revoked()),
-        )?;
+        let installable = self
+            .installable(target)
+            .max_by_key(|artifact| artifact.published_at());
         let Some(installable) = installable else {
             if let Some(minimum) = self
                 .blocked_artifacts
@@ -597,12 +587,11 @@ impl ManifestTrack {
         resource: &str,
         target: TargetPlatform,
     ) -> Result<BTreeMap<PvVersion, &ManifestArtifact>> {
+        // Report malformed patches in artifact-version order, regardless of manifest order.
+        let mut candidates: Vec<_> = self.installable(target).collect();
+        candidates.sort_unstable_by_key(|artifact| artifact.artifact_version());
         let mut patches = BTreeMap::new();
-        for artifact in self
-            .platform_selected_candidates(target)
-            .into_iter()
-            .filter(|artifact| !artifact.revocation_state().is_revoked())
-        {
+        for artifact in candidates {
             patches
                 .entry(artifact.php_patch()?)
                 .and_modify(|current: &mut &ManifestArtifact| {
@@ -648,72 +637,21 @@ impl ManifestTrack {
             )
     }
 
-    fn best_candidate<'a>(
-        &self,
-        resource: &str,
-        target: TargetPlatform,
-        candidates: impl IntoIterator<Item = &'a ManifestArtifact>,
-    ) -> Result<Option<&'a ManifestArtifact>> {
-        let mut best: Option<&'a ManifestArtifact> = None;
-
-        for artifact in candidates {
-            match best {
-                Some(current) if artifact.published_at() == current.published_at() => {
-                    return Err(ResourcesError::AmbiguousArtifactSelection {
-                        resource: resource.to_string(),
-                        track: self.name.as_str().to_string(),
-                        platform: target.as_str().to_string(),
-                    });
-                }
-                Some(current) if artifact.published_at() <= current.published_at() => {}
-                _ => best = Some(artifact),
-            }
-        }
-
-        Ok(best)
-    }
-
-    fn platform_selected_candidates(&self, target: TargetPlatform) -> Vec<&ManifestArtifact> {
-        let mut candidates = BTreeMap::new();
-
-        for artifact in self
-            .artifacts
-            .iter()
-            .filter(|artifact| artifact.matches(target))
-        {
-            candidates
-                .entry(artifact.artifact_version().clone())
-                .and_modify(|candidate: &mut &ManifestArtifact| {
-                    if artifact.platform().is_exact() && !candidate.platform().is_exact() {
-                        *candidate = artifact;
-                    }
-                })
-                .or_insert(artifact);
-        }
-
-        candidates.into_values().collect()
+    // Parsing rejects duplicate versions or timestamps for a target, including
+    // collisions between portable and native packages.
+    fn installable(&self, target: TargetPlatform) -> impl Iterator<Item = &ManifestArtifact> {
+        self.artifacts.iter().filter(move |artifact| {
+            artifact.platform().matches(target) && !artifact.revocation_state().is_revoked()
+        })
     }
 
     fn validate_platform_specificity(&self, resource: &str) -> Result<()> {
         let mut seen = BTreeMap::new();
         for artifact in self.artifact_metadata() {
-            let has_any_and_exact = seen
-                .entry(artifact.artifact_version.clone())
-                .and_modify(|(has_any, has_exact)| {
-                    if artifact.platform == ArtifactPlatform::Any {
-                        *has_any = true;
-                    } else {
-                        *has_exact = true;
-                    }
-                })
-                .or_insert_with(|| {
-                    (
-                        artifact.platform == ArtifactPlatform::Any,
-                        artifact.platform.is_exact(),
-                    )
-                });
-
-            if has_any_and_exact.0 && has_any_and_exact.1 {
+            let portable = artifact.platform == ArtifactPlatform::Any;
+            if let Some(previous) = seen.insert(&artifact.artifact_version, portable)
+                && previous != portable
+            {
                 return Err(ResourcesError::InvalidManifest {
                     reason: format!(
                         "artifact version `{}` in resource `{resource}` track `{}` mixes `any` with exact platforms",
@@ -738,7 +676,7 @@ impl ManifestTrack {
                 .artifact_metadata()
                 .filter(|artifact| artifact.platform.matches(target))
             {
-                if !seen.insert(artifact.published_at.clone()) {
+                if !seen.insert(&artifact.published_at) {
                     return Err(ResourcesError::InvalidManifest {
                         reason: format!(
                             "duplicate published_at candidate in resource `{resource}` track `{}`",
@@ -760,13 +698,8 @@ impl ManifestArtifact {
         track: &TrackName,
         metadata: ManifestArtifactMetadata,
     ) -> Result<Self> {
-        let php_extensions = raw
-            .php_extensions
-            .into_iter()
-            .map(php_extension_from_raw)
-            .collect::<Result<Vec<_>>>()?;
-        validate_manifest_php_extension_duplicates(&php_extensions)?;
-        if !php_extensions.is_empty() && !resource_name.is_php_pair_member() {
+        validate_manifest_php_extensions(&raw.php_extensions)?;
+        if !raw.php_extensions.is_empty() && !resource_name.is_php_pair_member() {
             return Err(ResourcesError::InvalidManifest {
                 reason: "php_extensions are only supported on php or frankenphp artifacts"
                     .to_string(),
@@ -778,11 +711,9 @@ impl ManifestArtifact {
             track: track.clone(),
             metadata,
             upstream_version: raw.upstream_version,
-            pv_build_revision: raw.pv_build_revision,
             url: download_url(raw.url).map_err(|url| ResourcesError::InvalidArtifactUrl { url })?,
             sha256: Sha256Digest::new(raw.sha256)?,
             size: raw.size,
-            php_extensions,
         })
     }
 
@@ -810,10 +741,6 @@ impl ManifestArtifact {
         PvVersion::parse(php_version)
     }
 
-    pub fn pv_build_revision(&self) -> &str {
-        &self.pv_build_revision
-    }
-
     pub fn platform(&self) -> ArtifactPlatform {
         self.metadata.platform
     }
@@ -834,16 +761,8 @@ impl ManifestArtifact {
         &self.metadata.published_at
     }
 
-    pub fn php_extensions(&self) -> &[PhpExtensionModule] {
-        &self.php_extensions
-    }
-
     pub fn revocation_state(&self) -> &RevocationState {
         self.metadata.revocation_state()
-    }
-
-    fn matches(&self, target: TargetPlatform) -> bool {
-        self.platform().matches(target)
     }
 }
 
@@ -862,23 +781,20 @@ pub(super) fn download_url(url: String) -> std::result::Result<String, String> {
     }
 }
 
-fn php_extension_from_raw(raw: RawManifestPhpExtension) -> Result<PhpExtensionModule> {
-    let load_kind = PhpExtensionLoadKind::parse(&raw.load_kind).ok_or(
-        ResourcesError::UnknownArtifactValue {
-            field: "php_extensions[].load_kind",
-            value: raw.load_kind,
-        },
-    )?;
-    let relative_path = extension_path(&raw.name, raw.path)
-        .map_err(|reason| ResourcesError::InvalidManifest { reason })?;
-    Ok(PhpExtensionModule {
-        name: raw.name,
-        load_kind,
-        relative_path,
-    })
-}
+// Runtime module paths come from the installed artifact. Check the catalog here
+// before looking for duplicates, so an unknown load kind can still skip a future artifact.
+fn validate_manifest_php_extensions(extensions: &[RawManifestPhpExtension]) -> Result<()> {
+    for extension in extensions {
+        if PhpExtensionLoadKind::parse(&extension.load_kind).is_none() {
+            return Err(ResourcesError::UnknownArtifactValue {
+                field: "php_extensions[].load_kind",
+                value: extension.load_kind.clone(),
+            });
+        }
+        validate_extension_path(&extension.name, &extension.path)
+            .map_err(|reason| ResourcesError::InvalidManifest { reason })?;
+    }
 
-fn validate_manifest_php_extension_duplicates(extensions: &[PhpExtensionModule]) -> Result<()> {
     let mut names = BTreeSet::new();
     for extension in extensions {
         if !names.insert(extension.name.as_str()) {

@@ -1,7 +1,7 @@
 use crate::test_host::{
     RuntimeGuard, install_postgres_fakes, link_named_project, link_project, read_dotenv,
     read_optional_dotenv, runtime_log, runtime_metadata, runtime_pid, test_gateway_listeners,
-    write_postgres_support_files, write_project_certificate, write_project_config,
+    write_project_certificate, write_project_config,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
+use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release};
 use crate::{
     DaemonError, ProcessSpec,
     jobs::{DaemonDownloadProgress, reconcile_project_env, tests::background_job},
@@ -40,7 +40,9 @@ use pv_fake::{
     EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Pause, Persona, write_fixture,
 };
 use regex::escape;
-use resources::testing::{MANIFEST_URL, ScriptedClient, manifest_with_resources as manifest};
+use resources::testing::{
+    MANIFEST_URL, ScriptedClient, fixture_executable, manifest_with_resources as manifest,
+};
 use resources::{ManagedResourceCommandError, ResourcesError};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::Value;
@@ -93,51 +95,29 @@ const REDIS_ARTIFACT_VERSION: &str = "7.2.0-pv1";
 const RUSTFS_TRACK: &str = "1.0";
 const RUSTFS_ARTIFACT_VERSION: &str = "1.0.0-pv1";
 const POSTGRES_TRACK: &str = "16";
-const DEFAULT_CADDY: SetupDefault = setup_default("caddy", "2", "2.11.4-pv1", "bin/caddy");
-const DEFAULT_FRANKENPHP: SetupDefault =
-    setup_default("frankenphp", "8.5", "8.5.0-pv1", "bin/frankenphp");
-const DEFAULT_MYSQL: SetupDefault = setup_default("mysql", "8.4", "8.4.0-pv1", "bin/mysqld");
-const DEFAULT_PHP: SetupDefault = setup_default("php", "8.5", "8.5.0-pv1", "bin/php");
-const DEFAULT_REDIS: SetupDefault = setup_default("redis", "8.8", "8.8.0-pv1", "bin/redis-server");
+// Resource name, track and artifact version, as in the manifest.
+type SetupDefault = (&'static str, &'static str, &'static str);
+
+const DEFAULT_CADDY: SetupDefault = ("caddy", "2", "2.11.4-pv1");
+const DEFAULT_FRANKENPHP: SetupDefault = ("frankenphp", "8.5", "8.5.0-pv1");
+const DEFAULT_MYSQL: SetupDefault = ("mysql", "8.4", "8.4.0-pv1");
+const DEFAULT_PHP: SetupDefault = ("php", "8.5", "8.5.0-pv1");
+const DEFAULT_REDIS: SetupDefault = ("redis", "8.8", "8.8.0-pv1");
 
 const SETUP_DEFAULTS: [SetupDefault; 9] = [
     DEFAULT_CADDY,
-    setup_default("composer", "2", "2.8.0-pv1", "composer.phar"),
+    ("composer", "2", "2.8.0-pv1"),
     DEFAULT_FRANKENPHP,
-    setup_default("mailpit", "1", "1.27.0-pv1", "bin/mailpit"),
+    ("mailpit", "1", "1.27.0-pv1"),
     DEFAULT_MYSQL,
     DEFAULT_PHP,
-    setup_default("postgres", "18", "18.0-pv1", "bin/postgres"),
+    ("postgres", "18", "18.0-pv1"),
     DEFAULT_REDIS,
-    setup_default("rustfs", "1", "1.0.0-pv1", "bin/rustfs"),
+    ("rustfs", "1", "1.0.0-pv1"),
 ];
 
-#[derive(Clone, Copy, Debug)]
-struct SetupDefault {
-    resource_name: &'static str,
-    track: &'static str,
-    artifact_version: &'static str,
-    executable_relative_path: &'static str,
-}
-
-const fn setup_default(
-    resource_name: &'static str,
-    track: &'static str,
-    artifact_version: &'static str,
-    executable_relative_path: &'static str,
-) -> SetupDefault {
-    SetupDefault {
-        resource_name,
-        track,
-        artifact_version,
-        executable_relative_path,
-    }
-}
-
-impl SetupDefault {
-    fn key(self) -> (&'static str, &'static str) {
-        (self.resource_name, self.track)
-    }
+fn setup_key((name, track, _): SetupDefault) -> (&'static str, &'static str) {
+    (name, track)
 }
 
 #[test]
@@ -499,11 +479,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let original_pid = postgres_pid(&paths)?;
     let seeded = state::fs::read_to_string(&config)?;
-    database.record_managed_resource_track_desired(
-        "postgres",
-        "18",
-        ManagedResourceDesiredState::Installed,
-    )?;
+    database.request_managed_resource_install("postgres", "18")?;
     let queue = ReconciliationQueue::new(paths.clone(), None);
     let not_running = postgres_job_events(&queue, "restart", "17").await?;
     let not_installed = postgres_job_events(&queue, "restart", "18").await?;
@@ -1292,7 +1268,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         FAKE_MAILPIT_TRACK,
         "obsolete",
     )?;
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
+    cache_setup_defaults(&paths, &[DEFAULT_CADDY])?;
 
     let cleanup_snapshot = {
         let mut database = Database::open(&paths)?;
@@ -1336,10 +1312,10 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
 #[tokio::test]
 async fn system_reconciliation_installs_desired_setup_defaults_without_starting_runtimes()
 -> Result<()> {
-    let (tempdir, paths) = test_home()?;
+    let (_tempdir, paths) = test_home()?;
 
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &SETUP_DEFAULTS)?;
-    let setup_default_tracks = SETUP_DEFAULTS.map(SetupDefault::key);
+    cache_setup_defaults(&paths, &SETUP_DEFAULTS)?;
+    let setup_default_tracks = SETUP_DEFAULTS.map(setup_key);
     let database = desired_setup_tracks(&paths, &setup_default_tracks)?;
     reconcile_system_resources(&paths, &offline_catalog()?).await?;
 
@@ -1348,16 +1324,16 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
 
 fn assert_idle_setup_defaults(database: &Database, paths: &PvPaths) -> Result<()> {
     assert_setup_installs(database, &SETUP_DEFAULTS, &[])?;
-    assert_no_default_runtimes(database, paths, &SETUP_DEFAULTS.map(SetupDefault::key))
+    assert_no_default_runtimes(database, paths, &SETUP_DEFAULTS.map(setup_key))
 }
 
 #[tokio::test]
 async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let (manifest, archives) = remote_setup_default_fixtures(tempdir.path(), &SETUP_DEFAULTS)?;
+    let (_tempdir, paths) = test_home()?;
+    let (manifest, archives) = remote_setup_defaults(&SETUP_DEFAULTS)?;
     // Existing homes without Caddy still need the gateway.
-    let mut tracks = SETUP_DEFAULTS.map(SetupDefault::key).to_vec();
-    tracks.retain(|&track| track != DEFAULT_CADDY.key());
+    let mut tracks = SETUP_DEFAULTS.map(setup_key).to_vec();
+    tracks.retain(|&track| track != setup_key(DEFAULT_CADDY));
     let database = desired_setup_tracks(&paths, &tracks)?;
     let (started, mut downloads) = tokio::sync::mpsc::unbounded_channel();
     let client = Arc::new(GatedArtifactClient {
@@ -1410,7 +1386,7 @@ async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Resul
 
 #[test]
 fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
+    let (_tempdir, paths) = test_home()?;
     let fixtures = [
         DEFAULT_CADDY,
         DEFAULT_PHP,
@@ -1418,9 +1394,9 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
         DEFAULT_MYSQL,
         DEFAULT_REDIS,
     ];
-    let (manifest, _archives) = remote_setup_default_fixtures(tempdir.path(), &fixtures)?;
+    let (manifest, _archives) = remote_setup_defaults(&fixtures)?;
     // MySQL 9.9 fails selection before the other tracks fail to download.
-    let mut tracks = fixtures.map(SetupDefault::key).to_vec();
+    let mut tracks = fixtures.map(setup_key).to_vec();
     tracks.push(("mysql", "9.9"));
     let (catalog, installs) = setup_plan(&paths, &tracks)?;
     let mut client = ScriptedClient::default().with_text(&manifest);
@@ -1496,7 +1472,7 @@ fn setup_plan_keeps_unsupported_tracks_and_only_fetches_a_manifest_for_supported
         DaemonError::UnsupportedManagedResourceRuntime { resource } if resource == "unsupported"
     ));
     let DaemonError::ManagedResourceDefaultInstallFailures { failures } =
-        run(&[unsupported, DEFAULT_REDIS.key()], 1)?
+        run(&[unsupported, setup_key(DEFAULT_REDIS)], 1)?
     else {
         bail!("expected existing and manifest failures to be aggregated");
     };
@@ -1523,8 +1499,8 @@ async fn failed_setup_job(paths: &PvPaths) -> Result<(Database, JobRecord, Daemo
 #[tokio::test]
 async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fails() -> Result<()>
 {
-    let (tempdir, paths) = test_home()?;
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[])?;
+    let (_tempdir, paths) = test_home()?;
+    cache_setup_defaults(&paths, &[])?;
     let (database, job, error) = failed_setup_job(&paths).await?;
     let DaemonError::ManagedResourceDefaultInstallFailures { failures } = error else {
         bail!("expected missing Caddy installation to fail system reconciliation job: {error:#?}");
@@ -1534,7 +1510,7 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
         "caddy 2: Managed Resource command failed: artifact manifest does not include Managed Resource `caddy`",
     ]
     "#);
-    assert_setup_installs(&database, &[], &[DEFAULT_CADDY.key()])?;
+    assert_setup_installs(&database, &[], &[setup_key(DEFAULT_CADDY)])?;
     let states = database.runtime_observed_states()?;
     assert!(
         states
@@ -1559,10 +1535,10 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
 #[tokio::test]
 async fn system_reconciliation_rejects_incomplete_php_default_pair_without_partial_install()
 -> Result<()> {
-    let (tempdir, paths) = test_home()?;
+    let (_tempdir, paths) = test_home()?;
 
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY, DEFAULT_PHP])?;
-    let pair = [DEFAULT_FRANKENPHP.key(), DEFAULT_PHP.key()];
+    cache_setup_defaults(&paths, &[DEFAULT_CADDY, DEFAULT_PHP])?;
+    let pair = [setup_key(DEFAULT_FRANKENPHP), setup_key(DEFAULT_PHP)];
     let database = desired_setup_tracks(&paths, &pair)?;
     let result = reconcile_system_resources(&paths, &offline_catalog()?).await;
     let Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(
@@ -1582,9 +1558,9 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
 #[tokio::test]
 async fn system_reconciliation_job_fails_unsupported_manifest_track_without_partial_install()
 -> Result<()> {
-    let (tempdir, paths) = test_home()?;
+    let (_tempdir, paths) = test_home()?;
     let unsupported_track = "9.9";
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY, DEFAULT_MYSQL])?;
+    cache_setup_defaults(&paths, &[DEFAULT_CADDY, DEFAULT_MYSQL])?;
     desired_setup_tracks(&paths, &[("mysql", unsupported_track)])?;
 
     let (database, _job, error) = failed_setup_job(&paths).await?;
@@ -1608,18 +1584,14 @@ async fn system_reconciliation_job_fails_unsupported_manifest_track_without_part
 
 #[tokio::test]
 async fn system_reconciliation_continues_independent_setup_defaults_after_failures() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
+    let (_tempdir, paths) = test_home()?;
     let unsupported_track = "1";
     let missing_mysql_track = "9.9";
 
-    seed_setup_default_cached_fixture(
-        &paths,
-        tempdir.path(),
-        &[DEFAULT_CADDY, DEFAULT_MYSQL, DEFAULT_REDIS],
-    )?;
+    cache_setup_defaults(&paths, &[DEFAULT_CADDY, DEFAULT_MYSQL, DEFAULT_REDIS])?;
     let tracks = [
         ("mysql", missing_mysql_track),
-        DEFAULT_REDIS.key(),
+        setup_key(DEFAULT_REDIS),
         ("unsupported", unsupported_track),
     ];
     let database = desired_setup_tracks(&paths, &tracks)?;
@@ -2206,8 +2178,8 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
         ("php", "frankenphp"),
         ("frankenphp", "php"),
     ] {
-        let (tempdir, paths) = test_home()?;
-        seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
+        let (_tempdir, paths) = test_home()?;
+        cache_setup_defaults(&paths, &[DEFAULT_CADDY])?;
         let mut database = Database::open(&paths)?;
         let before = database
             .record_managed_resource_tracks_removal_intent(
@@ -2753,11 +2725,7 @@ async fn reconcile_system_resources(
 fn desired_setup_tracks(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<Database> {
     let mut database = Database::open(paths)?;
     for (resource_name, track) in tracks {
-        database.record_managed_resource_track_desired(
-            resource_name,
-            track,
-            ManagedResourceDesiredState::Installed,
-        )?;
+        database.request_managed_resource_install(resource_name, track)?;
     }
 
     Ok(database)
@@ -2794,16 +2762,13 @@ fn assert_setup_installs(
             ManagedResourceDesiredState::Installed,
             "{key:?}"
         );
-        if let Some(fixture) = installed.iter().find(|fixture| fixture.key() == key) {
-            assert_eq!(
-                track.installed_version.as_deref(),
-                Some(fixture.artifact_version),
-                "{key:?}"
-            );
+        if let Some(&(_, _, version)) = installed.iter().find(|&&fixture| setup_key(fixture) == key)
+        {
+            assert_eq!(track.installed_version.as_deref(), Some(version), "{key:?}");
             let path = track
                 .current_artifact_path
                 .context("missing setup release")?
-                .join(fixture.executable_relative_path);
+                .join(fixture_executable(&track.resource_name));
             assert!(state::fs::path_is_file(&path)?, "missing {path}");
         } else {
             assert!(pending.contains(&key), "unexpected track {track:?}");
@@ -2835,15 +2800,11 @@ fn assert_no_default_runtimes(
     Ok(())
 }
 
-fn seed_setup_default_cached_fixture(
-    paths: &PvPaths,
-    tempdir: &Utf8Path,
-    fixtures: &[SetupDefault],
-) -> Result<()> {
+fn cache_setup_defaults(paths: &PvPaths, fixtures: &[SetupDefault]) -> Result<()> {
     pv_fake::install_monitor(paths)?;
     let mut resources = Vec::new();
-    for fixture in fixtures {
-        let artifact = setup_default_artifact(tempdir, fixture)?;
+    for &(name, track, version) in fixtures {
+        let artifact = TestArtifact::stub(name, track, version)?;
         artifact.cache(paths)?;
         resources.push(artifact.resource);
     }
@@ -2853,33 +2814,15 @@ fn seed_setup_default_cached_fixture(
     )
 }
 
-fn remote_setup_default_fixtures(
-    tempdir: &Utf8Path,
-    fixtures: &[SetupDefault],
-) -> Result<(String, BTreeMap<String, Vec<u8>>)> {
+fn remote_setup_defaults(fixtures: &[SetupDefault]) -> Result<(String, BTreeMap<String, Vec<u8>>)> {
     let mut resources = Vec::new();
     let mut archives = BTreeMap::new();
-    for fixture in fixtures {
-        let artifact = setup_default_artifact(tempdir, fixture)?;
+    for &(name, track, version) in fixtures {
+        let artifact = TestArtifact::stub(name, track, version)?;
         resources.push(artifact.resource);
         archives.insert(artifact.url, artifact.archive);
     }
     Ok((manifest(&resources), archives))
-}
-
-fn setup_default_artifact(tempdir: &Utf8Path, fixture: &SetupDefault) -> Result<TestArtifact> {
-    let root = tempdir.join(format!("{}-setup-default-archive", fixture.resource_name));
-    write_stub(&root.join(fixture.executable_relative_path))?;
-    if fixture.resource_name == "postgres" {
-        write_fixture(&root.join("bin/initdb"), "#!/bin/sh\nexit 0\n")?;
-        write_postgres_support_files(&root)?;
-    }
-    TestArtifact::from_directory(
-        fixture.resource_name,
-        fixture.track,
-        fixture.artifact_version,
-        &root,
-    )
 }
 
 fn seed_fake_mailpit_artifact_with(

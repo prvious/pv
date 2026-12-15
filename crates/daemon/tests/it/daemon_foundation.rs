@@ -3,9 +3,9 @@ use crate::daemon_fixture::JOB_STATUS_WAIT_TIMEOUT;
 use crate::daemon_fixture::{
     JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, advance_to_health_recovery, job_request,
     open_request, propagate_after_cleanup, request_lines, request_lines_from_bytes,
-    seed_foundation_caddy, seed_foundation_caddy_with, start_without_adapters,
-    wait_for_finished_job, wait_for_job_scope_status, wait_for_succeeded_job_count,
-    wait_for_succeeded_job_scope,
+    seed_foundation_caddy, seed_foundation_caddy_with, seed_php_pair, seed_worker_port,
+    start_without_adapters, wait_for_finished_job, wait_for_job_scope_status,
+    wait_for_succeeded_job_count, wait_for_succeeded_job_scope,
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project,
@@ -530,13 +530,13 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     let clock = platform::clock::install_fake_for_test();
     let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
-    let (project_id, worker_port) =
-        seed_foundation_php_project(&paths, &project_path, "php: \"8.4\"\n")?;
+    let project = seed_foundation_php_project(&paths, &project_path, "php: \"8.4\"\n")?;
     pv_fake::install_monitor(&paths)?;
     let daemon = start_without_adapters(&paths, host).await?;
     wait_for_succeeded_job_scope(&paths, "system").await?;
-    wait_for_seeded_worker(&paths, "8.4", worker_port).await?;
-    let (worker_fake, release_validation) = install_worker_validation_barrier(&paths)?;
+    wait_for_seeded_worker(&paths, "8.4", project.worker_port).await?;
+    let (worker_fake, release_validation) =
+        install_worker_validation_barrier(&paths, &project.worker)?;
     let worker = daemon::supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
         .context("worker was not running before health recovery")?;
     worker.stop(Duration::from_secs(1)).await?;
@@ -544,9 +544,12 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
 
     advance_to_health_recovery(clock).await?;
     wait_for_fake_hold(&worker_fake).await?;
-    let job =
-        wait_for_job_scope_status(&paths, &format!("project:{project_id}"), JobStatus::Running)
-            .await?;
+    let job = wait_for_job_scope_status(
+        &paths,
+        &format!("project:{}", project.id),
+        JobStatus::Running,
+    )
+    .await?;
 
     shutdown_waits_for_release(daemon.shutdown(), || {
         write_fixture(&release_validation, "release\n")
@@ -659,13 +662,8 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
     let host = crate::host::test_host()?;
     let (http_port, https_port) = host.gateway_listeners.ports();
     let (tempdir, paths) = test_home()?;
-    let caddy = seed_foundation_caddy(&paths)?;
-    seed_foundation_php_project_after_caddy(
-        &paths,
-        &tempdir.path().join("project"),
-        "php: \"8.4\"\n",
-    )?;
-    let worker = pv_fake::install(&foundation_worker_executable(&paths), Persona::FrankenPhp)?;
+    let ServedProject { caddy, worker, .. } =
+        seed_foundation_php_project(&paths, &tempdir.path().join("project"), "php: \"8.4\"\n")?;
     let second_project = tempdir.path().join("second");
     write_fixture(&second_project.join("pv.yml"), "php: \"8.4\"\n")?;
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
@@ -761,14 +759,14 @@ async fn a_held_gateway_port_fails_the_gateway_and_still_starts_the_worker() -> 
     let (http_port, _https_port) = host.gateway_listeners.ports();
     let _held = StdTcpListener::bind((Ipv4Addr::LOCALHOST, http_port))?;
     let (tempdir, paths) = test_home()?;
-    let (_project_id, worker_port) =
+    let project =
         seed_foundation_php_project(&paths, &tempdir.path().join("project"), "php: \"8.4\"\n")?;
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
         gateway_guard.start(host).await?;
         wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await?;
-        wait_for_seeded_worker(&paths, "8.4", worker_port).await?;
+        wait_for_seeded_worker(&paths, "8.4", project.worker_port).await?;
         Ok::<_, anyhow::Error>(Database::open(&paths)?.runtime_observed_states()?)
     }
     .await;
@@ -1067,64 +1065,34 @@ fn normalize_lock_path(mut lines: Vec<Value>, lock_path: &str, placeholder: &str
     lines
 }
 
-fn seed_worker(paths: &PvPaths, database: &mut Database) -> Result<u16> {
-    let manifest_cache = resources::ArtifactManifestCache::new(paths.downloads());
-    let php_track = "8.4";
-    let php_release = paths.home().join("8.4-php-release");
-    write_fixture(&php_release.join("bin/php"), "#!/bin/sh\n")?;
-    write_fixture(&php_release.join("share/pv/php-extensions.json"), "[]")?;
-
-    let frankenphp_release = paths.home().join("8.4-frankenphp-release");
-    pv_fake::install(&foundation_worker_executable(paths), Persona::FrankenPhp)?;
-    write_fixture(
-        &frankenphp_release.join("share/pv/php-extensions.json"),
-        "[]",
-    )?;
-    write_fixture(manifest_cache.path(), &caddy_manifest())?;
-
-    database.record_managed_resource_track_installed(
-        "php",
-        php_track,
-        "8.4.8-pv1",
-        &php_release,
-    )?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
-        php_track,
-        "8.4.8-pv1",
-        &frankenphp_release,
-    )?;
-    let worker_service_port = pv_fake::port()?;
-    database.assign_port(
-        PortRequest::php_worker(php_track, worker_service_port),
-        |_port| true,
-    )?;
-    Ok(worker_service_port)
+struct ServedProject {
+    id: String,
+    worker_port: u16,
+    caddy: InstalledFake,
+    worker: InstalledFake,
 }
 
 fn seed_foundation_php_project(
     paths: &PvPaths,
     project_path: &Utf8Path,
     config: &str,
-) -> Result<(String, u16)> {
-    seed_foundation_caddy(paths)?;
-    seed_foundation_php_project_after_caddy(paths, project_path, config)
-}
-
-fn seed_foundation_php_project_after_caddy(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-    config: &str,
-) -> Result<(String, u16)> {
+) -> Result<ServedProject> {
+    let caddy = seed_foundation_caddy(paths)?;
+    let worker = seed_php_pair(paths, "8.4", &[])?;
+    let cache = resources::ArtifactManifestCache::new(paths.downloads());
+    write_fixture(cache.path(), &caddy_manifest())?;
     let mut database = Database::open(paths)?;
-    let worker_service_port = seed_worker(paths, &mut database)?;
-    let config_path = project_path.join("pv.yml");
-    write_fixture(&config_path, config)?;
+    let worker_port = seed_worker_port(&mut database, "8.4")?;
+    write_fixture(&project_path.join("pv.yml"), config)?;
     let project = database
         .link_project(project_input(project_path, "project.test", None))?
         .project;
-
-    Ok((project.id, worker_service_port))
+    Ok(ServedProject {
+        id: project.id,
+        worker_port,
+        caddy,
+        worker,
+    })
 }
 
 /// Seeds the Gateway with its `validate` paused. Returns the fake and the file that releases it.
@@ -1143,16 +1111,15 @@ fn seed_barrier_foundation_caddy(paths: &PvPaths) -> Result<(InstalledFake, Utf8
     Ok((caddy, release_validation))
 }
 
-fn foundation_worker_executable(paths: &PvPaths) -> Utf8PathBuf {
-    paths.home().join("8.4-frankenphp-release/bin/frankenphp")
-}
-
 /// Pauses the worker's `validate` with a descendant in its process group, then fails it with exit
 /// 7. Returns the fake and the file that releases it.
-fn install_worker_validation_barrier(paths: &PvPaths) -> Result<(InstalledFake, Utf8PathBuf)> {
+fn install_worker_validation_barrier(
+    paths: &PvPaths,
+    worker: &InstalledFake,
+) -> Result<(InstalledFake, Utf8PathBuf)> {
     let release_validation = paths.run().join("release-worker-validation");
     let worker = pv_fake::install_with_settings(
-        &foundation_worker_executable(paths),
+        worker.executable(),
         Persona::FrankenPhp,
         FakeSettings {
             validate_pause: Some(Pause {
@@ -1370,7 +1337,7 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
     let host = crate::host::test_host()?;
     let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
-    let (project_id, worker_port) = seed_foundation_php_project(
+    let project = seed_foundation_php_project(
         &paths,
         &project_path,
         "php: \"8.4\"\nenv:\n  APP_URL: \"${url}\"\n  APP_NAME: setup\n",
@@ -1381,7 +1348,7 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
     gateway_guard.start(host).await?;
     let completed_result = async {
         let completed = daemon::run_job(&paths, "reconcile", "system", &mut ()).await?;
-        wait_for_seeded_worker(&paths, php_track, worker_port).await?;
+        wait_for_seeded_worker(&paths, php_track, project.worker_port).await?;
         Ok(completed)
     }
     .await;
@@ -1398,7 +1365,7 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
         state::fs::read_to_string(&project_path.join(".env"))?,
         "# >>> PV MANAGED\nAPP_NAME=setup\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
     );
-    assert!(database.project_env_observed_state(&project_id)?.is_some());
+    assert!(database.project_env_observed_state(&project.id)?.is_some());
 
     Ok(())
 }
@@ -1409,7 +1376,7 @@ async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let target_path = tempdir.path().join("target-project");
     let config = "php: \"8.4\"\n";
-    let (target, _) = seed_foundation_php_project(&paths, &target_path, config)?;
+    let target = seed_foundation_php_project(&paths, &target_path, config)?;
     link_named_project(&paths, tempdir.path(), "retained", config)?;
 
     let mut guard = SeededGatewayGuard::new(&paths)?;
@@ -1418,7 +1385,7 @@ async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
         let initial = daemon::run_job(&paths, "reconcile", "system", &mut ()).await?;
         wait_for_succeeded_job_id(&paths, &initial.id).await?;
         write_fixture(&target_path.join("pv.yml"), "serve: false\n")?;
-        let scope = format!("project:{target}");
+        let scope = format!("project:{}", target.id);
         let job = daemon::run_job(&paths, "reconcile", &scope, &mut ()).await?;
         wait_for_succeeded_job_id(&paths, &job.id).await
     })
@@ -1457,8 +1424,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
     let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
     let config_path = project_path.join("pv.yml");
-    let (project_id, worker_port) =
-        seed_foundation_php_project(&paths, &project_path, "php: \"8.4\"\n")?;
+    let project = seed_foundation_php_project(&paths, &project_path, "php: \"8.4\"\n")?;
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     gateway_guard.start(host.clone()).await?;
@@ -1476,12 +1442,16 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
         initial_worker.stop(Duration::from_secs(1)).await?;
 
         advance_to_health_recovery(clock).await?;
-        let job =
-            wait_for_job_scope_status(&paths, &format!("project:{project_id}"), JobStatus::Failed)
-                .await
-                .context("waiting for the failed health recovery job after advancing time")?;
+        let job = wait_for_job_scope_status(
+            &paths,
+            &format!("project:{}", project.id),
+            JobStatus::Failed,
+        )
+        .await
+        .context("waiting for the failed health recovery job after advancing time")?;
 
-        let recovered_worker_pid = wait_for_seeded_worker(&paths, "8.4", worker_port).await?;
+        let recovered_worker_pid =
+            wait_for_seeded_worker(&paths, "8.4", project.worker_port).await?;
 
         let database = Database::open(&paths)?;
         wait_for_gateway_health(&host).await?;

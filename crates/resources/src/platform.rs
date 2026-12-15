@@ -33,10 +33,6 @@ impl ArtifactPlatform {
     pub fn matches(self, target: TargetPlatform) -> bool {
         self == Self::Any || self == Self::Native(target)
     }
-
-    pub fn is_exact(self) -> bool {
-        self != Self::Any
-    }
 }
 
 impl TargetPlatform {

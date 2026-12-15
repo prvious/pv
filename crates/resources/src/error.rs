@@ -72,13 +72,6 @@ pub enum ResourcesError {
     #[error("unknown value `{value}` for artifact field `{field}`")]
     UnknownArtifactValue { field: &'static str, value: String },
 
-    #[error("artifact selection is ambiguous for {resource} track {track} on {platform}")]
-    AmbiguousArtifactSelection {
-        resource: String,
-        track: String,
-        platform: String,
-    },
-
     #[error("no installable artifact exists for {resource} track {track} on {platform}")]
     NoInstallableArtifact {
         resource: String,

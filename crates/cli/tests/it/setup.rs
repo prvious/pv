@@ -553,11 +553,7 @@ fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow:
     seed_bundled_helper_metadata(&fixture)?;
     let mut database = Database::open(&fixture.paths)?;
     for resource in ["php", "frankenphp"] {
-        database.record_managed_resource_track_desired(
-            resource,
-            "8.4",
-            ManagedResourceDesiredState::Installed,
-        )?;
+        database.request_managed_resource_install(resource, "8.4")?;
     }
     record_install(&mut database, &fixture.paths, "php", "8.4")?;
     drop(database);

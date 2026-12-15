@@ -23,7 +23,6 @@ const MAX_PARALLEL_ARTIFACT_DOWNLOADS: usize = 4;
 #[derive(Debug)]
 pub struct ArtifactDownload {
     path: Utf8PathBuf,
-    from_cache: bool,
     verified_file: VerifiedArtifactFile,
 }
 
@@ -131,14 +130,6 @@ impl ArtifactDownloader {
         &self,
         artifact: &ManifestArtifact,
         client: &(impl ResourceHttpClient + ?Sized),
-    ) -> Result<ArtifactDownload> {
-        self.download_with_progress(artifact, client, &NoDownloadProgress)
-    }
-
-    pub fn download_with_progress(
-        &self,
-        artifact: &ManifestArtifact,
-        client: &(impl ResourceHttpClient + ?Sized),
         progress: &(impl DownloadProgress + ?Sized),
     ) -> Result<ArtifactDownload> {
         self.remove_stale_downloads();
@@ -165,7 +156,6 @@ impl ArtifactDownloader {
 
             Ok(ArtifactDownload {
                 path,
-                from_cache: false,
                 verified_file,
             })
         })();
@@ -240,7 +230,6 @@ impl ArtifactDownloader {
         if actual == artifact.sha256().as_str() {
             return Ok(Some(ArtifactDownload {
                 path: path.to_owned(),
-                from_cache: true,
                 verified_file,
             }));
         }
@@ -325,10 +314,6 @@ impl ArtifactDownload {
 
     pub(crate) fn install_path(&self) -> &Utf8Path {
         &self.verified_file.path
-    }
-
-    pub fn is_from_cache(&self) -> bool {
-        self.from_cache
     }
 }
 

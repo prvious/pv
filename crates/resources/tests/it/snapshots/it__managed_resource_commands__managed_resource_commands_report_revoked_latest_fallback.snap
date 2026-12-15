@@ -3,14 +3,12 @@ source: crates/resources/tests/it/managed_resource_commands.rs
 expression: installed
 ---
 ManagedResourceInstall {
-    manifest_source: Latest,
     revoked_latest: Some(
         ManagedResourceUpdateRevocation {
             artifact_version: "7.2.7-pv1",
             reason: "bad package",
         },
     ),
-    downloaded_from_cache: false,
     download_path: None,
     artifact_install: ArtifactInstall {
         resource_name: ResourceName("redis"),

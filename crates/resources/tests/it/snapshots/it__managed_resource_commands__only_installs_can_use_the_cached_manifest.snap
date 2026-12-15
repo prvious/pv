@@ -4,11 +4,7 @@ expression: "(installed, reinstalled, progress.events(), update, check)"
 ---
 (
     ManagedResourceInstall {
-        manifest_source: Cached {
-            reason: "HTTP status 503 for `https://artifacts.example.test/manifest.json`",
-        },
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("redis"),
@@ -21,11 +17,7 @@ expression: "(installed, reinstalled, progress.events(), update, check)"
         },
     },
     ManagedResourceInstall {
-        manifest_source: Cached {
-            reason: "HTTP request failed for `https://artifacts.example.test/manifest.json`: offline",
-        },
         revoked_latest: None,
-        downloaded_from_cache: false,
         download_path: None,
         artifact_install: ArtifactInstall {
             resource_name: ResourceName("redis"),
