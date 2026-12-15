@@ -14,8 +14,20 @@ RuntimePlan {
                 RuntimeProject {
                     id: "<project_id>",
                     render_config: true,
+                    primary_hostname: "configless.test",
+                    root: "<tempdir>/configless-project/public",
+                },
+                RuntimeProject {
+                    id: "<project_id>",
+                    render_config: true,
                     primary_hostname: "latest.test",
                     root: "<tempdir>/latest-project/public",
+                },
+                RuntimeProject {
+                    id: "<project_id>",
+                    render_config: true,
+                    primary_hostname: "static.test",
+                    root: "<tempdir>/configless-static-project",
                 },
             ],
         },

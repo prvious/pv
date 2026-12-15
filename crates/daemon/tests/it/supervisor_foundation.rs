@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::process::Output;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -28,12 +26,6 @@ use tokio_rustls::TlsAcceptor;
 use crate::monitor::{
     monitor_clock, postgres_stop_fixture, wait_for_fake_signal, wait_for_postgres_to_serve,
 };
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "regression tests spawn a nested test process to control inherited env without unsafe mutation"
-)]
-type TestProcessCommand = std::process::Command;
 
 /// Keeps a shell alive until it is stopped, but for 150 s at most, so a test that dies before
 /// stopping it leaves nothing running for long. That outlasts the CI profile's 120 s limit on a
@@ -626,15 +618,11 @@ async fn supervisor_rejects_owned_runtime_when_private_environment_changes() -> 
     Ok(())
 }
 
-#[tokio::test]
-async fn supervisor_start_strips_parent_php_ini_env_when_private_env_omits_it() -> Result<()> {
-    let tempdir = tempdir()?;
-    let output = run_ignored_test_with_parent_php_ini_env(
+#[test]
+fn supervisor_start_strips_parent_php_ini_env_when_private_env_omits_it() -> Result<()> {
+    crate::run_with_parent_php_ini_env(
         "supervisor_foundation::supervisor_start_strips_parent_php_ini_env_inner",
-        tempdir.path(),
-    )?;
-
-    assert_nested_test_succeeded(output)
+    )
 }
 
 #[tokio::test]
@@ -868,40 +856,6 @@ fn runtime_metadata(path: &Utf8Path) -> Result<serde_json::Value> {
 
 fn with_normalized_process_values(assertion: impl FnOnce() -> Result<()>) -> Result<()> {
     Settings::clone_current().bind(assertion)
-}
-
-fn run_ignored_test_with_parent_php_ini_env(
-    test_name: &str,
-    working_dir: &Utf8Path,
-) -> Result<Output> {
-    let mut command = TestProcessCommand::new(current_test_binary()?);
-    command
-        .args(["--exact", test_name, "--ignored", "--nocapture"])
-        .current_dir(working_dir)
-        .env("PHPRC", "parent-phprc")
-        .env("PHP_INI_SCAN_DIR", "parent-scan-dir");
-
-    Ok(command.output()?)
-}
-
-fn current_test_binary() -> Result<OsString> {
-    std::env::args_os()
-        .next()
-        .ok_or_else(|| anyhow!("test binary path was missing"))
-}
-
-fn assert_nested_test_succeeded(output: Output) -> Result<()> {
-    // A name that matches no test also exits successfully, so the run must report one pass.
-    if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(" 1 passed;") {
-        return Ok(());
-    }
-
-    anyhow::bail!(
-        "nested test failed: status={}; stdout={}; stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn process_spec(

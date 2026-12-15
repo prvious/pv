@@ -216,14 +216,6 @@ struct InstalledFrankenphpRuntime {
     artifact_root: Utf8PathBuf,
 }
 
-pub fn promote_validated_config_for_test(
-    path: &Utf8Path,
-    content: &str,
-    validate: impl FnOnce(&Utf8Path) -> Result<(), DaemonError>,
-) -> Result<(), DaemonError> {
-    crate::gateway_config::promote_validated_config(path, content, validate)
-}
-
 pub async fn reconcile_gateway_runtimes(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,

@@ -400,29 +400,6 @@ impl PromotedConfig {
     }
 }
 
-pub(crate) fn promote_validated_config(
-    path: &Utf8Path,
-    content: &str,
-    validate: impl FnOnce(&Utf8Path) -> Result<(), DaemonError>,
-) -> Result<(), DaemonError> {
-    let candidate_path = candidate_path_for(path);
-    let mut candidate = CandidateConfigGuard::new(candidate_path.clone());
-    if let Err(error) = write_candidate_config(&candidate_path, content) {
-        return Err(candidate.preserve_error(error));
-    }
-
-    if let Err(error) = validate(&candidate_path) {
-        return Err(candidate.preserve_error(error));
-    }
-
-    if let Err(error) = rename_config(&candidate_path, path) {
-        return Err(candidate.preserve_error(error));
-    }
-    candidate.disarm();
-
-    Ok(())
-}
-
 pub(crate) fn gateway_project_sites_match(
     fragment: &str,
     primary_hostname: &str,

@@ -3,6 +3,7 @@ use std::future::Future;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::{Duration as StdDuration, Instant};
 
+use crate::catalog_resource;
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
@@ -13,6 +14,7 @@ use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
 };
+use resources::testing::manifest_with_resources;
 use serde_json::{Value, json};
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
 use state::testing::{project_input, test_home};
@@ -910,12 +912,8 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
     write_project_config(&project, "")?;
     run_project_reconciliation(&paths, &project).await?;
 
-    let mut missing_php: serde_json::Value = serde_json::from_str(&test_manifest("8.4"))?;
-    missing_php["resources"]
-        .as_array_mut()
-        .ok_or_else(|| anyhow!("missing manifest resources"))?
-        .retain(|resource| resource["name"] != "php");
-    for manifest in [missing_php.to_string(), "{".to_owned()] {
+    let missing_php = manifest_with_resources(&[postgres_resource("8.4")]);
+    for manifest in [missing_php, "{".to_owned()] {
         write_fixture(&paths.downloads().join("manifest.json"), &manifest)?;
         run_project_reconciliation(&paths, &project).await?;
 
@@ -1956,13 +1954,24 @@ fn seed_postgres_resource_context_for_track_in_database(
     Ok(())
 }
 
+fn postgres_resource(default_track: &str) -> Value {
+    catalog_resource(
+        "postgres",
+        default_track,
+        &[("8.0", "8.0.42-pv1"), ("8.4", "8.4.5-pv1")],
+    )
+}
+
 fn seed_manifest(paths: &PvPaths, default_track: &str) -> Result<()> {
+    let php = catalog_resource(
+        "php",
+        default_track,
+        &[("8.0", "8.0.30-pv1"), ("8.4", "8.4.8-pv1")],
+    );
     write_fixture(
         &paths.downloads().join("manifest.json"),
-        &test_manifest(default_track),
-    )?;
-
-    Ok(())
+        &manifest_with_resources(&[postgres_resource(default_track), php]),
+    )
 }
 
 fn write_project_certificate_with_remaining_days(
@@ -2004,88 +2013,6 @@ fn served_project_hostname(project: &ProjectRecord) -> Result<&str> {
         .primary_hostname
         .as_deref()
         .ok_or_else(|| anyhow!("expected Project `{}` to have a hostname", project.slug))
-}
-
-fn test_manifest(default_track: &str) -> String {
-    json!({
-        "schema_version": 1,
-        "minimum_pv_version": "0.1.0",
-        "resources": [
-            {
-                "name": "postgres",
-                "default_track": default_track,
-                "tracks": [
-                    {
-                        "name": "8.0",
-                        "artifacts": [
-                            {
-                                "artifact_version": "8.0.42-pv1",
-                                "upstream_version": "8.0.42",
-                                "pv_build_revision": "pv1",
-                                "platform": "darwin-arm64",
-                                "url": "https://artifacts.example.test/postgres-8.0.42-pv1-darwin-arm64.tar.gz",
-                                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                                "size": 12345,
-                                "published_at": "2026-05-26T14:30:00Z"
-                            }
-                        ]
-                    },
-                    {
-                        "name": "8.4",
-                        "artifacts": [
-                            {
-                                "artifact_version": "8.4.5-pv1",
-                                "upstream_version": "8.4.5",
-                                "pv_build_revision": "pv1",
-                                "platform": "darwin-arm64",
-                                "url": "https://artifacts.example.test/postgres-8.4.5-pv1-darwin-arm64.tar.gz",
-                                "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                                "size": 12345,
-                                "published_at": "2026-05-27T14:30:00Z"
-                            }
-                        ]
-                    }
-                ]
-            },
-            {
-                "name": "php",
-                "default_track": default_track,
-                "tracks": [
-                    {
-                        "name": "8.0",
-                        "artifacts": [
-                            {
-                                "artifact_version": "8.0.30-pv1",
-                                "upstream_version": "8.0.30",
-                                "pv_build_revision": "pv1",
-                                "platform": "darwin-arm64",
-                                "url": "https://artifacts.example.test/php-8.0.30-pv1-darwin-arm64.tar.gz",
-                                "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                                "size": 12345,
-                                "published_at": "2026-05-26T14:30:00Z"
-                            }
-                        ]
-                    },
-                    {
-                        "name": "8.4",
-                        "artifacts": [
-                            {
-                                "artifact_version": "8.4.8-pv1",
-                                "upstream_version": "8.4.8",
-                                "pv_build_revision": "pv1",
-                                "platform": "darwin-arm64",
-                                "url": "https://artifacts.example.test/php-8.4.8-pv1-darwin-arm64.tar.gz",
-                                "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-                                "size": 12345,
-                                "published_at": "2026-05-27T14:30:00Z"
-                            }
-                        ]
-                    }
-                ]
-            }
-        ]
-    })
-    .to_string()
 }
 
 fn env_context(entries: &[(&str, &str)]) -> EnvContextValues {
