@@ -1,122 +1,81 @@
 //! PHP and Composer launch the same PHP installations and share the same lock contract.
 use camino::{Utf8Path, Utf8PathBuf};
-pub(crate) use resources::testing::{
-    manifest_resource, manifest_track, manifest_with_resources, single_track,
-};
-use resources::{TargetPlatform, testing::FixtureArtifact};
-use serde_json::json;
-
-pub(crate) use super::resource_cli::{
-    prepare_existing_release, record_installed_artifact, release_path,
+use resources::TargetPlatform;
+use resources::testing::{
+    FixtureArtifact, manifest_with_resources, single_track, write_php_extensions,
 };
 
-#[derive(Debug)]
-pub(crate) struct PhpPairArtifacts {
+use super::resource_cli::{prepare_existing_release, record_installed_artifact};
+
+pub(crate) struct PhpPair {
+    track: &'static str,
     pub(crate) php: FixtureArtifact,
     pub(crate) frankenphp: FixtureArtifact,
 }
 
-pub(crate) fn php_pair_artifacts(version: &str) -> PhpPairArtifacts {
-    php_pair_artifacts_for_platform(version, TargetPlatform::DarwinArm64)
+pub(crate) fn php83() -> PhpPair {
+    PhpPair::new("8.3", "8.3.24-pv1")
 }
 
-pub(crate) fn php_pair_artifacts_for_platform(
-    version: &str,
-    target_platform: TargetPlatform,
-) -> PhpPairArtifacts {
-    PhpPairArtifacts {
-        php: runtime_fixture_artifact("php", version, "bin/php", target_platform),
-        frankenphp: runtime_fixture_artifact(
-            "frankenphp",
-            version,
-            "bin/frankenphp",
-            target_platform,
-        ),
+pub(crate) fn php84() -> PhpPair {
+    PhpPair::new("8.4", "8.4.8-pv1")
+}
+
+impl PhpPair {
+    pub(crate) fn new(track: &'static str, version: &str) -> Self {
+        Self::for_target(track, version, TargetPlatform::DarwinArm64)
     }
-}
 
-pub(crate) fn runtime_fixture_artifact(
-    resource_name: &str,
-    version: &str,
-    executable_path: &str,
-    target_platform: TargetPlatform,
-) -> FixtureArtifact {
-    FixtureArtifact::new(
-        resource_name,
-        version,
-        target_platform.as_str(),
-        executable_path,
-    )
-}
+    pub(crate) fn for_target(track: &'static str, version: &str, target: TargetPlatform) -> Self {
+        let artifact = |name: &str| {
+            FixtureArtifact::new(name, version, target.as_str(), &format!("bin/{name}"))
+        };
+        Self {
+            track,
+            php: artifact("php"),
+            frankenphp: artifact("frankenphp"),
+        }
+    }
 
-pub(crate) fn composer_fixture_artifact(version: &str) -> FixtureArtifact {
-    FixtureArtifact::new("composer", version, "any", "composer.phar")
-}
+    pub(crate) fn manifest(&self) -> String {
+        manifest_with_resources(&[
+            single_track("php", self.track, &[&self.php]),
+            single_track("frankenphp", self.track, &[&self.frankenphp]),
+        ])
+    }
 
-pub(crate) fn prepare_existing_php_pair_releases(
-    home: &Utf8Path,
-    track: &str,
-    artifacts: &PhpPairArtifacts,
-) -> anyhow::Result<()> {
-    prepare_existing_release(home, track, &artifacts.php)?;
-    prepare_existing_release(home, track, &artifacts.frankenphp)?;
+    pub(crate) fn prepare(&self, home: &Utf8Path) -> anyhow::Result<()> {
+        prepare_existing_release(home, self.track, &self.php)?;
+        prepare_existing_release(home, self.track, &self.frankenphp)
+    }
 
-    Ok(())
-}
+    pub(crate) fn record_cli_only(&self, home: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
+        record_installed_artifact(home, self.track, &self.php)
+    }
 
-pub(crate) fn record_installed_php(
-    home: &Utf8Path,
-    track: &str,
-    version: &str,
-) -> anyhow::Result<Utf8PathBuf> {
-    let artifact = runtime_fixture_artifact("php", version, "bin/php", TargetPlatform::DarwinArm64);
-    record_installed_artifact(home, track, &artifact)
-}
+    pub(crate) fn record(&self, home: &Utf8Path) -> anyhow::Result<(Utf8PathBuf, Utf8PathBuf)> {
+        Ok((
+            self.record_cli_only(home)?,
+            record_installed_artifact(home, self.track, &self.frankenphp)?,
+        ))
+    }
 
-pub(crate) fn record_installed_php_with_extensions(
-    home: &Utf8Path,
-    track: &str,
-    version: &str,
-    extensions: &[&str],
-) -> anyhow::Result<Utf8PathBuf> {
-    let artifacts = php_pair_artifacts(version);
-    record_installed_php_pair(home, track, &artifacts)?;
-    let standalone = release_path(home, track, &artifacts.php);
-    let serving = release_path(home, track, &artifacts.frankenphp);
-    write_extension_catalog(&standalone, extensions)?;
-    write_extension_catalog(&serving, extensions)?;
-
-    Ok(standalone)
+    pub(crate) fn record_with_extensions(
+        &self,
+        home: &Utf8Path,
+        extensions: &[&str],
+    ) -> anyhow::Result<Utf8PathBuf> {
+        let (standalone, serving) = self.record(home)?;
+        write_extension_catalog(&standalone, extensions)?;
+        write_extension_catalog(&serving, extensions)?;
+        Ok(standalone)
+    }
 }
 
 pub(crate) fn write_extension_catalog(
     release: &Utf8Path,
     extensions: &[&str],
 ) -> anyhow::Result<()> {
-    let mut metadata = Vec::new();
-    for extension in extensions {
-        let path = format!("lib/php/extensions/{extension}.so");
-        let load_kind = if *extension == "xdebug" {
-            "zend_extension"
-        } else {
-            "extension"
-        };
-        pv_fake::write_fixture(&release.join(&path), "")?;
-        metadata.push(json!({"name": extension, "load_kind": load_kind, "path": path}));
-    }
-    pv_fake::write_fixture(
-        &release.join("share/pv/php-extensions.json"),
-        &serde_json::to_string(&metadata)?,
-    )?;
-    Ok(())
-}
-
-pub(crate) fn record_installed_php_pair(
-    home: &Utf8Path,
-    track: &str,
-    artifacts: &PhpPairArtifacts,
-) -> anyhow::Result<()> {
-    record_installed_artifact(home, track, &artifacts.php)?;
-    record_installed_artifact(home, track, &artifacts.frankenphp)?;
+    write_php_extensions(release, "lib/php/extensions", extensions)?;
     Ok(())
 }

@@ -1,13 +1,12 @@
 #![cfg(target_os = "macos")]
 
-use std::io::{self, BufRead as _, Write as _};
-use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
-use std::thread;
-use std::time::{Duration, Instant};
 
+use crate::support::daemon_fixture::scripted::{self, health_response};
 use crate::support::diagnostics::{DiagnosticEnvironment, diagnostic_home};
-use crate::support::{run_pv, seed_openssl_ca, seed_worktree_discovery, tempdir_settings};
+use crate::support::{
+    RunOutput, run_pv, seed_openssl_ca, seed_worktree_discovery, tempdir_settings,
+};
 use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::{
@@ -25,19 +24,9 @@ fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
     let (tempdir, paths, environment) = diagnostic_home()?;
 
     seed_required_checks(&paths, &environment, true)?;
-    let health_server = spawn_health_server(&paths.daemon_socket())?;
+    let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
+    let json = with_healthy_daemon(&paths, &environment, &["doctor", "--json"])?;
 
-    let output = run_pv(&["doctor"], &environment)?;
-    join_health_server(health_server)?;
-    state::fs::remove_file(&paths.daemon_socket())?;
-    let json_health_server = spawn_health_server(&paths.daemon_socket())?;
-    let json = run_pv(&["doctor", "--json"], &environment)?;
-    join_health_server(json_health_server)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
-    assert_eq!(json.exit_code, ExitCode::SUCCESS);
-    assert!(json.stderr.is_empty());
     assert_doctor_snapshot(
         "doctor_passes_when_required_checks_pass",
         tempdir.path(),
@@ -58,10 +47,7 @@ fn doctor_accepts_helper_only_version_from_active_release_metadata() -> anyhow::
             .with_file_name("pv-helper.json"),
         "{\n  \"version\": \"5.1.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
     )?;
-    let health_server = spawn_health_server(&paths.daemon_socket())?;
-
-    let output = run_pv(&["doctor"], &environment)?;
-    join_health_server(health_server)?;
+    let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(
@@ -91,8 +77,6 @@ fn doctor_fails_with_repair_commands() -> anyhow::Result<()> {
 
     let output = run_pv(&["doctor"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.is_empty());
     assert_doctor_snapshot("doctor_fails_with_repair_commands", tempdir.path(), output);
 
     Ok(())
@@ -106,9 +90,7 @@ fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> 
     // Wide enough that no detail wraps, so wrap points never depend on how
     // long this machine's temp path is.
     environment.terminal_width.set(Some(160));
-    let health_server = spawn_health_server(&paths.daemon_socket())?;
-    let healthy = run_pv(&["doctor", "--no-color"], &environment)?;
-    join_health_server(health_server)?;
+    let healthy = with_healthy_daemon(&paths, &environment, &["doctor", "--no-color"])?;
     let mut database = Database::open(&paths)?;
     let job = database.start_job("reconcile", "system")?;
     database.fail_job(&job.id, "Gateway failed to start")?;
@@ -140,8 +122,6 @@ fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
 
     let output = run_pv(&["doctor"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.is_empty());
     assert_doctor_snapshot(
         "doctor_fails_when_daemon_socket_is_stale",
         tempdir.path(),
@@ -240,16 +220,8 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
 
         seed_required_checks(&paths, &environment, true)?;
         break_check(&environment, &paths)?;
-        let health_server = spawn_health_server(&paths.daemon_socket())?;
+        let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
 
-        let output = run_pv(&["doctor"], &environment)?;
-        join_health_server(health_server)?;
-
-        assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
-        assert!(
-            output.stdout.contains("[pass] Artifact manifest cache"),
-            "{name}"
-        );
         assert_doctor_snapshot(name, tempdir.path(), output);
     }
 
@@ -287,13 +259,7 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
         ),
     ] {
         seed_worktree_discovery(&mut database, &project, status)?;
-        let run = |args: &[&str]| {
-            let health_server = spawn_health_server(&paths.daemon_socket())?;
-            let output = run_pv(args, &environment);
-            join_health_server(health_server)?;
-            state::fs::remove_file(&paths.daemon_socket())?;
-            output
-        };
+        let run = |args: &[&str]| with_healthy_daemon(&paths, &environment, args);
         environment.terminal_width.set(None);
         let plain = run(&["doctor"])?;
         environment.terminal_width.set(Some(160));
@@ -338,8 +304,6 @@ fn doctor_is_read_only() -> anyhow::Result<()> {
 
     let output = run_pv(&["doctor"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.is_empty());
     assert!(!state::fs::path_exists(paths.root()));
     assert_doctor_snapshot("doctor_is_read_only", tempdir.path(), output);
 
@@ -373,53 +337,12 @@ fn seed_required_checks(
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI doctor tests bind a fixture daemon health socket"
-)]
-fn spawn_health_server(
-    socket_path: &Utf8Path,
-) -> anyhow::Result<thread::JoinHandle<anyhow::Result<()>>> {
-    if let Some(parent) = socket_path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-
-    let listener = UnixListener::bind(socket_path.as_std_path())?;
-    let handle = thread::spawn(move || -> anyhow::Result<()> {
-        listener.set_nonblocking(true)?;
-        let started_at = Instant::now();
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _address)) => break stream,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if started_at.elapsed() >= Duration::from_secs(1) {
-                        return Ok(());
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        stream.set_nonblocking(false)?;
-        let mut request = String::new();
-        let mut reader = io::BufReader::new(stream.try_clone()?);
-        reader.read_line(&mut request)?;
-        writeln!(
-            stream,
-            "{{\"type\":\"response\",\"protocol_version\":{},\"status\":\"ok\",\"message\":\"daemon healthy\"}}",
-            daemon::PROTOCOL_VERSION
-        )?;
-
-        Ok(())
-    });
-
-    Ok(handle)
-}
-
-fn join_health_server(handle: thread::JoinHandle<anyhow::Result<()>>) -> anyhow::Result<()> {
-    handle
-        .join()
-        .map_err(|error| anyhow::anyhow!("health server thread panicked: {error:?}"))?
+fn with_healthy_daemon(
+    paths: &PvPaths,
+    environment: &DiagnosticEnvironment,
+    args: &[&str],
+) -> anyhow::Result<RunOutput> {
+    scripted::run(paths, environment, args, [health_response()])
 }
 
 fn assert_doctor_snapshot(name: &'static str, tempdir: &Utf8Path, snapshot: impl std::fmt::Debug) {

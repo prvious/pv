@@ -1,12 +1,9 @@
 use state::testing::test_home;
 use std::process::ExitCode;
-use std::time::Duration;
 
-use anyhow::Context;
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
-use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse, write_line};
+use protocol::{DaemonCommand, DaemonEvent, DaemonResponse};
 use resources::testing::FixtureArtifact;
 use state::{Database, PvPaths};
 use support::resource_cli::{
@@ -14,10 +11,8 @@ use support::resource_cli::{
     resource_manifest, resource_records,
 };
 
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::UnixListener;
-
 use crate::support;
+use crate::support::daemon_fixture::scripted;
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 
 const POSTGRES_SUPPORT_FILES: &[(&str, &str)] = &[
@@ -125,171 +120,105 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     Ok(())
 }
 
-#[tokio::test]
-async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
+#[test]
+fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()> {
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
-    let listener = UnixListener::bind(paths.daemon_socket())?;
+    let environment = TestEnvironment::offline(paths.home(), paths.home());
     let _clock = platform::clock::install_fake_for_test();
 
-    for (command, resource, track, failure, snapshot) in [
-        (
-            "postgres:restart",
-            "postgres",
-            "18",
-            false,
-            "postgres_restart_succeeded",
-        ),
-        (
-            "pg:restart",
-            "postgres",
-            "18",
-            true,
-            "postgres_restart_failed",
-        ),
-        (
-            "mysql:restart",
-            "mysql",
-            "8.4",
-            false,
-            "mysql_restart_succeeded",
-        ),
-        (
-            "redis:restart",
-            "redis",
-            "8.8",
-            false,
-            "redis_restart_succeeded",
-        ),
-        (
-            "mailpit:restart",
-            "mailpit",
-            "1",
-            false,
-            "mailpit_restart_succeeded",
-        ),
-        ("mail:restart", "mailpit", "1", true, "mail_restart_refused"),
-        (
-            "rustfs:restart",
-            "rustfs",
-            "1",
-            false,
-            "rustfs_restart_succeeded",
-        ),
-        ("s3:restart", "rustfs", "1", true, "s3_restart_refused"),
-        ("php:restart", "php", "8.4", false, "php_restart_succeeded"),
-        ("php:restart", "php", "8.3", true, "php_restart_refused"),
+    for (alias, resource, track, outcome) in [
+        ("postgres", "postgres", "18", "succeeded"),
+        ("pg", "postgres", "18", "failed"),
+        ("mysql", "mysql", "8.4", "succeeded"),
+        ("redis", "redis", "8.8", "succeeded"),
+        ("mailpit", "mailpit", "1", "succeeded"),
+        ("mail", "mailpit", "1", "refused"),
+        ("rustfs", "rustfs", "1", "succeeded"),
+        ("s3", "rustfs", "1", "refused"),
+        ("php", "php", "8.4", "succeeded"),
+        ("php", "php", "8.3", "refused"),
     ] {
-        let home = home.clone();
-        let output = tokio::task::spawn_blocking(move || {
-            let environment = TestEnvironment::offline(&home, &home);
-            run_pv(&[command, track], &environment)
-        });
-        let (mut stream, _) =
-            platform::clock::real::timeout(Duration::from_secs(5), listener.accept()).await??;
-        let mut request = String::new();
-        BufReader::new(&mut stream).read_line(&mut request).await?;
-        let request: DaemonRequest =
-            serde_json::from_str(&request).context("missing restart request")?;
-        let mut transport = protocol::transport(stream);
-        let DaemonCommand::RunJob { kind, scope } = request.command else {
-            anyhow::bail!("expected a daemon job request");
+        let scope = format!("resource:{resource}:{track}");
+        let response = restart_response(resource, track, &scope, outcome)?;
+        let command = DaemonCommand::RunJob {
+            kind: "restart".to_owned(),
+            scope,
         };
-        assert_eq!(kind, "restart");
-        assert_eq!(scope, format!("resource:{resource}:{track}"));
-
-        if failure && resource != "postgres" {
-            let message = if resource == "php" {
-                format!("no running PHP workers for track {track}")
-            } else {
-                format!("Managed Resource `{resource}` track `{track}` is not running")
-            };
-            write_line(&mut transport, &DaemonResponse::error(message)).await?;
-            let output = output.await??;
-            assert_debug_snapshot!(snapshot, output);
-            continue;
-        }
-        let job_id = "postgres-restart";
-        write_line(
-            &mut transport,
-            &DaemonResponse::accepted("job accepted", job_id),
-        )
-        .await?;
-        write_line(
-            &mut transport,
-            &DaemonEvent::JobStarted {
-                job_id,
-                kind: &kind,
-                scope: &scope,
-            },
-        )
-        .await?;
-        if resource == "postgres" {
-            write_line(
-                &mut transport,
-                &DaemonEvent::Log {
-                    job_id,
-                    message: "Checking PostgreSQL configuration",
-                },
-            )
-            .await?;
-        }
-        if failure {
-            write_line(
-                &mut transport,
-                &DaemonEvent::JobFailed {
-                    job_id,
-                    error: "PostgreSQL configuration check failed",
-                },
-            )
-            .await?;
-        } else {
-            let (messages, summary) = match resource {
-                "php" => (
-                    vec![
-                        format!(
-                            "warning: Requests to Projects on PHP track {track} may receive a 502 Bad Gateway while their workers restart."
-                        ),
-                        format!("Restarting PHP worker {track} and waiting for readiness"),
-                    ],
-                    format!("Restarted PHP workers for track {track}"),
-                ),
-                _ => {
-                    let mut messages = vec![format!(
-                        "warning: Restarting {resource} track {track} will disconnect every Project and worktree using this track."
-                    )];
-                    if resource != "postgres" {
-                        messages.extend([
-                            format!("Stopping {resource} track {track}"),
-                            format!("Starting {resource} track {track} and waiting for readiness"),
-                        ]);
-                    }
-                    (messages, format!("Restarted {resource} track {track}"))
-                }
-            };
-            for message in messages {
-                write_line(
-                    &mut transport,
-                    &DaemonEvent::Log {
-                        job_id,
-                        message: &message,
-                    },
-                )
-                .await?;
-            }
-            write_line(
-                &mut transport,
-                &DaemonEvent::JobCompleted {
-                    job_id,
-                    summary: &summary,
-                },
-            )
-            .await?;
-        }
-        let output = output.await??;
-        assert_debug_snapshot!(snapshot, output);
+        let output = scripted::run(
+            &paths,
+            &environment,
+            &[&format!("{alias}:restart"), track],
+            [(command, response)],
+        )?;
+        assert_debug_snapshot!(format!("{alias}_restart_{outcome}"), output);
     }
     Ok(())
+}
+
+fn restart_response(
+    resource: &str,
+    track: &str,
+    scope: &str,
+    outcome: &str,
+) -> anyhow::Result<String> {
+    if outcome == "refused" {
+        let message = if resource == "php" {
+            format!("no running PHP workers for track {track}")
+        } else {
+            format!("Managed Resource `{resource}` track `{track}` is not running")
+        };
+        return Ok(serde_json::to_string(&DaemonResponse::error(message))?);
+    }
+    let job_id = "postgres-restart";
+    let mut lines = vec![
+        serde_json::to_string(&DaemonResponse::accepted("job accepted", job_id))?,
+        serde_json::to_string(&DaemonEvent::JobStarted {
+            job_id,
+            kind: "restart",
+            scope,
+        })?,
+    ];
+    let mut log = |message: &str| -> serde_json::Result<()> {
+        lines.push(serde_json::to_string(&DaemonEvent::Log {
+            job_id,
+            message,
+        })?);
+        Ok(())
+    };
+    if resource == "postgres" {
+        log("Checking PostgreSQL configuration")?;
+    }
+    if outcome == "failed" {
+        lines.push(serde_json::to_string(&DaemonEvent::JobFailed {
+            job_id,
+            error: "PostgreSQL configuration check failed",
+        })?);
+    } else {
+        let summary = if resource == "php" {
+            log(&format!(
+                "warning: Requests to Projects on PHP track {track} may receive a 502 Bad Gateway while their workers restart."
+            ))?;
+            log(&format!(
+                "Restarting PHP worker {track} and waiting for readiness"
+            ))?;
+            format!("Restarted PHP workers for track {track}")
+        } else {
+            log(&format!(
+                "warning: Restarting {resource} track {track} will disconnect every Project and worktree using this track."
+            ))?;
+            if resource != "postgres" {
+                log(&format!("Stopping {resource} track {track}"))?;
+                log(&format!(
+                    "Starting {resource} track {track} and waiting for readiness"
+                ))?;
+            }
+            format!("Restarted {resource} track {track}")
+        };
+        lines.push(serde_json::to_string(&DaemonEvent::JobCompleted {
+            job_id,
+            summary: &summary,
+        })?);
+    }
+    Ok(lines.join("\n"))
 }

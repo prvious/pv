@@ -1,9 +1,7 @@
-use std::process::ExitCode;
-
 use camino_tempfile::tempdir;
 use cli::Answer;
 use insta::assert_debug_snapshot;
-use state::{Database, ProjectMode, PvPaths};
+use state::{Database, PvPaths};
 use state::{fs::canonicalize, testing::test_home};
 
 use crate::support::prompts::Step;
@@ -23,9 +21,14 @@ fn open_resolves_hostname_or_current_directory() -> anyhow::Result<()> {
     let nested = canonicalize(&nested)?;
     for (name, directory, args) in [
         (
-            "open_primary_hostname_argument_normalizes_and_opens_project",
+            "open_resolves_project_primary_hostname",
             &outside,
             &["open", "acme"][..],
+        ),
+        (
+            "open_resolves_project_primary_hostname",
+            &outside,
+            &["open", "acme.test"][..],
         ),
         (
             "open_subdomain_argument_does_not_resolve_parent_project",
@@ -38,7 +41,7 @@ fn open_resolves_hostname_or_current_directory() -> anyhow::Result<()> {
             &["open"][..],
         ),
         (
-            "open_without_hostname_uses_current_project_primary_hostname",
+            "open_resolves_project_primary_hostname",
             &nested,
             &["open"][..],
         ),
@@ -60,14 +63,12 @@ fn project_intent_is_recorded_while_reconciliation_holds_jobs_lock() -> anyhow::
     let environment = TestEnvironment::new(paths.home(), &project);
 
     let link = run_pv(&["link"], &environment)?;
-    assert_eq!(link.exit_code, ExitCode::SUCCESS);
     assert!(
         Database::open(&paths)?
             .project_by_path(&canonicalize(&project)?)?
             .is_some()
     );
     let unlink = run_pv(&["unlink", "acme.test"], &environment)?;
-    assert_eq!(unlink.exit_code, ExitCode::SUCCESS);
     assert!(Database::open(&paths)?.projects()?.is_empty());
 
     tempdir_settings(tempdir.path()).bind(|| assert_debug_snapshot!((link, unlink)));
@@ -87,8 +88,6 @@ fn link_rejects_update_lock_without_recording_project() -> anyhow::Result<()> {
     let database = Database::open(&paths)?;
     let recorded_project = database.project_by_path(&canonicalize(&project)?)?;
 
-    assert_eq!(link.exit_code, ExitCode::FAILURE);
-    assert!(link.stdout.is_empty());
     assert!(recorded_project.is_none());
     tempdir_settings(tempdir.path()).bind(|| assert_debug_snapshot!(link));
 
@@ -120,11 +119,8 @@ postgres:
     let database = Database::open(&paths)?;
     let linked = database
         .project_by_path(&canonicalize(&project)?)?
-        .ok_or_else(|| anyhow::anyhow!("expected linked Project"))?;
+        .expect("the original link must remain");
 
-    assert_eq!(initial_link.exit_code, ExitCode::SUCCESS);
-    assert_eq!(invalid_link.exit_code, ExitCode::FAILURE);
-    assert_eq!(linked.mode, ProjectMode::Served);
     let mut settings = tempdir_settings(tempdir.path());
     settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
     settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
@@ -187,16 +183,7 @@ fn open_rejects_resource_only_target_and_excludes_it_from_picker() -> anyhow::Re
     let picker_open = run_pv(&["open"], &environment)?;
     let opened_urls = environment.opened_urls();
 
-    assert_eq!(link_resource_only.exit_code, ExitCode::SUCCESS);
-    assert_eq!(explicit_open.exit_code, ExitCode::FAILURE);
-    assert_eq!(current_open.exit_code, ExitCode::FAILURE);
-    assert_eq!(link_served.exit_code, ExitCode::SUCCESS);
-    assert_eq!(picker_open.exit_code, ExitCode::SUCCESS);
-    assert_eq!(opened_urls, ["https://web.test"]);
-    assert!(!picker_open.stdout.contains("resources"));
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(root.as_str(), "<tempdir>");
-    settings.bind(|| {
+    tempdir_settings(&root).bind(|| {
         assert_debug_snapshot!((
             link_resource_only,
             explicit_open,
@@ -230,13 +217,6 @@ fn open_project_picker_sorts_projects_by_primary_hostname() -> anyhow::Result<()
     let open = run_pv(&["open"], &environment)?;
     let opened_urls = environment.opened_urls();
 
-    assert_eq!(link_zeta.exit_code, ExitCode::SUCCESS);
-    assert_eq!(link_alpha.exit_code, ExitCode::SUCCESS);
-    assert_eq!(open.exit_code, ExitCode::SUCCESS);
-    assert_eq!(opened_urls, vec!["https://zeta.test"]);
-    assert!(!link_zeta.stderr.contains("error:"));
-    assert!(!link_alpha.stderr.contains("error:"));
-    assert!(open.stderr.is_empty());
     tempdir_settings(tempdir.path()).bind(|| {
         assert_debug_snapshot!((
             link_zeta,

@@ -851,51 +851,37 @@ async fn existing_allocation_name_survives_primary_hostname_change() -> Result<(
 
 #[tokio::test]
 async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result<()> {
-    let (_tempdir, paths, project) =
-        linked_project("postgres:\n  version: \"8.0\"\n  env:\n    DB_HOST: \"${host}\"\n")?;
-    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
-
-    assert_postgres_reconciliation(
-        &paths,
-        &project,
-        "missing_context_leaves_dotenv_unchanged_and_records_failure",
-    )
-    .await
-}
-
-#[tokio::test]
-async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Result<()> {
-    let (_tempdir, paths, project) =
-        linked_project("env:\n  APP_URL: \"${url}\"\npostgres:\n  version: \"8.0\"\n")?;
-    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
-
-    assert_postgres_reconciliation(
-        &paths,
-        &project,
-        "root_env_with_resource_waits_for_resource_context_before_dotenv",
-    )
-    .await
+    for config in [
+        "postgres:\n  version: \"8.0\"\n  env:\n    DB_HOST: \"${host}\"\n",
+        "env:\n  APP_URL: \"${url}\"\npostgres:\n  version: \"8.0\"\n",
+    ] {
+        let (_tempdir, paths, project) = linked_project(config)?;
+        write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
+        assert_postgres_reconciliation(
+            &paths,
+            &project,
+            "missing_context_leaves_dotenv_unchanged_and_records_failure",
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn first_allocation_reconciliation_records_desired_state_before_context_failure() -> Result<()>
 {
-    let (_tempdir, paths, project) = linked_project(
-        r#"postgres:
-  version: "8.0"
-  allocations:
-    app-db:
-      env:
-        DB_DATABASE: "${database}"
-"#,
-    )?;
-
-    assert_postgres_reconciliation(
-        &paths,
-        &project,
-        "first_allocation_reconciliation_records_desired_state_before_context_failure",
-    )
-    .await
+    for allocation in [" {}", "\n      env:\n        DB_DATABASE: \"${database}\""] {
+        let config =
+            format!("postgres:\n  version: \"8.0\"\n  allocations:\n    app-db:{allocation}\n");
+        let (_tempdir, paths, project) = linked_project(&config)?;
+        assert_postgres_reconciliation(
+            &paths,
+            &project,
+            "first_allocation_reconciliation_records_desired_state_before_context_failure",
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1189,25 +1175,6 @@ async fn unmapped_project_keeps_existing_dotenv() -> Result<()> {
         )?;
     }
     Ok(())
-}
-
-#[tokio::test]
-async fn resources_and_empty_allocations_without_env_mappings_update_state_without_dotenv()
--> Result<()> {
-    let (_tempdir, paths, project) = linked_project(
-        r#"postgres:
-  version: "8.0"
-  allocations:
-    app-db: {}
-"#,
-    )?;
-
-    assert_postgres_reconciliation(
-        &paths,
-        &project,
-        "resources_and_empty_allocations_without_env_mappings_update_state_without_dotenv",
-    )
-    .await
 }
 
 #[tokio::test]

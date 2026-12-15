@@ -2798,7 +2798,7 @@ async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> R
     );
     assert_runtime_snapshot(
         tempdir.path(),
-        "redis_reconciliation_marks_prefix_allocation_ready_and_renders_env",
+        "redis_ready_prefix_and_env",
         (
             read_dotenv(&project)?,
             track,
@@ -2849,7 +2849,7 @@ async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> R
     )));
     assert_runtime_snapshot(
         tempdir.path(),
-        "redis_port_reassignment_refreshes_ready_allocation_env",
+        "redis_ready_prefix_and_env",
         (
             dotenv,
             track,

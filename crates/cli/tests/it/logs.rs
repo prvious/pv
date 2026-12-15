@@ -32,8 +32,6 @@ fn logs_defaults_to_daemon_sources() -> anyhow::Result<()> {
 
     let output = run_pv(&["logs", "-n", "1"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     // Linux labels the same sources after systemd instead of launchd.
     let mut settings = insta::Settings::clone_current();
     settings.add_filter("systemd:", "launchd:");

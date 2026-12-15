@@ -18,11 +18,12 @@ use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, StopSignal, supervisor};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
+use protocol::{DaemonCommand, DaemonResponse};
 use pv_fake::write_fixture;
 use serde_json::json;
 use state::PvPaths;
 
-use crate::support::daemon_fixture::run_with_daemon_fixture;
+use crate::support::daemon_fixture::scripted::{self, health_response};
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
 use crate::support::{RunOutput, TestCommand, run_pv, tempdir_settings};
 
@@ -180,79 +181,35 @@ fn start_daemon_fixture(paths: &PvPaths) -> anyhow::Result<RuntimeFixture> {
 }
 
 #[test]
-fn daemon_enable_installs_pv_launch_agent_and_starts_it() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
-    let (output, daemon_requests) = run_with_daemon(&paths, "daemon:enable", &environment, 2)?;
-    let plist = state::fs::read_to_string(&environment.plist)?;
-    let parsed = DaemonRegistrationConfig::parse(&plist);
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("LaunchAgent installed"));
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        daemon_requests,
-        vec![
-            format!(
-                r#"{{"protocol_version":{},"command":"health"}}"#,
-                daemon::PROTOCOL_VERSION
-            ),
-            format!(
-                r#"{{"protocol_version":{},"command":"run_job","kind":"reconcile","scope":"system"}}"#,
-                daemon::PROTOCOL_VERSION
-            ),
-        ]
-    );
-    assert_eq!(
-        parsed,
-        Some(DaemonRegistrationConfig::new(
-            paths.active_pv_binary(),
-            paths.logs().join("launchd.out.log"),
-            paths.logs().join("launchd.err.log"),
-        ))
-    );
-
-    tempdir_settings(tempdir.path())
-        .bind(|| assert_debug_snapshot!((output, environment.operations(), plist)));
-
-    Ok(())
-}
-
-#[test]
-fn daemon_restart_replaces_stale_pv_owned_launch_agent() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
-    let stale = DaemonRegistrationConfig::new(
-        tempdir.path().join("old-pv"),
-        paths.logs().join("launchd.out.log"),
-        paths.logs().join("launchd.err.log"),
-    );
-    write_fixture(&environment.plist, &stale.render()?)?;
-    let (output, _daemon_requests) = run_with_daemon(&paths, "daemon:restart", &environment, 2)?;
-    let plist_after_restart = state::fs::read_to_string(&environment.plist)?;
-    let parsed = DaemonRegistrationConfig::parse(&plist_after_restart);
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("Daemon restarted"));
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        parsed,
-        Some(DaemonRegistrationConfig::new(
-            paths.active_pv_binary(),
-            paths.logs().join("launchd.out.log"),
-            paths.logs().join("launchd.err.log"),
-        ))
-    );
-    assert_eq!(
-        environment.operations(),
-        vec![
-            format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-            format!("bootstrap {}", environment.plist),
-            format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
-        ]
-    );
-
-    tempdir_settings(tempdir.path())
-        .bind(|| assert_debug_snapshot!((output, environment.operations(), plist_after_restart)));
-
+fn daemon_enable_and_restart_install_the_current_launch_agent() -> anyhow::Result<()> {
+    for (command, snapshot) in [
+        (
+            "daemon:enable",
+            "daemon_enable_installs_pv_launch_agent_and_starts_it",
+        ),
+        (
+            "daemon:restart",
+            "daemon_restart_replaces_stale_pv_owned_launch_agent",
+        ),
+    ] {
+        let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+        if command == "daemon:restart" {
+            let stale = DaemonRegistrationConfig::new(
+                tempdir.path().join("old-pv"),
+                paths.daemon_registration_stdout_log(),
+                paths.daemon_registration_stderr_log(),
+            );
+            write_fixture(&environment.plist, &stale.render()?)?;
+        }
+        let output = run_with_daemon(&paths, command, &environment, 1)?;
+        let plist = state::fs::read_to_string(&environment.plist)?;
+        assert_eq!(
+            DaemonRegistrationConfig::parse(&plist),
+            Some(DaemonRegistrationConfig::for_paths(&paths))
+        );
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(snapshot, (output, environment.operations(), plist));
+    }
     Ok(())
 }
 
@@ -270,7 +227,7 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
     let mut gateway = RuntimeFixture::start(&paths, gateway)?;
     let mut worker = RuntimeFixture::start(&paths, worker)?;
     // Health after the restart, health again, then the reconciliation request.
-    let (output, _requests) = run_with_daemon(&paths, "daemon:restart", &environment, 3)?;
+    let output = run_with_daemon(&paths, "daemon:restart", &environment, 2)?;
     let gateway_stopped = gateway.records_absent()?;
     let worker_running = worker.records_exist()?;
     worker.cleanup()?;
@@ -293,13 +250,7 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
 
 #[test]
 fn daemon_disable_removes_only_pv_owned_launch_agent() -> anyhow::Result<()> {
-    for (name, already_unloaded) in [
-        ("daemon_disable_removes_only_pv_owned_launch_agent", false),
-        (
-            "daemon_disable_removes_pv_owned_plist_when_launch_agent_is_already_unloaded",
-            true,
-        ),
-    ] {
+    for already_unloaded in [false, true] {
         let (tempdir, paths, mut environment) = TestEnvironment::launch_agent()?;
         environment.already_unloaded = already_unloaded;
         let config = DaemonRegistrationConfig::new(
@@ -312,14 +263,9 @@ fn daemon_disable_removes_only_pv_owned_launch_agent() -> anyhow::Result<()> {
         let output = run_pv(&["daemon:disable"], &environment)?;
         let plist_after_disable = state::fs::read_optional_to_string(&environment.plist)?;
 
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
-        assert!(output.stdout.contains("LaunchAgent removed"), "{name}");
-        assert!(output.stderr.is_empty(), "{name}");
-        assert!(plist_after_disable.is_none(), "{name}");
-
         tempdir_settings(tempdir.path()).bind(|| {
             assert_debug_snapshot!(
-                name,
+                "daemon_disable_removes_only_pv_owned_launch_agent",
                 (output, environment.operations(), plist_after_disable)
             );
         });
@@ -585,11 +531,11 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
             })?;
         environment.bootout_signal = Some(signal);
         environment.bootstrap_requires_daemon_exit = Some(pid);
-        let result = run_with_daemon(&paths, "daemon:restart", &environment, 2);
+        let result = run_with_daemon(&paths, "daemon:restart", &environment, 1);
         cleanup
             .join()
             .map_err(|_panic| anyhow::anyhow!("daemon fixture cleanup thread failed"))??;
-        let (output, _requests) = result?;
+        let output = result?;
         assert_eq!(
             output.exit_code,
             ExitCode::SUCCESS,
@@ -684,9 +630,6 @@ fn daemon_disable_refuses_non_pv_owned_launch_agent() -> anyhow::Result<()> {
     let output = run_pv(&["daemon:disable"], &environment)?;
     let plist_after_disable = state::fs::read_to_string(&environment.plist)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.contains("not PV-owned"));
     assert_eq!(plist_after_disable, conflict);
 
     tempdir_settings(tempdir.path())
@@ -699,33 +642,18 @@ fn run_with_daemon(
     paths: &PvPaths,
     command: &str,
     environment: &TestEnvironment,
-    expected_requests: usize,
-) -> anyhow::Result<(RunOutput, Vec<String>)> {
+    health_checks: usize,
+) -> anyhow::Result<RunOutput> {
     state::fs::ensure_layout(paths)?;
-    state::fs::remove_file_if_exists(&paths.daemon_socket())?;
-    let listener = UnixListener::bind(paths.daemon_socket())?;
-    run_with_daemon_fixture(
-        listener,
-        expected_requests,
-        || run_pv(&[command], environment),
-        |request| {
-            let response = if request.contains(r#""command":"health""#) {
-                json!({
-                    "type": "response",
-                    "protocol_version": daemon::PROTOCOL_VERSION,
-                    "status": "ok",
-                    "message": "daemon healthy",
-                })
-            } else {
-                json!({
-                    "type": "response",
-                    "protocol_version": daemon::PROTOCOL_VERSION,
-                    "status": "accepted",
-                    "message": "job accepted",
-                    "job_id": "job_enable_1",
-                })
-            };
-            Ok((request.to_owned(), response.to_string()))
+    let reconcile = (
+        DaemonCommand::RunJob {
+            kind: "reconcile".to_owned(),
+            scope: "system".to_owned(),
         },
-    )
+        serde_json::to_string(&DaemonResponse::accepted("job accepted", "job_enable_1"))?,
+    );
+    let exchanges = (0..health_checks)
+        .map(|_| health_response())
+        .chain([reconcile]);
+    scripted::run(paths, environment, &[command], exchanges)
 }

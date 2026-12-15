@@ -34,8 +34,6 @@ fn project_env_renders_current_project_values_to_stdout() -> anyhow::Result<()> 
 
     let output = run_pv(&["project:env"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     let mut settings = tempdir_settings(tempdir.path());
     settings.add_filter(project_record.id.as_str(), "<project-id>");
     settings.bind(|| {

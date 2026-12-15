@@ -128,68 +128,41 @@ fn latest_selection_reports_revoked_newest_fallback() -> Result<()> {
 }
 
 #[test]
-fn latest_selection_reports_manifest_resource_misses_separately() -> Result<()> {
-    let manifest = ArtifactManifest::parse(&valid_manifest().to_string())?;
-    let resource = ResourceName::new("mysql")?;
-    let track = TrackName::new("8")?;
-
-    assert_debug_snapshot!(
-        manifest
-            .select_latest(&resource, &track, TargetPlatform::DarwinArm64)
-            .unwrap_err()
-    );
-
-    Ok(())
-}
-
-#[test]
-fn latest_selection_reports_missing_tracks_separately() -> Result<()> {
-    let manifest = ArtifactManifest::parse(&valid_manifest().to_string())?;
-    let resource = ResourceName::new("redis")?;
-    let track = TrackName::new("8")?;
-
-    assert_debug_snapshot!(
-        manifest
-            .select_latest(&resource, &track, TargetPlatform::DarwinArm64)
-            .unwrap_err()
-    );
-
-    Ok(())
-}
-
-#[test]
-fn latest_selection_errors_when_no_installable_artifact_exists() -> Result<()> {
+fn latest_selection_distinguishes_missing_resource_track_and_usable_artifact() -> Result<()> {
     let mut revoked_only = revoked_manifest();
     let older = &mut artifacts(&mut revoked_only)[0];
     older["revoked"] = json!(true);
     older["revocation_reason"] = json!("bad package");
-    let manifest = ArtifactManifest::parse(&revoked_only.to_string())?;
-    let resource = ResourceName::new("redis")?;
-    let track = TrackName::new("7")?;
-
-    assert_debug_snapshot!(
-        manifest
-            .select_latest(&resource, &track, TargetPlatform::DarwinArm64)
-            .unwrap_err()
-    );
-
-    Ok(())
-}
-
-#[test]
-fn latest_selection_errors_when_no_platform_candidate_matches() -> Result<()> {
     let mut amd64_only = valid_manifest();
     artifacts(&mut amd64_only)[0]["platform"] = json!("darwin-amd64");
-    let manifest = ArtifactManifest::parse(&amd64_only.to_string())?;
-    let resource = ResourceName::new("redis")?;
-    let track = TrackName::new("7")?;
 
-    assert_debug_snapshot!(
-        manifest
-            .select_latest(&resource, &track, TargetPlatform::DarwinArm64)
-            .unwrap_err()
-    );
-
+    let unavailable = "latest_selection_errors_when_no_installable_artifact_exists";
+    for (name, document, resource, track) in [
+        (
+            "latest_selection_reports_manifest_resource_misses_separately",
+            valid_manifest(),
+            "mysql",
+            "8",
+        ),
+        (
+            "latest_selection_reports_missing_tracks_separately",
+            valid_manifest(),
+            "redis",
+            "8",
+        ),
+        (unavailable, revoked_only, "redis", "7"),
+        (unavailable, amd64_only, "redis", "7"),
+    ] {
+        let manifest = ArtifactManifest::parse(&document.to_string())?;
+        let error = manifest
+            .select_latest(
+                &ResourceName::new(resource)?,
+                &TrackName::new(track)?,
+                TargetPlatform::DarwinArm64,
+            )
+            .unwrap_err();
+        assert_debug_snapshot!(name, error);
+    }
     Ok(())
 }
 

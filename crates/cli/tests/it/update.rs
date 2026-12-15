@@ -12,8 +12,8 @@ mod update_tests {
     use std::time::Duration;
 
     use crate::support::daemon_fixture::run_with_daemon_fixture;
+    use crate::support::daemon_fixture::scripted::{self, Exchange, health_response};
     use crate::support::{RunOutput, run_pv, test_host};
-    use anyhow::Context;
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::Utf8TempDir;
     use cli::{Environment, HelperReleaseMetadata};
@@ -23,7 +23,7 @@ mod update_tests {
         DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION,
         PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus,
     };
-    use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse};
+    use protocol::{DaemonCommand, DaemonEvent, DaemonResponse};
     use resources::testing::ScriptedClient;
     use resources::{ResourceHttpClient, ResourcesError};
     use serde_json::json;
@@ -91,27 +91,7 @@ mod update_tests {
             args: &[&str],
             exchanges: impl IntoIterator<Item = Exchange>,
         ) -> anyhow::Result<RunOutput> {
-            let mut exchanges = exchanges.into_iter().collect::<VecDeque<_>>();
-            let (output, _) = run_with_daemon_fixture(
-                UnixListener::bind(self.paths.daemon_socket())?,
-                exchanges.len(),
-                || run_pv(args, self),
-                |line| {
-                    let (command, response) = exchanges
-                        .pop_front()
-                        .context("unexpected request to update daemon fixture")?;
-                    let request: serde_json::Value = serde_json::from_str(line)?;
-                    assert_eq!(
-                        request,
-                        json!(DaemonRequest {
-                            protocol_version: daemon::PROTOCOL_VERSION,
-                            command
-                        })
-                    );
-                    Ok(((), response))
-                },
-            )?;
-            Ok(output)
+            scripted::run(&self.paths, self, args, exchanges)
         }
 
         fn run_successful_update(
@@ -1456,8 +1436,6 @@ mod update_tests {
         Ok(())
     }
 
-    type Exchange = (DaemonCommand, String);
-
     fn managed_resource_status_response(
         paths: &PvPaths,
         status: &str,
@@ -1494,13 +1472,6 @@ mod update_tests {
                 }
             })
             .to_string(),
-        )
-    }
-
-    fn health_response() -> Exchange {
-        (
-            DaemonCommand::Health,
-            json!(DaemonResponse::ok("daemon healthy")).to_string(),
         )
     }
 

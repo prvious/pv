@@ -76,3 +76,54 @@ pub(crate) fn run_with_daemon_fixture<Request: Send, Output: std::fmt::Debug>(
         Ok((output, requests))
     })
 }
+
+/// A fixed conversation for CLI commands that don't change the fixture between requests.
+pub(crate) mod scripted {
+    use std::collections::VecDeque;
+    use std::os::unix::net::UnixListener;
+
+    use cli::Environment;
+    #[cfg(target_os = "macos")]
+    use protocol::DaemonResponse;
+    use protocol::{DaemonCommand, DaemonRequest, PROTOCOL_VERSION};
+    use state::PvPaths;
+
+    use super::run_with_daemon_fixture;
+    use crate::support::{RunOutput, run_pv};
+
+    pub(crate) type Exchange = (DaemonCommand, String);
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn health_response() -> Exchange {
+        (
+            DaemonCommand::Health,
+            serde_json::to_string(&DaemonResponse::ok("daemon healthy")).unwrap(),
+        )
+    }
+
+    pub(crate) fn run(
+        paths: &PvPaths,
+        environment: &impl Environment,
+        args: &[&str],
+        exchanges: impl IntoIterator<Item = Exchange>,
+    ) -> anyhow::Result<RunOutput> {
+        state::fs::ensure_user_dir(paths.run())?;
+        state::fs::remove_file_if_exists(&paths.daemon_socket())?;
+        let mut exchanges = exchanges.into_iter().collect::<VecDeque<_>>();
+        let (output, _) = run_with_daemon_fixture(
+            UnixListener::bind(paths.daemon_socket())?,
+            exchanges.len(),
+            || run_pv(args, environment),
+            |line| {
+                let (command, response) = exchanges.pop_front().unwrap();
+                let expected = DaemonRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    command,
+                };
+                assert_eq!(line, serde_json::to_string(&expected)?);
+                Ok(((), response))
+            },
+        )?;
+        Ok(output)
+    }
+}

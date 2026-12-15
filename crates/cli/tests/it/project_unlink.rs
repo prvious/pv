@@ -22,8 +22,6 @@ fn unlink_removes_project_tls_directory() -> anyhow::Result<()> {
     let output = run_pv(&["unlink", "acme.test"], &environment)?;
     let database = Database::open(&paths)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
     assert!(database.project_by_id(&project.id)?.is_none());
     assert!(!path_exists(&project_tls_dir));
     assert!(path_exists(&project.path));
@@ -48,8 +46,6 @@ fn unlink_resolves_resource_only_slug_and_leaves_managed_env_block() -> anyhow::
     let unlink = run_pv(&["unlink", "acme"], &environment)?;
     let database = Database::open(&paths)?;
 
-    assert_eq!(link.exit_code, ExitCode::SUCCESS);
-    assert_eq!(unlink.exit_code, ExitCode::SUCCESS);
     assert!(database.projects()?.is_empty());
     assert_eq!(state::fs::read_to_string(&env_path)?, env_before);
     tempdir_settings(tempdir.path()).bind(|| assert_debug_snapshot!((link, unlink, env_before)));

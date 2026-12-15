@@ -145,13 +145,13 @@ mod tests {
                 "nginx_master_workers",
                 "p412\ncnginx\nn*:80\nn*:80\nn*:443\np413\ncnginx\nn*:80\nn*:443\np414\ncnginx\nn*:80\n",
             ),
-            ("empty_output", ""),
+            ("no_matching_owners", ""),
             (
                 "mixed_ipv4_and_ipv6_wildcard",
                 "p412\ncnginx\nn127.0.0.1:80\np501\ncPython\nn*:80\n",
             ),
             (
-                "unrelated_or_incomplete_fields",
+                "no_matching_owners",
                 "p412\ncnginx\nn192.168.1.10:80\nn[::1]:443\nn*:48080\npinvalid\ncPython\nn*:80\np501\nn*:443\n",
             ),
         ] {

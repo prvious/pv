@@ -2012,19 +2012,20 @@ async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result
 }
 
 #[tokio::test]
-async fn idle_client_without_newline_does_not_block_health_requests() -> Result<()> {
+async fn health_survives_a_stale_socket_and_an_idle_client() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
+    state::fs::ensure_layout(&paths)?;
+    drop(UnixListener::bind(paths.daemon_socket())?);
     let daemon = start_daemon(&paths).await?;
+    let lines = health_request(&paths).await;
+
     let mut idle_stream = UnixStream::connect(paths.daemon_socket()).await?;
-
     idle_stream.write_all(b"{").await?;
-
-    let lines = real::timeout(Duration::from_secs(2), health_request(&paths)).await??;
-
+    let health = real::timeout(Duration::from_secs(2), health_request(&paths)).await;
     daemon.shutdown().await?;
-
+    let lines = lines?;
     assert_debug_snapshot!(lines);
-
+    assert_eq!(health??, lines);
     Ok(())
 }
 
@@ -2119,24 +2120,6 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
             "capture with previous boot={previous_boot}"
         );
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn start_removes_stale_socket_before_binding() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-
-    state::fs::ensure_layout(&paths)?;
-    let stale_listener = tokio::net::UnixListener::bind(paths.daemon_socket())?;
-    drop(stale_listener);
-
-    let daemon = start_daemon(&paths).await?;
-    let lines = health_request(&paths).await?;
-
-    daemon.shutdown().await?;
-
-    assert_debug_snapshot!(lines);
-
     Ok(())
 }
 

@@ -250,9 +250,6 @@ fn ca_trust_and_untrust_on_a_terminal_report_trust_state() -> anyhow::Result<()>
     let untrusted = run_pv(&["ca:trust", "--no-color"], &untrusted_environment)?;
     let untrust = run_pv(&["ca:untrust", "--no-color"], &current_environment)?;
 
-    assert_eq!(current.exit_code, ExitCode::SUCCESS);
-    assert_eq!(untrusted.exit_code, ExitCode::SUCCESS);
-    assert_eq!(untrust.exit_code, ExitCode::SUCCESS);
     with_normalized_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((current, untrusted, untrust));
     });
@@ -316,9 +313,6 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
         TestEnvironment::new(paths.home()).with_keychain_error("fixture keychain failure");
     let unreadable = run_pv(&["ca:status"], &unreadable_environment)?;
 
-    assert_eq!(missing.exit_code, ExitCode::SUCCESS);
-    assert_eq!(current.exit_code, ExitCode::SUCCESS);
-    assert_eq!(unreadable.exit_code, ExitCode::SUCCESS);
     assert!(certificate_after_missing.is_none());
     assert!(key_after_missing.is_none());
 

@@ -1,5 +1,4 @@
 use state::testing::test_home;
-use std::process::ExitCode;
 
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
@@ -169,7 +168,6 @@ fn redis_uninstall_reports_preserved_data_on_both_surfaces() -> anyhow::Result<(
         &terminal_environment,
     )?;
 
-    assert_eq!(terminal.exit_code, ExitCode::SUCCESS);
     let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
     assert_debug_snapshot!(
         "redis_uninstall_preserves_data_on_both_surfaces",

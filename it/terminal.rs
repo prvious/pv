@@ -121,10 +121,7 @@ fn init_edit_path_moves_toggles_validates_and_declines() -> Result<()> {
 
 #[test]
 fn init_escape_and_ctrl_c_cancel_restore_the_cursor_and_exit_130() -> Result<()> {
-    for (key, name) in [
-        (ESCAPE, "init_escape_cancelled"),
-        (CTRL_C, "init_ctrl_c_cancelled"),
-    ] {
+    for key in [ESCAPE, CTRL_C] {
         let tempdir = tempdir()?;
         let project = laravel_project(tempdir.path(), "acme")?;
         let mut session = Session::spawn(&["init"], &project, tempdir.path())?;
@@ -134,11 +131,11 @@ fn init_escape_and_ctrl_c_cancel_restore_the_cursor_and_exit_130() -> Result<()>
         session.wait_for("Cancelled.")?;
         let exit_code = session.wait_for_exit()?;
 
-        assert_eq!(exit_code, 130, "{name}");
-        assert!(session.cursor_visible(), "{name}");
-        assert!(!project.join("pv.yml").exists(), "{name}");
-        assert!(!session.contents().contains("panicked"), "{name}");
-        assert_screen_snapshot(name, tempdir.path(), &session);
+        assert_eq!(exit_code, 130, "{key:?}");
+        assert!(session.cursor_visible(), "{key:?}");
+        assert!(!project.join("pv.yml").exists(), "{key:?}");
+        assert!(!session.contents().contains("panicked"), "{key:?}");
+        assert_screen_snapshot("init_cancelled", tempdir.path(), &session);
     }
 
     Ok(())
@@ -146,10 +143,7 @@ fn init_escape_and_ctrl_c_cancel_restore_the_cursor_and_exit_130() -> Result<()>
 
 #[test]
 fn prune_confirmation_declines_with_n_or_the_default_answer() -> Result<()> {
-    for (key, snapshot) in [
-        ("n", "prune_declined_with_n"),
-        (ENTER, "prune_declined_by_default"),
-    ] {
+    for key in ["n", ENTER] {
         let tempdir = tempdir()?;
         let mut session = Session::spawn(
             &["redis:uninstall", "8.8", "--prune"],
@@ -164,7 +158,7 @@ fn prune_confirmation_declines_with_n_or_the_default_answer() -> Result<()> {
 
         assert_eq!(exit_code, 0);
         assert!(session.cursor_visible());
-        assert_screen_snapshot(snapshot, tempdir.path(), &session);
+        assert_screen_snapshot("prune_declined", tempdir.path(), &session);
     }
 
     Ok(())

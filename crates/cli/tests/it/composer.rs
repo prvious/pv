@@ -2,23 +2,28 @@ use std::process::ExitCode;
 
 use camino::Utf8Path;
 use insta::{assert_debug_snapshot, assert_snapshot};
+use resources::testing::{
+    FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
+};
 use state::testing::php_runtime_input;
 use state::{Database, PvPaths};
 
-use crate::support::php_cli::{
-    composer_fixture_artifact, manifest_resource, manifest_track, manifest_with_resources,
-    php_pair_artifacts, prepare_existing_php_pair_releases, prepare_existing_release,
-    record_installed_artifact, record_installed_php, record_installed_php_with_extensions,
-    single_track,
+use crate::support::php_cli::{php83, php84};
+use crate::support::resource_cli::{
+    ScriptedClient, outside_project, prepare_existing_release, record_installed_artifact,
+    resource_records,
 };
-use crate::support::resource_cli::{ScriptedClient, outside_project, resource_records};
 use crate::support::{TestEnvironment, acme_project, register_project, run_pv, tempdir_settings};
+
+fn composer_artifact() -> FixtureArtifact {
+    FixtureArtifact::new("composer", "2.8.1-pv1", "any", "composer.phar")
+}
 
 #[test]
 fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
-    let php83 = php_pair_artifacts("8.3.24-pv1");
-    let php84 = php_pair_artifacts("8.4.8-pv1");
-    let composer = composer_fixture_artifact("2.8.1-pv1");
+    let php83 = php83();
+    let php84 = php84();
+    let composer = composer_artifact();
     let manifest = manifest_with_resources(&[
         manifest_resource(
             "php",
@@ -53,9 +58,9 @@ fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
         let prepare = |home: &Utf8Path| -> anyhow::Result<_> {
             if let Some(track) = global {
                 Database::open(&PvPaths::for_home(home))?.record_global_php_default_track(track)?;
-                prepare_existing_php_pair_releases(home, track, &php83)?;
+                php83.prepare(home)?;
             } else {
-                prepare_existing_php_pair_releases(home, "8.4", &php84)?;
+                php84.prepare(home)?;
             }
             prepare_existing_release(home, "2", &composer)?;
             Ok(TestEnvironment::for_resources(
@@ -97,8 +102,7 @@ fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
 #[test]
 fn composer_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> {
     let (tempdir, home, current_dir) = outside_project()?;
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    record_installed_artifact(&home, "2", &composer_artifact)?;
+    record_installed_artifact(&home, "2", &composer_artifact())?;
     let environment = TestEnvironment::offline(&home, &current_dir);
 
     let output = run_pv(&["composer:uninstall", "--force", "--prune"], &environment)?;
@@ -115,8 +119,8 @@ fn composer_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> 
 fn composer_uninstall_reports_preserved_home_on_both_surfaces() -> anyhow::Result<()> {
     let (tempdir, home, current_dir) = outside_project()?;
     let terminal_home = tempdir.path().join("terminal-home");
-    record_installed_artifact(&home, "2", &composer_fixture_artifact("2.8.1-pv1"))?;
-    record_installed_artifact(&terminal_home, "2", &composer_fixture_artifact("2.8.1-pv1"))?;
+    record_installed_artifact(&home, "2", &composer_artifact())?;
+    record_installed_artifact(&terminal_home, "2", &composer_artifact())?;
     let plain_environment = TestEnvironment::offline(&home, &current_dir);
     let terminal_environment = TestEnvironment::offline(&terminal_home, &current_dir)
         .on_terminal(100)
@@ -151,9 +155,8 @@ fn composer_shim_fails_clearly_when_composer_is_missing() -> anyhow::Result<()> 
 #[test]
 fn composer_shim_execs_installed_phar_through_php_shim() -> anyhow::Result<()> {
     let (tempdir, home, current_dir) = outside_project()?;
-    record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    record_installed_artifact(&home, "2", &composer_artifact)?;
+    php84().record_cli_only(&home)?;
+    record_installed_artifact(&home, "2", &composer_artifact())?;
     let paths = PvPaths::for_home(&home);
     Database::open(&paths)?.record_global_php_default_track("8.4")?;
     let environment = TestEnvironment::offline(&home, &current_dir);
@@ -190,9 +193,8 @@ fn composer_shim_execs_installed_phar_through_php_shim() -> anyhow::Result<()> {
 fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Result<()> {
     let (_tempdir, paths, project) = acme_project("php:\n  version: 8.4\n  extensions: [redis]\n")?;
     let project_record = register_project(paths.home(), &project, "acme.test")?;
-    record_installed_php_with_extensions(paths.home(), "8.4", "8.4.8-pv1", &["redis"])?;
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    let composer_release = record_installed_artifact(paths.home(), "2", &composer_artifact)?;
+    php84().record_with_extensions(paths.home(), &["redis"])?;
+    let composer_release = record_installed_artifact(paths.home(), "2", &composer_artifact())?;
     let composer_phar = composer_release.join("composer.phar");
     Database::open(&paths)?.replace_project_php_runtime(
         &project_record.id,
