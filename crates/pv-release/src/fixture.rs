@@ -122,7 +122,7 @@ impl Fixtures<'_> {
             },
         };
         write(&record_path, &record.to_json(&record_path)?)?;
-        crate::archive::validate_archive_for_record_file(&archive, &record_path)
+        crate::archive::validate_archive_for_record_file(&archive, &record_path, None)
     }
 }
 

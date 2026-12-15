@@ -240,7 +240,7 @@ pub fn run() -> anyhow::Result<()> {
             archive,
             record,
             smoke_hook,
-        } => crate::archive::validate_archive_for_record_file_with_smoke_hook(
+        } => crate::archive::validate_archive_for_record_file(
             &archive,
             &record,
             smoke_hook.as_deref(),

@@ -1,12 +1,9 @@
-use crate::{StdCommand, run_pv_release};
+use crate::{StdCommand, digest_and_size, run_pv_release, write_executable, write_file};
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use data_encoding::HEXLOWER;
 use insta::assert_snapshot;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 
 const APP_VERSION: &str = "0.9.0";
@@ -99,10 +96,10 @@ fn linux_installer_refuses_incompatible_hosts_before_download_or_installation() 
             "{name}: {}",
             command_output_summary(&output)
         );
-        assert!(!path_exists(&fixture.home.join(".pv")));
-        assert!(!path_exists(&fixture.curl_log));
-        assert!(!path_exists(&fixture.checksum_log));
-        assert!(!path_exists(&fixture.pv_log));
+        assert!(!fixture.home.join(".pv").exists());
+        assert!(!fixture.curl_log.exists());
+        assert!(!fixture.checksum_log.exists());
+        assert!(!fixture.pv_log.exists());
         summaries.push(format!(
             "{name}:\n{}",
             normalize_output(&command_output_summary(&output), &fixture)
@@ -148,12 +145,10 @@ fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result
         read_link(&fixture.active_binary())?,
         Utf8PathBuf::from(format!("releases/{APP_VERSION}/pv"))
     );
-    assert!(!path_exists(&fixture.pv_log()));
-    assert!(!path_exists(&fixture.home().join(".zprofile")));
-    assert!(!path_exists(&fixture.home().join(".bash_profile")));
-    assert!(!path_exists(
-        &fixture.home().join(".config/fish/config.fish")
-    ));
+    assert!(!fixture.pv_log().exists());
+    assert!(!fixture.home().join(".zprofile").exists());
+    assert!(!fixture.home().join(".bash_profile").exists());
+    assert!(!fixture.home().join(".config/fish/config.fish").exists());
 
     assert_snapshot!(fixture.command_logs()?, @"
     curl:
@@ -183,8 +178,8 @@ fn installer_default_mode_without_a_controlling_terminal_stops_before_download()
         "installer should require explicit consent without a controlling terminal: {}",
         command_output_summary(&output)
     );
-    assert!(!path_exists(&fixture.release_binary()));
-    assert!(!path_exists(&fixture.active_binary()));
+    assert!(!fixture.release_binary().exists());
+    assert!(!fixture.active_binary().exists());
 
     assert_snapshot!(confirmation_required_summary(&output, &fixture)?, @"
     status_success=false
@@ -260,9 +255,9 @@ fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Re
         !output.status.success(),
         "installer should reject checksum mismatches"
     );
-    assert!(!path_exists(&fixture.release_binary()));
-    assert!(!path_exists(&fixture.active_binary()));
-    assert!(!path_exists(&fixture.pv_log()));
+    assert!(!fixture.release_binary().exists());
+    assert!(!fixture.active_binary().exists());
+    assert!(!fixture.pv_log().exists());
     assert_download_outputs_were_removed(fixture.curl_log())?;
 
     assert_snapshot!(checksum_mismatch_summary(&output, &fixture)?, @r#"
@@ -289,10 +284,10 @@ fn installer_helper_checksum_mismatch_installs_neither_binary() -> Result<()> {
     let output = fixture.run_installer(&["--no-setup"], ChecksumMode::HelperMismatch)?;
 
     assert!(!output.status.success());
-    assert!(!path_exists(&fixture.release_binary()));
-    assert!(!path_exists(&fixture.release_helper()));
-    assert!(!path_exists(&fixture.active_binary()));
-    assert!(!path_exists(&fixture.pv_log()));
+    assert!(!fixture.release_binary().exists());
+    assert!(!fixture.release_helper().exists());
+    assert!(!fixture.active_binary().exists());
+    assert!(!fixture.pv_log().exists());
     assert_download_outputs_were_removed(fixture.curl_log())?;
 
     assert_snapshot!(checksum_mismatch_summary(&output, &fixture)?, @r#"
@@ -918,14 +913,8 @@ esac
     )
 }
 
-fn digest_and_size(bytes: &[u8]) -> (String, u64) {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    (HEXLOWER.encode(&hasher.finalize()), bytes.len() as u64)
-}
-
 fn normalize_log_file(path: &Utf8Path, fixture: &InstallerExecutionFixture) -> Result<String> {
-    if !path_exists(path) {
+    if !path.exists() {
         return Ok("<missing>".to_string());
     }
 
@@ -1022,7 +1011,7 @@ fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {
                 "fake curl was not given an output path, so cleanup cannot be verified"
             ));
         }
-        if path_exists(Utf8Path::new(output)) {
+        if Utf8Path::new(output).exists() {
             return Err(anyhow::anyhow!(
                 "bad download was left behind at `{output}`"
             ));
@@ -1030,29 +1019,6 @@ fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, content)?;
-    Ok(())
-}
-
-fn write_executable(path: &Utf8Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, content)?;
-    let mut permissions = fs_err::metadata(path)?.permissions();
-    permissions.set_mode(0o755);
-    fs_err::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-fn path_exists(path: &Utf8Path) -> bool {
-    path.exists()
 }
 
 fn is_symlink(path: &Utf8Path) -> Result<bool> {

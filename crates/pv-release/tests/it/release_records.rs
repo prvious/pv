@@ -1,3 +1,4 @@
+use crate::REDIS_RECORD;
 use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -9,37 +10,37 @@ use pv_release::{ReleaseError, Result as ReleaseResult};
 
 #[test]
 fn release_records_reject_invalid_object_key_and_provenance_metadata() -> Result<()> {
-    let absolute_object_key = VALID_RELEASE_RECORD.replace(
+    let absolute_object_key = REDIS_RECORD.replace(
         "\"object_key\": \"resources/redis/7.2/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz\"",
         "\"object_key\": \"/resources/redis.tar.gz\"",
     );
-    let parent_object_key = VALID_RELEASE_RECORD.replace(
+    let parent_object_key = REDIS_RECORD.replace(
         "\"object_key\": \"resources/redis/7.2/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz\"",
         "\"object_key\": \"resources/../redis.tar.gz\"",
     );
-    let mismatched_object_key = VALID_RELEASE_RECORD.replace(
+    let mismatched_object_key = REDIS_RECORD.replace(
         "\"object_key\": \"resources/redis/7.2/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz\"",
         "\"object_key\": \"resources/mysql/8.0/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz\"",
     );
-    let invalid_source_url = VALID_RELEASE_RECORD.replace(
+    let invalid_source_url = REDIS_RECORD.replace(
         "https://download.redis.io/releases/redis-7.2.5.tar.gz",
         "not a url",
     );
-    let invalid_source_sha256 = VALID_RELEASE_RECORD.replace(
+    let invalid_source_sha256 = REDIS_RECORD.replace(
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "bad",
     );
     let invalid_recipe =
-        VALID_RELEASE_RECORD.replace("release/artifacts/recipes/redis/build.sh", "../build.sh");
+        REDIS_RECORD.replace("release/artifacts/recipes/redis/build.sh", "../build.sh");
     let invalid_commit =
-        VALID_RELEASE_RECORD.replace("0123456789abcdef0123456789abcdef01234567", "not-a-commit");
+        REDIS_RECORD.replace("0123456789abcdef0123456789abcdef01234567", "not-a-commit");
     let empty_build_run =
-        VALID_RELEASE_RECORD.replace("\"build_run_id\": \"local-test\"", "\"build_run_id\": \"\"");
-    let mismatched_artifact_version = VALID_RELEASE_RECORD.replace(
+        REDIS_RECORD.replace("\"build_run_id\": \"local-test\"", "\"build_run_id\": \"\"");
+    let mismatched_artifact_version = REDIS_RECORD.replace(
         "\"artifact_version\": \"7.2.5-pv1\"",
         "\"artifact_version\": \"7.2.5-pv2\"",
     );
-    let missing_license = VALID_RELEASE_RECORD.replace(
+    let missing_license = REDIS_RECORD.replace(
         "\"license_files\": [\"LICENSE\"],",
         "\"license_files\": [],",
     );
@@ -125,7 +126,7 @@ fn release_records_reject_invalid_php_extension_metadata() -> Result<()> {
         ),
         (
             "non_php_resource",
-            VALID_RELEASE_RECORD.replacen(
+            REDIS_RECORD.replacen(
                 "\"provenance\": {",
                 "\"php_extensions\": [\n    {\n      \"name\": \"redis\",\n      \"load_kind\": \"extension\",\n      \"path\": \"lib/php/extensions/redis.so\"\n    }\n  ],\n  \"provenance\": {",
                 1,
@@ -160,8 +161,8 @@ fn release_record_with_php_extensions() -> String {
 #[test]
 fn release_record_loader_rejects_duplicate_artifact_identity() -> Result<()> {
     let tempdir = tempdir()?;
-    fs_err::write(tempdir.path().join("one.json"), VALID_RELEASE_RECORD)?;
-    fs_err::write(tempdir.path().join("two.json"), VALID_RELEASE_RECORD)?;
+    fs_err::write(tempdir.path().join("one.json"), REDIS_RECORD)?;
+    fs_err::write(tempdir.path().join("two.json"), REDIS_RECORD)?;
 
     assert_debug_snapshot!(load_release_records(tempdir.path()));
 
@@ -216,29 +217,6 @@ fn load_revocation_pair(second_record: &str) -> Result<ReleaseResult<Vec<Revocat
 
     Ok(load_revocation_records(tempdir.path()))
 }
-
-const VALID_RELEASE_RECORD: &str = r#"{
-  "resource": "redis",
-  "track": "7.2",
-  "upstream_version": "7.2.5",
-  "pv_build_revision": "pv1",
-  "artifact_version": "7.2.5-pv1",
-  "platform": "darwin-arm64",
-  "object_key": "resources/redis/7.2/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz",
-  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "size": 42,
-  "published_at": "2026-06-06T12:00:00Z",
-  "minimum_pv_version": "0.1.0",
-  "license_files": ["LICENSE"],
-  "notice_files": ["NOTICE"],
-  "provenance": {
-    "source_url": "https://download.redis.io/releases/redis-7.2.5.tar.gz",
-    "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "recipe": "release/artifacts/recipes/redis/build.sh",
-    "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-    "build_run_id": "local-test"
-  }
-}"#;
 
 const FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS: &str = r#"{
   "resource": "frankenphp",

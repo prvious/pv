@@ -1,0 +1,14 @@
+---
+source: crates/pv-release/tests/it/archive_validation.rs
+expression: "[missing_metadata, check(\"mismatched-extension-metadata\", &files, &[])?,]"
+---
+[
+    InvalidArchive {
+        path: "<tempdir>/missing-extension-metadata.tar.gz",
+        reason: "missing PHP extension metadata `share/pv/php-extensions.json` for advertised PHP extensions",
+    },
+    InvalidArchive {
+        path: "<tempdir>/mismatched-extension-metadata.tar.gz",
+        reason: "PHP extension metadata `share/pv/php-extensions.json` does not match release record php_extensions",
+    },
+]

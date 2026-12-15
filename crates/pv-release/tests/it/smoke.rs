@@ -1,8 +1,7 @@
-use crate::{StdCommand, assert_command_success};
+use crate::{StdCommand, assert_command_success, read_optional_file, sha256, write_executable};
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use data_encoding::HEXLOWER;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use insta::{assert_debug_snapshot, assert_snapshot};
@@ -12,10 +11,6 @@ use pv_release::archive::validate_archive;
 use pv_release::smoke::{SMOKE_HOOK_TIMEOUT, run_smoke_hook};
 use resources::TargetPlatform;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 use tar::{Builder, Header};
 
@@ -5283,11 +5278,7 @@ fn archive_entries(path: &Utf8Path) -> Result<Vec<String>> {
 }
 
 fn file_sha256(path: &Utf8Path) -> Result<String> {
-    let bytes = fs_err::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-
-    Ok(HEXLOWER.encode(&hasher.finalize()))
+    Ok(sha256(&fs_err::read(path)?))
 }
 
 fn codesigned_file_names(sign_log: &str) -> Vec<String> {
@@ -5337,21 +5328,5 @@ fn file_name(path: &str) -> String {
     match Utf8Path::new(path).file_name() {
         Some(file_name) => file_name.to_string(),
         None => path.to_string(),
-    }
-}
-
-fn write_executable(path: &Utf8Path, content: &str) -> Result<()> {
-    fs_err::write(path, content)?;
-    let mut permissions = fs_err::metadata(path)?.permissions();
-    permissions.set_mode(0o755);
-    fs_err::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-fn read_optional_file(path: &Utf8Path) -> Result<Option<String>> {
-    match fs_err::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
     }
 }

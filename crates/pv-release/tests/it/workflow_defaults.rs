@@ -1,5 +1,6 @@
 //! Runs scripts committed inside release workflows, with only their external calls replaced.
 
+use crate::{read_optional_file, write_file};
 use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -145,19 +146,4 @@ fn workflow_step<'a>(workflow: &'a str, name: &str) -> Option<&'a str> {
         .unwrap_or(remaining.len());
 
     Some(&remaining[..end])
-}
-
-fn read_optional_file(path: &Utf8Path) -> Result<Option<String>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    Ok(fs_err::read_to_string(path).map(Some)?)
-}
-
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    Ok(fs_err::write(path, content)?)
 }

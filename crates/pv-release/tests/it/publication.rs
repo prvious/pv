@@ -1,14 +1,12 @@
-use crate::write_archive;
+use crate::{digest_and_size, write_archive, write_file};
 use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use data_encoding::HEXLOWER;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_release::ReleaseError;
 use pv_release::publication::{PublicationRequest, prepare_publication};
 use resources::{ArtifactManifest, ArtifactPlatform, TargetPlatform};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::iter;
 use std::process::Output;
 
@@ -105,18 +103,18 @@ default_track = "8.2"
         ],
     })?;
 
-    assert!(path_exists(&stage.join(
+    assert!(stage.join(
         "archives/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.tar.gz"
-    )));
-    assert!(path_exists(&stage.join(
+    ).exists());
+    assert!(stage.join(
         "archives/resources/redis/8.2/8.2.1-pv1/darwin-amd64/redis-8.2.1-pv1-darwin-amd64.tar.gz"
-    )));
-    assert!(path_exists(&stage.join(
+    ).exists());
+    assert!(stage.join(
         "records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json"
-    )));
-    assert!(path_exists(&stage.join(
+    ).exists());
+    assert!(stage.join(
         "records/resources/redis/8.2/8.2.1-pv1/darwin-amd64/redis-8.2.1-pv1-darwin-amd64.json"
-    )));
+    ).exists());
     let versioned_manifest =
         fs_err::read_to_string(stage.join("manifests/runs/123456789/manifest.json"))?;
     let stable_manifest = fs_err::read_to_string(stage.join("manifest.json"))?;
@@ -244,7 +242,7 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
             key: record_key.to_string()
         }
     );
-    assert!(!path_exists(fixture.stage()));
+    assert!(!fixture.stage().exists());
 
     let staged_record = fixture.root().join("stage-1").join(record_key);
     let output = upload_to_test_bucket(&bucket, &staged_record, record_key)?;
@@ -347,7 +345,7 @@ default_track = "8.2"
     )?;
     write_file(
         &candidate_records.join("redis-8.2.1-pv1-darwin-arm64.json"),
-        &redis_record_json(
+        redis_record_json(
             "8.2.1",
             "pv1",
             "2026-06-08T12:00:00Z",
@@ -374,7 +372,7 @@ default_track = "8.2"
     }))?;
 
     assert_debug_snapshot!(publication_error_summary(error, tempdir.path()));
-    assert!(!path_exists(&stage.join("manifest.json")));
+    assert!(!stage.join("manifest.json").exists());
 
     Ok(())
 }
@@ -430,7 +428,7 @@ fn publication_stage_rejects_colliding_manifest_keys_before_write() -> Result<()
 
         for key in [versioned_key, stable_key, "publication-plan.json"] {
             assert!(
-                !path_exists(&fixture.stage().join(key)),
+                !fixture.stage().join(key).exists(),
                 "{case}: `{key}` was written before the keys were rejected"
             );
         }
@@ -452,7 +450,7 @@ fn publication_stage_rejects_public_manifest_missing_native_platform_before_writ
     ))?;
 
     assert_debug_snapshot!(publication_error_summary(error, fixture.root()));
-    assert!(!path_exists(fixture.stage()));
+    assert!(!fixture.stage().exists());
 
     Ok(())
 }
@@ -479,7 +477,7 @@ fn publication_stage_rejects_public_manifest_with_only_revoked_native_platform()
     ))?;
 
     assert_debug_snapshot!(publication_error_summary(error, fixture.root()));
-    assert!(!path_exists(&fixture.stage().join("manifest.json")));
+    assert!(!fixture.stage().join("manifest.json").exists());
 
     Ok(())
 }
@@ -502,7 +500,7 @@ fn publication_stage_rejects_non_default_native_track_missing_platform() -> Resu
     ))?;
 
     assert_debug_snapshot!(publication_error_summary(error, fixture.root()));
-    assert!(!path_exists(&fixture.stage().join("manifest.json")));
+    assert!(!fixture.stage().join("manifest.json").exists());
 
     Ok(())
 }
@@ -671,7 +669,7 @@ default_track = "8.2"
             &self
                 .candidate_records
                 .join(format!("{artifact_basename}.json")),
-            &redis_record_json_with_track(
+            redis_record_json_with_track(
                 upstream_version,
                 pv_build_revision,
                 published_at,
@@ -730,7 +728,7 @@ default_track = "8.2"
         let (sha256, size) = archive_digest_and_size(&archive)?;
         write_file(
             &record,
-            &redis_record_json(
+            redis_record_json(
                 upstream_version,
                 pv_build_revision,
                 published_at,
@@ -771,7 +769,7 @@ default_track = "8.2"
             &self
                 .published_revocations
                 .join(format!("redis-{revoked_artifact_version}-{platform}.json")),
-            &redis_revocation_json_with_platform(
+            redis_revocation_json_with_platform(
                 revoked_artifact_version,
                 platform,
                 replacement_artifact_version,
@@ -817,24 +815,8 @@ fn relative_path(path: &Utf8Path, root: &Utf8Path) -> String {
     }
 }
 
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, content)?;
-    Ok(())
-}
-
-fn path_exists(path: &Utf8Path) -> bool {
-    path.exists()
-}
-
 fn archive_digest_and_size(path: &Utf8Path) -> Result<(String, u64)> {
-    let bytes = fs_err::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-
-    Ok((HEXLOWER.encode(&hasher.finalize()), bytes.len() as u64))
+    Ok(digest_and_size(&fs_err::read(path)?))
 }
 
 fn artifact_version(upstream_version: &str, pv_build_revision: &str) -> String {

@@ -1,12 +1,10 @@
-use crate::run_pv_release;
+use crate::{run_pv_release, sha256, write_file};
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use data_encoding::HEXLOWER;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use resources::app_update::AppUpdateManifest;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::process::Output;
 
 const APP_PUBLICATION_BASE_URL: &str = "https://downloads.prvious.test";
@@ -28,7 +26,7 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
     fixture.write_valid_inputs()?;
     fixture.write_managed_resource_sentinels()?;
     // A duplicate basename elsewhere must never win over the exact object key.
-    write_bytes(
+    write_file(
         &fixture
             .source_binaries
             .join("unrelated/pv/0.2.0/pv-darwin-arm64"),
@@ -57,7 +55,7 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
         "pv-app-manifest.json",
         "install.sh",
     ] {
-        assert!(path_exists(&stage.join(expected_path)));
+        assert!(stage.join(expected_path).exists());
     }
 
     assert_eq!(
@@ -156,7 +154,7 @@ fn stage_app_publication_rejects_record_from_different_source_run() -> Result<()
     }
 
     assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!path_exists(fixture.stage()));
+    assert!(!fixture.stage().exists());
 
     Ok(())
 }
@@ -171,7 +169,7 @@ fn stage_app_publication_rejects_corrupt_source_files_before_write() -> Result<(
     ] {
         let fixture = AppPublicationFixture::new()?;
         fixture.write_valid_inputs()?;
-        write_bytes(&fixture.source_binaries.join(corrupted), b"corrupt")?;
+        write_file(&fixture.source_binaries.join(corrupted), b"corrupt")?;
         let output = run_stage_app_publication(&fixture)?;
         failures.push((corrupted, rejection_before_write(&fixture, &output)?));
     }
@@ -194,7 +192,7 @@ fn stage_app_publication_rejects_non_newer_stable_manifest_candidate() -> Result
     }
 
     assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!path_exists(fixture.stage()));
+    assert!(!fixture.stage().exists());
 
     Ok(())
 }
@@ -206,7 +204,7 @@ fn stage_app_publication_rejects_candidate_older_than_current_stable_installer()
     let current_installer = fixture.root().join("current-install.sh");
     write_file(
         &current_installer,
-        &app_installer_script_with_version("0.3.0"),
+        app_installer_script_with_version("0.3.0"),
     )?;
 
     let output = run_stage_app_publication_with_current_installer(&fixture, &current_installer)?;
@@ -215,7 +213,7 @@ fn stage_app_publication_rejects_candidate_older_than_current_stable_installer()
     }
 
     assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!path_exists(fixture.stage()));
+    assert!(!fixture.stage().exists());
 
     Ok(())
 }
@@ -227,7 +225,7 @@ fn stage_app_publication_rejects_existing_helper_version_with_changed_bytes() ->
     let current_manifest = fixture.root().join("current-pv-app-manifest.json");
     write_file(
         &current_manifest,
-        &app_manifest_json_with_version("0.1.0")?.replace(
+        app_manifest_json_with_version("0.1.0")?.replace(
             &sha256(b"pv helper"),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ),
@@ -239,7 +237,7 @@ fn stage_app_publication_rejects_existing_helper_version_with_changed_bytes() ->
     }
 
     assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!path_exists(fixture.stage()));
+    assert!(!fixture.stage().exists());
 
     Ok(())
 }
@@ -251,7 +249,7 @@ fn stage_app_publication_rejects_helper_version_regression() -> Result<()> {
     let current_manifest = fixture.root().join("current-pv-app-manifest.json");
     write_file(
         &current_manifest,
-        &app_manifest_json_with_version("0.1.0")?
+        app_manifest_json_with_version("0.1.0")?
             .replace("\"version\": \"1.0.0\"", "\"version\": \"1.1.0\""),
     )?;
 
@@ -261,7 +259,7 @@ fn stage_app_publication_rejects_helper_version_regression() -> Result<()> {
     }
 
     assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!path_exists(fixture.stage()));
+    assert!(!fixture.stage().exists());
 
     Ok(())
 }
@@ -279,7 +277,7 @@ fn stage_app_publication_allows_same_version_current_stable_for_retry() -> Resul
         bail!("stage-app-publication should allow same-version stable reruns");
     }
 
-    assert!(path_exists(&fixture.stage.join("publication-plan.json")));
+    assert!(fixture.stage.join("publication-plan.json").exists());
 
     Ok(())
 }
@@ -496,7 +494,7 @@ fn stage_app_publication_rejects_empty_candidates_when_current_stable_is_provide
     }
 
     assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!path_exists(fixture.stage()));
+    assert!(!fixture.stage().exists());
 
     Ok(())
 }
@@ -587,11 +585,11 @@ impl AppPublicationFixture {
         helper_binary: &[u8],
     ) -> Result<()> {
         let binary_path = self.source_binaries.join(object_key);
-        write_bytes(&binary_path, binary)?;
+        write_file(&binary_path, binary)?;
         let binary_sha256 = sha256(binary);
         let size = binary.len();
         let helper_object_key = format!("pv/0.2.0/pv-helper-{helper_version}-{platform}");
-        write_bytes(
+        write_file(
             &self.source_binaries.join(&helper_object_key),
             helper_binary,
         )?;
@@ -628,7 +626,7 @@ impl AppPublicationFixture {
             .context("failed to serialize app release record fixture")?;
         write_file(
             &self.candidate_records.join(format!("{record_name}.json")),
-            &format!("{record_json}\n"),
+            format!("{record_json}\n"),
         )
     }
 
@@ -637,7 +635,7 @@ impl AppPublicationFixture {
         let record = fs_err::read_to_string(&record_path)?;
         write_file(
             &record_path,
-            &record.replace(
+            record.replace(
                 "\"build_run_id\": \"987654321\"",
                 &format!("\"build_run_id\": \"{build_run_id}\""),
             ),
@@ -708,7 +706,7 @@ fn rejection_before_write(
     if output.status.success() {
         bail!("stage-app-publication accepted inputs it should reject");
     }
-    if path_exists(fixture.stage()) {
+    if fixture.stage().exists() {
         bail!("stage-app-publication wrote the stage before rejecting its inputs");
     }
 
@@ -883,30 +881,4 @@ fn managed_resource_sentinels() -> [(&'static str, &'static str); 4] {
             "managed resource revocation\n",
         ),
     ]
-}
-
-fn sha256(content: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(content);
-    HEXLOWER.encode(&hasher.finalize())
-}
-
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, content)?;
-    Ok(())
-}
-
-fn write_bytes(path: &Utf8Path, content: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, content)?;
-    Ok(())
-}
-
-fn path_exists(path: &Utf8Path) -> bool {
-    path.exists()
 }

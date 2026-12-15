@@ -1,5 +1,5 @@
+use crate::PHP_8_4_RECORD;
 use anyhow::Result;
-use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_release::manifest::generate_manifest_file_with_defaults;
@@ -119,7 +119,7 @@ fn generate_manifest_error_with_defaults(
         &output,
         "https://artifacts.example.test",
     ))?;
-    assert!(!path_exists(&output));
+    assert!(!output.exists());
 
     Ok(error)
 }
@@ -131,10 +131,6 @@ fn manifest_error(result: ReleaseResult<()>) -> Result<ReleaseError> {
         )),
         Err(error) => Ok(error),
     }
-}
-
-fn path_exists(path: &Utf8Path) -> bool {
-    path.exists()
 }
 
 const PHP_8_3_RECORD: &str = r#"{
@@ -154,29 +150,6 @@ const PHP_8_3_RECORD: &str = r#"{
   "provenance": {
     "source_url": "https://www.php.net/distributions/php-8.3.31.tar.gz",
     "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "recipe": "release/artifacts/recipes/php/build.sh",
-    "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-    "build_run_id": "local-test"
-  }
-}"#;
-
-const PHP_8_4_RECORD: &str = r#"{
-  "resource": "php",
-  "track": "8.4",
-  "upstream_version": "8.4.20",
-  "pv_build_revision": "pv1",
-  "artifact_version": "8.4.20-pv1",
-  "platform": "darwin-arm64",
-  "object_key": "resources/php/8.4/8.4.20-pv1/darwin-arm64/php-8.4.20-pv1-darwin-arm64.tar.gz",
-  "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-  "size": 42,
-  "published_at": "2026-06-07T12:00:00Z",
-  "minimum_pv_version": "0.1.0",
-  "license_files": ["LICENSE"],
-  "notice_files": ["NOTICE"],
-  "provenance": {
-    "source_url": "https://www.php.net/distributions/php-8.4.20.tar.gz",
-    "source_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
     "recipe": "release/artifacts/recipes/php/build.sh",
     "pv_commit": "0123456789abcdef0123456789abcdef01234567",
     "build_run_id": "local-test"

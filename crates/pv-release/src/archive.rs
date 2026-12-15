@@ -5,7 +5,7 @@ use camino_tempfile::Utf8TempDir;
 use flate2::read::GzDecoder;
 use std::collections::BTreeSet;
 use std::io::Read;
-use tar::{Archive, EntryType};
+use tar::{Archive, Entry, EntryType};
 
 #[derive(Debug)]
 pub struct ArchiveValidation {
@@ -13,13 +13,7 @@ pub struct ArchiveValidation {
     sha256: String,
     size: u64,
     root: String,
-    entries: Vec<String>,
     regular_file_entries: BTreeSet<String>,
-}
-
-struct ExtractedArchive {
-    _tempdir: Utf8TempDir,
-    root: Utf8PathBuf,
 }
 
 impl ArchiveValidation {
@@ -39,34 +33,20 @@ impl ArchiveValidation {
         &self.root
     }
 
-    pub fn entries(&self) -> &[String] {
-        &self.entries
-    }
-
     pub fn has_regular_file(&self, path: &str) -> bool {
         self.regular_file_entries.contains(path)
     }
 
     pub fn read_regular_file_to_string(&self, path: &str) -> crate::Result<String> {
+        let missing =
+            || invalid_archive(&self.archive_path, format!("missing regular file `{path}`"));
         if !self.has_regular_file(path) {
-            return Err(invalid_archive(
-                &self.archive_path,
-                format!("missing regular file `{path}`"),
-            ));
+            return Err(missing());
         }
-
-        let file = open_file(&self.archive_path)?;
-        let decoder = GzDecoder::new(file);
-        let mut archive = Archive::new(decoder);
-
-        for entry in archive
-            .entries()
-            .map_err(|error| invalid_archive(&self.archive_path, error))?
-        {
-            let mut entry = entry.map_err(|error| invalid_archive(&self.archive_path, error))?;
-            let entry_path = archive_entry_path(&self.archive_path, &entry)?;
-            archive_path_components(&self.archive_path, &entry_path)?;
-            if entry_path.trim_end_matches('/') != path {
+        let mut archive = open_archive(&self.archive_path)?;
+        for entry in checked_entries(&self.archive_path, &mut archive)? {
+            let (entry_path, mut entry) = entry?;
+            if entry_path != path {
                 continue;
             }
 
@@ -77,36 +57,22 @@ impl ArchiveValidation {
             return Ok(contents);
         }
 
-        Err(invalid_archive(
-            &self.archive_path,
-            format!("missing regular file `{path}`"),
-        ))
+        Err(missing())
     }
 }
 
-impl ExtractedArchive {
-    fn root(&self) -> &Utf8Path {
-        &self.root
-    }
+fn open_archive(path: &Utf8Path) -> crate::Result<Archive<impl Read>> {
+    Ok(Archive::new(GzDecoder::new(open_file(path)?)))
 }
 
-pub fn validate_archive<T: AsRef<str>>(
-    archive_path: &Utf8Path,
-    license_files: &[T],
-    notice_files: &[T],
-) -> crate::Result<ArchiveValidation> {
-    let (sha256, size) = digest_and_size(archive_path)?;
-    let file = open_file(archive_path)?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = Archive::new(decoder);
-    let mut roots = BTreeSet::new();
-    let mut entries = Vec::new();
-    let mut regular_file_entries = BTreeSet::new();
-
-    for entry in archive
+fn checked_entries<'a, R: Read>(
+    archive_path: &'a Utf8Path,
+    archive: &'a mut Archive<R>,
+) -> crate::Result<impl Iterator<Item = crate::Result<(String, Entry<'a, R>)>> + 'a> {
+    let entries = archive
         .entries()
-        .map_err(|error| invalid_archive(archive_path, error))?
-    {
+        .map_err(|error| invalid_archive(archive_path, error))?;
+    Ok(entries.map(|entry| {
         let entry = entry.map_err(|error| invalid_archive(archive_path, error))?;
         let entry_type = entry.header().entry_type();
         if !matches!(entry_type, EntryType::Regular | EntryType::Directory) {
@@ -115,39 +81,53 @@ pub fn validate_archive<T: AsRef<str>>(
                 format!("unsupported entry type `{entry_type:?}`"),
             ));
         }
-
-        let path = archive_entry_path(archive_path, &entry)?;
-        let components = archive_path_components(archive_path, &path)?;
-        if components.len() < 2 && !entry_type.is_dir() {
+        let bytes = entry.path_bytes();
+        let path =
+            std::str::from_utf8(&bytes).map_err(|error| invalid_archive(archive_path, error))?;
+        check_entry_path(archive_path, path)?;
+        let normalized = path.trim_end_matches('/');
+        if !normalized.contains('/') && !entry_type.is_dir() {
             return Err(invalid_archive(
                 archive_path,
                 format!("entry `{path}` must be under a top-level directory"),
             ));
         }
+        Ok((normalized.to_owned(), entry))
+    }))
+}
 
-        let normalized_path = path.trim_end_matches('/').to_string();
-        roots.insert(components[0].to_string());
-        if entry_type.is_file() {
-            regular_file_entries.insert(normalized_path.clone());
+pub fn validate_archive<T: AsRef<str>>(
+    archive_path: &Utf8Path,
+    license_files: &[T],
+    notice_files: &[T],
+) -> crate::Result<ArchiveValidation> {
+    let (sha256, size) = digest_and_size(archive_path)?;
+    let mut archive = open_archive(archive_path)?;
+    let mut roots = BTreeSet::new();
+    let mut regular_file_entries = BTreeSet::new();
+    for entry in checked_entries(archive_path, &mut archive)? {
+        let (path, entry) = entry?;
+        roots.insert(
+            path.split_once('/')
+                .map_or(path.as_str(), |(root, _)| root)
+                .to_owned(),
+        );
+        if entry.header().entry_type().is_file() {
+            regular_file_entries.insert(path);
         }
-        entries.push(normalized_path);
     }
-
-    let root = match roots.len() {
-        0 => {
-            return Err(invalid_archive(archive_path, "archive is empty"));
-        }
-        1 => roots
-            .into_iter()
-            .next()
-            .ok_or_else(|| invalid_archive(archive_path, "archive is empty"))?,
-        count => {
-            return Err(invalid_archive(
-                archive_path,
-                format!("expected exactly one top-level directory, found {count}"),
-            ));
-        }
-    };
+    if roots.len() > 1 {
+        return Err(invalid_archive(
+            archive_path,
+            format!(
+                "expected exactly one top-level directory, found {}",
+                roots.len()
+            ),
+        ));
+    }
+    let root = roots
+        .pop_first()
+        .ok_or_else(|| invalid_archive(archive_path, "archive is empty"))?;
 
     for required in license_files.iter().chain(notice_files) {
         let required = required.as_ref();
@@ -165,19 +145,11 @@ pub fn validate_archive<T: AsRef<str>>(
         sha256,
         size,
         root,
-        entries,
         regular_file_entries,
     })
 }
 
 pub fn validate_archive_for_record_file(
-    archive: &Utf8Path,
-    record: &Utf8Path,
-) -> crate::Result<()> {
-    validate_archive_for_record_file_with_smoke_hook(archive, record, None)
-}
-
-pub fn validate_archive_for_record_file_with_smoke_hook(
     archive: &Utf8Path,
     record: &Utf8Path,
     smoke_hook: Option<&Utf8Path>,
@@ -186,48 +158,29 @@ pub fn validate_archive_for_record_file_with_smoke_hook(
     let record = crate::record::ReleaseRecord::from_json(record, &json)?;
     let validation = validate_archive(archive, record.license_files(), record.notice_files())?;
     record.verify_archive(&validation)?;
-    if let Some(smoke_hook) = smoke_hook {
-        let extracted = extract_archive_for_smoke(archive, validation.root())?;
-        crate::smoke::run_smoke_hook(smoke_hook, extracted.root())?;
-    }
-
-    Ok(())
+    let Some(smoke_hook) = smoke_hook else {
+        return Ok(());
+    };
+    run_archive_smoke_hook(archive, validation.root(), smoke_hook)
 }
 
-fn extract_archive_for_smoke(
+fn run_archive_smoke_hook(
     archive_path: &Utf8Path,
     expected_root: &str,
-) -> crate::Result<ExtractedArchive> {
+    hook: &Utf8Path,
+) -> crate::Result<()> {
     let tempdir = Utf8TempDir::new().map_err(|error| filesystem_error(archive_path, error))?;
-    let file = open_file(archive_path)?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = Archive::new(decoder);
-
-    for entry in archive
-        .entries()
-        .map_err(|error| invalid_archive(archive_path, error))?
-    {
-        let mut entry = entry.map_err(|error| invalid_archive(archive_path, error))?;
-        let entry_type = entry.header().entry_type();
-        if !matches!(entry_type, EntryType::Regular | EntryType::Directory) {
-            return Err(invalid_archive(
-                archive_path,
-                format!("unsupported entry type `{entry_type:?}`"),
-            ));
-        }
-
-        let path = archive_entry_path(archive_path, &entry)?;
-        let components = archive_path_components(archive_path, &path)?;
-        if components[0] != expected_root {
+    let mut archive = open_archive(archive_path)?;
+    for entry in checked_entries(archive_path, &mut archive)? {
+        let (path, mut entry) = entry?;
+        if !Utf8Path::new(&path).starts_with(expected_root) {
             return Err(invalid_archive(
                 archive_path,
                 format!("entry `{path}` is outside expected root `{expected_root}`"),
             ));
         }
-
-        let normalized_path = path.trim_end_matches('/');
-        let output_path = tempdir.path().join(normalized_path);
-        if entry_type.is_dir() {
+        let output_path = tempdir.path().join(&path);
+        if entry.header().entry_type().is_dir() {
             create_dir_all(&output_path)?;
         } else {
             if let Some(parent) = output_path.parent() {
@@ -247,26 +200,10 @@ fn extract_archive_for_smoke(
         ));
     }
 
-    Ok(ExtractedArchive {
-        _tempdir: tempdir,
-        root,
-    })
+    crate::smoke::run_smoke_hook(hook, &root)
 }
 
-fn archive_entry_path<R: Read>(
-    archive_path: &Utf8Path,
-    entry: &tar::Entry<'_, R>,
-) -> crate::Result<String> {
-    let path = entry.path_bytes();
-    let path = std::str::from_utf8(&path).map_err(|error| invalid_archive(archive_path, error))?;
-
-    Ok(path.to_string())
-}
-
-fn archive_path_components<'a>(
-    archive_path: &Utf8Path,
-    path: &'a str,
-) -> crate::Result<Vec<&'a str>> {
+fn check_entry_path(archive_path: &Utf8Path, path: &str) -> crate::Result<()> {
     if path.is_empty() {
         return Err(invalid_archive(archive_path, "entry path is empty"));
     }
@@ -283,24 +220,21 @@ fn archive_path_components<'a>(
         ));
     }
 
-    let components = path.trim_end_matches('/').split('/').collect::<Vec<_>>();
-    if components.is_empty() || components.iter().any(|component| component.is_empty()) {
+    let mut components = path.trim_end_matches('/').split('/');
+    if components.clone().any(str::is_empty) {
         return Err(invalid_archive(
             archive_path,
             format!("empty path component in `{path}`"),
         ));
     }
-    if components
-        .iter()
-        .any(|component| matches!(*component, "." | ".."))
-    {
+    if components.any(|component| matches!(component, "." | "..")) {
         return Err(invalid_archive(
             archive_path,
             format!("unsafe entry path `{path}`"),
         ));
     }
 
-    Ok(components)
+    Ok(())
 }
 
 fn invalid_archive(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {

@@ -1,55 +1,38 @@
 ---
 source: crates/pv-release/tests/it/archive_validation.rs
-expression: "(validation_outcome(validate_archive(&empty, &[\"LICENSE\"], &[]),\ntempdir.path()),\nvalidation_outcome(validate_archive(&multi_root, &[\"LICENSE\"], &[]),\ntempdir.path()),\nvalidation_outcome(validate_archive(&rootless, &[\"LICENSE\"], &[]),\ntempdir.path()),\nvalidation_outcome(validate_archive(&escape, &[\"LICENSE\"], &[]),\ntempdir.path()),\nvalidation_outcome(validate_archive(&current_dir, &[\"LICENSE\"], &[]),\ntempdir.path()),\nvalidation_outcome(validate_archive(&absolute, &[\"LICENSE\"], &[]),\ntempdir.path()),\nvalidation_outcome(validate_archive(&backslash, &[\"LICENSE\"], &[]),\ntempdir.path()),)"
+expression: errors
 ---
-(
-    Err(
-        (
-            "InvalidArchive",
-            "empty.tar.gz",
-            "archive is empty",
-        ),
-    ),
-    Err(
-        (
-            "InvalidArchive",
-            "multi-root.tar.gz",
-            "expected exactly one top-level directory, found 2",
-        ),
-    ),
-    Err(
-        (
-            "InvalidArchive",
-            "rootless.tar.gz",
-            "entry `LICENSE` must be under a top-level directory",
-        ),
-    ),
-    Err(
-        (
-            "InvalidArchive",
-            "escape.tar.gz",
-            "unsafe entry path `root/../../outside`",
-        ),
-    ),
-    Err(
-        (
-            "InvalidArchive",
-            "current-dir.tar.gz",
-            "unsafe entry path `root/./LICENSE`",
-        ),
-    ),
-    Err(
-        (
-            "InvalidArchive",
-            "absolute.tar.gz",
-            "absolute entry path `/root/LICENSE`",
-        ),
-    ),
-    Err(
-        (
-            "InvalidArchive",
-            "backslash.tar.gz",
-            "backslash entry path `root\\LICENSE`",
-        ),
-    ),
-)
+[
+    InvalidArchive {
+        path: "<tempdir>/empty.tar.gz",
+        reason: "archive is empty",
+    },
+    InvalidArchive {
+        path: "<tempdir>/multi-root.tar.gz",
+        reason: "expected exactly one top-level directory, found 2",
+    },
+    InvalidArchive {
+        path: "<tempdir>/rootless.tar.gz",
+        reason: "entry `LICENSE` must be under a top-level directory",
+    },
+    InvalidArchive {
+        path: "<tempdir>/escape.tar.gz",
+        reason: "unsafe entry path `root/../../outside`",
+    },
+    InvalidArchive {
+        path: "<tempdir>/current-dir.tar.gz",
+        reason: "unsafe entry path `root/./LICENSE`",
+    },
+    InvalidArchive {
+        path: "<tempdir>/absolute.tar.gz",
+        reason: "absolute entry path `/root/LICENSE`",
+    },
+    InvalidArchive {
+        path: "<tempdir>/backslash.tar.gz",
+        reason: "backslash entry path `root\\LICENSE`",
+    },
+    InvalidArchive {
+        path: "<tempdir>/empty-component.tar.gz",
+        reason: "empty path component in `root//LICENSE`",
+    },
+]
