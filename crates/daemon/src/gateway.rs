@@ -1534,15 +1534,7 @@ fn plan_gateway_projects(
     let mut proxy_routes = Vec::new();
     let target = match scope {
         GatewayScope::System => None,
-        GatewayScope::Project(id) => {
-            Some(
-                database
-                    .project_by_id(id)?
-                    .ok_or_else(|| StateError::ProjectNotFound {
-                        target: id.to_owned(),
-                    })?,
-            )
-        }
+        GatewayScope::Project(id) => Some(database.require_project(id)?),
     };
     let held = database.held_project_ids()?;
     let projects = match target {

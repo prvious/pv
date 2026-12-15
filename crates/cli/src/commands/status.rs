@@ -1,15 +1,14 @@
 use std::process::ExitCode;
 
-use camino::Utf8PathBuf;
 use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
     ResolverFileState, TrustDomainState,
 };
 use serde::Serialize;
 use state::{
-    Database, JobRecord, ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectRecord,
-    PvPaths, RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject,
-    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
+    Database, JobRecord, ManagedResourceTrackRecord, ProjectEnvObservedStatus, PvPaths,
+    RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryStatus,
 };
 
 use super::pv_paths;
@@ -36,11 +35,9 @@ pub(crate) fn run(
 
     if args.json {
         streams.out.json(&snapshot)?;
-
-        return Ok(exit_code);
+    } else {
+        snapshot.write(&mut streams.out)?;
     }
-
-    snapshot.write(&mut streams.out)?;
 
     Ok(exit_code)
 }
@@ -86,7 +83,7 @@ impl StatusSnapshot {
             Some(database) => managed_resource_statuses(database, &runtime_states)?,
             None => Vec::new(),
         };
-        let runtimes = runtime_statuses(&runtime_states);
+        let runtimes = runtime_statuses(runtime_states);
         let projects = match &database {
             Some(database) => project_statuses(database)?,
             None => Vec::new(),
@@ -350,26 +347,16 @@ impl StatusSnapshot {
         let gateway = self
             .runtimes
             .iter()
-            .find(|runtime| runtime.subject == "gateway");
-        let daemon_line = if let Some(gateway) = gateway.filter(|_| self.daemon.state == "running")
-        {
-            format!("Daemon {} · Gateway {}", self.daemon.state, gateway.status)
-        } else {
-            format!("Daemon {}", self.daemon.state)
-        };
+            .find(|runtime| runtime.subject == "gateway" && self.daemon.state == "running");
+        let mut daemon_line = format!("Daemon {}", self.daemon.state);
+        if let Some(gateway) = gateway {
+            daemon_line.push_str(&format!(" · Gateway {}", gateway.status));
+        }
         output.status(
-            gateway.map_or(self.daemon.mark, |gateway| {
-                if self.daemon.state != "running" {
-                    self.daemon.mark
-                } else {
-                    gateway.mark
-                }
-            }),
+            gateway.map_or(self.daemon.mark, |gateway| gateway.mark),
             Line::default().toned(Tone::Strong, daemon_line),
         )?;
-        if self.daemon.state == "running"
-            && let Some(message) = gateway.and_then(|gateway| gateway.message.as_deref())
-        {
+        if let Some(message) = gateway.and_then(|gateway| gateway.message.as_deref()) {
             output.detail(message)?;
         }
         output.detail(
@@ -434,12 +421,12 @@ impl StatusSnapshot {
             }
         }
 
-        let other_runtimes = self
+        let mut other_runtimes = self
             .runtimes
             .iter()
-            .filter(|runtime| self.daemon.state != "running" || runtime.subject != "gateway")
-            .collect::<Vec<_>>();
-        if !other_runtimes.is_empty() {
+            .filter(|runtime| gateway.is_none() || runtime.subject != "gateway")
+            .peekable();
+        if other_runtimes.peek().is_some() {
             output.section("Runtimes")?;
             for runtime in other_runtimes {
                 output.status(
@@ -522,14 +509,11 @@ struct DaemonStatus {
 
 impl DaemonStatus {
     fn read(environment: &impl Environment, paths: &PvPaths) -> Result<Self, ExecuteError> {
-        let daemon_registration_path =
-            Utf8PathBuf::from_path_buf(environment.daemon_registration_path())
-                .map_err(|path| crate::error::CliError::NonUtf8Path { path })?;
+        let daemon_registration_path = super::daemon::daemon_registration_path(environment)?;
         let registration =
             platform::inspect_daemon_registration_file(&daemon_registration_path, None);
         let daemon_registration_file_status = daemon_registration_file_status(&registration);
-        let socket_exists = state::fs::path_exists(&paths.daemon_socket());
-        let socket = if !socket_exists {
+        let socket = if !state::fs::path_exists(&paths.daemon_socket()) {
             "missing"
         } else {
             match daemon::health_blocking(paths.clone()) {
@@ -595,10 +579,7 @@ impl IntegrationStatuses {
         paths: &PvPaths,
         database: Option<&Database>,
     ) -> Result<Self, ExecuteError> {
-        let dns_port = match database {
-            Some(database) => super::dns::assigned_dns_port(database)?,
-            None => None,
-        };
+        let dns_port = super::dns::assigned_dns_port(database)?;
         let system_resolver =
             environment.inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
         let (dns, dns_mark) = resolver_status(dns_port, &system_resolver);
@@ -760,79 +741,62 @@ fn managed_resource_status(
     }
 }
 
-fn runtime_statuses(runtime_states: &[RuntimeObservedStateRecord]) -> Vec<RuntimeStatus> {
+fn runtime_statuses(runtime_states: Vec<RuntimeObservedStateRecord>) -> Vec<RuntimeStatus> {
     runtime_states
-        .iter()
-        .filter_map(|state| match &state.subject {
-            RuntimeSubject::Gateway
-            | RuntimeSubject::PhpWorker { .. }
-            | RuntimeSubject::PhpRuntimeWorker { .. } => {
-                let mark = super::runtime_mark(Some(state.status));
-                Some(RuntimeStatus {
-                    subject: runtime_subject_label(&state.subject),
-                    status: state.status.as_str(),
-                    message: state.message.clone(),
-                    observed_at: state.observed_at.clone(),
-                    failure: mark == Mark::Failure,
-                    mark,
-                })
+        .into_iter()
+        .filter(|state| !matches!(state.subject, RuntimeSubject::Resource { .. }))
+        .map(|state| {
+            let mark = super::runtime_mark(Some(state.status));
+            RuntimeStatus {
+                subject: super::runtime_subject_label(&state.subject),
+                status: state.status.as_str(),
+                message: state.message,
+                observed_at: state.observed_at,
+                failure: mark == Mark::Failure,
+                mark,
             }
-            RuntimeSubject::Resource { .. } => None,
         })
         .collect()
 }
 
 fn project_statuses(database: &Database) -> Result<Vec<ProjectStatus>, ExecuteError> {
     let mut statuses = Vec::new();
-
     for project in database.projects()? {
         let observed = database.project_env_observed_state(&project.id)?;
-        let status = project_status(project, observed);
-        if status.env_status != "rendered" {
-            statuses.push(status);
-        }
-    }
-
-    Ok(statuses)
-}
-
-fn project_status(
-    project: ProjectRecord,
-    observed: Option<state::ProjectEnvObservedStateRecord>,
-) -> ProjectStatus {
-    let Some(observed) = observed else {
-        return ProjectStatus {
+        let status = observed
+            .as_ref()
+            .map_or(ProjectEnvObservedStatus::Pending, |state| state.status);
+        let mark = match status {
+            ProjectEnvObservedStatus::Rendered => continue,
+            ProjectEnvObservedStatus::Pending => Mark::Idle,
+            ProjectEnvObservedStatus::Warning => Mark::Warning,
+            ProjectEnvObservedStatus::Failed => Mark::Failure,
+        };
+        let (message, observed_at) = match observed {
+            Some(state) => {
+                let message = if status == ProjectEnvObservedStatus::Warning {
+                    project_env_warning_message(&state)
+                } else {
+                    state.message
+                };
+                (message, Some(state.observed_at))
+            }
+            None => (
+                Some("Project env has not been observed yet".to_owned()),
+                None,
+            ),
+        };
+        statuses.push(ProjectStatus {
             mode: project.mode.as_str(),
             slug: project.slug,
             hostname: project.primary_hostname,
-            env_status: "pending",
-            message: Some("Project env has not been observed yet".to_string()),
-            observed_at: None,
-            mark: Mark::Idle,
-        };
-    };
-    let env_status = observed.status.as_str();
-    let mark = match observed.status {
-        ProjectEnvObservedStatus::Pending => Mark::Idle,
-        ProjectEnvObservedStatus::Rendered => Mark::Success,
-        ProjectEnvObservedStatus::Warning => Mark::Warning,
-        ProjectEnvObservedStatus::Failed => Mark::Failure,
-    };
-    let message = if observed.status == ProjectEnvObservedStatus::Warning {
-        project_env_warning_message(&observed)
-    } else {
-        observed.message
-    };
-
-    ProjectStatus {
-        mode: project.mode.as_str(),
-        slug: project.slug,
-        hostname: project.primary_hostname,
-        env_status,
-        message,
-        observed_at: Some(observed.observed_at),
-        mark,
+            env_status: status.as_str(),
+            message,
+            observed_at,
+            mark,
+        });
     }
+    Ok(statuses)
 }
 
 fn project_env_warning_message(observed: &state::ProjectEnvObservedStateRecord) -> Option<String> {
@@ -888,17 +852,6 @@ fn ca_status(state: &CaFileState, trust: &TrustDomainState) -> (&'static str, Ma
         },
         CaFileState::RepairRequired { .. } => ("repair-required", Mark::Failure),
         CaFileState::Unreadable { .. } => ("unreadable", Mark::Failure),
-    }
-}
-
-fn runtime_subject_label(subject: &RuntimeSubject) -> String {
-    match subject {
-        RuntimeSubject::Gateway => "gateway".to_string(),
-        RuntimeSubject::PhpWorker { php_track } => format!("worker:{php_track}"),
-        RuntimeSubject::PhpRuntimeWorker { php_runtime_key } => {
-            format!("worker:{php_runtime_key}")
-        }
-        RuntimeSubject::Resource { name, track } => format!("{name}:{track}"),
     }
 }
 

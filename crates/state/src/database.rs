@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_int;
+use std::slice;
 use std::time::Duration;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -197,38 +198,23 @@ pub struct UnresolvedJobFailure {
 
 impl JobDiagnosticSubject {
     fn from_job_identity(kind: &str, scope: &str) -> Self {
-        if kind == "update" && scope == "system" {
-            return Self::UpdateAssessment;
-        }
         let components = scope.split(':').collect::<Vec<_>>();
-        if kind == "restart"
-            && let ["resource", name, track] = components.as_slice()
-            && !name.is_empty()
-            && !track.is_empty()
-        {
-            return Self::Resource {
-                name: (*name).to_owned(),
-                track: (*track).to_owned(),
-            };
-        }
-        if kind != "reconcile" {
-            return Self::Other {
-                kind: kind.to_owned(),
-                scope: scope.to_owned(),
-            };
-        }
-
-        match components.as_slice() {
-            ["system"] => Self::SystemReconciliation,
-            ["project", id] if !id.is_empty() => Self::Project {
+        match (kind, components.as_slice()) {
+            ("update", ["system"]) => Self::UpdateAssessment,
+            ("reconcile", ["system"]) => Self::SystemReconciliation,
+            ("reconcile", ["project", id]) if !id.is_empty() => Self::Project {
                 id: (*id).to_owned(),
             },
-            ["resource", "caddy", _track] => Self::GatewayRuntime,
-            ["resource", "php" | "frankenphp", _track] => Self::SystemReconciliation,
-            ["resource", name, track] if !name.is_empty() && !track.is_empty() => Self::Resource {
-                name: (*name).to_owned(),
-                track: (*track).to_owned(),
-            },
+            ("reconcile", ["resource", "caddy", _]) => Self::GatewayRuntime,
+            ("reconcile", ["resource", "php" | "frankenphp", _]) => Self::SystemReconciliation,
+            ("reconcile" | "restart", ["resource", name, track])
+                if !name.is_empty() && !track.is_empty() =>
+            {
+                Self::Resource {
+                    name: (*name).to_owned(),
+                    track: (*track).to_owned(),
+                }
+            }
             _ => Self::Other {
                 kind: kind.to_owned(),
                 scope: scope.to_owned(),
@@ -670,6 +656,22 @@ struct PortIdentity {
     owner_port: String,
 }
 
+// Keep the projection paired with project_from_row. Each lookup reads the track and its
+// extension lists from the same SQLite row, including when selecting through a join.
+macro_rules! select_projects {
+    ($clause:literal) => {
+        concat!(
+            "SELECT projects.id, projects.path, projects.original_path, projects.primary_hostname,
+                projects.config_path, projects.desired_php_track, projects.created_at,
+                projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port,
+                projects.desired_php_requested_extensions_json, projects.desired_php_loaded_extensions_json,
+                projects.desired_php_ignored_extensions_json
+             FROM projects ",
+            $clause
+        )
+    };
+}
+
 impl Database {
     pub fn open(paths: &PvPaths) -> Result<Self, StateError> {
         Self::open_with_migrations(paths, migrations::DEFAULT_MIGRATIONS)
@@ -693,7 +695,7 @@ impl Database {
         let Some(database) = Self::open_read_only(paths)? else {
             return Ok(None);
         };
-        if migrations::pending(&database.connection, migrations::DEFAULT_MIGRATIONS)? {
+        if !migrations::pending(&database.connection, migrations::DEFAULT_MIGRATIONS)?.is_empty() {
             return Ok(None);
         }
 
@@ -751,7 +753,7 @@ impl Database {
         scope: &str,
         result: Result<&str, &str>,
         subjects: &[JobDiagnosticSubject],
-    ) -> Result<JobRecord, StateError> {
+    ) -> Result<String, StateError> {
         let finished_at = timestamp()?;
         let (status, summary, error, outcome) = match result {
             Ok(summary) => (JobStatus::Succeeded, Some(summary), None, "success"),
@@ -776,18 +778,8 @@ impl Database {
             insert_job_diagnostic_outcome(&transaction, &id, subject, outcome)?;
         }
         prune_old_jobs(&transaction)?;
-        let job = JobRecord {
-            id,
-            kind: kind.to_string(),
-            scope: scope.to_string(),
-            status,
-            started_at: finished_at.clone(),
-            finished_at: Some(finished_at),
-            summary: summary.map(str::to_string),
-            error: error.map(str::to_string),
-        };
         transaction.commit()?;
-        Ok(job)
+        Ok(id)
     }
 
     pub fn complete_job(&mut self, id: &str, summary: &str) -> Result<(), StateError> {
@@ -800,31 +792,11 @@ impl Database {
         summary: &str,
         coverage: &[JobDiagnosticSubject],
     ) -> Result<(), StateError> {
-        let finished_at = timestamp()?;
-
-        let updated = self.transaction(|transaction| {
-            let updated = transaction.execute(
-                "UPDATE jobs SET status = ?1, finished_at = ?2, summary = ?3, error = NULL WHERE id = ?4",
-                params![JobStatus::Succeeded.as_str(), finished_at, summary, id],
-            )?;
-            if updated > 0 {
-                for subject in coverage {
-                    insert_job_diagnostic_outcome(transaction, id, subject, "success")?;
-                }
-                prune_old_jobs(transaction)?;
-            }
-
-            Ok(updated)
-        })?;
-        if updated == 0 {
-            return Err(StateError::JobNotFound { id: id.to_string() });
-        }
-
-        Ok(())
+        self.finish_job(id, Ok(summary), coverage)
     }
 
     pub fn fail_job(&mut self, id: &str, error: &str) -> Result<(), StateError> {
-        self.fail_job_with_optional_subject(id, error, None)
+        self.finish_job(id, Err(error), &[])
     }
 
     pub fn fail_job_with_subject(
@@ -833,85 +805,84 @@ impl Database {
         error: &str,
         subject: &JobDiagnosticSubject,
     ) -> Result<(), StateError> {
-        self.fail_job_with_optional_subject(id, error, Some(subject))
+        self.finish_job(id, Err(error), slice::from_ref(subject))
     }
 
-    fn fail_job_with_optional_subject(
+    fn finish_job(
         &mut self,
         id: &str,
-        error: &str,
-        subject: Option<&JobDiagnosticSubject>,
+        result: Result<&str, &str>,
+        subjects: &[JobDiagnosticSubject],
     ) -> Result<(), StateError> {
+        let (status, summary, error, outcome) = match result {
+            Ok(summary) => (JobStatus::Succeeded, Some(summary), None, "success"),
+            Err(error) => (JobStatus::Failed, None, Some(error), "failure"),
+        };
         let finished_at = timestamp()?;
-
-        let updated = self.transaction(|transaction| {
-            let identity = transaction
+        let transaction = self.connection.transaction()?;
+        let inferred = if result.is_err() {
+            transaction
                 .query_row(
                     "SELECT kind, scope FROM jobs WHERE id = ?1",
-                    params![id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    [id],
+                    job_subject_from_row,
                 )
-                .optional()?;
-            let updated = transaction.execute(
-                "UPDATE jobs SET status = ?1, finished_at = ?2, error = ?3 WHERE id = ?4",
-                params![JobStatus::Failed.as_str(), finished_at, error, id],
-            )?;
-            if let Some((kind, scope)) = identity {
-                let subject = subject
-                    .cloned()
-                    .unwrap_or_else(|| JobDiagnosticSubject::from_job_identity(&kind, &scope));
-                insert_job_diagnostic_outcome(transaction, id, &subject, "failure")?;
-                prune_old_jobs(transaction)?;
-            }
-
-            Ok(updated)
-        })?;
+                .optional()?
+        } else {
+            None
+        };
+        // Failed hooks keep the log path recorded when the job started.
+        let updated = transaction.execute(
+            "UPDATE jobs SET status = ?1, finished_at = ?2,
+             summary = COALESCE(?3, summary), error = ?4 WHERE id = ?5",
+            params![status.as_str(), finished_at, summary, error, id],
+        )?;
         if updated == 0 {
-            return Err(StateError::JobNotFound { id: id.to_string() });
+            return Err(StateError::JobNotFound { id: id.to_owned() });
         }
-
+        let subjects = if subjects.is_empty() {
+            inferred.as_slice()
+        } else {
+            subjects
+        };
+        for subject in subjects {
+            insert_job_diagnostic_outcome(&transaction, id, subject, outcome)?;
+        }
+        prune_old_jobs(&transaction)?;
+        transaction.commit()?;
         Ok(())
     }
 
     pub fn fail_running_jobs(&mut self, error: &str) -> Result<usize, StateError> {
         let finished_at = timestamp()?;
-
-        let updated = self.transaction(|transaction| {
-            let running_jobs = {
-                let mut statement = transaction
-                    .prepare("SELECT id, kind, scope FROM jobs WHERE status = ?1 ORDER BY id")?;
-                let rows = statement.query_map(params![JobStatus::Running.as_str()], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?;
-                let mut jobs = Vec::new();
-                for row in rows {
-                    jobs.push(row?);
-                }
-                jobs
-            };
-            let updated = running_jobs.len();
-            if updated > 0 {
-                for (id, kind, scope) in running_jobs {
-                    transaction.execute(
-                        "UPDATE jobs SET status = ?1, finished_at = ?2,
-                         error = CASE WHEN kind = 'hooks' AND summary IS NOT NULL
-                             THEN ?3 || '; ' || summary ELSE ?3 END WHERE id = ?4",
-                        params![JobStatus::Failed.as_str(), finished_at, error, id],
-                    )?;
-                    let subject = JobDiagnosticSubject::from_job_identity(&kind, &scope);
-                    insert_job_diagnostic_outcome(transaction, &id, &subject, "failure")?;
-                }
-                prune_old_jobs(transaction)?;
+        self.transaction(|transaction| {
+            let mut running = transaction
+                .prepare("SELECT id, kind, scope FROM jobs WHERE status = ?1 ORDER BY id")?;
+            let jobs = running
+                .query_map([JobStatus::Running.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, job_subject_from_row(row)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if jobs.is_empty() {
+                return Ok(0);
             }
-
-            Ok(updated)
-        })?;
-
-        Ok(updated)
+            transaction.execute(
+                "UPDATE jobs SET status = ?1, finished_at = ?2,
+                 error = CASE WHEN kind = 'hooks' AND summary IS NOT NULL
+                     THEN ?3 || '; ' || summary ELSE ?3 END WHERE status = ?4",
+                params![
+                    JobStatus::Failed.as_str(),
+                    finished_at,
+                    error,
+                    JobStatus::Running.as_str()
+                ],
+            )?;
+            for (id, subject) in &jobs {
+                insert_job_diagnostic_outcome(transaction, id, subject, "failure")?;
+            }
+            prune_old_jobs(transaction)?;
+            Ok(jobs.len())
+        })
     }
 
     pub fn recent_jobs(&self) -> Result<Vec<JobRecord>, StateError> {
@@ -946,63 +917,48 @@ impl Database {
 
     pub fn unresolved_job_failures(&self) -> Result<Vec<UnresolvedJobFailure>, StateError> {
         let jobs = self.recent_jobs()?;
-        let outcomes = self.job_diagnostic_outcomes()?;
+        let mut outcomes = self.job_diagnostic_outcomes()?;
         let runtime_states = self.runtime_observed_states()?;
         let jobs_by_id = jobs
             .iter()
             .map(|job| (job.id.as_str(), job))
             .collect::<BTreeMap<_, _>>();
-        let mut newer_successes = Vec::new();
-        let mut visited_failures = BTreeSet::new();
-        let mut recorded_failure_job_ids = BTreeSet::new();
+
+        // Failures without an explicit subject follow all sequenced outcomes.
+        let recorded = outcomes
+            .iter()
+            .filter(|outcome| outcome.outcome == "failure")
+            .map(|outcome| outcome.job_id.clone())
+            .collect::<BTreeSet<_>>();
+        for job in &jobs {
+            if job.status == JobStatus::Failed && !recorded.contains(&job.id) {
+                outcomes.push(JobDiagnosticOutcome {
+                    job_id: job.id.clone(),
+                    subject: JobDiagnosticSubject::from_job_identity(&job.kind, &job.scope),
+                    outcome: "failure".to_owned(),
+                });
+            }
+        }
+
+        // Newest first: either a success or an already considered failure settles this subject.
+        let mut seen = BTreeSet::new();
         let mut unresolved = Vec::new();
-
         for outcome in outcomes {
+            let subject = outcome.subject;
             if outcome.outcome == "success" {
-                newer_successes.push(outcome.subject);
-                continue;
-            }
-            if outcome.outcome != "failure" {
-                continue;
-            }
-            recorded_failure_job_ids.insert(outcome.job_id.clone());
-            let Some(job) = jobs_by_id.get(outcome.job_id.as_str()) else {
-                continue;
-            };
-            if !visited_failures.insert(outcome.subject.clone())
-                || newer_successes
-                    .iter()
-                    .any(|coverage| coverage == &outcome.subject)
-                || self.has_newer_healthy_observation(job, &outcome.subject, &runtime_states)?
+                seen.insert(subject);
+            } else if outcome.outcome == "failure"
+                && let Some(&job) = jobs_by_id.get(outcome.job_id.as_str())
+                && seen.insert(subject.clone())
+                && !self.has_newer_healthy_observation(job, &subject, &runtime_states)?
+                && self.hook_failure_is_linked(&subject)?
             {
-                continue;
-            }
-            if !self.hook_failure_is_linked(&outcome.subject)? {
-                continue;
-            }
-            unresolved.push(UnresolvedJobFailure {
-                job: (*job).clone(),
-                subject: outcome.subject,
-            });
-        }
-        drop(jobs_by_id);
-
-        for job in jobs {
-            if job.status != JobStatus::Failed || recorded_failure_job_ids.contains(&job.id) {
-                continue;
-            }
-            let subject = JobDiagnosticSubject::from_job_identity(&job.kind, &job.scope);
-            if !visited_failures.insert(subject.clone())
-                || newer_successes.iter().any(|coverage| coverage == &subject)
-                || self.has_newer_healthy_observation(&job, &subject, &runtime_states)?
-            {
-                continue;
-            }
-            if self.hook_failure_is_linked(&subject)? {
-                unresolved.push(UnresolvedJobFailure { job, subject });
+                unresolved.push(UnresolvedJobFailure {
+                    job: job.clone(),
+                    subject,
+                });
             }
         }
-
         Ok(unresolved)
     }
 
@@ -1034,25 +990,16 @@ impl Database {
             ORDER BY sequence DESC",
         )?;
         let rows = statement.query_map([], |row| {
-            let job_id = row.get::<_, String>(0)?;
-            let subject_kind = row.get::<_, String>(1)?;
-            let subject_id = row.get::<_, String>(2)?;
-            let outcome = row.get::<_, String>(3)?;
-
-            Ok((job_id, subject_kind, subject_id, outcome))
-        })?;
-        let mut outcomes = Vec::new();
-        for row in rows {
-            let (job_id, subject_kind, subject_id, outcome) = row?;
-            let subject = JobDiagnosticSubject::from_database(&subject_kind, &subject_id);
-            outcomes.push(JobDiagnosticOutcome {
+            let job_id = row.get(0)?;
+            let kind: String = row.get(1)?;
+            let id: String = row.get(2)?;
+            Ok(JobDiagnosticOutcome {
                 job_id,
-                subject,
-                outcome,
-            });
-        }
-
-        Ok(outcomes)
+                subject: JobDiagnosticSubject::from_database(&kind, &id),
+                outcome: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn has_newer_healthy_observation(
@@ -1117,13 +1064,12 @@ impl Database {
         validate_link_project_input(&input, mode)?;
         let transaction = self.begin_write()?;
         let existing = project_by_path_in_connection(&transaction, &input.path)?;
-        let project_id = match &existing {
-            Some(project) => project.id.clone(),
-            None => generate_project_id(&transaction)?,
-        };
-        let project_slug = match &existing {
-            Some(project) => project.slug.clone(),
-            None => generate_project_slug(&transaction, &project_slug_base(&input.path)?, false)?,
+        let (project_id, slug) = match &existing {
+            Some(project) => (project.id.clone(), project.slug.clone()),
+            None => (
+                generate_project_id(&transaction)?,
+                generate_project_slug(&transaction, &project_slug_base(&input.path)?, false)?,
+            ),
         };
         if mode == ProjectMode::ResourceOnly {
             input.primary_hostname = existing
@@ -1133,26 +1079,17 @@ impl Database {
         } else {
             validate_project_hostname_owner(&transaction, &project_id, &input.primary_hostname)?;
         }
-        let status = match &existing {
-            Some(project) if project_matches_input(project, &input, mode) => {
+        let status = if let Some(project) = &existing {
+            update_project_in_transaction(&transaction, project, &input, mode)?;
+            if project_matches_input(project, &input, mode) {
                 LinkProjectStatus::Unchanged
+            } else {
+                LinkProjectStatus::Updated
             }
-            Some(_) => LinkProjectStatus::Updated,
-            None => LinkProjectStatus::Created,
+        } else {
+            insert_project_in_transaction(&transaction, &project_id, &slug, &input, mode)?;
+            LinkProjectStatus::Created
         };
-
-        match &existing {
-            Some(project) => {
-                update_project_in_transaction(&transaction, &project.id, &input, mode)?;
-            }
-            None => insert_project_in_transaction(
-                &transaction,
-                &project_id,
-                &project_slug,
-                &input,
-                mode,
-            )?,
-        }
         if mode == ProjectMode::Served
             || existing
                 .as_ref()
@@ -1164,11 +1101,7 @@ impl Database {
                 &input.primary_hostname,
             )?;
         }
-        let project = project_by_id_in_connection(&transaction, &project_id)?.ok_or_else(|| {
-            StateError::ProjectNotFound {
-                target: project_id.clone(),
-            }
-        })?;
+        let project = require_project(&transaction, &project_id)?;
         transaction.commit()?;
 
         Ok(LinkProjectResult { status, project })
@@ -1197,11 +1130,7 @@ impl Database {
         removed_by_git: bool,
     ) -> Result<ProjectRecord, StateError> {
         let transaction = self.begin_write()?;
-        let project = project_by_id_in_connection(&transaction, project_id)?.ok_or_else(|| {
-            StateError::ProjectNotFound {
-                target: project_id.to_string(),
-            }
-        })?;
+        let project = require_project(&transaction, project_id)?;
         if removed_by_git {
             // The allocation rows go with the Project, so this is the last chance to name them.
             transaction.execute(
@@ -1270,10 +1199,7 @@ impl Database {
         validate_project_path("config path", &input.config_path)?;
         validate_worktree_id(&input.worktree_id)?;
         let transaction = self.begin_write()?;
-        let source = project_by_id_in_connection(&transaction, &input.source_project_id)?
-            .ok_or_else(|| StateError::ProjectNotFound {
-                target: input.source_project_id.clone(),
-            })?;
+        let source = require_project(&transaction, &input.source_project_id)?;
         let project_id = generate_project_id(&transaction)?;
         let base = discovered_project_slug_base(&source, &input.worktree_name);
         let project_slug = generate_project_slug(&transaction, &base, true)?;
@@ -1304,11 +1230,7 @@ impl Database {
                 &link.primary_hostname,
             )?;
         }
-        let project = project_by_id_in_connection(&transaction, &project_id)?.ok_or_else(|| {
-            StateError::ProjectNotFound {
-                target: project_id.clone(),
-            }
-        })?;
+        let project = require_project(&transaction, &project_id)?;
         transaction.commit()?;
 
         Ok(project)
@@ -1549,10 +1471,7 @@ impl Database {
         let runtime = project_php_runtime_database_values(runtime)?;
         replace_project_php_runtime_in_connection(&self.connection, project_id, &runtime)?;
 
-        self.project_by_id(project_id)?
-            .ok_or_else(|| StateError::ProjectNotFound {
-                target: project_id.to_string(),
-            })
+        self.require_project(project_id)
     }
 
     /// Records a full Project apply and atomically admits setup on a discovered first success
@@ -1577,12 +1496,7 @@ impl Database {
         validate_project_env_observed_warnings(&input.env_warnings)?;
         let runtime = project_php_runtime_database_values(input.php_runtime.as_ref())?;
         let transaction = self.begin_write()?;
-        let project =
-            project_by_id_in_connection(&transaction, &input.project_id)?.ok_or_else(|| {
-                StateError::ProjectNotFound {
-                    target: input.project_id.clone(),
-                }
-            })?;
+        let project = require_project(&transaction, &input.project_id)?;
 
         if input.mode == ProjectMode::ResourceOnly {
             input.link.primary_hostname = project
@@ -1596,7 +1510,7 @@ impl Database {
                 &input.link.primary_hostname,
             )?;
         }
-        update_project_in_transaction(&transaction, &project.id, &input.link, input.mode)?;
+        update_project_in_transaction(&transaction, &project, &input.link, input.mode)?;
         if input.mode == ProjectMode::Served || project.primary_hostname.is_some() {
             insert_project_primary_hostname_in_transaction(
                 &transaction,
@@ -1646,11 +1560,7 @@ impl Database {
         } else {
             None
         };
-        let project = project_by_id_in_connection(&transaction, &project.id)?.ok_or_else(|| {
-            StateError::ProjectNotFound {
-                target: input.project_id,
-            }
-        })?;
+        let project = require_project(&transaction, &project.id)?;
         transaction.commit()?;
 
         Ok((project, setup_job))
@@ -1674,26 +1584,32 @@ impl Database {
         project_by_id_in_connection(&self.connection, project_id)
     }
 
+    pub fn require_project(&self, project_id: &str) -> Result<ProjectRecord, StateError> {
+        require_project(&self.connection, project_id)
+    }
+
     pub fn project_by_path(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>, StateError> {
         project_by_path_in_connection(&self.connection, path)
     }
 
     pub fn project_by_hostname(&self, hostname: &str) -> Result<Option<ProjectRecord>, StateError> {
-        query_optional(&self.connection,
-            "SELECT projects.id, projects.path, projects.original_path, projects.primary_hostname, projects.config_path, projects.desired_php_track, projects.created_at, projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port
-            FROM projects
-            INNER JOIN project_hostnames ON project_hostnames.project_id = projects.id
-            WHERE project_hostnames.hostname = ?1",
-            [hostname], |row| project_from_row(&self.connection, row),
+        query_optional(
+            &self.connection,
+            select_projects!(
+                "INNER JOIN project_hostnames ON project_hostnames.project_id = projects.id
+                WHERE project_hostnames.hostname = ?1"
+            ),
+            [hostname],
+            project_from_row,
         )
     }
 
     pub fn project_by_slug(&self, slug: &str) -> Result<Option<ProjectRecord>, StateError> {
-        query_optional(&self.connection,
-            "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
-            FROM projects
-            WHERE project_slug = ?1",
-            [slug], |row| project_from_row(&self.connection, row),
+        query_optional(
+            &self.connection,
+            select_projects!("WHERE project_slug = ?1"),
+            [slug],
+            project_from_row,
         )
     }
 
@@ -1715,14 +1631,10 @@ impl Database {
     }
 
     pub fn projects(&self) -> Result<Vec<ProjectRecord>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
-            FROM projects
-            ORDER BY project_slug",
-        )?;
-        statement
-            .query_and_then([], |row| project_from_row(&self.connection, row))?
-            .collect()
+        let mut statement = self
+            .connection
+            .prepare(select_projects!("ORDER BY project_slug"))?;
+        statement.query_and_then([], project_from_row)?.collect()
     }
 
     pub fn global_php_default_track(&self) -> Result<Option<String>, StateError> {
@@ -1841,19 +1753,15 @@ impl Database {
         track: &str,
     ) -> Result<Vec<ProjectRecord>, StateError> {
         validate_resource_track(resource_name, track)?;
-        let mut statement = self.connection.prepare(
-            "SELECT projects.id, projects.path, projects.original_path, projects.primary_hostname, projects.config_path, projects.desired_php_track, projects.created_at, projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port
-            FROM projects
-            INNER JOIN project_managed_resources
+        let mut statement = self.connection.prepare(select_projects!(
+            "INNER JOIN project_managed_resources
                 ON project_managed_resources.project_id = projects.id
             WHERE project_managed_resources.resource_name = ?1
             AND project_managed_resources.track = ?2
-            ORDER BY projects.project_slug",
-        )?;
+            ORDER BY projects.project_slug"
+        ))?;
         statement
-            .query_and_then(params![resource_name, track], |row| {
-                project_from_row(&self.connection, row)
-            })?
+            .query_and_then(params![resource_name, track], project_from_row)?
             .collect()
     }
 
@@ -2452,11 +2360,7 @@ impl Database {
         &self,
         project_id: &str,
     ) -> Result<ProjectEnvStateContext, StateError> {
-        let project =
-            self.project_by_id(project_id)?
-                .ok_or_else(|| StateError::ProjectNotFound {
-                    target: project_id.to_string(),
-                })?;
+        let project = self.require_project(project_id)?;
         let requirements = self.project_managed_resources(project_id)?;
         let mut resources = BTreeMap::new();
 
@@ -2636,31 +2540,13 @@ impl Database {
         status: RuntimeObservedStatus,
         message: Option<&str>,
     ) -> Result<RuntimeObservedStateRecord, StateError> {
-        let subject_kind = subject.subject_kind();
-        let subject_id = subject.subject_id()?;
-        let observed_at = timestamp()?;
-        self.connection.execute(
-            "INSERT INTO observed_states (
-                subject_kind,
-                subject_id,
-                status,
-                message,
-                observed_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(subject_kind, subject_id) DO UPDATE SET
-                status = excluded.status,
-                message = excluded.message,
-                observed_at = excluded.observed_at",
-            params![
-                subject_kind,
-                subject_id.as_str(),
-                status.as_str(),
-                message,
-                observed_at.as_str(),
-            ],
+        let observed_at = write_observation(
+            &self.connection,
+            subject.subject_kind(),
+            &subject.subject_id()?,
+            status.as_str(),
+            message,
         )?;
-
         Ok(RuntimeObservedStateRecord {
             subject,
             status,
@@ -2995,6 +2881,24 @@ fn replace_project_php_runtime_in_connection(
     Ok(())
 }
 
+fn write_observation(
+    connection: &Connection,
+    kind: &str,
+    id: &str,
+    status: &str,
+    message: Option<&str>,
+) -> Result<String, StateError> {
+    let observed_at = timestamp()?;
+    connection.execute(
+        "INSERT INTO observed_states (subject_kind, subject_id, status, message, observed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(subject_kind, subject_id) DO UPDATE SET
+             status = excluded.status, message = excluded.message, observed_at = excluded.observed_at",
+        params![kind, id, status, message, observed_at],
+    )?;
+    Ok(observed_at)
+}
+
 fn record_project_env_observed_snapshot_in_transaction(
     transaction: &Transaction<'_>,
     project_id: &str,
@@ -3002,27 +2906,12 @@ fn record_project_env_observed_snapshot_in_transaction(
     message: Option<&str>,
     warnings: &[ProjectEnvObservedWarningInput],
 ) -> Result<(), StateError> {
-    let observed_at = timestamp()?;
-    transaction.execute(
-        "INSERT INTO observed_states (
-            subject_kind,
-            subject_id,
-            status,
-            message,
-            observed_at
-        )
-        VALUES (?1, ?2, ?3, ?4, ?5)
-        ON CONFLICT(subject_kind, subject_id) DO UPDATE SET
-            status = excluded.status,
-            message = excluded.message,
-            observed_at = excluded.observed_at",
-        params![
-            PROJECT_ENV_OBSERVED_SUBJECT_KIND,
-            project_id,
-            status.as_str(),
-            message,
-            observed_at,
-        ],
+    let observed_at = write_observation(
+        transaction,
+        PROJECT_ENV_OBSERVED_SUBJECT_KIND,
+        project_id,
+        status.as_str(),
+        message,
     )?;
     transaction.execute(
         "DELETE FROM project_env_observed_warnings WHERE project_id = ?1",
@@ -3331,10 +3220,11 @@ fn project_by_path_in_connection(
     connection: &Connection,
     path: &Utf8Path,
 ) -> Result<Option<ProjectRecord>, StateError> {
-    query_optional(connection,
-        "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
-         FROM projects WHERE path = ?1",
-        [path.as_str()], |row| project_from_row(connection, row),
+    query_optional(
+        connection,
+        select_projects!("WHERE path = ?1"),
+        [path.as_str()],
+        project_from_row,
     )
 }
 
@@ -3342,11 +3232,20 @@ fn project_by_id_in_connection(
     connection: &Connection,
     project_id: &str,
 ) -> Result<Option<ProjectRecord>, StateError> {
-    query_optional(connection,
-        "SELECT id, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at, project_slug, serves_http, proxy_port
-         FROM projects WHERE id = ?1",
-        [project_id], |row| project_from_row(connection, row),
+    query_optional(
+        connection,
+        select_projects!("WHERE id = ?1"),
+        [project_id],
+        project_from_row,
     )
+}
+
+fn require_project(connection: &Connection, project_id: &str) -> Result<ProjectRecord, StateError> {
+    project_by_id_in_connection(connection, project_id)?.ok_or_else(|| {
+        StateError::ProjectNotFound {
+            target: project_id.to_string(),
+        }
+    })
 }
 
 fn ensure_project_exists_in_transaction(
@@ -3906,16 +3805,10 @@ fn insert_project_in_transaction(
 
 fn update_project_in_transaction(
     transaction: &Transaction<'_>,
-    project_id: &str,
+    project: &ProjectRecord,
     input: &LinkProjectInput,
     mode: ProjectMode,
 ) -> Result<(), StateError> {
-    let previous_desired_php_track = transaction.query_row(
-        "SELECT desired_php_track FROM projects WHERE id = ?1",
-        params![project_id],
-        |row| row.get::<_, Option<String>>(0),
-    )?;
-    let should_clear_runtime_extensions = previous_desired_php_track != input.desired_php_track;
     let updated_at = timestamp()?;
     transaction.execute(
         "UPDATE projects
@@ -3933,18 +3826,18 @@ fn update_project_in_transaction(
             input.config_path.as_str(),
             input.desired_php_track.as_deref(),
             updated_at,
-            project_id,
+            project.id,
         ],
     )?;
 
-    if should_clear_runtime_extensions && project_php_runtime_columns_exist(transaction)? {
+    if project.php_runtime.track != input.desired_php_track {
         transaction.execute(
             "UPDATE projects
             SET desired_php_requested_extensions_json = '[]',
                 desired_php_loaded_extensions_json = '[]',
                 desired_php_ignored_extensions_json = '[]'
             WHERE id = ?1",
-            params![project_id],
+            params![project.id],
         )?;
     }
 
@@ -4162,63 +4055,6 @@ fn random_project_id(rng: &mut fastrand::Rng) -> String {
     id
 }
 
-fn project_php_runtime_for_project(
-    connection: &Connection,
-    project_id: &str,
-    track: Option<String>,
-) -> Result<ProjectPhpRuntimeRecord, StateError> {
-    if !project_php_runtime_columns_exist(connection)? {
-        return Ok(ProjectPhpRuntimeRecord {
-            track,
-            ..ProjectPhpRuntimeRecord::default()
-        });
-    }
-
-    let row = connection
-        .query_row(
-            "SELECT
-                desired_php_requested_extensions_json,
-                desired_php_loaded_extensions_json,
-                desired_php_ignored_extensions_json
-            FROM projects
-            WHERE id = ?1",
-            params![project_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-
-    let Some((requested, loaded, ignored)) = row else {
-        return Err(StateError::ProjectNotFound {
-            target: project_id.to_string(),
-        });
-    };
-
-    Ok(ProjectPhpRuntimeRecord {
-        track,
-        requested_extensions: parse_user_extension_json(project_id, "requested", &requested)?,
-        loaded_extensions: parse_runtime_extension_json(project_id, "loaded", &loaded)?,
-        ignored_extensions: parse_user_extension_json(project_id, "ignored", &ignored)?,
-    })
-}
-
-fn project_php_runtime_columns_exist(connection: &Connection) -> Result<bool, StateError> {
-    let count = connection.query_row(
-        "SELECT COUNT(*)
-        FROM pragma_table_info('projects')
-        WHERE name = 'desired_php_requested_extensions_json'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )?;
-
-    Ok(count > 0)
-}
-
 fn port_assignment_in_transaction(
     transaction: &Transaction<'_>,
     identity: &PortIdentity,
@@ -4359,6 +4195,12 @@ fn query_optional<T>(
         .transpose()
 }
 
+fn job_subject_from_row(row: &Row<'_>) -> rusqlite::Result<JobDiagnosticSubject> {
+    let kind: String = row.get("kind")?;
+    let scope: String = row.get("scope")?;
+    Ok(JobDiagnosticSubject::from_job_identity(&kind, &scope))
+}
+
 fn job_from_row(row: &Row<'_>) -> Result<JobRecord, StateError> {
     Ok(JobRecord {
         id: row.get(0)?,
@@ -4474,9 +4316,18 @@ fn runtime_observed_state_from_row(
     })
 }
 
-fn project_from_row(connection: &Connection, row: &Row<'_>) -> Result<ProjectRecord, StateError> {
+fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord, StateError> {
     let id: String = row.get(0)?;
-    let php_runtime = project_php_runtime_for_project(connection, &id, row.get(5)?)?;
+    let track = row.get(5)?;
+    let requested: String = row.get(11)?;
+    let loaded: String = row.get(12)?;
+    let ignored: String = row.get(13)?;
+    let php_runtime = ProjectPhpRuntimeRecord {
+        track,
+        requested_extensions: parse_user_extension_json(&id, "requested", &requested)?,
+        loaded_extensions: parse_runtime_extension_json(&id, "loaded", &loaded)?,
+        ignored_extensions: parse_user_extension_json(&id, "ignored", &ignored)?,
+    };
     let path = Utf8PathBuf::from(row.get::<_, String>(1)?);
     let original_path = row
         .get::<_, Option<String>>(2)?

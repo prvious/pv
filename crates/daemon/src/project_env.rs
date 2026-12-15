@@ -179,12 +179,7 @@ pub(crate) async fn reconcile_project_env_with_runtime_catalog(
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
     let mut database = Database::open(paths)?;
     let result: Result<ProjectEnvReconciliationSummary, DaemonError> = async {
-        let project =
-            database
-                .project_by_id(project_id)?
-                .ok_or_else(|| StateError::ProjectNotFound {
-                    target: project_id.to_string(),
-                })?;
+        let project = database.require_project(project_id)?;
         reconcile_loaded_project(
             paths,
             &mut database,
@@ -1054,12 +1049,7 @@ fn finalize_project_reconciliation_state(
     php_runtime: Option<ProjectPhpRuntimeInput>,
     rendered: &ProjectEnvRender,
 ) -> Result<Option<String>, DaemonError> {
-    let project =
-        database
-            .project_by_id(&project.id)?
-            .ok_or_else(|| StateError::ProjectNotFound {
-                target: project.id.clone(),
-            })?;
+    let project = database.require_project(&project.id)?;
     let mode = project_mode_for_config(&config_file.config);
     let primary_hostname = project
         .primary_hostname

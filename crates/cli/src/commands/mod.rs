@@ -5,7 +5,7 @@ use std::time::Duration;
 use ::daemon::DaemonError;
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{ManagedResourceCommands, ResourceHttpClient, UreqResourceHttpClient};
-use state::{Database, PvPaths, RuntimeObservedStatus, StateError};
+use state::{Database, PvPaths, RuntimeObservedStatus, RuntimeSubject, StateError};
 
 use crate::args::{Cli, Command};
 use crate::environment::{Environment, artifact_manifest_url};
@@ -408,6 +408,17 @@ fn write_php_pair_install_lines(
     ))?;
 
     Ok(())
+}
+
+fn runtime_subject_label(subject: &RuntimeSubject) -> String {
+    match subject {
+        RuntimeSubject::Gateway => "gateway".to_owned(),
+        RuntimeSubject::PhpWorker { php_track: key }
+        | RuntimeSubject::PhpRuntimeWorker {
+            php_runtime_key: key,
+        } => format!("worker:{key}"),
+        RuntimeSubject::Resource { name, track } => format!("{name}:{track}"),
+    }
 }
 
 /// A runtime's mark. A degraded runtime is a failure, as `pv status` and

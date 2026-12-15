@@ -15,10 +15,7 @@ pub(crate) fn status(
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
-    let dns_port = match Database::open_read_only(&paths)? {
-        Some(database) => assigned_dns_port(&database)?,
-        None => None,
-    };
+    let dns_port = assigned_dns_port(Database::open_read_only(&paths)?.as_ref())?;
     let system_state =
         environment.inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
     let output = &mut streams.out;
@@ -42,7 +39,7 @@ pub(crate) fn configure(
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
-    let assigned = assigned_dns_port(&database)?;
+    let assigned = assigned_dns_port(Some(&database))?;
     let dns_port = match assigned {
         Some(port) => port,
         None => {
@@ -214,7 +211,10 @@ fn write_resolver_state(
 }
 
 /// The DNS port PV's resolver listens on, from `pv.db`.
-pub(crate) fn assigned_dns_port(database: &Database) -> Result<Option<u16>, StateError> {
+pub(super) fn assigned_dns_port(database: Option<&Database>) -> Result<Option<u16>, StateError> {
+    let Some(database) = database else {
+        return Ok(None);
+    };
     Ok(database
         .assigned_ports()?
         .into_iter()

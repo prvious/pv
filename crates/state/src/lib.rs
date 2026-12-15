@@ -39,7 +39,7 @@ pub mod testing {
     use camino_tempfile::{Utf8TempDir, tempdir};
     use rusqlite::Transaction;
 
-    pub use crate::migrations::Migration;
+    pub use crate::migrations::{DEFAULT_MIGRATIONS, Migration};
     use crate::{Database, LinkProjectInput, ProjectPhpRuntimeInput, PvPaths, StateError};
 
     /// Keep the temporary directory alive while using the isolated PV home inside it.

@@ -335,9 +335,9 @@ struct DoctorCheck {
 }
 
 impl DoctorCheck {
-    fn pass(name: &'static str, message: impl Into<String>) -> Self {
+    fn new(status: CheckStatus, name: &'static str, message: impl Into<String>) -> Self {
         Self {
-            status: CheckStatus::Pass,
+            status,
             name,
             message: message.into(),
             detail: None,
@@ -346,14 +346,14 @@ impl DoctorCheck {
         }
     }
 
+    fn pass(name: &'static str, message: impl Into<String>) -> Self {
+        Self::new(CheckStatus::Pass, name, message)
+    }
+
     fn warn(name: &'static str, message: impl Into<String>, repair: Option<&'static str>) -> Self {
         Self {
-            status: CheckStatus::Warn,
-            name,
-            message: message.into(),
-            detail: None,
             repair: repair.map(str::to_owned),
-            preview: None,
+            ..Self::new(CheckStatus::Warn, name, message)
         }
     }
 
@@ -365,14 +365,11 @@ impl DoctorCheck {
     }
 
     fn failure(name: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status: CheckStatus::Fail,
-            name,
-            message: message.into(),
-            detail: None,
-            repair: None,
-            preview: None,
-        }
+        Self::new(CheckStatus::Fail, name, message)
+    }
+
+    fn missing_database(name: &'static str) -> Self {
+        Self::warn(name, "skipped because pv.db is missing", Some("pv setup"))
     }
 
     fn with_detail(mut self, detail: impl Into<String>) -> Self {
@@ -508,10 +505,7 @@ fn dns_check(
     environment: &impl Environment,
     database: Option<&Database>,
 ) -> Result<DoctorCheck, ExecuteError> {
-    let dns_port = match database {
-        Some(database) => super::dns::assigned_dns_port(database)?,
-        None => None,
-    };
+    let dns_port = super::dns::assigned_dns_port(database)?;
     let Some(dns_port) = dns_port else {
         return Ok(DoctorCheck::fail(
             "DNS config",
@@ -658,11 +652,7 @@ fn ca_check(environment: &impl Environment, paths: &PvPaths) -> DoctorCheck {
 
 fn recent_jobs_check(database: Option<&Database>) -> Result<DoctorCheck, ExecuteError> {
     let Some(database) = database else {
-        return Ok(DoctorCheck::warn(
-            "Recent jobs",
-            "skipped because pv.db is missing",
-            Some("pv setup"),
-        ));
+        return Ok(DoctorCheck::missing_database("Recent jobs"));
     };
     let failed = database.unresolved_job_failures()?;
 
@@ -809,13 +799,9 @@ fn ports_check(
 
 fn runtime_states_check(database: Option<&Database>) -> Result<DoctorCheck, ExecuteError> {
     let Some(database) = database else {
-        return Ok(DoctorCheck::warn(
-            "Runtime states",
-            "skipped because pv.db is missing",
-            Some("pv setup"),
-        ));
+        return Ok(DoctorCheck::missing_database("Runtime states"));
     };
-    let failed = database
+    let failures = database
         .runtime_observed_states()?
         .into_iter()
         .filter(|state| {
@@ -824,9 +810,15 @@ fn runtime_states_check(database: Option<&Database>) -> Result<DoctorCheck, Exec
                 RuntimeObservedStatus::Degraded | RuntimeObservedStatus::Failed
             )
         })
+        .map(|state| {
+            format!(
+                "{} {}",
+                super::runtime_subject_label(&state.subject),
+                state.message.as_deref().unwrap_or(state.status.as_str())
+            )
+        })
         .collect::<Vec<_>>();
-
-    if failed.is_empty() {
+    if failures.is_empty() {
         return Ok(DoctorCheck::pass(
             "Runtime states",
             "no degraded or failed runtime observations",
@@ -835,24 +827,13 @@ fn runtime_states_check(database: Option<&Database>) -> Result<DoctorCheck, Exec
 
     Ok(DoctorCheck::fail(
         "Runtime states",
-        format!("{} degraded or failed runtime observation(s)", failed.len()),
+        format!(
+            "{} degraded or failed runtime observation(s)",
+            failures.len()
+        ),
         "pv daemon:restart",
     )
-    .with_detail(
-        failed
-            .into_iter()
-            .map(|state| {
-                format!(
-                    "{} {}",
-                    runtime_subject_label(&state.subject),
-                    state
-                        .message
-                        .unwrap_or_else(|| state.status.as_str().to_string())
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; "),
-    ))
+    .with_detail(failures.join("; ")))
 }
 
 fn manifest_cache_check(paths: &PvPaths) -> DoctorCheck {
@@ -916,15 +897,4 @@ fn worktree_discovery_checks(
         }
     }
     Ok(checks)
-}
-
-fn runtime_subject_label(subject: &state::RuntimeSubject) -> String {
-    match subject {
-        state::RuntimeSubject::Gateway => "gateway".to_string(),
-        state::RuntimeSubject::PhpWorker { php_track } => format!("worker:{php_track}"),
-        state::RuntimeSubject::PhpRuntimeWorker { php_runtime_key } => {
-            format!("worker:{php_runtime_key}")
-        }
-        state::RuntimeSubject::Resource { name, track } => format!("{name}:{track}"),
-    }
 }

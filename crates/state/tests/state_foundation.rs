@@ -15,7 +15,9 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use rusqlite::{Connection, TransactionBehavior, params};
-use state::testing::{Migration, php_runtime_input, test_home};
+use state::testing::{
+    DEFAULT_MIGRATIONS, Migration, open_with_migrations, php_runtime_input, test_home,
+};
 use state::{
     AppReleaseLayout, Database, EnvContextValues, HelperLifecycleLock, JobDiagnosticSubject,
     JobStatus, JobsLock, LinkDiscoveredProjectInput, ManagedResourceDesiredState,
@@ -159,13 +161,13 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch("DROP TRIGGER reject_outcome")
     })?;
-    let failed = database.record_finished_job(
+    let failed_id = database.record_finished_job(
         "hooks",
         "project:fixture",
         Err("setup failed"),
         slice::from_ref(&subject),
     )?;
-    let succeeded = database.record_finished_job(
+    let succeeded_id = database.record_finished_job(
         "hooks",
         "project:fixture",
         Ok("completed"),
@@ -173,6 +175,8 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
     )?;
     assert!(database.active_hook_job("project:fixture")?.is_none());
     assert!(database.unresolved_job_failures()?.is_empty());
+    let failed = database.job(&failed_id)?.unwrap();
+    let succeeded = database.job(&succeeded_id)?.unwrap();
     assert_debug_snapshot!((
         failures,
         failed.status,
@@ -325,12 +329,13 @@ fn job_insertions_wait_for_a_writer_before_reading_the_next_id() -> Result<()> {
             let writer = scope.spawn(move || -> Result<_> {
                 started.send(())?;
                 if finished {
-                    Ok(database.record_finished_job(
+                    let id = database.record_finished_job(
                         "hooks",
                         "project:fixture",
                         Ok("finished"),
                         &[],
-                    )?)
+                    )?;
+                    Ok(database.job(&id)?.unwrap())
                 } else {
                     Ok(database.start_job("reconcile", "system")?)
                 }
@@ -612,8 +617,6 @@ fn inherited_pipe_opens_while_its_descriptor_path_is_looked_up_elsewhere() -> Re
 #[test]
 fn database_runs_migrations_and_exposes_core_schema() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-
     let database = Database::open(&paths)?;
 
     assert_debug_snapshot!(database.inspect()?);
@@ -624,59 +627,7 @@ fn database_runs_migrations_and_exposes_core_schema() -> Result<()> {
 #[test]
 fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    let old_migrations = [
-        Migration::new(
-            1,
-            "core_state_schema",
-            include_str!("../src/sql/001_core_state_schema.sql"),
-        ),
-        Migration::new(
-            2,
-            "managed_resource_removal_intent",
-            include_str!("../src/sql/002_managed_resource_removal_intent.sql"),
-        ),
-        Migration::new(
-            3,
-            "project_primary_hostname_updates",
-            include_str!("../src/sql/003_project_primary_hostname_updates.sql"),
-        ),
-        Migration::new(
-            4,
-            "project_original_path",
-            include_str!("../src/sql/004_project_original_path.sql"),
-        ),
-        Migration::new(
-            5,
-            "project_resource_requirements",
-            include_str!("../src/sql/005_project_resource_requirements.sql"),
-        ),
-        Migration::new(
-            6,
-            "global_php_default",
-            include_str!("../src/sql/006_global_php_default.sql"),
-        ),
-        Migration::new(
-            7,
-            "resource_port_roles",
-            include_str!("../src/sql/007_resource_port_roles.sql"),
-        ),
-        Migration::new(
-            8,
-            "project_php_runtime_extensions",
-            include_str!("../src/sql/008_project_php_runtime_extensions.sql"),
-        ),
-        Migration::new(
-            9,
-            "project_mode_and_slug",
-            include_str!("../src/sql/009_project_mode_and_slug.sql"),
-        ),
-        Migration::new(
-            10,
-            "job_diagnostic_outcomes",
-            include_str!("../src/sql/010_job_diagnostic_outcomes.sql"),
-        ),
-    ];
-    let mut database = state::testing::open_with_migrations(&paths, &old_migrations)?;
+    let mut database = open_with_migrations(&paths, &DEFAULT_MIGRATIONS[..10])?;
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
             "INSERT INTO resource_ports
@@ -743,29 +694,7 @@ fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
 #[test]
 fn legacy_alias_rows_keep_reserving_their_hostnames() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let old_migrations = [
-        Migration::new(
-            1,
-            "core_state_schema",
-            include_str!("../src/sql/001_core_state_schema.sql"),
-        ),
-        Migration::new(
-            2,
-            "managed_resource_removal_intent",
-            include_str!("../src/sql/002_managed_resource_removal_intent.sql"),
-        ),
-        Migration::new(
-            3,
-            "project_primary_hostname_updates",
-            include_str!("../src/sql/003_project_primary_hostname_updates.sql"),
-        ),
-        Migration::new(
-            4,
-            "project_original_path",
-            include_str!("../src/sql/004_project_original_path.sql"),
-        ),
-    ];
-    let mut old_database = state::testing::open_with_migrations(&paths, &old_migrations)?;
+    let mut old_database = open_with_migrations(&paths, &DEFAULT_MIGRATIONS[..4])?;
     state::testing::transaction(&mut old_database, |transaction| {
         transaction.execute(
             "INSERT INTO projects (
@@ -834,54 +763,42 @@ fn database_files_are_restricted_to_the_current_user() -> Result<()> {
     Ok(())
 }
 
+const FIRST: Migration = Migration::new(
+    1,
+    "first",
+    "CREATE TABLE first_table (id TEXT PRIMARY KEY, value TEXT NOT NULL);",
+);
+const SECOND: Migration = Migration::new(
+    2,
+    "second",
+    "CREATE TABLE second_table (id TEXT PRIMARY KEY);",
+);
+
 #[test]
 fn migration_backups_are_created_only_when_pending_migrations_exist() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
+    let mut settings = Settings::clone_current();
+    settings.add_filter(
+        r"pv\.db\.\d{8}-\d{6}(?:-\d+)?\.bak",
+        "pv.db.<timestamp>.bak",
+    );
+    let _settings = settings.bind_to_scope();
 
-    let first_migration = [Migration::new(
-        1,
-        "first",
-        "CREATE TABLE first_table (id TEXT PRIMARY KEY);",
-    )];
-    state::testing::open_with_migrations(&paths, &first_migration)?;
-    with_normalized_backup_names(|| {
-        assert_debug_snapshot!("after_first_open", state::fs::migration_backups(&paths)?);
-        Ok::<(), anyhow::Error>(())
-    })?;
+    open_with_migrations(&paths, &[FIRST])?;
+    assert_debug_snapshot!("after_first_open", state::fs::migration_backups(&paths)?);
+    open_with_migrations(&paths, &[FIRST, SECOND])?;
+    assert_debug_snapshot!("after_second_open", state::fs::migration_backups(&paths)?);
 
-    let second_migration = [
-        Migration::new(
-            1,
-            "first",
-            "CREATE TABLE first_table (id TEXT PRIMARY KEY);",
-        ),
-        Migration::new(
-            2,
-            "second",
-            "CREATE TABLE second_table (id TEXT PRIMARY KEY);",
-        ),
-    ];
-    state::testing::open_with_migrations(&paths, &second_migration)?;
-
-    with_normalized_backup_names(|| {
-        assert_debug_snapshot!("after_second_open", state::fs::migration_backups(&paths)?);
-        Ok::<(), anyhow::Error>(())
-    })?;
-
+    let existing = state::fs::migration_backups(&paths)?;
+    open_with_migrations(&paths, &[FIRST, SECOND])?;
+    assert_eq!(state::fs::migration_backups(&paths)?, existing);
     Ok(())
 }
 
 #[test]
 fn migration_backup_includes_committed_wal_pages() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    let first_migration = [Migration::new(
-        1,
-        "first",
-        "CREATE TABLE first_table (id TEXT PRIMARY KEY, value TEXT NOT NULL);",
-    )];
-    let mut database = state::testing::open_with_migrations(&paths, &first_migration)?;
+    let mut database = open_with_migrations(&paths, &[FIRST])?;
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute(
             "INSERT INTO first_table (id, value) VALUES (?1, ?2)",
@@ -891,19 +808,7 @@ fn migration_backup_includes_committed_wal_pages() -> Result<()> {
         Ok(())
     })?;
 
-    let second_migration = [
-        Migration::new(
-            1,
-            "first",
-            "CREATE TABLE first_table (id TEXT PRIMARY KEY, value TEXT NOT NULL);",
-        ),
-        Migration::new(
-            2,
-            "second",
-            "CREATE TABLE second_table (id TEXT PRIMARY KEY);",
-        ),
-    ];
-    state::testing::open_with_migrations(&paths, &second_migration)?;
+    open_with_migrations(&paths, &[FIRST, SECOND])?;
 
     let backup_names = state::fs::migration_backups(&paths)?;
     let backup_name = backup_names
@@ -946,7 +851,7 @@ fn migration_backup_retention_keeps_the_latest_five_backups() -> Result<()> {
     ];
 
     for migration_count in 1..=migrations.len() {
-        state::testing::open_with_migrations(&paths, &migrations[..migration_count])?;
+        open_with_migrations(&paths, &migrations[..migration_count])?;
     }
 
     let backup_table_counts = migration_backup_table_counts(&paths)?;
@@ -961,17 +866,7 @@ fn migration_backup_retention_keeps_the_latest_five_backups() -> Result<()> {
     Ok(())
 }
 
-fn with_normalized_backup_names(assertion: impl FnOnce() -> Result<()>) -> Result<()> {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(
-        r"pv\.db\.\d{8}-\d{6}(?:-\d+)?\.bak",
-        "pv.db.<timestamp>.bak",
-    );
-
-    settings.bind(assertion)
-}
-
-fn with_normalized_timestamps(assertion: impl FnOnce() -> Result<()>) -> Result<()> {
+fn state_snapshot_settings() -> Settings {
     let mut settings = Settings::clone_current();
     settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
     settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
@@ -980,34 +875,20 @@ fn with_normalized_timestamps(assertion: impl FnOnce() -> Result<()>) -> Result<
         r#"project_id: "<project_id>""#,
     );
 
-    settings.bind(assertion)
+    settings
 }
 
 #[test]
 fn pending_migrations_roll_back_as_one_batch_when_later_migration_fails() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    let first_migration = [Migration::new(
-        1,
-        "first",
-        "CREATE TABLE first_table (id TEXT PRIMARY KEY);",
-    )];
-    state::testing::open_with_migrations(&paths, &first_migration)?;
+    open_with_migrations(&paths, &[FIRST])?;
 
     let failing_migrations = [
-        Migration::new(
-            1,
-            "first",
-            "CREATE TABLE first_table (id TEXT PRIMARY KEY);",
-        ),
-        Migration::new(
-            2,
-            "second",
-            "CREATE TABLE second_table (id TEXT PRIMARY KEY);",
-        ),
+        FIRST,
+        SECOND,
         Migration::new(3, "third", "CREATE TABLE broken_sql ("),
     ];
-    let result = state::testing::open_with_migrations(&paths, &failing_migrations);
+    let result = open_with_migrations(&paths, &failing_migrations);
 
     assert!(matches!(
         result,
@@ -1030,20 +911,10 @@ fn pending_migrations_roll_back_as_one_batch_when_later_migration_fails() -> Res
 #[test]
 fn applied_migration_name_mismatches_are_reported() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    let first_migration = [Migration::new(
-        1,
-        "first",
-        "CREATE TABLE first_table (id TEXT PRIMARY KEY);",
-    )];
-    state::testing::open_with_migrations(&paths, &first_migration)?;
+    open_with_migrations(&paths, &[FIRST])?;
 
-    let renamed_migration = [Migration::new(
-        1,
-        "renamed",
-        "CREATE TABLE first_table (id TEXT PRIMARY KEY);",
-    )];
-    let result = state::testing::open_with_migrations(&paths, &renamed_migration);
+    let renamed_migration = [Migration::new(1, "renamed", "")];
+    let result = open_with_migrations(&paths, &renamed_migration);
 
     assert!(matches!(
         result,
@@ -1105,10 +976,8 @@ fn managed_resource_tracks_record_desired_and_installed_batch_atomically() -> Re
         result,
         Err(StateError::ReservedConcreteTrack { track }) if track == "latest"
     ));
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((installed_tracks, tracks_after_invalid_batch));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((installed_tracks, tracks_after_invalid_batch));
 
     Ok(())
 }
@@ -1189,15 +1058,13 @@ fn managed_resource_tracks_record_removal_intents_batch_atomically() -> Result<(
         result,
         Err(StateError::ReservedConcreteTrack { track }) if track == "latest"
     ));
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((
-            tracks_before_invalid_batch,
-            tracks_after_invalid_batch,
-            tracks_with_removal_intent,
-            tracks_after_reinstall_intent,
-        ));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((
+        tracks_before_invalid_batch,
+        tracks_after_invalid_batch,
+        tracks_with_removal_intent,
+        tracks_after_reinstall_intent,
+    ));
 
     Ok(())
 }
@@ -1227,54 +1094,7 @@ fn global_php_default_track_round_trips_and_rejects_invalid_tracks() -> Result<(
 #[test]
 fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let migrations = [
-        Migration::new(
-            1,
-            "core_state_schema",
-            include_str!("../src/sql/001_core_state_schema.sql"),
-        ),
-        Migration::new(
-            2,
-            "managed_resource_removal_intent",
-            include_str!("../src/sql/002_managed_resource_removal_intent.sql"),
-        ),
-        Migration::new(
-            3,
-            "project_primary_hostname_updates",
-            include_str!("../src/sql/003_project_primary_hostname_updates.sql"),
-        ),
-        Migration::new(
-            4,
-            "project_original_path",
-            include_str!("../src/sql/004_project_original_path.sql"),
-        ),
-        Migration::new(
-            5,
-            "project_resource_requirements",
-            include_str!("../src/sql/005_project_resource_requirements.sql"),
-        ),
-        Migration::new(
-            9,
-            "project_mode_and_slug",
-            include_str!("../src/sql/009_project_mode_and_slug.sql"),
-        ),
-        Migration::new(
-            13,
-            "retired_resource_allocations",
-            include_str!("../src/sql/013_retired_resource_allocations.sql"),
-        ),
-        Migration::new(
-            16,
-            "pending_cleanups",
-            include_str!("../src/sql/016_pending_cleanups.sql"),
-        ),
-        Migration::new(
-            19,
-            "project_proxy_port",
-            include_str!("../src/sql/019_project_proxy_port.sql"),
-        ),
-    ];
-    let mut old_database = state::testing::open_with_migrations(&paths, &migrations[..1])?;
+    let mut old_database = open_with_migrations(&paths, &DEFAULT_MIGRATIONS[..1])?;
     let project_id = "project_1".to_string();
     state::testing::transaction(&mut old_database, |transaction| {
         transaction.execute(
@@ -1333,7 +1153,7 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     })?;
     drop(old_database);
 
-    let mut database = state::testing::open_with_migrations(&paths, &migrations)?;
+    let mut database = Database::open(&paths)?;
     let before = (
         database.inspect()?,
         database.projects()?,
@@ -1398,18 +1218,10 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
         database.project_env_observed_warnings(&project_id)?,
     );
 
-    let mut settings = Settings::clone_current();
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
-    settings.add_filter(
-        r#"project_id: "[a-z0-9]{10}""#,
-        r#"project_id: "<project_id>""#,
-    );
+    let mut settings = state_snapshot_settings();
     settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((before, after));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = settings.bind_to_scope();
+    assert_debug_snapshot!((before, after));
 
     Ok(())
 }
@@ -1441,10 +1253,8 @@ fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
         database.managed_resource_tracks()?,
     );
 
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((after_initial, after_switch_and_unlink));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((after_initial, after_switch_and_unlink));
 
     Ok(())
 }
@@ -1549,10 +1359,8 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
         )],
     )?;
 
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((created, ready, context, removed, after_removal, readded));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((created, ready, context, removed, after_removal, readded));
 
     Ok(())
 }
@@ -1589,10 +1397,8 @@ fn resource_allocations_reject_generated_name_collision_with_inactive_allocation
     let after_collision = database.resource_allocations(&project.id, "mysql")?;
 
     assert_eq!(after_removal, after_collision);
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((removed, after_collision, collision_summary));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((removed, after_collision, collision_summary));
 
     Ok(())
 }
@@ -1639,10 +1445,8 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
         );
     }
 
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((desired, ready, switched, removed));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((desired, ready, switched, removed));
 
     Ok(())
 }
@@ -1836,10 +1640,8 @@ fn project_env_context_uses_ready_allocations_from_required_track_only() -> Resu
     )?;
     let switched_track_context = database.project_env_context(&project.id)?;
 
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((old_track_context, switched_track_context));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((old_track_context, switched_track_context));
 
     Ok(())
 }
@@ -2351,10 +2153,8 @@ fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
     assert_eq!(extension_worker_kind_count, 1);
     assert_eq!(rollback_unsafe_worker_count, 0);
 
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!(database.runtime_observed_states()?);
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!(database.runtime_observed_states()?);
 
     Ok(())
 }
@@ -2422,14 +2222,10 @@ fn linked_projects_preserve_ids_and_refresh_hostnames() -> Result<()> {
     ))?;
 
     assert_eq!(created.project.id, updated.project.id);
-    let mut settings = Settings::clone_current();
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
+    let mut settings = state_snapshot_settings();
     settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((created.status, updated.status, database.projects()?));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = settings.bind_to_scope();
+    assert_debug_snapshot!((created.status, updated.status, database.projects()?));
 
     Ok(())
 }
@@ -3039,21 +2835,19 @@ fn port_allocator_persists_reuses_avoids_collisions_and_releases_assignments() -
     let reused_smtp = database.assign_port(smtp, |_port| true)?;
     let released_dashboard = database.release_port(assigned_dashboard.owner.clone())?;
 
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((
-            assigned_mysql,
-            reused_mysql,
-            assigned_redis,
-            released_mysql,
-            reassigned_mysql,
-            assigned_smtp,
-            assigned_dashboard,
-            reused_smtp,
-            released_dashboard,
-            database.assigned_ports()?,
-        ));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((
+        assigned_mysql,
+        reused_mysql,
+        assigned_redis,
+        released_mysql,
+        reassigned_mysql,
+        assigned_smtp,
+        assigned_dashboard,
+        reused_smtp,
+        released_dashboard,
+        database.assigned_ports()?,
+    ));
 
     Ok(())
 }
@@ -3071,15 +2865,13 @@ fn dns_port_allocator_persists_and_reuses_preferred_assignment() -> Result<()> {
         database.assign_port(PortRequest::pv_dns(), |port| port != 15353)?
     };
 
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((
-            assigned_dns,
-            reused_dns,
-            fallback_dns,
-            database.assigned_ports()?,
-        ));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((
+        assigned_dns,
+        reused_dns,
+        fallback_dns,
+        database.assigned_ports()?,
+    ));
 
     database.release_port(PortOwner::Dns)?;
     let last_fallback_dns = database.assign_port(PortRequest::pv_dns(), |port| {
@@ -3179,15 +2971,13 @@ fn php_worker_port_allocator_persists_one_port_per_track() -> Result<()> {
     assert_eq!(assigned_php84_redis.port, 45002);
     assert_eq!(reused_php84_after_reopen, assigned_php84);
 
-    with_normalized_timestamps(|| {
-        assert_debug_snapshot!((
-            assigned_php84,
-            reused_php84,
-            assigned_php83,
-            reopened.assigned_ports()?
-        ));
-        Ok::<(), anyhow::Error>(())
-    })?;
+    let _settings = state_snapshot_settings().bind_to_scope();
+    assert_debug_snapshot!((
+        assigned_php84,
+        reused_php84,
+        assigned_php83,
+        reopened.assigned_ports()?
+    ));
 
     Ok(())
 }
