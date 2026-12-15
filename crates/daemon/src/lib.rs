@@ -118,14 +118,9 @@ impl RunningDaemon {
         runtime_catalog: RuntimeCatalog,
     ) -> Result<Self, DaemonError> {
         let _runtime_lifecycle_lock = state::RuntimeLifecycleLock::acquire_shared(&paths)?;
-        match Self::start_with_runtime_catalog_inner(paths.clone(), host, runtime_catalog).await {
-            Ok(daemon) => Ok(daemon),
-            Err(error) => {
-                write_startup_failure_marker(&paths, &error);
-
-                Err(error)
-            }
-        }
+        Self::start_with_runtime_catalog_inner(paths.clone(), host, runtime_catalog)
+            .await
+            .inspect_err(|error| write_startup_failure_marker(&paths, error))
     }
 
     async fn start_with_runtime_catalog_inner(
@@ -138,25 +133,18 @@ impl RunningDaemon {
         ipc::prepare_endpoint(&paths).await?;
         let listener = ipc::bind(&paths)?;
         let gateway_listeners = Arc::new(GatewayListenerHolder::new(host.gateway_listeners));
-        if let Err(error) =
-            database.fail_running_jobs("daemon was interrupted before job completed")
-        {
-            return Err(cleanup_startup_endpoint(&paths, error.into()));
-        }
-        if let Err(error) = clear_startup_failure_marker(&paths) {
-            return Err(cleanup_startup_endpoint(&paths, error));
-        }
+        let cleanup =
+            |error| startup_error_after_endpoint_cleanup(error, ipc::remove_endpoint(&paths));
+        database
+            .fail_running_jobs("daemon was interrupted before job completed")
+            .map_err(|error| cleanup(error.into()))?;
+        state::fs::remove_file_if_exists(&paths.daemon_startup_error())
+            .map_err(|error| cleanup(error.into()))?;
         let project_config_watcher =
-            match watcher::ProjectConfigWatcher::start(paths.clone(), &database) {
-                Ok(project_config_watcher) => project_config_watcher,
-                Err(error) => return Err(cleanup_startup_endpoint(&paths, error)),
-            };
-        let dns = match dns::RunningDnsResolver::start(paths.clone(), host.dns_repair).await {
-            Ok(dns) => dns,
-            Err(error) => {
-                return Err(cleanup_startup_endpoint(&paths, error));
-            }
-        };
+            watcher::ProjectConfigWatcher::start(paths.clone(), &database).map_err(cleanup)?;
+        let dns = dns::RunningDnsResolver::start(paths.clone(), host.dns_repair)
+            .await
+            .map_err(cleanup)?;
         structured_log::daemon_started(&paths);
         let (shutdown, shutdown_receiver) = oneshot::channel();
         let server_paths = paths.clone();
@@ -194,8 +182,7 @@ impl RunningDaemon {
 
         socket_result?;
         dns_result?;
-        let task_result = join_result?;
-        task_result?;
+        join_result??;
         structured_log::daemon_stopped(&self.paths);
 
         Ok(())
@@ -206,12 +193,6 @@ impl RunningDaemon {
 struct StartupFailureMarker {
     kind: &'static str,
     message: String,
-}
-
-fn clear_startup_failure_marker(paths: &PvPaths) -> Result<(), DaemonError> {
-    state::fs::remove_file_if_exists(&paths.daemon_startup_error())?;
-
-    Ok(())
 }
 
 fn write_startup_failure_marker(paths: &PvPaths, error: &DaemonError) {
@@ -234,10 +215,6 @@ fn startup_failure_kind(error: &DaemonError) -> &'static str {
         ) => "migration_failed",
         _ => "startup_failed",
     }
-}
-
-fn cleanup_startup_endpoint(paths: &PvPaths, startup_error: DaemonError) -> DaemonError {
-    startup_error_after_endpoint_cleanup(startup_error, ipc::remove_endpoint(paths))
 }
 
 fn startup_error_after_endpoint_cleanup(

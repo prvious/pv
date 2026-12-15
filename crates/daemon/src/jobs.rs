@@ -22,8 +22,8 @@ use crate::project_env::{
     record_project_env_failure,
 };
 use crate::reconciliation::{
-    EnqueueResult, QueuedReconciliation, ReconciliationJobTiming, ReconciliationQueue,
-    ReconciliationScope, RunningReconciliation,
+    EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationJobTiming,
+    ReconciliationQueue, ReconciliationScope, RunningReconciliation,
 };
 use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog};
 use crate::{DaemonError, GatewayListenerHolder};
@@ -444,11 +444,10 @@ async fn run_resource_restart_job(
         });
     };
     let mut database = Database::open(&paths)?;
-    let abandon_paths = paths.clone();
-    let queued = queue.enqueue_resource_restart_with_abandon(
+    let queued = queue.enqueue(
         &paths,
-        resource_scope.clone(),
-        || {
+        QueueRequest::RestartResource(resource_scope.clone()),
+        |kind, scope| {
             if name.as_str() == "php" {
                 require_php_restart_eligible(&paths, &database, track.as_str())?;
             } else {
@@ -459,17 +458,9 @@ async fn run_resource_restart_job(
                     track.as_str(),
                 )?;
             }
-            let job = database.start_job("restart", &scope)?;
-            structured_log::job_started(&paths, &job.id, "restart", &scope);
-            Ok::<_, DaemonError>(job.id)
-        },
-        move |job_id| {
-            let _result = abandon_job(
-                &abandon_paths,
-                job_id,
-                "restart",
-                "Managed Resource restart was abandoned",
-            );
+            let job = database.start_job(kind, scope)?;
+            structured_log::job_started(&paths, &job.id, kind, scope);
+            Ok(job.id)
         },
     );
     let queued = match queued {
@@ -891,32 +882,18 @@ pub(crate) fn enqueue_reconciliation_job(
     queue: &ReconciliationQueue,
     scope: ReconciliationScope,
 ) -> Result<EnqueueResult, DaemonError> {
-    let scope_text = scope.to_string();
-    let abandon_paths = paths.clone();
-
-    queue.enqueue_mutating_with_abandon(
-        paths,
-        scope,
-        || start_job(paths, "reconcile", &scope_text),
-        move |job_id| {
-            let _result = abandon_reconciliation_job(&abandon_paths, job_id);
-        },
-    )
+    queue.enqueue(paths, QueueRequest::Reconcile(scope), |kind, scope| {
+        start_job(paths, kind, scope)
+    })
 }
 
-fn enqueue_startup_reconciliation_job(
+pub(crate) fn enqueue_startup_reconciliation_job(
     paths: &PvPaths,
     queue: &ReconciliationQueue,
 ) -> Result<EnqueueResult, DaemonError> {
-    let abandon_paths = paths.clone();
-
-    queue.enqueue_startup_with_abandon(
-        paths,
-        || start_job(paths, "reconcile", "system"),
-        move |job_id| {
-            let _result = abandon_reconciliation_job(&abandon_paths, job_id);
-        },
-    )
+    queue.enqueue(paths, QueueRequest::StartupSystem, |kind, scope| {
+        start_job(paths, kind, scope)
+    })
 }
 
 async fn write_coalesced_update_response<Stream>(
@@ -934,19 +911,13 @@ where
     Ok(())
 }
 
-fn enqueue_update_job(
+pub(crate) fn enqueue_update_job(
     paths: &PvPaths,
     queue: &ReconciliationQueue,
 ) -> Result<EnqueueResult, DaemonError> {
-    let abandon_paths = paths.clone();
-
-    queue.enqueue_system_update_with_abandon(
-        paths,
-        || start_job(paths, "update", "system"),
-        move |job_id| {
-            let _result = abandon_update_job(&abandon_paths, job_id);
-        },
-    )
+    queue.enqueue(paths, QueueRequest::UpdateSystem, |kind, scope| {
+        start_job(paths, kind, scope)
+    })
 }
 
 async fn wait_for_foreground_turn<Stream>(
@@ -1256,40 +1227,6 @@ fn start_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String, DaemonE
     let job = Database::open(paths)?.start_job(kind, scope)?;
     structured_log::job_started(paths, &job.id, kind, scope);
     Ok(job.id)
-}
-
-fn abandon_reconciliation_job(paths: &PvPaths, job_id: &str) -> Result<(), DaemonError> {
-    abandon_job(
-        paths,
-        job_id,
-        "reconcile",
-        "reconciliation was abandoned before completion",
-    )
-}
-
-fn abandon_update_job(paths: &PvPaths, job_id: &str) -> Result<(), DaemonError> {
-    abandon_job(
-        paths,
-        job_id,
-        "update",
-        "Managed Resource update was abandoned before completion",
-    )
-}
-
-fn abandon_job(
-    paths: &PvPaths,
-    job_id: &str,
-    kind: &str,
-    message: &str,
-) -> Result<(), DaemonError> {
-    let result = Database::open(paths)
-        .and_then(|mut database| database.fail_job(job_id, message))
-        .map_err(DaemonError::from);
-    if let Err(error) = &result {
-        structured_log::job_abandonment_failed(paths, job_id, kind, &error.to_string());
-    }
-
-    result
 }
 
 #[cfg(test)]
@@ -1846,7 +1783,7 @@ async fn complete_reconciliation_job_with_progress_outcome(
                 coverage: Vec::new(),
             })
         }
-        Ok(false) => match &effective_scope {
+        Ok(false) => match effective_scope {
             ReconciliationScope::System => {
                 complete_system_reconciliation_with_progress(
                     paths,
@@ -2559,7 +2496,7 @@ fn managed_resource_reconciliation_summary(
 
 fn reconciliation_started_message(scope: &ReconciliationScope) -> &'static str {
     let effective_scope = scope.effective();
-    match &effective_scope {
+    match effective_scope {
         ReconciliationScope::Project { .. } => "Project env reconciliation started",
         ReconciliationScope::System => "System reconciliation started",
         ReconciliationScope::Resource { name, .. } if gateway_runtime_resource(name.as_str()) => {
@@ -2628,11 +2565,10 @@ mod tests {
     use state::testing::{php_runtime_input, project_input, rendered_project, test_home};
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
-        ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStateRecord,
-        ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode,
-        ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-        ResourceAllocationInput, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError,
-        UpdateLock,
+        ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
+        ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
+        ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
+        ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex};
     use tokio::net::UnixStream;
@@ -2657,8 +2593,7 @@ mod tests {
         FOREGROUND_JOB_PROGRESS_BUFFER, FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJob,
         ForegroundJobEvent, ForegroundOptions, JobSuccess, ReconciliationJobOptions,
         RuntimeCatalog, ScheduledReconciliation, StreamedJobCompletion,
-        SystemProjectReconciliationReport, abandon_reconciliation_job,
-        complete_managed_resource_reconciliation_with_options,
+        SystemProjectReconciliationReport, complete_managed_resource_reconciliation_with_options,
         complete_project_reconciliation_with_options,
         complete_queued_background_reconciliation_job,
         complete_reconciliation_job_with_progress_outcome,
@@ -3217,6 +3152,7 @@ mod tests {
 
     #[tokio::test]
     async fn targeted_resource_scope_requires_applied_php() -> anyhow::Result<()> {
+        let mut outcomes = Vec::new();
         let resource_only = ProjectMode::ResourceOnly;
         let served = ProjectMode::Served;
         for (mode, php_config, installed, ready) in [
@@ -3276,18 +3212,7 @@ mod tests {
             ready_mailpit(&mut database)?;
             let previous_env = "USER_VALUE=kept\n";
             write_fixture(&project.path.join(".env"), previous_env)?;
-            let failures = unready_established_resource_projects(
-                &paths,
-                &database.projects()?,
-                "mailpit",
-                MAILPIT_TEST_TRACK,
-            )?;
-            match failures.get(&project.id) {
-                None if ready => {}
-                Some(DaemonError::ProjectEnvDependenciesNotApplied { .. }) if !ready => {}
-                other => anyhow::bail!("{mode:?} {php_config:?} installed={installed}: {other:?}"),
-            }
-            assert_mailpit_refresh(
+            let outcome = assert_mailpit_refresh(
                 &paths,
                 &database,
                 &project,
@@ -3296,6 +3221,7 @@ mod tests {
                 &format!("{mode:?} {php_config:?} installed={installed}"),
             )
             .await?;
+            outcomes.push(outcome);
             if mode == resource_only {
                 assert_eq!(
                     database
@@ -3306,31 +3232,25 @@ mod tests {
             }
         }
 
+        assert_snapshot!(outcomes.join("\n"));
         Ok(())
     }
 
     #[tokio::test]
     async fn targeted_resource_scope_refuses_unready_sibling_dependencies() -> anyhow::Result<()> {
+        let mut outcomes = Vec::new();
         for with_mappings in [true, false] {
             let (tempdir, paths) = test_home()?;
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            let mappings = if with_mappings {
-                "  env:\n    MAIL_HOST: \"${smtp_host}\"\n"
+            let config = if with_mappings {
+                format!(
+                    "{MAILPIT_CONFIG}mysql:\n  version: \"8.0\"\n  allocations:\n    app: {{}}\n"
+                )
             } else {
-                ""
+                "mailpit:\n  version: \"1.0\"\nmysql:\n  version: \"8.0\"\n".to_owned()
             };
-            let allocations = if with_mappings {
-                "  allocations:\n    app: {}\n"
-            } else {
-                ""
-            };
-            write_fixture(
-                &config_path,
-                &format!(
-                    "mailpit:\n  version: \"1.0\"\n{mappings}mysql:\n  version: \"8.0\"\n{allocations}"
-                ),
-            )?;
+            write_fixture(&config_path, &config)?;
             let mut database = Database::open(&paths)?;
             let project = database
                 .link_project(project_input(&project_path, "project.test", None))?
@@ -3349,22 +3269,15 @@ mod tests {
                 &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
             )?;
             if with_mappings {
-                let generated =
-                    resources::generated_allocation_name("mysql", &project.slug, "app")?;
-                database.replace_project_resource_allocations(
-                    &project.id,
-                    "mysql",
-                    "8.0",
-                    &[ResourceAllocationInput::new("app", generated)],
-                )?;
+                set_allocation(&mut database, &project, "mysql", "8.0", "app")?;
             }
-            for (status, status_name) in [
-                (None, "missing"),
-                (Some(RuntimeObservedStatus::Failed), "failed"),
-                (Some(RuntimeObservedStatus::Degraded), "degraded"),
-                (Some(RuntimeObservedStatus::Stopped), "stopped"),
-                (Some(RuntimeObservedStatus::Pending), "pending"),
-                (Some(RuntimeObservedStatus::Running), "running"),
+            for status in [
+                None,
+                Some(RuntimeObservedStatus::Failed),
+                Some(RuntimeObservedStatus::Degraded),
+                Some(RuntimeObservedStatus::Stopped),
+                Some(RuntimeObservedStatus::Pending),
+                Some(RuntimeObservedStatus::Running),
             ] {
                 if with_mappings && status == Some(RuntimeObservedStatus::Failed) {
                     database.mark_resource_allocation_ready(
@@ -3386,67 +3299,23 @@ mod tests {
                 write_fixture(&project_path.join(".env"), PREVIOUS_ENV)?;
                 // The first refusal should be recorded. Subsequent refusals must retain an
                 // existing failure until all dependencies recover.
-                let prior_message = status.map(|_| "previous dependency failure");
-                if let Some(message) = prior_message {
+                if status.is_some() {
                     database.record_project_env_observed_snapshot(
                         &project.id,
                         ProjectEnvObservedStatus::Failed,
-                        Some(message),
+                        Some("previous dependency failure"),
                         &[],
                     )?;
                 }
-                let failure = unready_established_resource_projects(
-                    &paths,
-                    std::slice::from_ref(&project),
-                    "mailpit",
-                    MAILPIT_TEST_TRACK,
-                )?
-                .remove(&project.id);
                 let healthy = status == Some(RuntimeObservedStatus::Running);
+                let status_name = status.map_or("missing", RuntimeObservedStatus::as_str);
                 let case = format!("mappings={with_mappings}, status={status_name}");
-                match &failure {
-                    None if healthy => {}
-                    Some(DaemonError::Config(ConfigError::MissingAllocationEnvContext {
-                        resource,
-                        allocation,
-                    })) if status.is_none() && with_mappings => {
-                        assert_eq!(
-                            (resource.as_str(), allocation.as_str()),
-                            ("mysql", "app"),
-                            "{case}"
-                        );
-                    }
-                    Some(
-                        error
-                        @ DaemonError::ProjectEnvDependenciesNotApplied { project_id, reason },
-                    ) if !healthy && (status.is_some() || !with_mappings) => {
-                        assert_eq!(project_id, &project.id, "{case}");
-                        let cause = if status.is_none() {
-                            "has no observed state".to_owned()
-                        } else {
-                            format!("is {status_name}: fixture mysql readiness diagnostic")
-                        };
-                        assert_eq!(
-                            reason,
-                            &format!("required resource mysql track 8.0 {cause}"),
-                            "{case}"
-                        );
-                        assert_eq!(
-                            error.to_string(),
-                            format!(
-                                "Project `{}` env dependencies cannot be refreshed: {reason}",
-                                project.id
-                            )
-                        );
-                    }
-                    _ => anyhow::bail!("{case}: {failure:?}"),
-                }
                 let expected_env = match (healthy, with_mappings) {
                     (true, true) => REFRESHED_ENV,
                     (true, false) => "USER_VALUE=kept\n# >>> PV MANAGED\n# <<< PV MANAGED\n",
                     (false, _) => PREVIOUS_ENV,
                 };
-                let observed = assert_mailpit_refresh(
+                let outcome = assert_mailpit_refresh(
                     &paths,
                     &database,
                     &project,
@@ -3460,19 +3329,27 @@ mod tests {
                     resource_observations,
                     "{case}"
                 );
-                if let Some(failure) = failure {
-                    assert_eq!(
-                        observed.message,
-                        Some(
-                            prior_message
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| failure.to_string())
-                        ),
-                        "{case}"
-                    );
-                }
+                outcomes.push(outcome);
             }
         }
+        assert_snapshot!(outcomes.join("\n"));
+        Ok(())
+    }
+
+    fn set_allocation(
+        database: &mut Database,
+        project: &ProjectRecord,
+        resource: &str,
+        track: &str,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        let generated = resources::generated_allocation_name(resource, &project.slug, name)?;
+        database.replace_project_resource_allocations(
+            &project.id,
+            resource,
+            track,
+            &[ResourceAllocationInput::new(name, generated)],
+        )?;
         Ok(())
     }
 
@@ -3497,30 +3374,11 @@ mod tests {
                 ResourceTrack::new("rustfs", "1.0"),
             ],
         )?;
-        let mysql_allocation = resources::generated_allocation_name("mysql", &project.slug, "app")?;
-        database.replace_project_resource_allocations(
-            &project.id,
-            "mysql",
-            "8.0",
-            &[ResourceAllocationInput::new("app", mysql_allocation)],
-        )?;
+        set_allocation(&mut database, &project, "mysql", "8.0", "app")?;
         database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
-        let retired_allocation =
-            resources::generated_allocation_name("rustfs", &project.slug, "retired")?;
-        database.replace_project_resource_allocations(
-            &project.id,
-            "rustfs",
-            "1.0",
-            &[ResourceAllocationInput::new("retired", retired_allocation)],
-        )?;
-        let uploads_allocation =
-            resources::generated_allocation_name("rustfs", &project.slug, "uploads")?;
-        database.replace_project_resource_allocations(
-            &project.id,
-            "rustfs",
-            "1.0",
-            &[ResourceAllocationInput::new("uploads", uploads_allocation)],
-        )?;
+        for name in ["retired", "uploads"] {
+            set_allocation(&mut database, &project, "rustfs", "1.0", name)?;
+        }
         database.mark_resource_allocation_ready(
             &project.id,
             "rustfs",
@@ -4947,9 +4805,7 @@ mod tests {
 
             let database = Database::open(&paths)?;
             let job = database
-                .recent_jobs()?
-                .into_iter()
-                .find(|job| job.id == job_id)
+                .job(&job_id)?
                 .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
             let completion = events
                 .last()
@@ -5145,9 +5001,7 @@ mod tests {
         );
 
         let job = database
-            .recent_jobs()?
-            .into_iter()
-            .find(|job| job.id == job_id)
+            .job(&job_id)?
             .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
         assert_eq!(job.status, JobStatus::Failed);
         let failure = database
@@ -5920,18 +5774,16 @@ mod tests {
     #[test]
     fn abandonment_failure_writes_structured_daemon_log() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
-        Database::open(&paths)?;
-
-        let result = abandon_reconciliation_job(&paths, "job_missing");
-
-        assert!(matches!(
-            result,
-            Err(DaemonError::State(StateError::JobNotFound { id })) if id == "job_missing"
-        ));
+        let queue = ReconciliationQueue::new();
+        let waiting = queue_system(&paths, &queue)?;
+        let job_id = waiting.job_id().to_owned();
+        Connection::open(paths.db().as_std_path())?
+            .execute("DELETE FROM jobs WHERE id = ?1", [&job_id])?;
+        drop(waiting);
         let events = daemon_log_events(&paths)?;
         assert!(events.iter().any(|event| {
             event["event"] == "job_abandonment_failed"
-                && event["job_id"] == "job_missing"
+                && event["job_id"] == job_id
                 && event["kind"] == "reconcile"
         }));
 
@@ -6276,23 +6128,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn dropping_queued_reconciliation_marks_persisted_job_failed() -> anyhow::Result<()> {
-        let (_tempdir, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
-        let first = queue_system(&paths, &queue)?;
-        let running = first.wait_for_turn().await;
-        let queued_scope = ReconciliationScope::project("project_1")?;
-        let queued = queued(enqueue_reconciliation_job(&paths, &queue, queued_scope)?)?;
-        let queued_job_id = queued.job_id().to_string();
-
-        drop(queued);
-
-        assert_abandoned(&paths, &queued_job_id)?;
-        running.finish();
-        Ok(())
-    }
-
     fn assert_abandoned(paths: &PvPaths, id: &str) -> anyhow::Result<()> {
         let job = Database::open(paths)?.job(id)?.unwrap();
         assert_eq!(job.status, JobStatus::Failed);
@@ -6357,7 +6192,7 @@ mod tests {
         ready: bool,
         expected_env: &str,
         case: &str,
-    ) -> anyhow::Result<ProjectEnvObservedStateRecord> {
+    ) -> anyhow::Result<String> {
         let catalog = RuntimeCatalog::without_adapters()?;
         let completion = reconcile_mailpit(paths, &catalog, "dependency-readiness").await?;
         let mut coverage = vec![JobDiagnosticSubject::Resource {
@@ -6376,7 +6211,12 @@ mod tests {
         assert_eq!(completion.coverage, coverage, "{case}");
         assert_eq!(observed.status, status, "{case}");
         assert_eq!(read_dotenv(project)?, expected_env, "{case}");
-        Ok(observed)
+        let outcome = format!(
+            "{case}\n  {}\n  {:?}: {:?}",
+            completion.summary, observed.status, observed.message
+        )
+        .replace(&project.id, "<project>");
+        Ok(outcome)
     }
 
     fn ready_mailpit(database: &mut Database) -> anyhow::Result<()> {
@@ -6533,9 +6373,7 @@ mod tests {
         events: &[serde_json::Value],
     ) -> anyhow::Result<JobRecord> {
         let job = Database::open(paths)?
-            .recent_jobs()?
-            .into_iter()
-            .find(|job| job.id == job_id)
+            .job(job_id)?
             .expect("expected persisted job");
         let event = events
             .iter()

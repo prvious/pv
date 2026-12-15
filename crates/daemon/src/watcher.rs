@@ -128,7 +128,7 @@ impl ProjectConfigWatcher {
             // Checking a config reads its modified time, which can block on a slow disk.
             let scopes = tokio::task::spawn_blocking(move || watcher.scopes(batch)).await?;
             for scope in scopes {
-                debouncer.request(scope).await;
+                debouncer.request(scope);
             }
         }
 

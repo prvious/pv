@@ -144,7 +144,7 @@ pub(crate) async fn serve(
                     Ok(Ok(scan)) => {
                         jobs.recover(&mut background_tasks, &mut recovery_backoff, now, &scan);
                         for scope in scan.maintenance_scopes {
-                            debouncer.request(scope).await;
+                            debouncer.request(scope);
                         }
                     }
                     Ok(Err(error)) => {

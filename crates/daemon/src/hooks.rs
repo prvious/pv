@@ -452,7 +452,7 @@ impl DaemonHooks {
                         Some(Ok((run, outcome))) => {
                             self.complete(&run, &outcome);
                             if outcome.is_ok() && run.phase == "prepare" && self.is_prepared(&run.source_project_id, &run.worktree_id) {
-                                debouncer.request(crate::ReconciliationScope::System).await;
+                                debouncer.request(crate::ReconciliationScope::System);
                             }
                         }
                         Some(Err(error)) => structured_log::job_abandonment_failed(&self.paths, "unknown", "hooks", &error.to_string()),
