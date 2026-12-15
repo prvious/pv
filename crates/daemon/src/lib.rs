@@ -48,7 +48,7 @@ pub use client::{
     run_job_with_events_blocking, submit_job, submit_job_blocking,
     wait_until_healthy_allowing_protocol_mismatch_blocking, wait_until_healthy_blocking,
 };
-pub use dns::{dns_port_available, response_bytes};
+pub use dns::dns_port_available;
 pub use error::DaemonError;
 pub use health::RUNTIME_HEALTH_SCAN;
 #[cfg(target_os = "macos")]

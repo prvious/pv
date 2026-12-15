@@ -30,7 +30,7 @@ use resources::{
 };
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
-    ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest, ProjectRecord,
+    ManagedResourceTrackRecord, PendingCleanupRecord, PortAssignment, PortRequest, ProjectRecord,
     PvPaths, RUNTIME_PORTS, ResourceAllocationInput, ResourceAllocationRecord, ResourceTrack,
     RuntimeObservedStatus, RuntimeSubject,
 };
@@ -343,7 +343,7 @@ impl RuntimeCatalog {
         &self,
         paths: &PvPaths,
         track: &ManagedResourceTrackRecord,
-        assignments: &[state::PortAssignment],
+        assignments: &[PortAssignment],
     ) -> Result<Option<ManagedResourceReadiness>, DaemonError> {
         let Some(adapter) = self.adapter(&track.resource_name) else {
             return Ok(None);
@@ -351,19 +351,7 @@ impl RuntimeCatalog {
         let Some(artifact_path) = track.current_artifact_path.clone() else {
             return Ok(None);
         };
-        let ports = assignments
-            .iter()
-            .filter_map(|assignment| match &assignment.owner {
-                state::PortOwner::Resource {
-                    name,
-                    track: assigned_track,
-                    port,
-                } if name == &track.resource_name && assigned_track == &track.track => {
-                    Some((port.clone(), assignment.port))
-                }
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>();
+        let ports = PortAssignment::resource_ports(assignments, &track.resource_name, &track.track);
         if adapter
             .port_specs()
             .iter()
@@ -1498,7 +1486,7 @@ fn record_resource_runtime_failure(
         RuntimeObservedStatus::Failed,
         Some(&message),
     ) {
-        Ok(_observed) => reconciliation,
+        Ok(()) => reconciliation,
         Err(recording) => DaemonError::ManagedResourceRuntimeFailureRecordingFailed {
             resource_name: resource.resource_name.clone(),
             track: resource.track.clone(),
@@ -1822,13 +1810,9 @@ fn release_resource_track_ports(
     track: &str,
 ) -> Result<(), DaemonError> {
     for assignment in database.assigned_ports()? {
-        if let PortOwner::Resource {
-            name,
-            track: owner_track,
-            ..
-        } = &assignment.owner
-            && name == resource_name
-            && owner_track == track
+        if assignment
+            .resource_port_name(resource_name, track)
+            .is_some()
         {
             database.release_port(assignment.owner)?;
         }

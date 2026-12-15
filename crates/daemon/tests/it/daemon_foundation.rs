@@ -25,7 +25,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 use state::testing::{project_input, test_home};
 use state::{
-    DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortOwner, PortRequest, PvPaths,
+    DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortRequest, PvPaths,
     RUNTIME_PORTS, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
 };
 use std::io::{self, ErrorKind};
@@ -2052,7 +2052,7 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
                 false
             }
             Err(error) => return Err(error.into()),
-            Ok(Some(_)) => bail!("captured the foreign test process as the daemon"),
+            Ok(Some(_)) => return Err(anyhow!("captured the foreign test process as the daemon")),
         };
         let wait = spawn_blocking(move || process.wait_for_exit());
         if !previous_boot {
@@ -2277,45 +2277,47 @@ async fn dns_resolver_answers_udp_and_tcp_queries_and_survives_malformed_udp() -
         .send_to(b"not-a-dns-query", dns_address(port))
         .await?;
 
-    let a_response = udp_dns_query(port, &dns_query("acme.test.", RecordType::A)?).await?;
-    assert_common_dns_response(&a_response, "acme.test.", RecordType::A)?;
-    assert_loopback_answer(
-        &a_response,
-        "acme.test.",
-        RecordType::A,
-        RData::A(A::new(127, 0, 0, 1)),
-    )?;
+    let address = dns_response(port, "acme.test.", RecordType::A).await?;
+    assert!(address.authorities.is_empty());
+    assert_eq!(address.answers.len(), 1);
+    let answer = &address.answers[0];
+    assert_eq!(answer.name, Name::from_str("acme.test.")?);
+    assert_eq!(answer.dns_class, DNSClass::IN);
+    assert_eq!(answer.ttl, EXPECTED_DNS_TTL_SECONDS);
+    assert_eq!(answer.data, RData::A(A::new(127, 0, 0, 1)));
 
-    let aaaa_response = udp_dns_query(port, &dns_query("acme.test.", RecordType::AAAA)?).await?;
-    assert_common_dns_response(&aaaa_response, "acme.test.", RecordType::AAAA)?;
-    assert_nodata_soa(&aaaa_response)?;
+    let apex = dns_response(port, "test.", RecordType::SOA).await?;
+    assert!(apex.authorities.is_empty());
+    assert_debug_snapshot!("dns_zone_soa", apex.answers);
+    let uppercase = dns_response(port, "TEST.", RecordType::SOA).await?;
+    assert!(uppercase.authorities.is_empty());
+    assert_eq!(uppercase.answers, apex.answers);
+    assert_eq!(uppercase.answers[0].ttl, EXPECTED_DNS_TTL_SECONDS);
+    for kind in [
+        RecordType::AAAA,
+        RecordType::MX,
+        RecordType::TXT,
+        RecordType::SOA,
+    ] {
+        let response = dns_response(port, "acme.test.", kind).await?;
+        assert!(response.answers.is_empty());
+        assert_eq!(response.authorities, apex.answers, "{kind}");
+        // Hickory record equality excludes the TTL.
+        assert_eq!(response.authorities[0].ttl, EXPECTED_DNS_TTL_SECONDS);
+    }
 
-    let mx_response = udp_dns_query(port, &dns_query("acme.test.", RecordType::MX)?).await?;
-    assert_common_dns_response(&mx_response, "acme.test.", RecordType::MX)?;
-    assert_nodata_soa(&mx_response)?;
-
-    let external_response = udp_dns_query(port, &dns_query("example.com.", RecordType::A)?).await?;
-    assert_common_dns_response(&external_response, "example.com.", RecordType::A)?;
-    assert!(external_response.answers.is_empty());
-    assert!(external_response.authorities.is_empty());
-
-    let tcp_response = tcp_dns_query(port, &dns_query("acme.test.", RecordType::A)?).await?;
-    assert_common_dns_response(&tcp_response, "acme.test.", RecordType::A)?;
-    assert_loopback_answer(
-        &tcp_response,
-        "acme.test.",
-        RecordType::A,
-        RData::A(A::new(127, 0, 0, 1)),
-    )?;
-
-    let tcp_aaaa_response =
-        tcp_dns_query(port, &dns_query("acme.test.", RecordType::AAAA)?).await?;
-    assert_common_dns_response(&tcp_aaaa_response, "acme.test.", RecordType::AAAA)?;
-    assert_nodata_soa(&tcp_aaaa_response)?;
-    let soa_response = tcp_dns_query(port, &dns_query("test.", RecordType::SOA)?).await?;
-    assert_common_dns_response(&soa_response, "test.", RecordType::SOA)?;
-    assert_eq!(soa_response.answers, tcp_aaaa_response.authorities);
-    assert!(soa_response.authorities.is_empty());
+    let outside = dns_response(port, "example.com.", RecordType::A).await?;
+    assert!(outside.answers.is_empty());
+    assert!(outside.authorities.is_empty());
+    let empty = Message::new(42, MessageType::Query, OpCode::Query).to_bytes()?;
+    for response in [
+        udp_dns_query(port, &empty).await?,
+        tcp_dns_query(port, &empty).await?,
+    ] {
+        assert!(response.queries.is_empty());
+        assert!(response.answers.is_empty());
+        assert!(response.authorities.is_empty());
+    }
 
     daemon.shutdown().await?;
 
@@ -2354,16 +2356,13 @@ async fn dns_resolver_start_does_not_reassign_persisted_port_on_bind_conflict() 
     drop(database);
 
     crate::file_events::wait_for_file_events_before_now().await?;
-    let result = RunningDaemon::start(paths.clone(), crate::host::test_host()?).await;
-    if let Ok(daemon) = result {
-        daemon.shutdown().await?;
-        return Err(anyhow!(
-            "daemon started after persisted DNS port bind conflict"
-        ));
-    }
-    let error = result
-        .err()
-        .ok_or_else(|| anyhow!("missing daemon error"))?;
+    let error = match RunningDaemon::start(paths.clone(), crate::host::test_host()?).await {
+        Err(error) => error,
+        Ok(daemon) => {
+            daemon.shutdown().await?;
+            bail!("daemon started after persisted DNS port bind conflict");
+        }
+    };
     let persisted_port = dns_port(&paths)?;
 
     assert!(matches!(
@@ -2442,26 +2441,33 @@ async fn write_file_after_modified_time_tick(path: &camino::Utf8Path, content: &
     Err(anyhow!("modified time did not advance for {path}"))
 }
 
-fn dns_query(name: &str, record_type: RecordType) -> Result<Vec<u8>> {
-    let query = Query::query(Name::from_str(name)?, record_type);
-    let mut message = Message::new(42, MessageType::Query, OpCode::Query);
-    message.metadata.recursion_desired = true;
-    message.add_query(query);
-
-    Ok(message.to_bytes()?)
+async fn dns_response(port: u16, name: &str, record_type: RecordType) -> Result<Message> {
+    let mut request = Message::new(42, MessageType::Query, OpCode::Query);
+    request.metadata.recursion_desired = true;
+    request.add_query(Query::query(Name::from_str(name)?, record_type));
+    let bytes = request.to_bytes()?;
+    let response = udp_dns_query(port, &bytes).await?;
+    let tcp = tcp_dns_query(port, &bytes).await?;
+    assert_eq!(
+        response.to_bytes()?,
+        tcp.to_bytes()?,
+        "{name} {record_type}"
+    );
+    assert_eq!(response.metadata.id, request.metadata.id);
+    assert_eq!(response.metadata.message_type, MessageType::Response);
+    assert_eq!(response.metadata.op_code, OpCode::Query);
+    assert!(response.metadata.recursion_desired);
+    assert!(response.metadata.authoritative);
+    assert!(!response.metadata.recursion_available);
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.queries, request.queries);
+    Ok(response)
 }
 
 fn dns_port(paths: &PvPaths) -> Result<u16> {
-    let database = Database::open(paths)?;
-    let port = database
-        .assigned_ports()?
-        .into_iter()
-        .find_map(|assignment| match assignment.owner {
-            PortOwner::Dns => Some(assignment.port),
-            _ => None,
-        });
-
-    port.ok_or_else(|| anyhow!("DNS port was not assigned"))
+    Database::open(paths)?
+        .dns_port()?
+        .context("DNS port was not assigned")
 }
 
 async fn udp_dns_query(port: u16, query: &[u8]) -> Result<Message> {
@@ -2528,66 +2534,6 @@ fn bind_loopback_tcp_udp_at(port: u16) -> io::Result<(StdTcpListener, StdUdpSock
 fn bind_loopback_tcp_udp_pair() -> Result<(u16, StdTcpListener, StdUdpSocket)> {
     let port = pv_fake::port()?;
 
-    Ok((
-        port,
-        StdTcpListener::bind(dns_address(port))?,
-        StdUdpSocket::bind(dns_address(port))?,
-    ))
-}
-
-fn assert_common_dns_response(
-    response: &Message,
-    name: &str,
-    record_type: RecordType,
-) -> Result<()> {
-    assert_eq!(response.metadata.message_type, MessageType::Response);
-    assert_eq!(response.metadata.op_code, OpCode::Query);
-    assert!(response.metadata.recursion_desired);
-    assert!(response.metadata.authoritative);
-    assert!(!response.metadata.recursion_available);
-    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-    assert_eq!(response.queries.len(), 1);
-
-    let Some(query) = response.queries.first() else {
-        return Err(anyhow!("response did not preserve the query section"));
-    };
-    assert_eq!(query.name(), &Name::from_str(name)?);
-    assert_eq!(query.query_type(), record_type);
-    assert_eq!(query.query_class(), DNSClass::IN);
-
-    Ok(())
-}
-
-fn assert_nodata_soa(response: &Message) -> Result<()> {
-    assert!(response.answers.is_empty());
-    assert_eq!(response.authorities.len(), 1);
-    let authority = &response.authorities[0];
-    assert_eq!(authority.name, Name::from_str("test.")?);
-    assert_eq!(authority.dns_class, DNSClass::IN);
-    assert_eq!(authority.ttl, EXPECTED_DNS_TTL_SECONDS);
-    let RData::SOA(soa) = &authority.data else {
-        bail!("NODATA response did not contain a zone SOA");
-    };
-    assert_eq!(soa.minimum, EXPECTED_DNS_TTL_SECONDS);
-    Ok(())
-}
-
-fn assert_loopback_answer(
-    response: &Message,
-    name: &str,
-    record_type: RecordType,
-    expected_data: RData,
-) -> Result<()> {
-    assert_eq!(response.answers.len(), 1);
-
-    let Some(answer) = response.answers.first() else {
-        return Err(anyhow!("response did not include an answer"));
-    };
-    assert_eq!(&answer.name, &Name::from_str(name)?);
-    assert_eq!(answer.record_type(), record_type);
-    assert_eq!(answer.dns_class, DNSClass::IN);
-    assert_eq!(answer.ttl, EXPECTED_DNS_TTL_SECONDS);
-    assert_eq!(&answer.data, &expected_data);
-
-    Ok(())
+    let (tcp, udp) = bind_loopback_tcp_udp_at(port)?;
+    Ok((port, tcp, udp))
 }

@@ -1903,20 +1903,17 @@ fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
         RuntimeObservedStatus::Running,
         Some("mailpit is ready"),
     )?;
-    let updated_gateway = database.record_runtime_observed_snapshot(
+    database.record_runtime_observed_snapshot(
         RuntimeSubject::Gateway,
         RuntimeObservedStatus::Degraded,
         Some("gateway config reload failed"),
     )?;
     let invalid = database.record_runtime_observed_snapshot(
-        RuntimeSubject::PhpWorker {
-            php_track: String::new(),
-        },
+        RuntimeSubject::php_worker(""),
         RuntimeObservedStatus::Pending,
         None,
     );
 
-    assert_eq!(updated_gateway.status, RuntimeObservedStatus::Degraded);
     assert!(matches!(
         invalid,
         Err(StateError::InvalidRuntimeSubject { kind: "php_runtime", value }) if value.is_empty()
@@ -2485,10 +2482,12 @@ fn dns_port_moves_unless_another_owner_holds_the_port() -> Result<()> {
     database.assign_port(PortRequest::pv_dns(), |port| port == 15353)?;
     let worker = database.assign_php_worker_port("8.4", |_port| true)?;
 
-    let refused = database.move_port(PortRequest::pv_dns(), worker.port);
-    let moved = database.move_port(PortRequest::pv_dns(), 15400)?;
-
-    assert!(matches!(refused, Err(StateError::NoAvailablePort { .. })));
+    assert!(matches!(
+        database.move_dns_port(worker.port),
+        Err(StateError::NoAvailablePort { attempts: 1, .. })
+    ));
+    assert_eq!(database.dns_port()?, Some(15353));
+    let moved = database.move_dns_port(15400)?;
     assert_eq!(moved.port, 15400);
     assert_eq!(
         database

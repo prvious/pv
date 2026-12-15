@@ -90,7 +90,8 @@ async fn bind_assigned_dns_sockets(
     paths: &PvPaths,
     dns_repair: DnsRepair,
 ) -> Result<(TokioUdpSocket, TokioTcpListener), DaemonError> {
-    if let Some(port) = assigned_dns_port(paths)? {
+    let assigned = Database::open(paths)?.dns_port()?;
+    if let Some(port) = assigned {
         return match bind_dns_sockets(port).await {
             Err(error)
                 if dns_repair == DnsRepair::Helper && dns_bind_error_is_addr_in_use(&error) =>
@@ -101,34 +102,21 @@ async fn bind_assigned_dns_sockets(
         };
     }
 
-    let mut last_bind_error = None;
-
-    for _attempt in 0..DNS_BIND_ATTEMPTS {
-        let assignment = {
-            let mut database = Database::open(paths)?;
-            database.assign_port(PortRequest::pv_dns(), dns_port_available)?
-        };
-
+    let mut attempts = 0;
+    loop {
+        let assignment =
+            Database::open(paths)?.assign_port(PortRequest::pv_dns(), dns_port_available)?;
+        attempts += 1;
         match bind_dns_sockets(assignment.port).await {
-            Ok(sockets) => return Ok(sockets),
             Err(error) if dns_bind_error_is_addr_in_use(&error) => {
-                let mut database = Database::open(paths)?;
-                database.release_port(PortOwner::Dns)?;
-                last_bind_error = Some(error);
+                Database::open(paths)?.release_port(PortOwner::Dns)?;
+                if attempts == DNS_BIND_ATTEMPTS {
+                    return Err(error);
+                }
             }
-            Err(error) => return Err(error),
+            result => return result,
         }
     }
-
-    if let Some(error) = last_bind_error {
-        return Err(error);
-    }
-
-    let assignment = {
-        let mut database = Database::open(paths)?;
-        database.assign_port(PortRequest::pv_dns(), dns_port_available)?
-    };
-    bind_dns_sockets(assignment.port).await
 }
 
 /// Another program took the assigned DNS port. Binds the next free candidate, points the system's
@@ -149,33 +137,26 @@ async fn move_dns_port(
         .candidates()
         .filter(|candidate| *candidate != assigned && !held.contains(candidate))
         .take(DNS_BIND_ATTEMPTS);
-    let mut bound = None;
     for candidate in candidates {
-        match bind_dns_sockets(candidate).await {
-            Ok(sockets) => {
-                bound = Some((candidate, sockets));
-                break;
-            }
-            Err(error) if dns_bind_error_is_addr_in_use(&error) => {}
+        let sockets = match bind_dns_sockets(candidate).await {
+            Ok(sockets) => sockets,
+            Err(error) if dns_bind_error_is_addr_in_use(&error) => continue,
             Err(error) => return Err(error),
+        };
+        if let Err(source) =
+            tokio::task::spawn_blocking(move || platform::apply_system_resolver(candidate)).await?
+        {
+            return Err(DaemonError::DnsPortMove {
+                port: candidate,
+                bind_error: Box::new(bind_error),
+                source,
+            });
         }
+        Database::open(paths)?.move_dns_port(candidate)?;
+        structured_log::dns_port_moved(paths, assigned, candidate);
+        return Ok(sockets);
     }
-    let Some((candidate, sockets)) = bound else {
-        return Err(bind_error);
-    };
-    if let Err(source) =
-        tokio::task::spawn_blocking(move || platform::apply_system_resolver(candidate)).await?
-    {
-        return Err(DaemonError::DnsPortMove {
-            port: candidate,
-            bind_error: Box::new(bind_error),
-            source,
-        });
-    }
-    Database::open(paths)?.move_port(PortRequest::pv_dns(), candidate)?;
-    structured_log::dns_port_moved(paths, assigned, candidate);
-
-    Ok(sockets)
+    Err(bind_error)
 }
 
 /// What the health tick does about the system's `.test` resolver configuration.
@@ -203,10 +184,8 @@ fn resolver_repair(state: &ResolverFileState) -> ResolverRepair {
 /// again; `pv status` and `pv doctor` keep reporting what's wrong.
 pub(crate) async fn keep_system_resolver(paths: &PvPaths) {
     // Read-only, so the tick never takes the write lock a migration check would.
-    let assigned = Database::open_read_only(paths).and_then(|database| match database {
-        Some(database) => dns_port(&database),
-        None => Ok(None),
-    });
+    let assigned = Database::open_read_only(paths)
+        .and_then(|database| database.as_ref().map_or(Ok(None), Database::dns_port));
     let port = match assigned {
         Ok(Some(port)) => port,
         Ok(None) => return,
@@ -245,18 +224,6 @@ pub(crate) async fn keep_system_resolver(paths: &PvPaths) {
     }
 }
 
-fn assigned_dns_port(paths: &PvPaths) -> Result<Option<u16>, DaemonError> {
-    Ok(dns_port(&Database::open(paths)?)?)
-}
-
-fn dns_port(database: &Database) -> Result<Option<u16>, state::StateError> {
-    Ok(database
-        .assigned_ports()?
-        .into_iter()
-        .find(|assignment| assignment.owner == PortOwner::Dns)
-        .map(|assignment| assignment.port))
-}
-
 async fn bind_dns_sockets(port: u16) -> Result<(TokioUdpSocket, TokioTcpListener), DaemonError> {
     let address = SocketAddrV4::new(DNS_LISTEN_ADDRESS, port);
     let udp_socket =
@@ -286,7 +253,7 @@ fn dns_bind_error_is_addr_in_use(error: &DaemonError) -> bool {
     )
 }
 
-pub fn response_bytes(request: &[u8]) -> Result<Vec<u8>, DaemonError> {
+fn response_bytes(request: &[u8]) -> Result<Vec<u8>, DaemonError> {
     let request = Message::from_vec(request)?;
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata.recursion_desired = request.metadata.recursion_desired;
@@ -419,20 +386,10 @@ fn is_test_name(name: &Name) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
-    use anyhow::{Result, anyhow};
-    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-    use hickory_proto::rr::rdata::A;
-    use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
-    use hickory_proto::serialize::binary::BinEncodable;
     use insta::assert_debug_snapshot;
     use platform::ResolverFileState;
 
     use super::resolver_repair;
-
-    const REQUEST_ID: u16 = 42;
-    const EXPECTED_DNS_TTL_SECONDS: u32 = 5;
 
     /// The health tick repairs only a missing or stale PV configuration and logs anything else.
     #[test]
@@ -458,105 +415,5 @@ mod tests {
         .map(|state| (format!("{state:?}"), resolver_repair(&state)));
 
         assert_debug_snapshot!(decisions);
-    }
-
-    #[test]
-    fn builds_a_loopback_answer_and_nodata_for_aaaa() -> Result<()> {
-        let a_response = response_for("acme.test.", RecordType::A)?;
-        assert_common_response_fields(&a_response, "acme.test.", RecordType::A)?;
-        assert_eq!(a_response.answers.len(), 1);
-        let a_answer = &a_response.answers[0];
-        assert_eq!(&a_answer.name, &Name::from_str("acme.test.")?);
-        assert_eq!(a_answer.record_type(), RecordType::A);
-        assert_eq!(a_answer.dns_class, DNSClass::IN);
-        assert_eq!(a_answer.ttl, EXPECTED_DNS_TTL_SECONDS);
-        assert_eq!(&a_answer.data, &RData::A(A::new(127, 0, 0, 1)));
-        assert!(a_response.authorities.is_empty());
-
-        let aaaa_response = response_for("acme.test.", RecordType::AAAA)?;
-        assert_common_response_fields(&aaaa_response, "acme.test.", RecordType::AAAA)?;
-        assert!(aaaa_response.answers.is_empty());
-
-        Ok(())
-    }
-
-    #[test]
-    fn returns_nodata_for_unsupported_or_non_test_queries() -> Result<()> {
-        let mx_response = response_for("acme.test.", RecordType::MX)?;
-        assert_common_response_fields(&mx_response, "acme.test.", RecordType::MX)?;
-        assert!(mx_response.answers.is_empty());
-
-        let non_test_response = response_for("example.com.", RecordType::A)?;
-        assert_common_response_fields(&non_test_response, "example.com.", RecordType::A)?;
-        assert!(non_test_response.answers.is_empty());
-        assert!(non_test_response.authorities.is_empty());
-
-        Ok(())
-    }
-
-    #[test]
-    fn authoritative_nodata_includes_the_zone_soa() -> Result<()> {
-        for record_type in [
-            RecordType::AAAA,
-            RecordType::MX,
-            RecordType::TXT,
-            RecordType::SOA,
-        ] {
-            let response = response_for("acme.test.", record_type)?;
-            assert_common_response_fields(&response, "acme.test.", record_type)?;
-            assert!(response.answers.is_empty());
-            assert_debug_snapshot!(record_type.to_string(), response.authorities);
-        }
-        let apex = response_for("TEST.", RecordType::SOA)?;
-        assert_eq!(apex.answers.len(), 1);
-        assert!(apex.authorities.is_empty());
-        assert_debug_snapshot!("apex_soa", apex.answers);
-
-        let empty_request = Message::new(REQUEST_ID, MessageType::Query, OpCode::Query);
-        let empty_response =
-            Message::from_vec(&super::response_bytes(&empty_request.to_bytes()?)?)?;
-        assert!(empty_response.answers.is_empty());
-        assert!(empty_response.authorities.is_empty());
-        Ok(())
-    }
-
-    fn response_for(name: &str, record_type: RecordType) -> Result<Message> {
-        let request = request_bytes(name, record_type)?;
-        let response = super::response_bytes(&request)?;
-
-        Ok(Message::from_vec(&response)?)
-    }
-
-    fn request_bytes(name: &str, record_type: RecordType) -> Result<Vec<u8>> {
-        let query = Query::query(Name::from_str(name)?, record_type);
-        let mut message = Message::new(REQUEST_ID, MessageType::Query, OpCode::Query);
-        message.metadata.recursion_desired = true;
-        message.add_query(query);
-
-        Ok(message.to_bytes()?)
-    }
-
-    fn assert_common_response_fields(
-        response: &Message,
-        name: &str,
-        record_type: RecordType,
-    ) -> Result<()> {
-        assert_eq!(response.metadata.id, REQUEST_ID);
-        assert_eq!(response.metadata.message_type, MessageType::Response);
-        assert_eq!(response.metadata.op_code, OpCode::Query);
-        assert!(response.metadata.recursion_desired);
-        assert!(response.metadata.authoritative);
-        assert!(!response.metadata.recursion_available);
-        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
-        assert_eq!(response.queries.len(), 1);
-
-        let Some(query) = response.queries.first() else {
-            return Err(anyhow!("response did not preserve the query section"));
-        };
-        assert_eq!(query.name(), &Name::from_str(name)?);
-        assert_eq!(query.query_type(), record_type);
-        assert_eq!(query.query_class(), DNSClass::IN);
-
-        Ok(())
     }
 }

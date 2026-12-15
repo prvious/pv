@@ -39,7 +39,7 @@ pub(crate) fn configure(
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
-    let assigned = assigned_dns_port(Some(&database))?;
+    let assigned = database.dns_port()?;
     let dns_port = match assigned {
         Some(port) => port,
         None => {
@@ -212,12 +212,5 @@ fn write_resolver_state(
 
 /// The DNS port PV's resolver listens on, from `pv.db`.
 pub(super) fn assigned_dns_port(database: Option<&Database>) -> Result<Option<u16>, StateError> {
-    let Some(database) = database else {
-        return Ok(None);
-    };
-    Ok(database
-        .assigned_ports()?
-        .into_iter()
-        .find(|assignment| assignment.owner == PortOwner::Dns)
-        .map(|assignment| assignment.port))
+    database.map_or(Ok(None), Database::dns_port)
 }

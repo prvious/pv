@@ -2728,7 +2728,10 @@ mod tests {
         );
 
         stop_seeded_caddy(&paths).await?;
-        let failed = record_failure()?;
+        record_failure()?;
+        let failed = observation()?;
+        assert_eq!(failed.status, RuntimeObservedStatus::Failed);
+
         let log = ReconciliationPhaseLog::new(
             &paths,
             "failed-probe",

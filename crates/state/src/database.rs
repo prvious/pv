@@ -667,6 +667,11 @@ struct JobDiagnosticOutcome {
     outcome: String,
 }
 
+enum ExistingPort {
+    Reuse,
+    Replace,
+}
+
 // The default port shares the DNS and PHP worker table. Only named resource ports use
 // the (resource_name, track, port_name) primary key in resource_ports.
 #[derive(Clone, Copy)]
@@ -2282,20 +2287,9 @@ impl Database {
         subject: RuntimeSubject,
         status: RuntimeObservedStatus,
         message: Option<&str>,
-    ) -> Result<RuntimeObservedStateRecord, StateError> {
-        let observed_at = write_observation(
-            &self.connection,
-            subject.subject_kind(),
-            &subject.subject_id()?,
-            status.as_str(),
-            message,
-        )?;
-        Ok(RuntimeObservedStateRecord {
-            subject,
-            status,
-            message: message.map(str::to_string),
-            observed_at,
-        })
+    ) -> Result<(), StateError> {
+        let (kind, id) = subject.into_database_key()?;
+        write_observation(&self.connection, kind, &id, status.as_str(), message).map(drop)
     }
 
     pub fn runtime_observed_states(&self) -> Result<Vec<RuntimeObservedStateRecord>, StateError> {
@@ -2321,7 +2315,7 @@ impl Database {
         request: PortRequest,
         is_available: impl FnMut(u16) -> bool,
     ) -> Result<PortAssignment, StateError> {
-        self.assign_port_named(request, None, is_available)
+        self.reserve_port(request, ExistingPort::Reuse, None, is_available)
     }
 
     pub fn assign_php_worker_port(
@@ -2331,29 +2325,43 @@ impl Database {
     ) -> Result<PortAssignment, StateError> {
         let key = php_runtime_key.into();
         let name = format!("php worker {key:?}");
-        self.assign_port_named(
+        self.reserve_port(
             PortRequest::php_worker(key, *RUNTIME_PORTS.start()).with_fallback(RUNTIME_PORTS),
+            ExistingPort::Reuse,
             Some(name),
             is_available,
         )
     }
 
-    fn assign_port_named(
+    /// Both DNS sockets are already bound. Check persisted owners without probing again.
+    pub fn move_dns_port(&mut self, port: u16) -> Result<PortAssignment, StateError> {
+        let request = PortRequest::dns(port);
+        self.reserve_port(request, ExistingPort::Replace, None, |_| true)
+    }
+
+    fn reserve_port(
         &mut self,
         request: PortRequest,
+        existing: ExistingPort,
         name: Option<String>,
         mut is_available: impl FnMut(u16) -> bool,
     ) -> Result<PortAssignment, StateError> {
         let key = request.owner.key()?;
         let transaction = self.begin_write()?;
 
-        if let Some(existing) = key.assignment(&transaction)? {
+        if let ExistingPort::Reuse = existing
+            && let Some(assignment) = key.assignment(&transaction)?
+        {
             transaction.commit()?;
-
-            return Ok(existing);
+            return Ok(assignment);
         }
 
-        let assigned_ports = assigned_port_numbers_in_transaction(&transaction)?;
+        let mut assigned_ports = assigned_port_numbers_in_transaction(&transaction)?;
+        if let ExistingPort::Replace = existing
+            && let Some(assignment) = key.assignment(&transaction)?
+        {
+            assigned_ports.remove(&assignment.port);
+        }
         let port = request
             .candidates()
             .find(|port| !assigned_ports.contains(port) && is_available(*port))
@@ -2365,36 +2373,6 @@ impl Database {
                 attempts: request.candidates().count(),
             })?;
         let updated_at = key.save(transaction, port)?;
-        Ok(PortAssignment {
-            owner: request.owner,
-            port,
-            updated_at,
-        })
-    }
-
-    /// Moves `request`'s owner to `port` in one transaction, unless another owner holds it.
-    pub fn move_port(
-        &mut self,
-        request: PortRequest,
-        port: u16,
-    ) -> Result<PortAssignment, StateError> {
-        let key = request.owner.key()?;
-        let transaction = self.begin_write()?;
-        let mut assigned = assigned_port_numbers_in_transaction(&transaction)?;
-        if let Some(existing) = key.assignment(&transaction)? {
-            assigned.remove(&existing.port);
-        }
-        if assigned.contains(&port) {
-            return Err(StateError::NoAvailablePort {
-                name: key.display_name(),
-                preferred_port: port,
-                fallback_start: port,
-                fallback_end: port,
-                attempts: 1,
-            });
-        }
-        let updated_at = key.save(transaction, port)?;
-
         Ok(PortAssignment {
             owner: request.owner,
             port,
@@ -2414,6 +2392,14 @@ impl Database {
             ),
         };
         Ok(self.connection.execute(sql, key)? > 0)
+    }
+
+    pub fn dns_port(&self) -> Result<Option<u16>, StateError> {
+        Ok(self
+            .assigned_ports()?
+            .into_iter()
+            .find(|assignment| assignment.owner == PortOwner::Dns)
+            .map(|assignment| assignment.port))
     }
 
     pub fn assigned_ports(&self) -> Result<Vec<PortAssignment>, StateError> {
@@ -2715,6 +2701,44 @@ impl PortRequest {
     }
 }
 
+impl PortAssignment {
+    pub fn worker_port(assignments: &[Self], runtime_key: &str) -> Option<u16> {
+        assignments
+            .iter()
+            .find_map(|assignment| match &assignment.owner {
+                PortOwner::PhpWorker { php_runtime_key } if php_runtime_key == runtime_key => {
+                    Some(assignment.port)
+                }
+                _ => None,
+            })
+    }
+
+    pub fn resource_port_name(&self, resource: &str, track: &str) -> Option<&str> {
+        match &self.owner {
+            PortOwner::Resource {
+                name,
+                track: owner_track,
+                port,
+            } if name == resource && owner_track == track => Some(port),
+            _ => None,
+        }
+    }
+
+    pub fn resource_ports(
+        assignments: &[Self],
+        resource: &str,
+        track: &str,
+    ) -> BTreeMap<String, u16> {
+        assignments
+            .iter()
+            .filter_map(|assignment| {
+                let name = assignment.resource_port_name(resource, track)?;
+                Some((name.to_owned(), assignment.port))
+            })
+            .collect()
+    }
+}
+
 impl PortOwner {
     fn key(&self) -> Result<PortKey<'_>, StateError> {
         Ok(match self {
@@ -2811,34 +2835,24 @@ impl RuntimeSubject {
         }
     }
 
-    fn subject_kind(&self) -> &'static str {
-        match self {
-            Self::PhpRuntimeWorker { .. } => PHP_RUNTIME_WORKER_OBSERVED_SUBJECT_KIND,
-            Self::Gateway | Self::PhpWorker { .. } | Self::Resource { .. } => {
-                RUNTIME_OBSERVED_SUBJECT_KIND
-            }
-        }
-    }
-
-    fn subject_id(&self) -> Result<String, StateError> {
-        match self {
-            Self::Gateway => Ok("gateway".to_string()),
+    fn into_database_key(self) -> Result<(&'static str, String), StateError> {
+        let id = match self {
+            Self::Gateway => "gateway".to_owned(),
             Self::PhpWorker { php_track } => {
-                validate_runtime_php_track(php_track)?;
-
-                Ok(format!("php_worker:{php_track}"))
+                validate_runtime_php_track(&php_track)?;
+                format!("php_worker:{php_track}")
             }
             Self::PhpRuntimeWorker { php_runtime_key } => {
-                validate_php_runtime_key(php_runtime_key)?;
-
-                Ok(php_runtime_key.clone())
+                // A rollback must never read an extension set as a PHP track.
+                validate_php_runtime_key(&php_runtime_key)?;
+                return Ok((PHP_RUNTIME_WORKER_OBSERVED_SUBJECT_KIND, php_runtime_key));
             }
             Self::Resource { name, track } => {
-                validate_resource_track(name, track)?;
-
-                Ok(format!("resource:{name}:{track}"))
+                validate_resource_track(&name, &track)?;
+                format!("resource:{name}:{track}")
             }
-        }
+        };
+        Ok((RUNTIME_OBSERVED_SUBJECT_KIND, id))
     }
 
     fn from_database(subject_kind: String, subject_id: String) -> Result<Self, StateError> {
@@ -2876,10 +2890,7 @@ impl RuntimeSubject {
         {
             validate_resource_track(name, track)?;
 
-            return Ok(Self::Resource {
-                name: name.to_string(),
-                track: track.to_string(),
-            });
+            return Ok(Self::resource(name, track));
         }
 
         Err(StateError::InvalidRuntimeSubject {

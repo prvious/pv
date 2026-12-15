@@ -7,7 +7,7 @@ use config::ProjectConfigFile;
 use futures_util::{StreamExt, stream};
 use platform::clock::{self, Limit};
 use state::{
-    Database, ManagedResourceDesiredState, PortOwner, ProjectMode, ProjectRecord, PvPaths,
+    Database, ManagedResourceDesiredState, PortAssignment, ProjectMode, ProjectRecord, PvPaths,
     RuntimeObservedStatus, RuntimeSubject,
 };
 
@@ -359,14 +359,7 @@ fn collect_runtime_health_probes(
         else {
             continue;
         };
-        let port = assignments
-            .iter()
-            .find_map(|assignment| match &assignment.owner {
-                PortOwner::PhpWorker { php_runtime_key } if php_runtime_key == &runtime_key => {
-                    Some(assignment.port)
-                }
-                _ => None,
-            });
+        let port = PortAssignment::worker_port(&assignments, &runtime_key);
         probes.push(DesiredRuntimeProbe {
             subject: RuntimeSubject::php_worker(&runtime_key),
             scopes,

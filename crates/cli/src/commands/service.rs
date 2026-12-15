@@ -8,7 +8,7 @@ use resources::{
     ManagedResourceUninstallOptions, ResourceAdapter, ResourceName, TrackName, TrackSelector,
 };
 use serde::Serialize;
-use state::{Database, PortAssignment, PortOwner, RuntimeObservedStatus, RuntimeSubject};
+use state::{Database, PortAssignment, RuntimeObservedStatus, RuntimeSubject};
 
 use super::{
     PhpAction, daemon_is_unavailable, download_resource, php, pv_paths, resource_commands,
@@ -262,7 +262,7 @@ impl Service {
             let name = track.track.as_str();
             let status = statuses.get(name).copied();
             let ports = if status == Some(RuntimeObservedStatus::Running) {
-                backing_resource_ports(&assignments, self.name(), name)
+                PortAssignment::resource_ports(&assignments, self.name(), name)
             } else {
                 BTreeMap::new()
             };
@@ -346,26 +346,6 @@ fn track_statuses(
         .collect())
 }
 
-fn backing_resource_ports(
-    assignments: &[PortAssignment],
-    resource_name: &str,
-    track: &str,
-) -> BTreeMap<String, u16> {
-    assignments
-        .iter()
-        .filter_map(|assignment| match &assignment.owner {
-            PortOwner::Resource {
-                name,
-                track: owner_track,
-                port,
-            } if name == resource_name && owner_track == track => {
-                Some((port.clone(), assignment.port))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 fn format_backing_resource_ports(ports: &BTreeMap<String, u16>) -> String {
     if ports.is_empty() {
         return "-".to_string();
@@ -438,7 +418,8 @@ pub(super) fn open_rustfs(
         if status != RuntimeObservedStatus::Running {
             continue;
         }
-        let ports = backing_resource_ports(&database.assigned_ports()?, RUSTFS.name(), &track);
+        let ports =
+            PortAssignment::resource_ports(&database.assigned_ports()?, RUSTFS.name(), &track);
         if let Some(&port) = ports.get("console")
             && console_port_is_reachable(port)
         {

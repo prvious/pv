@@ -21,7 +21,7 @@ use rustix::process::Pid;
 use rustix::process::test_kill_process_group;
 use sha2::{Digest, Sha256};
 use state::{
-    Database, JobDiagnosticSubject, ManagedResourceTrackRecord, PortOwner,
+    Database, JobDiagnosticSubject, ManagedResourceTrackRecord, PortAssignment, PortOwner,
     ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths, RuntimeObservedStatus,
     RuntimeSubject, StateError, fs, installed_release,
 };
@@ -1616,7 +1616,7 @@ fn active_worker_plan(
     }
 
     let database = Database::open(paths)?;
-    let Some(port) = assigned_worker_port(&database, runtime_key)? else {
+    let Some(port) = PortAssignment::worker_port(&database.assigned_ports()?, runtime_key) else {
         return Ok(None);
     };
     Ok(Some(PhpWorkerRuntimePlan {
@@ -1625,22 +1625,6 @@ fn active_worker_plan(
         port,
         projects: Vec::new(),
     }))
-}
-
-fn assigned_worker_port(
-    database: &Database,
-    runtime_key: &str,
-) -> Result<Option<u16>, DaemonError> {
-    Ok(database
-        .assigned_ports()?
-        .into_iter()
-        .find_map(|assignment| {
-            matches!(
-                assignment.owner,
-                PortOwner::PhpWorker { ref php_runtime_key } if php_runtime_key == runtime_key
-            )
-            .then_some(assignment.port)
-        }))
 }
 
 fn verified_active_worker_config(
@@ -1772,7 +1756,8 @@ fn append_targeted_persisted_runtime_project(
     let Some((track, runtime_key)) = persisted_project_runtime(&project)? else {
         return Ok(false);
     };
-    let Some(worker_port) = assigned_worker_port(database, &runtime_key)? else {
+    let Some(worker_port) = PortAssignment::worker_port(&database.assigned_ports()?, &runtime_key)
+    else {
         return Ok(false);
     };
     let Some(gateway_fragment) =
@@ -1892,7 +1877,8 @@ fn append_persisted_runtime_project(
             &paths.worker_projects_config_dir(&runtime_key),
             &file_name,
         )? {
-            let Some(port) = assigned_worker_port(database, &runtime_key)? else {
+            let Some(port) = PortAssignment::worker_port(&database.assigned_ports()?, &runtime_key)
+            else {
                 return Ok(());
             };
             if !worker_project_sites_match(&fragment, primary_hostname, port)? {
