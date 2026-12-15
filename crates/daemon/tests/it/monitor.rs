@@ -8,16 +8,18 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
+use std::pin::pin;
 use std::time::Duration;
 
 use crate::host::{pid_of, process_is_alive};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use daemon::{
     DaemonError, LiveRuntime, MonitorCleanup, MonitorErrorKind, MonitorExit, MonitorHooks,
     MonitorPause, MonitorStart, MonitorState, MonitorStop, StopSignal,
 };
+use futures_util::poll;
 use insta::{Settings, assert_snapshot};
 use platform::clock;
 use pv_fake::{Event, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
@@ -107,21 +109,11 @@ async fn monitor_runs_a_runtime_through_stop_and_release() -> Result<()> {
 async fn stopping_the_gateway_waits_for_a_monitor_still_starting() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let starting = MonitorReservation::acquire(&paths, SUBJECT)?;
-    let finish_starting = tokio::spawn(async move {
-        clock::poll(Duration::from_millis(200)).await;
-        drop(starting);
-    });
-
-    let stop_paths = paths.clone();
-    let stopped =
-        tokio::task::spawn_blocking(move || daemon::stop_recorded_gateway_blocking(stop_paths))
-            .await?;
-    let nothing_holds_the_reservation = MonitorReservation::acquire(&paths, SUBJECT).is_ok();
-    finish_starting.await?;
-
-    stopped?;
-    assert!(nothing_holds_the_reservation);
-
+    let mut stop = pin!(daemon::stop_recorded_gateway(&paths));
+    assert!(poll!(&mut stop).is_pending());
+    drop(starting);
+    stop.await?;
+    let _reservation = MonitorReservation::acquire(&paths, SUBJECT)?;
     Ok(())
 }
 
@@ -134,7 +126,7 @@ async fn monitor_requests_follow_the_frozen_contract() -> Result<()> {
         .await?;
     let instance = harness.record()?["instance"]
         .as_str()
-        .ok_or_else(|| anyhow!("record has no instance"))?
+        .context("record has no instance")?
         .to_owned();
 
     let mut replies = Vec::new();
@@ -214,7 +206,7 @@ async fn exec_then_exit_before_confirmation_preserves_the_status() -> Result<()>
         let runtime_pid = harness.record()?["runtime"]["pid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
-            .ok_or_else(|| anyhow!("record has no runtime pid"))?;
+            .context("record has no runtime pid")?;
         wait_until(|| Ok(platform::process_is_zombie(runtime_pid)?)).await?;
         harness.resume(MonitorPause::AfterPermission)
     });
@@ -738,7 +730,7 @@ async fn kill_monitor_at(
             harness.record()?["monitor"]["pid"]
                 .as_u64()
                 .and_then(|pid| u32::try_from(pid).ok())
-                .ok_or_else(|| anyhow!("record has no monitor pid"))?
+                .context("record has no monitor pid")?
         } else {
             paused
         };
@@ -815,7 +807,7 @@ impl Harness {
         self.record()?["instance"]
             .as_str()
             .map(ToOwned::to_owned)
-            .ok_or_else(|| anyhow!("record has no instance"))
+            .context("record has no instance")
     }
 
     /// Writes a record as a dead monitor of protocol `version` would have left it, naming `pid`
@@ -887,7 +879,7 @@ impl Harness {
         let name = serde_json::to_value(point)?
             .as_str()
             .map(ToOwned::to_owned)
-            .ok_or_else(|| anyhow!("pause point is not a string"))?;
+            .context("pause point is not a string")?;
 
         Ok(self.tempdir.path().join(format!("pauses/{name}.{suffix}")))
     }

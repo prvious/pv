@@ -1630,7 +1630,7 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(target_os = "macos")]
-    use anyhow::anyhow;
+    use anyhow::{Context, anyhow};
     #[cfg(target_os = "macos")]
     use camino_tempfile::tempdir;
     #[cfg(target_os = "macos")]
@@ -1779,7 +1779,7 @@ mod tests {
         let socket = plist
             .sockets
             .get(HELPER_SOCKET_NAME)
-            .ok_or_else(|| anyhow!("rendered LaunchDaemon is missing its control socket"))?;
+            .context("rendered LaunchDaemon is missing its control socket")?;
 
         assert_eq!(socket.path, "/var/run/com.prvious.pv.helper.sock");
         assert_eq!(plist.standard_error_path, HELPER_STANDARD_ERROR_PATH);

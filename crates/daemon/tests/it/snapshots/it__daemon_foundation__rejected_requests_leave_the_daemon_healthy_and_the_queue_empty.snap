@@ -5,6 +5,54 @@ expression: replies
 [
     [
         Object {
+            "message": String("invalid daemon request: expected ident at line 1 column 2"),
+            "protocol_version": Number(4),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("invalid daemon request: daemon protocol frame error: Unable to decode input as UTF8"),
+            "protocol_version": Number(4),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("invalid daemon request: duplicate field `protocol_version` at line 1 column 59"),
+            "protocol_version": Number(4),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("unrecognized daemon command; if PV was updated, run `pv daemon:restart`"),
+            "protocol_version": Number(4),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("daemon healthy"),
+            "protocol_version": Number(4),
+            "status": String("ok"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("daemon protocol mismatch; run `pv daemon:restart`"),
+            "protocol_version": Number(4),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
             "message": String("unsupported daemon job `unsupported`; if PV was updated, run `pv daemon:restart`"),
             "protocol_version": Number(4),
             "status": String("error"),

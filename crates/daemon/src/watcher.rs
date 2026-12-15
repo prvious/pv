@@ -378,7 +378,7 @@ mod tests {
     use std::io::Write;
     use std::time::Duration;
 
-    use anyhow::{Result, anyhow};
+    use anyhow::{Context, Result, anyhow};
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::{Utf8TempDir, tempdir};
     use notify::Event;
@@ -474,7 +474,7 @@ mod tests {
         async fn next_scope(&mut self) -> Result<String> {
             real::timeout(EVENT_TIMEOUT, self.scopes.recv())
                 .await?
-                .ok_or_else(|| anyhow!("watcher scope recorder closed"))
+                .context("watcher scope recorder closed")
         }
 
         /// The distinct scopes requested, in the order they first arrive, waiting up to

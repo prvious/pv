@@ -162,7 +162,7 @@ async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
             .context("Postgres ownership was not verified")?;
         postmaster.kill_and_wait_for_test(Duration::from_secs(2))?;
 
-        let stopped = crate::stop_recorded_runtimes(paths.clone()).await;
+        let stopped = crate::stop_recorded_runtimes(&paths).await;
         ensure!(
             matches!(&stopped, Err(DaemonError::RuntimeStopFailures { failures })
                 if failures.iter().any(|(_, error)| matches!(error,
@@ -492,7 +492,7 @@ async fn start_wait_and_stop<Held>(
         Err(error) => Err(error.into()),
     };
     // A runtime that failed its readiness wait has been stopped and its records removed already.
-    let stopped = crate::stop_recorded_runtimes(paths.clone()).await;
+    let stopped = crate::stop_recorded_runtimes(paths).await;
 
     // Released only now, so whatever the check held stayed open through the stop.
     checked.with_context(|| runtime_log(&log_path))?;

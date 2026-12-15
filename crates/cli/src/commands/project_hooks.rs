@@ -117,7 +117,7 @@ impl<'a> LinkHookRun<'a> {
         project: &ProjectRecord,
         streams: &mut Streams<'_>,
         hooks_enabled: bool,
-    ) -> Result<Option<daemon::SubmittedJob>, ExecuteError> {
+    ) -> Result<Option<String>, ExecuteError> {
         if !hooks_enabled {
             return self
                 .runtime

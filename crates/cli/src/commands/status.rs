@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
+use daemon::{block_on, health};
 use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState as Registration,
     ResolverConfig, ResolverFileState, TrustDomainState,
@@ -451,7 +452,7 @@ impl DaemonStatus {
         let socket = if !state::fs::path_exists(&paths.daemon_socket()) {
             "missing"
         } else {
-            match daemon::health_blocking(paths.clone()) {
+            match block_on(health(paths)) {
                 Ok(()) => "healthy",
                 Err(error) if super::daemon_connection_denied(&error) => "denied",
                 Err(_) => "unhealthy",

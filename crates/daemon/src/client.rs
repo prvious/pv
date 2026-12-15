@@ -6,7 +6,7 @@ use serde_json::Value;
 use state::PvPaths;
 use tokio::io::AsyncRead;
 
-use crate::{DaemonError, build_runtime, ipc};
+use crate::{DaemonError, ipc};
 use protocol::{
     DaemonCommand, DaemonRequest, DaemonResponse, ManagedResourceUpdateCheck, PROTOCOL_VERSION,
     ResponseStatus, write_line,
@@ -21,11 +21,6 @@ pub const DAEMON_EVENT_TIMEOUT: Limit = Limit::new("daemon job event", Duration:
 /// How long the client keeps retrying a daemon that isn't answering yet.
 pub const DAEMON_HEALTH_TIMEOUT: Limit = Limit::new("daemon health", Duration::from_secs(15));
 const DAEMON_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SubmittedJob {
-    pub id: String,
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompletedJob {
@@ -47,75 +42,38 @@ pub trait JobEventHandler {
     fn download_progress(&mut self, _progress: JobDownloadProgress) {}
 }
 
-#[derive(Debug, Default)]
-struct NoJobEvents;
+impl JobEventHandler for () {}
 
-impl JobEventHandler for NoJobEvents {}
-
-pub fn submit_job_blocking(
-    paths: PvPaths,
-    kind: &str,
-    scope: &str,
-) -> Result<SubmittedJob, DaemonError> {
-    build_runtime()?.block_on(submit_job(paths, kind, scope))
-}
-
-pub fn run_job_blocking(
-    paths: PvPaths,
-    kind: &str,
-    scope: &str,
-) -> Result<CompletedJob, DaemonError> {
-    run_job_with_events_blocking(paths, kind, scope, &mut NoJobEvents)
-}
-
-pub fn run_job_with_events_blocking(
-    paths: PvPaths,
+pub async fn run_job(
+    paths: &PvPaths,
     kind: &str,
     scope: &str,
     events: &mut impl JobEventHandler,
 ) -> Result<CompletedJob, DaemonError> {
-    build_runtime()?.block_on(async {
-        let (id, mut transport) = start_job(&paths, kind, scope).await?;
-        events.job_accepted(&id);
-        let summary = read_job_completion(&mut transport, &id, events).await?;
-        Ok(CompletedJob { id, summary })
-    })
+    let (id, mut transport) = start_job(paths, kind, scope).await?;
+    events.job_accepted(&id);
+    let summary = read_job_completion(&mut transport, &id, events).await?;
+    Ok(CompletedJob { id, summary })
 }
 
-pub fn wait_until_healthy_blocking(paths: PvPaths) -> Result<(), DaemonError> {
-    build_runtime()?.block_on(wait_until_healthy(&paths, Protocol::Current))
-}
-
-pub fn wait_until_healthy_allowing_protocol_mismatch_blocking(
-    paths: PvPaths,
-) -> Result<(), DaemonError> {
-    build_runtime()?.block_on(wait_until_healthy(&paths, Protocol::AllowMismatch))
-}
-
-pub fn health_blocking(paths: PvPaths) -> Result<(), DaemonError> {
-    build_runtime()?.block_on(health(&paths, Protocol::Current))
-}
-
-pub fn managed_resource_update_check_blocking(
-    paths: PvPaths,
+pub async fn managed_resource_update_check(
+    paths: &PvPaths,
 ) -> Result<ManagedResourceUpdateCheck, DaemonError> {
-    let (response, _) = build_runtime()?.block_on(request(
-        &paths,
+    let (response, _) = request(
+        paths,
         DaemonCommand::ManagedResourceUpdateCheck,
-        Protocol::Current,
-    ))?;
+        ProtocolCheck::Current,
+    )
+    .await?;
     response.update_check.ok_or_else(|| {
         DaemonError::unexpected("daemon accepted update check without an update_check payload")
     })
 }
 
-pub async fn submit_job(
-    paths: PvPaths,
-    kind: &str,
-    scope: &str,
-) -> Result<SubmittedJob, DaemonError> {
-    let (id, _) = start_job(&paths, kind, scope).await?;
-    Ok(SubmittedJob { id })
+/// Return the accepted job ID without waiting for completion.
+pub async fn submit_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String, DaemonError> {
+    let (id, _) = start_job(paths, kind, scope).await?;
+    Ok(id)
 }
 
 type Transport = protocol::DaemonTransport<ipc::LocalStream>;
@@ -129,7 +87,7 @@ async fn start_job(
         kind: kind.to_owned(),
         scope: scope.to_owned(),
     };
-    let (response, transport) = request(paths, command, Protocol::Current).await?;
+    let (response, transport) = request(paths, command, ProtocolCheck::Current).await?;
     let id = response
         .job_id
         .ok_or(DaemonError::unexpected(response.message))?;
@@ -137,18 +95,21 @@ async fn start_job(
 }
 
 #[derive(Clone, Copy)]
-enum Protocol {
+pub enum ProtocolCheck {
     Current,
     // During an update the old CLI must be able to probe the new daemon.
     AllowMismatch,
 }
 
-async fn wait_until_healthy(paths: &PvPaths, protocol: Protocol) -> Result<(), DaemonError> {
+pub async fn wait_until_healthy(
+    paths: &PvPaths,
+    protocol: ProtocolCheck,
+) -> Result<(), DaemonError> {
     let deadline = Deadline::after(&DAEMON_HEALTH_TIMEOUT);
 
     loop {
-        match health(paths, protocol).await {
-            Ok(()) => return Ok(()),
+        match request(paths, DaemonCommand::Health, protocol).await {
+            Ok(_) => return Ok(()),
             Err(error) if health_error_is_retryable(&error, &deadline) => {
                 clock::poll(DAEMON_HEALTH_POLL_INTERVAL).await;
             }
@@ -157,8 +118,8 @@ async fn wait_until_healthy(paths: &PvPaths, protocol: Protocol) -> Result<(), D
     }
 }
 
-async fn health(paths: &PvPaths, protocol: Protocol) -> Result<(), DaemonError> {
-    request(paths, DaemonCommand::Health, protocol)
+pub async fn health(paths: &PvPaths) -> Result<(), DaemonError> {
+    request(paths, DaemonCommand::Health, ProtocolCheck::Current)
         .await
         .map(drop)
 }
@@ -166,7 +127,7 @@ async fn health(paths: &PvPaths, protocol: Protocol) -> Result<(), DaemonError> 
 async fn request(
     paths: &PvPaths,
     command: DaemonCommand,
-    protocol: Protocol,
+    protocol: ProtocolCheck,
 ) -> Result<(DaemonResponse, Transport), DaemonError> {
     let expected = match command {
         DaemonCommand::RunJob { .. } => ResponseStatus::Accepted,
@@ -202,7 +163,7 @@ async fn request(
             response.line_type
         )));
     }
-    if matches!(protocol, Protocol::Current) && response.protocol_version != PROTOCOL_VERSION {
+    if matches!(protocol, ProtocolCheck::Current) && response.protocol_version != PROTOCOL_VERSION {
         return Err(DaemonError::ProtocolMismatch {
             expected: PROTOCOL_VERSION,
             actual: response.protocol_version,

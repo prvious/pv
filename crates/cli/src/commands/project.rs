@@ -172,9 +172,9 @@ pub(crate) fn link(
             Err(error)
         }
         Ok(job) if hooks_enabled && !config_file.config.hooks.setup.is_empty() => {
-            if let Some(job) = job {
+            if let Some(job_id) = job {
                 hooks_attempted = true;
-                match hook_run.wait_for_reconciliation(&job.id, streams) {
+                match hook_run.wait_for_reconciliation(&job_id, streams) {
                     Err(error) => Err(error),
                     Ok(()) => project_hooks::run_with_admission(
                         &mut hook_run,

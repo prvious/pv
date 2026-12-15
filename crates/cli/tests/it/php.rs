@@ -448,7 +448,7 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
     let shutdown = daemon.shutdown().await;
     let stop_runtimes = async {
         let _lifecycle_lock = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
-        daemon::stop_recorded_runtimes(paths).await
+        daemon::stop_recorded_runtimes(&paths).await
     }
     .await;
     let cleanup = shutdown.and(stop_runtimes);

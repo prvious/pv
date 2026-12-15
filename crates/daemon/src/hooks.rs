@@ -590,7 +590,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use anyhow::{Result, anyhow};
+    use anyhow::{Context, Result};
     use camino_tempfile::tempdir;
     use platform::clock::{self, real};
 
@@ -651,7 +651,7 @@ mod tests {
         state::fs::remove_file(&config_path)?;
         let queued = database
             .active_hook_job(&format!("project:{}", project.id))?
-            .ok_or_else(|| anyhow!("setup was not queued"))?;
+            .context("setup was not queued")?;
         let (shutdown, receiver) = watch::channel(false);
         let runner = hooks.clone();
         let task = tokio::spawn(async move {

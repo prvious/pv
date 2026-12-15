@@ -3,7 +3,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use daemon::DaemonError;
+use daemon::{DaemonError, block_on};
 use resources::{
     ManagedResourceUninstallOptions, ResourceAdapter, ResourceName, TrackName, TrackSelector,
 };
@@ -394,12 +394,12 @@ fn restart(
     let paths = pv_paths(environment)?;
     let track = TrackName::new(track)?;
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
-    let job = daemon::run_job_with_events_blocking(
-        paths,
+    let job = block_on(daemon::run_job(
+        &paths,
         "restart",
         &format!("resource:{resource}:{track}"),
         &mut progress,
-    )
+    ))
     .map_err(|error| match error {
         DaemonError::DaemonRejected { message } => CliError::ResourceRestartFailed {
             display_name,

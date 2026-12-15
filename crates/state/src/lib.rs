@@ -51,6 +51,12 @@ pub mod testing {
         Ok((directory, paths))
     }
 
+    pub fn test_database() -> std::io::Result<(Utf8TempDir, PvPaths, Database)> {
+        let (directory, paths) = test_home()?;
+        let database = Database::open(&paths).map_err(std::io::Error::other)?;
+        Ok((directory, paths, database))
+    }
+
     pub fn env_context(entries: &[(&str, &str)]) -> EnvContextValues {
         entries
             .iter()

@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use daemon::StartupFailureMarker;
+use daemon::{ProtocolCheck, StartupFailureMarker, block_on};
 use platform::{DaemonRegistrationConfig, DaemonRegistrationFileState};
 use protocol::{
     ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus as ResourceUpdateStatus,
@@ -47,9 +47,9 @@ pub(crate) fn run(
     }
 
     let paths = pv_paths(environment)?;
-    daemon::health_blocking(paths.clone()).map_err(update_check_daemon_error)?;
+    block_on(daemon::health(&paths)).map_err(update_check_daemon_error)?;
     let app = app_update_status(environment, &mut streams.err)?;
-    let managed_resources = daemon::managed_resource_update_check_blocking(paths)
+    let managed_resources = block_on(daemon::managed_resource_update_check(&paths))
         .map_err(update_check_daemon_error)?
         .managed_resources;
     let check = UpdateCheckOutput {
@@ -83,7 +83,7 @@ pub(crate) fn run_managed_resource_continuation(
             environment,
             &paths,
             &registration_path,
-            super::daemon::DaemonHealthCheck::RequireCompatibleProtocol,
+            ProtocolCheck::Current,
         )?;
     }
 
@@ -95,7 +95,7 @@ fn run_managed_resource_update_phase(
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
-    let job = daemon::run_job_with_events_blocking(paths, "update", "system", &mut progress)
+    let job = block_on(daemon::run_job(&paths, "update", "system", &mut progress))
         .map_err(managed_resource_update_daemon_error)?;
     drop(progress);
     write_managed_resource_update_summary(&mut streams.out, &job.summary)?;
@@ -497,7 +497,7 @@ fn run_app_update_phase(
                     environment,
                     &paths,
                     &daemon_registration_path,
-                    super::daemon::DaemonHealthCheck::AcceptProtocolMismatch,
+                    ProtocolCheck::AllowMismatch,
                 )
             });
         if let Err(error) = transition_result {
@@ -796,7 +796,7 @@ fn rollback_app_update(
             environment,
             context.paths,
             context.daemon_registration_path,
-            super::daemon::DaemonHealthCheck::RequireCompatibleProtocol,
+            ProtocolCheck::Current,
         )
     };
     let original_message = app_update_failure_message(context.paths, &original_error);

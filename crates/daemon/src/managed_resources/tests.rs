@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
 use crate::{
     DaemonError, ProcessSpec,
-    jobs::{DaemonDownloadProgress, reconcile_project_env},
+    jobs::{DaemonDownloadProgress, reconcile_project_env, tests::background_job},
     managed_resources::{
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
         RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
@@ -328,7 +328,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         let mut shutdown_without_records = None;
         if hide_run_directory {
             // Clean up any replacement before returning the old monitor to its control path.
-            shutdown_without_records = Some(crate::stop_recorded_runtimes(paths.clone()).await);
+            shutdown_without_records = Some(crate::stop_recorded_runtimes(&paths).await);
             state::fs::delete_dir_all(paths.run())?;
             state::fs::rename(&held_run, paths.run())?;
             // This lock was written by the test. The fake does not know to remove it.
@@ -527,10 +527,10 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
         "18",
         ManagedResourceDesiredState::Installed,
     )?;
-    let queue = ReconciliationQueue::new();
-    let not_running = postgres_job_events(&paths, &queue, "restart", "17").await?;
-    let not_installed = postgres_job_events(&paths, &queue, "restart", "18").await?;
-    let unknown = postgres_job_events(&paths, &queue, "restart", "19").await?;
+    let queue = ReconciliationQueue::new(paths.clone(), None);
+    let not_running = postgres_job_events(&queue, "restart", "17").await?;
+    let not_installed = postgres_job_events(&queue, "restart", "18").await?;
+    let unknown = postgres_job_events(&queue, "restart", "19").await?;
     assert!(
         !database
             .recent_jobs()?
@@ -560,7 +560,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     assert_eq!(unresolved.len(), 1);
     assert_eq!(unresolved[0].job.id, interrupted.id);
 
-    let completed = postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await?;
+    let completed = postgres_job_events(&queue, "restart", POSTGRES_TRACK).await?;
     assert!(database.unresolved_job_failures()?.is_empty());
     let replacement_pid = postgres_pid(&paths)?;
     assert_ne!(original_pid, replacement_pid);
@@ -570,9 +570,9 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     write_fixture(&auto_config, "")?;
     let invalid_config = "max_locks_per_transaction = 3\n";
     write_fixture(&config, invalid_config)?;
-    let failed = postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await?;
+    let failed = postgres_job_events(&queue, "restart", POSTGRES_TRACK).await?;
     assert_eq!(database.unresolved_job_failures()?.len(), 1);
-    let reconciled = postgres_job_events(&paths, &queue, "reconcile", POSTGRES_TRACK).await?;
+    let reconciled = postgres_job_events(&queue, "reconcile", POSTGRES_TRACK).await?;
     assert_eq!(
         reconciled.last().and_then(|event| event["type"].as_str()),
         Some("job_completed"),
@@ -619,16 +619,16 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
     let (project, _, _) = postgres_fixture(&paths, tempdir.path())?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
 
-    let queue = ReconciliationQueue::new();
+    let queue = ReconciliationQueue::new(paths.clone(), None);
     let EnqueueResult::Queued(blocker) =
-        queue.enqueue(&paths, QueueRequest::Reconcile(ReconciliationScope::System))?
+        queue.enqueue(QueueRequest::Reconcile(ReconciliationScope::System))?
     else {
         bail!("system reconciliation did not take the first queue slot");
     };
     let blocker = blocker.wait_for_turn().await;
     let mut database = Database::open(&paths)?;
     let (events, ()) = tokio::try_join!(
-        postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK),
+        postgres_job_events(&queue, "restart", POSTGRES_TRACK),
         async {
             real::timeout(Duration::from_secs(5), async {
                 while !database
@@ -686,10 +686,10 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
     state::fs::ensure_user_dir(&monitor_clock)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let original_pid = postgres_pid(&paths)?;
-    let queue = ReconciliationQueue::new();
+    let queue = ReconciliationQueue::new(paths.clone(), None);
 
     let (completed, duplicate) = tokio::join!(
-        postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK),
+        postgres_job_events(&queue, "restart", POSTGRES_TRACK),
         async {
             let duplicate = real::timeout(Duration::from_secs(5), async {
                 while !fake.events()?.iter().any(|event| {
@@ -697,7 +697,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
                 }) {
                     clock::poll(Duration::from_millis(10)).await;
                 }
-                postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await
+                postgres_job_events(&queue, "restart", POSTGRES_TRACK).await
             })
             .await;
             write_fixture(&monitor_clock.join("stop-grace"), "")?;
@@ -732,10 +732,10 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
     state::fs::remove_file(&config)?;
     make_fifo(&config)?;
     let clock = clock::install_fake_for_test();
-    let queue = ReconciliationQueue::new();
+    let queue = ReconciliationQueue::new(paths.clone(), None);
 
     let (failed, advanced) = tokio::join!(
-        postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK),
+        postgres_job_events(&queue, "restart", POSTGRES_TRACK),
         clock.advance_when_waiting(&RESOURCE_READINESS_TIMEOUT),
     );
     let (failed, ()) = (failed?, advanced?);
@@ -781,9 +781,9 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
             RuntimeCatalog::production()?
         };
         let scope = format!("resource:{name}:{track}");
-        let queue = ReconciliationQueue::new();
+        let queue = ReconciliationQueue::new(paths.clone(), None);
         let mut database = Database::open(&paths)?;
-        let uninstalled = job_events(&paths, &queue, "restart", &scope, &catalog).await?;
+        let uninstalled = job_events(&queue, "restart", &scope, &catalog).await?;
 
         let gate = tempdir.path().join("start");
         write_fixture(&gate, "")?;
@@ -799,7 +799,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
                 },
             )
         })?;
-        let stopped = job_events(&paths, &queue, "restart", &scope, &catalog).await?;
+        let stopped = job_events(&queue, "restart", &scope, &catalog).await?;
         assert!(database.recent_jobs()?.is_empty());
 
         let project = link_project(&paths, &tempdir.path().join("project"), "acme.test", "")?;
@@ -828,9 +828,8 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
             .count();
         state::fs::remove_file(&gate)?;
 
-        let (completed, duplicate) = tokio::join!(
-            job_events(&paths, &queue, "restart", &scope, &catalog),
-            async {
+        let (completed, duplicate) =
+            tokio::join!(job_events(&queue, "restart", &scope, &catalog), async {
                 let duplicate = real::timeout(Duration::from_secs(10), async {
                     while fake
                         .events()?
@@ -841,13 +840,12 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
                     {
                         clock::poll(Duration::from_millis(10)).await;
                     }
-                    job_events(&paths, &queue, "restart", &scope, &catalog).await
+                    job_events(&queue, "restart", &scope, &catalog).await
                 })
                 .await;
                 write_fixture(&gate, "")?;
                 duplicate?
-            },
-        );
+            },);
         let replacement_pid = runtime_pid(&paths.resource_runtime_metadata(name, track))?;
         assert_ne!(replacement_pid, original_pid, "{name}");
         let jobs = database.recent_jobs()?;
@@ -865,7 +863,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
 #[tokio::test]
 async fn restart_rejects_unsupported_scopes_without_recording_jobs() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    let queue = ReconciliationQueue::new();
+    let queue = ReconciliationQueue::new(paths.clone(), None);
     let mut responses = Vec::new();
     for scope in [
         "system",
@@ -874,16 +872,7 @@ async fn restart_rejects_unsupported_scopes_without_recording_jobs() -> Result<(
         "resource:caddy:2",
         "resource:frankenphp:8.4",
     ] {
-        responses.push(
-            job_events(
-                &paths,
-                &queue,
-                "restart",
-                scope,
-                &RuntimeCatalog::production()?,
-            )
-            .await?,
-        );
+        responses.push(job_events(&queue, "restart", scope, &RuntimeCatalog::production()?).await?);
     }
     assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
     assert_debug_snapshot!(responses);
@@ -891,13 +880,11 @@ async fn restart_rejects_unsupported_scopes_without_recording_jobs() -> Result<(
 }
 
 async fn postgres_job_events(
-    paths: &PvPaths,
-    queue: &ReconciliationQueue,
+    queue: &Arc<ReconciliationQueue>,
     kind: &str,
     track: &str,
 ) -> Result<Vec<serde_json::Value>> {
     job_events(
-        paths,
         queue,
         kind,
         &format!("resource:postgres:{track}"),
@@ -907,8 +894,7 @@ async fn postgres_job_events(
 }
 
 async fn job_events(
-    paths: &PvPaths,
-    queue: &ReconciliationQueue,
+    queue: &Arc<ReconciliationQueue>,
     kind: &str,
     scope: &str,
     catalog: &RuntimeCatalog,
@@ -917,7 +903,6 @@ async fn job_events(
     let gateway_listeners = test_gateway_listeners()?;
     let mut transport = protocol::transport(client);
     let request = crate::jobs::run_job(
-        paths.clone(),
         &gateway_listeners,
         queue.clone(),
         protocol::transport(server),
@@ -1286,14 +1271,14 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         RuntimeObservedStatus::Running,
         None,
     )?;
-    crate::jobs::run_background_reconciliation_job(
-        paths.clone(),
+    let (job, result) = background_job(
+        &paths,
         &test_gateway_listeners()?,
-        ReconciliationQueue::new(),
         ReconciliationScope::resource("mysql", FAKE_SQL_TRACK)?,
         &catalog,
     )
     .await?;
+    result?;
     let failed = database
         .project_env_observed_state(&broken.id)?
         .context("broken Project observation")?;
@@ -1310,11 +1295,6 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         ProjectEnvObservedStatus::Rendered,
         "{rendered:?}"
     );
-    let [job] = database
-        .recent_jobs()?
-        .try_into()
-        .expect("one reconciliation job");
-    assert_eq!(job.status, JobStatus::Succeeded);
     assert_eq!(
         successful_subjects(&mut database, &job.id)?,
         BTreeSet::from([
@@ -1619,24 +1599,14 @@ async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -
 }
 
 async fn failed_setup_job(paths: &PvPaths) -> Result<(Database, JobRecord, DaemonError)> {
-    let error = crate::jobs::run_background_reconciliation_job(
-        paths.clone(),
+    let (job, result) = background_job(
+        paths,
         &test_gateway_listeners()?,
-        ReconciliationQueue::new(),
         ReconciliationScope::System,
         &offline_catalog()?,
     )
-    .await
-    .unwrap_err();
-    let database = Database::open(paths)?;
-    let job = database
-        .recent_jobs()?
-        .into_iter()
-        .find(|job| job.scope == "system")
-        .context("missing system reconciliation job")?;
-    assert_eq!(job.status, JobStatus::Failed);
-    assert_eq!(job.error.as_deref(), Some(error.to_string().as_str()));
-    Ok((database, job, error))
+    .await?;
+    Ok((Database::open(paths)?, job, result.unwrap_err()))
 }
 
 #[tokio::test]
@@ -1981,27 +1951,15 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
                 assert_eq!(actual, expected);
             };
         let run = async |resource: &str, projects: &[&ProjectRecord]| -> Result<_> {
-            let before = database.recent_jobs()?;
-            let result = crate::jobs::run_background_reconciliation_job(
-                paths.clone(),
+            let (job, result) = background_job(
+                &paths,
                 &gateway_listeners,
-                ReconciliationQueue::new(),
                 ReconciliationScope::resource(resource, "1.0")?,
                 &catalog,
             )
-            .await;
-            let mut jobs = database.recent_jobs()?;
-            jobs.retain(|job| !before.iter().any(|old| old.id == job.id));
-            let [job] = jobs.as_slice() else {
-                bail!("expected one new job: {jobs:#?}")
-            };
-            assert_eq!(job.scope, format!("resource:{resource}:1.0"));
+            .await?;
             let mut subjects = BTreeSet::new();
-            if let Err(error) = &result {
-                assert_eq!(job.status, JobStatus::Failed);
-                assert_eq!(job.error, Some(error.to_string()));
-            } else {
-                assert_eq!(job.status, JobStatus::Succeeded);
+            if result.is_ok() {
                 subjects.insert(("resource".to_owned(), format!("{resource}:1.0")));
                 for project in projects {
                     subjects.insert(("project".to_owned(), project.id.clone()));

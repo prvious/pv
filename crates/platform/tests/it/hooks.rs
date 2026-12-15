@@ -5,7 +5,7 @@ use std::io::Read;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
@@ -84,7 +84,7 @@ printf 'Goodbye\n'
     });
     assert_eq!(file_mode(&log)?, 0o600);
     assert_eq!(
-        file_mode(log.parent().ok_or_else(|| anyhow!("missing log parent"))?)?,
+        file_mode(log.parent().context("missing log parent")?)?,
         0o700
     );
 

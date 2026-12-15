@@ -66,7 +66,7 @@ fn with_helper_fixture(exercise: fn(&mut HelperFixture, &Utf8Path) -> Result<()>
     }
     let helper = environment
         .var_os("PV_LINUX_SYSTEM_HELPER")
-        .ok_or_else(|| anyhow!("PV_LINUX_SYSTEM_HELPER must name the built pv-helper"))?;
+        .context("PV_LINUX_SYSTEM_HELPER must name the built pv-helper")?;
     let helper = Utf8PathBuf::from_path_buf(helper.into())
         .map_err(|path| anyhow!("non-UTF-8 helper executable: {path:?}"))?;
     ensure!(helper.is_absolute(), "helper executable must be absolute");

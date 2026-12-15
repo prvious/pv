@@ -29,18 +29,13 @@ pub enum ReconciliationScope {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ReconciliationScopeComponent(String);
 
-#[derive(Clone)]
-pub struct ReconciliationQueue {
-    inner: Arc<QueueInner>,
-}
-
-pub enum EnqueueResult {
+pub(crate) enum EnqueueResult {
     Queued(QueuedReconciliation),
-    Coalesced(ReconciliationJob),
+    Coalesced(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReconciliationJob {
+struct ReconciliationJob {
     request: QueueRequest,
     job_id: String,
 }
@@ -105,14 +100,14 @@ impl QueueRequest {
     }
 }
 
-pub struct QueuedReconciliation {
+pub(crate) struct QueuedReconciliation {
     job: ReconciliationJob,
-    inner: Arc<QueueInner>,
-    abandon_on_drop: Option<Box<PvPaths>>,
+    queue: Arc<ReconciliationQueue>,
+    abandon_on_drop: bool,
     enqueued_at: Instant,
 }
 
-pub struct RunningReconciliation {
+pub(crate) struct RunningReconciliation {
     reservation: QueuedReconciliation,
     started_at: Instant,
 }
@@ -143,7 +138,9 @@ pub enum ReconciliationScopeParseError {
     },
 }
 
-struct QueueInner {
+/// One queue per PV home. A reservation always records and releases its job in that home.
+pub(crate) struct ReconciliationQueue {
+    pub(crate) paths: PvPaths,
     state: Mutex<QueueState>,
     notify: Notify,
     project_config_watcher: Option<ProjectConfigWatcher>,
@@ -158,40 +155,37 @@ struct QueueState {
 }
 
 impl ReconciliationQueue {
-    pub fn new() -> Self {
-        Self::with_project_config_watcher(None, None)
+    pub(crate) fn new(
+        paths: PvPaths,
+        services: Option<(ProjectConfigWatcher, DaemonHooks)>,
+    ) -> Arc<Self> {
+        let (project_config_watcher, hooks) = services.unzip();
+        Arc::new(Self {
+            paths,
+            state: Mutex::new(QueueState::default()),
+            notify: Notify::new(),
+            project_config_watcher,
+            hooks,
+        })
     }
 
-    /// A queue that has `watcher` re-read the linked Projects whenever it admits a job and
-    /// whenever a job ends, since commands commit their changes before they request a job and
-    /// system reconciliation links and unlinks discovered worktrees.
-    pub(crate) fn watching_project_configs(
-        watcher: ProjectConfigWatcher,
-        hooks: DaemonHooks,
-    ) -> Self {
-        Self::with_project_config_watcher(Some(watcher), Some(hooks))
+    fn state(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn with_project_config_watcher(
-        project_config_watcher: Option<ProjectConfigWatcher>,
-        hooks: Option<DaemonHooks>,
-    ) -> Self {
-        Self {
-            inner: Arc::new(QueueInner {
-                state: Mutex::new(QueueState::default()),
-                notify: Notify::new(),
-                project_config_watcher,
-                hooks,
-            }),
+    // A command commits before admission. Discovery can also change the linked projects mid-job.
+    fn reload_project_configs(&self) {
+        if let Some(watcher) = &self.project_config_watcher {
+            watcher.reload();
         }
     }
 
     pub(crate) fn enqueue(
-        &self,
-        paths: &PvPaths,
+        self: &Arc<Self>,
         request: QueueRequest,
     ) -> Result<EnqueueResult, DaemonError> {
-        self.enqueue_with(paths, request, |kind, scope| {
+        self.enqueue_with(request, |kind, scope| {
+            let paths = &self.paths;
             let job = Database::open(paths)?.start_job(kind, scope)?;
             structured_log::job_started(paths, &job.id, kind, scope);
             Ok(job.id)
@@ -199,12 +193,11 @@ impl ReconciliationQueue {
     }
 
     pub(crate) fn enqueue_with(
-        &self,
-        paths: &PvPaths,
+        self: &Arc<Self>,
         request: QueueRequest,
         create_job_id: impl FnOnce(&str, &str) -> Result<String, DaemonError>,
     ) -> Result<EnqueueResult, DaemonError> {
-        let mut state = lock_queue_state(&self.inner);
+        let mut state = self.state();
         // A running reconciliation may have read stale inputs, so keep one trailing job.
         // Coalesce active restarts too, so a duplicate cannot restart the same service twice.
         let active = state
@@ -215,41 +208,35 @@ impl ReconciliationQueue {
             .chain(&state.queued)
             .find(|job| job.request.same_work(&request));
         let result = if let Some(job) = existing {
-            EnqueueResult::Coalesced(job.clone())
+            EnqueueResult::Coalesced(job.job_id.clone())
         } else {
             if state.jobs_lock.is_none() {
-                state.jobs_lock = Some(JobsLock::acquire(paths)?);
+                state.jobs_lock = Some(JobsLock::acquire(&self.paths)?);
             }
             let job_id = create_job_id(request.kind(), &request.scope().to_string())
                 .inspect_err(|_| release_jobs_lock_if_idle(&mut state))?;
             let job = ReconciliationJob { request, job_id };
             state.queued.push_back(job.clone());
-            self.inner.notify.notify_waiters();
+            self.notify.notify_waiters();
             EnqueueResult::Queued(QueuedReconciliation {
                 job,
-                inner: Arc::clone(&self.inner),
-                abandon_on_drop: Some(Box::new(paths.clone())),
+                queue: Arc::clone(self),
+                abandon_on_drop: true,
                 enqueued_at: clock::now(),
             })
         };
         drop(state);
-        reload_project_configs(&self.inner);
+        self.reload_project_configs();
         Ok(result)
-    }
-}
-
-impl Default for ReconciliationQueue {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
 impl QueuedReconciliation {
     pub async fn wait_for_turn(self) -> RunningReconciliation {
         let started_at = loop {
-            let notified = self.inner.notify.notified();
+            let notified = self.queue.notify.notified();
             {
-                let mut state = lock_queue_state(&self.inner);
+                let mut state = self.queue.state();
                 if state.active.is_none() && state.queued.front() == Some(&self.job) {
                     state.active = state.queued.pop_front();
                     break clock::now();
@@ -271,7 +258,7 @@ impl QueuedReconciliation {
 // The same reservation owns the jobs lock throughout the wait and the run.
 impl Drop for QueuedReconciliation {
     fn drop(&mut self) {
-        let mut state = lock_queue_state(&self.inner);
+        let mut state = self.queue.state();
         let running = state.active.as_ref() == Some(&self.job);
         if running {
             state.active = None;
@@ -279,29 +266,33 @@ impl Drop for QueuedReconciliation {
             state.queued.retain(|queued| queued != &self.job);
         }
         release_jobs_lock_if_idle(&mut state);
-        self.inner.notify.notify_waiters();
+        self.queue.notify.notify_waiters();
         drop(state);
 
-        if let Some(paths) = &self.abandon_on_drop {
-            self.job.abandon(paths);
+        if self.abandon_on_drop {
+            self.job.abandon(&self.queue.paths);
         }
         if running {
-            reload_project_configs(&self.inner);
+            self.queue.reload_project_configs();
         }
     }
 }
 
 impl RunningReconciliation {
+    pub(crate) fn paths(&self) -> &PvPaths {
+        &self.reservation.queue.paths
+    }
+
     pub(crate) fn request(&self) -> &QueueRequest {
         &self.reservation.job.request
     }
 
     pub(crate) fn hooks(&self) -> Option<DaemonHooks> {
-        self.reservation.inner.hooks.clone()
+        self.reservation.queue.hooks.clone()
     }
 
     pub fn scope(&self) -> &ReconciliationScope {
-        self.reservation.job.scope()
+        self.request().scope()
     }
 
     pub fn job_id(&self) -> &str {
@@ -318,7 +309,7 @@ impl RunningReconciliation {
     }
 
     pub fn finish(mut self) {
-        self.reservation.abandon_on_drop = None;
+        self.reservation.abandon_on_drop = false;
     }
 }
 
@@ -373,14 +364,6 @@ impl ReconciliationJob {
                 &DaemonError::from(error).to_string(),
             );
         }
-    }
-
-    pub fn scope(&self) -> &ReconciliationScope {
-        self.request.scope()
-    }
-
-    pub fn job_id(&self) -> &str {
-        &self.job_id
     }
 }
 
@@ -490,24 +473,14 @@ impl FromStr for ReconciliationScope {
     }
 }
 
-fn reload_project_configs(inner: &QueueInner) {
-    if let Some(watcher) = &inner.project_config_watcher {
-        watcher.reload();
-    }
-}
-
 fn release_jobs_lock_if_idle(state: &mut QueueState) {
     if state.active.is_none() && state.queued.is_empty() {
         state.jobs_lock = None;
     }
 }
 
-fn lock_queue_state(inner: &QueueInner) -> MutexGuard<'_, QueueState> {
-    inner.state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use platform::clock::{self, Limit, real};
@@ -522,17 +495,15 @@ mod tests {
     async fn queue_runs_one_scope_at_a_time_and_coalesces_duplicates() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
         let (_home, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
-        let system = || queue.enqueue(&paths, QueueRequest::Reconcile(ReconciliationScope::System));
+        let queue = ReconciliationQueue::new(paths.clone(), None);
+        let system = || queue.enqueue(QueueRequest::Reconcile(ReconciliationScope::System));
         let active = queued(system()?)?.wait_for_turn().await;
         let trailing = queued(system()?)?;
         assert_ne!(active.job_id(), trailing.job_id());
-        assert!(
-            matches!(system()?, EnqueueResult::Coalesced(job) if job.job_id() == trailing.job_id())
-        );
+        assert!(matches!(system()?, EnqueueResult::Coalesced(id) if id == trailing.job_id()));
 
         let scope = ReconciliationScope::project("project_1")?;
-        let project = queued(queue.enqueue(&paths, QueueRequest::Reconcile(scope.clone()))?)?;
+        let project = queued(queue.enqueue(QueueRequest::Reconcile(scope.clone()))?)?;
         let project_id = project.job_id().to_owned();
         let limit = Limit::new("waiting behind an active job", Duration::from_millis(11));
         let (wait, advanced) = tokio::join!(
@@ -557,7 +528,7 @@ mod tests {
         assert_eq!(running.scope(), &ReconciliationScope::System);
         assert_eq!(running.queue_wait(), limit.duration());
         assert_eq!(running.execution_elapsed(), Duration::ZERO);
-        let project = queued(queue.enqueue(&paths, QueueRequest::Reconcile(scope.clone()))?)?;
+        let project = queued(queue.enqueue(QueueRequest::Reconcile(scope.clone()))?)?;
         let running_id = running.job_id().to_owned();
         drop(running);
         assert_eq!(
@@ -574,30 +545,31 @@ mod tests {
     #[tokio::test]
     async fn queue_coalesces_resource_scopes_with_the_same_effective_work() -> anyhow::Result<()> {
         let (_home, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
+        let queue = ReconciliationQueue::new(paths.clone(), None);
         let first_scope = ReconciliationScope::resource("php", "8.4")?;
-        let first = queued(queue.enqueue(&paths, QueueRequest::Reconcile(first_scope.clone()))?)?;
-        let duplicate = queue.enqueue(
-            &paths,
-            QueueRequest::Reconcile(ReconciliationScope::resource("frankenphp", "8.4")?),
-        )?;
-        assert!(matches!(duplicate, EnqueueResult::Coalesced(job)
-            if job.job_id() == first.job_id() && job.scope() == &first_scope));
-        first.wait_for_turn().await.finish();
+        let first = queued(queue.enqueue(QueueRequest::Reconcile(first_scope.clone()))?)?;
+        let duplicate = queue.enqueue(QueueRequest::Reconcile(ReconciliationScope::resource(
+            "frankenphp",
+            "8.4",
+        )?))?;
+        assert!(matches!(duplicate, EnqueueResult::Coalesced(id) if id == first.job_id()));
+        let running = first.wait_for_turn().await;
+        assert_eq!(running.scope(), &first_scope);
+        running.finish();
         Ok(())
     }
 
     #[tokio::test]
     async fn startup_update_and_reconciliation_are_distinct_system_jobs() -> anyhow::Result<()> {
         let (_home, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
-        let startup = queued(queue.enqueue(&paths, QueueRequest::StartupSystem)?)?;
-        let update = queued(queue.enqueue(&paths, QueueRequest::UpdateSystem)?)?;
+        let queue = ReconciliationQueue::new(paths.clone(), None);
+        let startup = queued(queue.enqueue(QueueRequest::StartupSystem)?)?;
+        let update = queued(queue.enqueue(QueueRequest::UpdateSystem)?)?;
         assert!(
-            matches!(queue.enqueue(&paths, QueueRequest::UpdateSystem)?, EnqueueResult::Coalesced(job) if job.job_id() == update.job_id())
+            matches!(queue.enqueue(QueueRequest::UpdateSystem)?, EnqueueResult::Coalesced(id) if id == update.job_id())
         );
         let reconcile =
-            queued(queue.enqueue(&paths, QueueRequest::Reconcile(ReconciliationScope::System))?)?;
+            queued(queue.enqueue(QueueRequest::Reconcile(ReconciliationScope::System))?)?;
         for waiting in [startup, update, reconcile] {
             let id = waiting.job_id().to_owned();
             let running = real::timeout(Duration::from_secs(1), waiting.wait_for_turn()).await?;
@@ -682,13 +654,12 @@ mod tests {
         ));
     }
 
-    fn queued(result: EnqueueResult) -> anyhow::Result<QueuedReconciliation> {
+    pub(crate) fn queued(result: EnqueueResult) -> anyhow::Result<QueuedReconciliation> {
         match result {
             EnqueueResult::Queued(queued) => Ok(queued),
-            EnqueueResult::Coalesced(job) => Err(anyhow::anyhow!(
-                "scope unexpectedly coalesced into {}",
-                job.job_id()
-            )),
+            EnqueueResult::Coalesced(id) => {
+                Err(anyhow::anyhow!("scope unexpectedly coalesced into {id}"))
+            }
         }
     }
 }

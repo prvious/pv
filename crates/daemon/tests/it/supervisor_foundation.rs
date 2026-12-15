@@ -327,7 +327,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
     let process = supervisor::start(&paths, &spec).await?;
 
     let owned = supervisor::verify_ownership(&paths, &spec)?
-        .ok_or_else(|| anyhow!("runtime was not verified as PV-owned"))?;
+        .context("runtime was not verified as PV-owned")?;
     assert_eq!(owned.pid(), process.pid());
     assert!(supervisor::record_applied_config(
         &paths,
@@ -335,7 +335,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         "sha256:v1:applied"
     )?);
     let applied = supervisor::verify_ownership(&paths, &spec)?
-        .ok_or_else(|| anyhow!("runtime with applied config lost ownership"))?;
+        .context("runtime with applied config lost ownership")?;
     assert_eq!(
         applied.applied_config_fingerprint(),
         Some("sha256:v1:applied")
@@ -347,7 +347,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         &serde_json::to_string(&invalid_metadata)?,
     )?;
     let invalid = supervisor::verify_ownership(&paths, &spec)?
-        .ok_or_else(|| anyhow!("runtime with invalid config state lost ownership"))?;
+        .context("runtime with invalid config state lost ownership")?;
     assert!(invalid.applied_config_fingerprint().is_none());
     assert!(supervisor::record_applied_config(
         &paths,
@@ -367,10 +367,10 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         "sha256:v1:pending"
     );
     let replacement = supervisor::verify_ownership(&paths, &spec)?
-        .ok_or_else(|| anyhow!("replacement-required runtime lost ownership"))?;
+        .context("replacement-required runtime lost ownership")?;
     assert!(replacement.replacement_required());
     let replacement = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
-        .ok_or_else(|| anyhow!("replacement-required runtime was not adoptable by its record"))?;
+        .context("replacement-required runtime was not adoptable by its record")?;
     assert_eq!(replacement.pid(), process.pid());
     assert!(supervisor::clear_replacement_required(&paths, &spec)?);
     let cleared_metadata = runtime_metadata(process.metadata_path())?;
@@ -380,7 +380,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
     );
     assert!(
         !supervisor::verify_ownership(&paths, &spec)?
-            .ok_or_else(|| anyhow!("cleared runtime lost ownership"))?
+            .context("cleared runtime lost ownership")?
             .replacement_required()
     );
 
@@ -533,7 +533,7 @@ async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<(
     );
     let process = supervisor::start(&paths, &spec).await?;
     let adopted = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
-        .ok_or_else(|| anyhow!("runtime was not adoptable before owner cleanup"))?;
+        .context("runtime was not adoptable before owner cleanup")?;
 
     process.stop(Duration::from_secs(1)).await?;
     adopted.stop(Duration::from_secs(1)).await?;
@@ -558,7 +558,7 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
         tokio::try_join!(
             async {
                 if shutdown {
-                    daemon::stop_recorded_runtimes(paths.clone()).await?;
+                    daemon::stop_recorded_runtimes(&paths).await?;
                 } else {
                     assert!(supervisor::stop_subject(&paths, &spec.metadata_path).await?);
                 }

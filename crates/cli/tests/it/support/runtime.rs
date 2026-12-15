@@ -1,9 +1,9 @@
 use std::io::Write;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use camino::Utf8PathBuf;
-use daemon::{ManagedProcess, OwnedRuntime, ProcessSpec, supervisor};
+use daemon::{ManagedProcess, OwnedRuntime, ProcessSpec, block_on, supervisor};
 use platform::clock::{self, real};
 use pv_fake::{EventKind, FakeSettings, Persona};
 use state::{PvPaths, fs};
@@ -33,12 +33,9 @@ impl RuntimeFixture {
                 ..Default::default()
             },
         )?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
         let process = fixture
             .process
-            .insert(runtime.block_on(supervisor::start(paths, &fixture.spec))?);
+            .insert(block_on(supervisor::start(paths, &fixture.spec))?);
         let started_at = real::now();
         loop {
             if let Some(pid) = fake
@@ -70,7 +67,7 @@ impl RuntimeFixture {
         }
         fixture.ownership = Some(
             supervisor::adopt_recorded(paths, &fixture.spec.metadata_path)?
-                .ok_or_else(|| anyhow!("fixture did not publish ownership"))?,
+                .context("fixture did not publish ownership")?,
         );
 
         Ok(fixture)
@@ -80,19 +77,14 @@ impl RuntimeFixture {
         self.process
             .as_ref()
             .map(ManagedProcess::pid)
-            .ok_or_else(|| anyhow!("fixture already cleaned"))
+            .context("fixture already cleaned")
     }
 
     pub fn cleanup(&mut self) -> Result<()> {
         if let Some(ownership) = &self.ownership {
             ownership.kill_and_wait_for_test(Duration::from_secs(2))?;
-        } else if self.process.is_some() {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            if let Some(process) = self.process.take() {
-                runtime.block_on(process.stop(Duration::from_secs(1)))?;
-            }
+        } else if let Some(process) = self.process.take() {
+            block_on(process.stop(Duration::from_secs(1)))?;
         }
         self.ownership = None;
         self.process = None;
@@ -101,7 +93,7 @@ impl RuntimeFixture {
 
     pub fn descendant_pid(&self) -> Result<u32> {
         self.descendant_pid
-            .ok_or_else(|| anyhow!("fixture descendant did not start"))
+            .context("fixture descendant did not start")
     }
 
     pub fn records_exist(&self) -> Result<bool> {

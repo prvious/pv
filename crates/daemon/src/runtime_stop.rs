@@ -113,7 +113,7 @@ pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>,
         }
         return Ok(Some(record));
     }
-    super::build_runtime()?.block_on(async {
+    super::block_on(async {
         match clock::timeout(&DAEMON_CONNECT_FOR_STOP_TIMEOUT, crate::ipc::connect(paths)).await {
             Ok(Ok(stream)) => {
                 let peer_pid = stream
@@ -163,26 +163,20 @@ fn verify_daemon_process(
     Ok(identity)
 }
 
-/// Stops recorded runtimes without opening the database or loading artifacts.
-/// The caller must first close lifecycle admission and verify daemon termination.
-pub fn stop_recorded_runtimes_blocking(paths: PvPaths) -> Result<(), DaemonError> {
-    super::build_runtime()?.block_on(stop_recorded_runtimes(paths))
-}
-
 /// Stops exact recorded runtimes without opening the database.
 /// The caller must hold exclusive lifecycle admission and verify daemon termination.
-pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
+pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<(), DaemonError> {
     if !fs::path_entry_exists(paths.run())? {
-        return require_runtimes_stopped(&paths);
+        return require_runtimes_stopped(paths);
     }
     require_directory(paths.run())?;
-    let _jobs_lock = state::JobsLock::acquire(&paths)?;
-    let records = runtime_records(&paths)?;
+    let _jobs_lock = state::JobsLock::acquire(paths)?;
+    let records = runtime_records(paths)?;
     let mut failures = Vec::new();
     let mut stopped_subjects = BTreeSet::new();
     // A published monitor record is enough even when the runtime metadata was never written.
-    for subject in monitor::recorded_monitor_subjects(&paths)? {
-        match supervisor::stop_monitored_for_shutdown(&paths, &subject).await {
+    for subject in monitor::recorded_monitor_subjects(paths)? {
+        match supervisor::stop_monitored_for_shutdown(paths, &subject).await {
             Ok(true) => {
                 stopped_subjects.insert(subject);
             }
@@ -192,9 +186,9 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
     }
     // Only proofs remain once a monitored runtime is gone; one still running keeps them.
     for metadata_path in records {
-        let subject = monitor_subject(&paths, &metadata_path)?;
+        let subject = monitor_subject(paths, &metadata_path)?;
         if let Err(error) = remove_record_without_monitor(
-            &paths,
+            paths,
             &metadata_path,
             &subject,
             stopped_subjects.contains(&subject),
@@ -203,7 +197,7 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
         }
     }
     if failures.is_empty() {
-        require_runtimes_stopped(&paths)
+        require_runtimes_stopped(paths)
     } else {
         Err(DaemonError::RuntimeStopFailures { failures })
     }
@@ -238,23 +232,19 @@ fn shutdown_reservation_error(error: StateError) -> DaemonError {
 /// Stops the recorded Gateway, so it no longer holds ports 80 and 443 when launchd opens them for
 /// a newly loaded LaunchAgent. The caller must verify daemon termination first; the next daemon
 /// starts a fresh Gateway on the new sockets.
-pub fn stop_recorded_gateway_blocking(paths: PvPaths) -> Result<(), DaemonError> {
-    super::build_runtime()?.block_on(stop_recorded_gateway(paths))
-}
-
-async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
+pub async fn stop_recorded_gateway(paths: &PvPaths) -> Result<(), DaemonError> {
     if !fs::path_entry_exists(paths.run())? {
         return Ok(());
     }
     let metadata_path = paths.gateway_runtime_metadata();
-    let subject = monitor_subject(&paths, &metadata_path)?;
+    let subject = monitor_subject(paths, &metadata_path)?;
     // A monitor that is still starting holds the listeners and its reservation before it publishes
     // the record a stop needs, so stop until no monitor holds the reservation.
     let deadline = Deadline::after(&GATEWAY_MONITOR_START);
     let mut stop_proven = false;
     loop {
-        stop_proven |= supervisor::stop_monitored_for_shutdown(&paths, &subject).await?;
-        match MonitorReservation::acquire(&paths, &subject) {
+        stop_proven |= supervisor::stop_monitored_for_shutdown(paths, &subject).await?;
+        match MonitorReservation::acquire(paths, &subject) {
             Ok(_reservation) => break,
             Err(StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
                 clock::poll(MONITOR_POLL_INTERVAL).await;
@@ -263,7 +253,7 @@ async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
         }
     }
 
-    remove_record_without_monitor(&paths, &metadata_path, &subject, stop_proven)
+    remove_record_without_monitor(paths, &metadata_path, &subject, stop_proven)
 }
 
 fn remove_record_without_monitor(

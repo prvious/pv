@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use insta::assert_debug_snapshot;
 use resources::testing::{FixtureArtifact, manifest_document, single_track};
 use resources::{
@@ -84,7 +84,7 @@ fn latest_selection_reports_revoked_newest_fallback() -> Result<()> {
 
         let revoked = manifest
             .select_artifact(&resource, &track, &revoked_version, target)?
-            .ok_or_else(|| anyhow::anyhow!("expected to find the revoked artifact"))?;
+            .context("expected to find the revoked artifact")?;
         assert_eq!(revoked.revocation_state().reason(), Some("bad package"));
         assert_eq!(
             revoked_latest.revocation_state(),

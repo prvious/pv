@@ -316,14 +316,14 @@ fn artifact_subject(artifact: &resources::ManifestArtifact) -> String {
 }
 
 pub(crate) async fn run_job(
-    paths: PvPaths,
     gateway_listeners: &GatewayListenerHolder,
-    queue: ReconciliationQueue,
+    queue: Arc<ReconciliationQueue>,
     mut transport: DaemonTransport<LocalStream>,
     kind: &str,
     scope: &str,
     runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
+    let paths = &queue.paths;
     let request = match QueueRequest::foreground(kind, scope) {
         Ok(request) => request,
         Err(message) => {
@@ -332,39 +332,34 @@ pub(crate) async fn run_job(
     };
     let mut restart = None;
     let admission = match &request {
-        QueueRequest::Reconcile(scope) => {
-            enqueue_foreground_reconciliation_job(&paths, &queue, scope)
-        }
+        QueueRequest::Reconcile(scope) => enqueue_foreground_reconciliation_job(&queue, scope),
         QueueRequest::RestartResource(ReconciliationScope::Resource { name, track }) => {
-            let mut database = Database::open(&paths)?;
-            let result = queue.enqueue_with(&paths, request.clone(), |kind, scope| {
+            let mut database = Database::open(paths)?;
+            let result = queue.enqueue_with(request.clone(), |kind, scope| {
                 if name.as_str() == "php" {
-                    require_php_restart_eligible(&paths, &database, track.as_str())?;
+                    require_php_restart_eligible(paths, &database, track.as_str())?;
                 } else {
                     require_resource_restart_eligible(
-                        &paths,
+                        paths,
                         &database,
                         name.as_str(),
                         track.as_str(),
                     )?;
                 }
                 let job = database.start_job(kind, scope)?;
-                structured_log::job_started(&paths, &job.id, kind, scope);
+                structured_log::job_started(paths, &job.id, kind, scope);
                 Ok(job.id)
             });
             restart = Some((database, name, track));
             result
         }
-        _ => queue.enqueue(&paths, request.clone()),
+        _ => queue.enqueue(request.clone()),
     };
     let queued = match admission {
         Ok(EnqueueResult::Queued(queued)) => queued,
-        Ok(EnqueueResult::Coalesced(existing)) => {
+        Ok(EnqueueResult::Coalesced(job_id)) => {
             let response = if kind == "reconcile" {
-                DaemonResponse::accepted(
-                    "reconciliation already queued or running",
-                    existing.job_id(),
-                )
+                DaemonResponse::accepted("reconciliation already queued or running", job_id)
             } else {
                 DaemonResponse::error(format!("{kind} already queued or running"))
             };
@@ -404,7 +399,6 @@ pub(crate) async fn run_job(
         wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
     let Some((mut database, name, track)) = restart else {
         let result = stream_foreground_job(
-            &paths,
             &mut transport,
             stream_is_open,
             &running,
@@ -432,10 +426,10 @@ pub(crate) async fn run_job(
     let progress = ResourceRestartProgress(sender);
     let restart = async {
         if name.as_str() == "php" {
-            restart_running_php_workers(&paths, track.as_str(), progress).await
+            restart_running_php_workers(paths, track.as_str(), progress).await
         } else {
             restart_running_resource(
-                &paths,
+                paths,
                 name.as_str(),
                 track.as_str(),
                 runtime_catalog,
@@ -463,13 +457,13 @@ pub(crate) async fn run_job(
     let result = match result {
         Ok(JobSuccess { summary, coverage }) => {
             database.finish_job(job_id, Ok(&summary), &coverage)?;
-            structured_log::job_completed(&paths, job_id, "restart", scope, &summary);
+            structured_log::job_completed(paths, job_id, "restart", scope, &summary);
             Ok(summary)
         }
         Err(error) => {
             let error = error.to_string();
             database.fail_job(job_id, &error)?;
-            structured_log::job_failed(&paths, job_id, "restart", scope, &error);
+            structured_log::job_failed(paths, job_id, "restart", scope, &error);
             Err(error)
         }
     };
@@ -480,29 +474,6 @@ pub(crate) async fn run_job(
     };
     running.finish();
     streamed
-}
-
-#[cfg(test)]
-pub(crate) async fn run_background_reconciliation_job(
-    paths: PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    queue: ReconciliationQueue,
-    scope: ReconciliationScope,
-    runtime_catalog: &RuntimeCatalog,
-) -> Result<(), DaemonError> {
-    let Some(EnqueueResult::Queued(queued)) =
-        enqueue_background_reconciliation_job(&paths, &queue, scope)?
-    else {
-        return Ok(());
-    };
-    complete_queued_background_reconciliation_job(
-        &paths,
-        gateway_listeners,
-        queued,
-        runtime_catalog,
-    )
-    .await
-    .map_err(JobError::into_error)
 }
 
 pub(crate) enum JobError {
@@ -532,19 +503,16 @@ impl JobError {
 }
 
 pub(crate) fn enqueue_background_reconciliation_job(
-    paths: &PvPaths,
-    queue: &ReconciliationQueue,
+    queue: &Arc<ReconciliationQueue>,
     scope: ReconciliationScope,
 ) -> Result<Option<EnqueueResult>, DaemonError> {
     if let ReconciliationScope::Project { id } = &scope
-        && !project_exists(paths, id.as_str())?
+        && !project_exists(&queue.paths, id.as_str())?
     {
         return Ok(None);
     }
 
-    queue
-        .enqueue(paths, QueueRequest::Reconcile(scope))
-        .map(Some)
+    queue.enqueue(QueueRequest::Reconcile(scope)).map(Some)
 }
 
 fn project_exists(paths: &PvPaths, project_id: &str) -> Result<bool, DaemonError> {
@@ -559,29 +527,26 @@ pub(crate) enum ScheduledReconciliation {
 impl ScheduledReconciliation {
     pub(crate) async fn run(
         self,
-        paths: &PvPaths,
         gateway_listeners: &GatewayListenerHolder,
-        queue: &ReconciliationQueue,
+        queue: &Arc<ReconciliationQueue>,
         runtime_catalog: &RuntimeCatalog,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), JobError> {
+        let paths = &queue.paths;
         let mut waiting_for_jobs_lock = false;
         let queued = loop {
             let admission = match &self {
                 Self::Startup => {
                     // Always drain admission, including on shutdown. An enqueue error still
                     // needs reporting and a queued job must be abandoned by its owner.
-                    let paths = paths.clone();
                     let queue = queue.clone();
-                    tokio::task::spawn_blocking(move || {
-                        queue.enqueue(&paths, QueueRequest::StartupSystem)
-                    })
-                    .await
-                    .map_err(JobError::admission)?
-                    .map(Some)
+                    tokio::task::spawn_blocking(move || queue.enqueue(QueueRequest::StartupSystem))
+                        .await
+                        .map_err(JobError::admission)?
+                        .map(Some)
                 }
                 Self::Debounced(scope) => {
-                    enqueue_background_reconciliation_job(paths, queue, scope.clone())
+                    enqueue_background_reconciliation_job(queue, scope.clone())
                 }
             };
             match admission {
@@ -618,7 +583,6 @@ impl ScheduledReconciliation {
         };
         let startup_shutdown = matches!(self, Self::Startup).then_some(&shutdown);
         complete_running_background_reconciliation_job(
-            paths,
             gateway_listeners,
             running,
             runtime_catalog,
@@ -640,7 +604,6 @@ async fn wait_for_background_turn(
 }
 
 pub(crate) async fn complete_queued_background_reconciliation_job(
-    paths: &PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     queued: QueuedReconciliation,
     runtime_catalog: &RuntimeCatalog,
@@ -648,7 +611,6 @@ pub(crate) async fn complete_queued_background_reconciliation_job(
     let running = queued.wait_for_turn().await;
 
     complete_running_background_reconciliation_job(
-        paths,
         gateway_listeners,
         running,
         runtime_catalog,
@@ -658,14 +620,12 @@ pub(crate) async fn complete_queued_background_reconciliation_job(
 }
 
 async fn complete_running_background_reconciliation_job(
-    paths: &PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     running: RunningReconciliation,
     runtime_catalog: &RuntimeCatalog,
     shutdown: Option<&watch::Receiver<bool>>,
 ) -> Result<(), JobError> {
     let result = complete_job(
-        paths,
         &running,
         runtime_catalog,
         DaemonDownloadProgress::default(),
@@ -682,14 +642,13 @@ async fn complete_running_background_reconciliation_job(
 }
 
 fn enqueue_foreground_reconciliation_job(
-    paths: &PvPaths,
-    queue: &ReconciliationQueue,
+    queue: &Arc<ReconciliationQueue>,
     scope: &ReconciliationScope,
 ) -> Result<EnqueueResult, DaemonError> {
-    require_project_scope_exists(paths, scope)?;
-    let result = queue.enqueue(paths, QueueRequest::Reconcile(scope.clone()))?;
+    require_project_scope_exists(&queue.paths, scope)?;
+    let result = queue.enqueue(QueueRequest::Reconcile(scope.clone()))?;
     if matches!(&result, EnqueueResult::Coalesced(_)) {
-        require_project_scope_exists(paths, scope)?;
+        require_project_scope_exists(&queue.paths, scope)?;
     }
 
     Ok(result)
@@ -744,7 +703,6 @@ where
 }
 
 async fn stream_foreground_job(
-    paths: &PvPaths,
     transport: &mut DaemonTransport<LocalStream>,
     stream_is_open: bool,
     running: &RunningReconciliation,
@@ -786,7 +744,6 @@ async fn stream_foreground_job(
 
     let complete = |progress| async move {
         complete_job(
-            paths,
             running,
             runtime_catalog,
             progress,
@@ -1299,12 +1256,12 @@ impl<'a> ReconciliationJobOptions<'a> {
 }
 
 async fn complete_job(
-    paths: &PvPaths,
     running: &RunningReconciliation,
     runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     options: ReconciliationJobOptions<'_>,
 ) -> Result<String, JobError> {
+    let paths = running.paths();
     let job_id = running.job_id();
     let kind = running.request().kind();
     let update = matches!(running.request(), QueueRequest::UpdateSystem);
@@ -1369,7 +1326,7 @@ async fn complete_job(
         .as_ref()
         .map_or(0, |completed| completed.coverage.len());
     let finalization_timer = phase_log.start(ReconciliationPhase::Finalization, "job");
-    let completion = record_job_result(paths, running, &scope_text, result, failure_subject);
+    let completion = record_job_result(running, &scope_text, result, failure_subject);
     let outcome = PhaseOutcome::from_succeeded(completion.is_ok());
     if update {
         finalization_timer.finish(outcome, &[]);
@@ -1389,12 +1346,12 @@ async fn complete_job(
 }
 
 fn record_job_result(
-    paths: &PvPaths,
     running: &RunningReconciliation,
     scope: &str,
     result: Result<JobSuccess, DaemonError>,
     failure_subject: Option<JobDiagnosticSubject>,
 ) -> Result<String, JobError> {
+    let paths = running.paths();
     let job_id = running.job_id();
     let kind = running.request().kind();
     let update = matches!(running.request(), QueueRequest::UpdateSystem);
@@ -2106,13 +2063,12 @@ pub(crate) fn record_background_reconciliation_error(
 }
 
 #[cfg(test)]
-mod tests {
-
+pub(crate) mod tests {
     use pv_fs::set_mode;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
     use anyhow::Context;
@@ -2131,7 +2087,9 @@ mod tests {
     use resources::{ManagedResourceCommandError, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
-    use state::testing::{php_runtime_input, project_input, rendered_project, test_home};
+    use state::testing::{
+        php_runtime_input, project_input, rendered_project, test_database, test_home,
+    };
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
@@ -2169,12 +2127,12 @@ mod tests {
         discover_system_project_demand, enqueue_background_reconciliation_job,
         enqueue_foreground_reconciliation_job, linked_projects, reconcile_project_env,
         reconcile_project_env_with_runtime_catalog, reconcile_system_projects,
-        record_background_reconciliation_error, run_background_reconciliation_job, run_job,
-        stop_undemanded_system_resource_runtimes, stream_progress,
-        unready_established_resource_projects, wait_for_background_turn, wait_for_foreground_turn,
-        write_job_result,
+        record_background_reconciliation_error, run_job, stop_undemanded_system_resource_runtimes,
+        stream_progress, unready_established_resource_projects, wait_for_background_turn,
+        wait_for_foreground_turn, write_job_result,
     };
     use crate::project_env::ProjectApplyStage;
+    use crate::reconciliation::tests::queued;
     use crate::reconciliation::{
         EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
     };
@@ -2216,18 +2174,17 @@ mod tests {
         drop(database);
         reconcile_installed_gateway(&paths, &gateway_listeners).await?;
         let worker = supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
-            .ok_or_else(|| anyhow::anyhow!("worker not running after setup"))?;
+            .context("worker not running after setup")?;
         worker.stop(Duration::from_secs(1)).await?;
         write_fixture(&config_path, "php: [\n")?;
         let scope = ReconciliationScope::project(project.id.clone())?;
-        let result = run_background_reconciliation_job(
-            paths.clone(),
+        let (_, result) = background_job(
+            &paths,
             &gateway_listeners,
-            ReconciliationQueue::new(),
             scope,
             &RuntimeCatalog::production()?,
         )
-        .await;
+        .await?;
         let recovered = supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?;
         let worker_recovered = recovered.is_some();
         drop(recovered);
@@ -2271,14 +2228,13 @@ mod tests {
             .project;
         // A valid peer needs the missing FrankenPHP worker during Gateway recovery.
         link_background_test_project(&paths, &tempdir.path().join("peer"), "peer.test")?;
-        let result = run_background_reconciliation_job(
-            paths.clone(),
+        let (_, result) = background_job(
+            &paths,
             &gateway_listeners,
-            ReconciliationQueue::new(),
             ReconciliationScope::project(project.id)?,
             &RuntimeCatalog::production()?,
         )
-        .await;
+        .await?;
         let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
             anyhow::bail!("expected Project and Gateway failures, got {result:?}");
         };
@@ -2422,8 +2378,7 @@ mod tests {
     #[tokio::test]
     async fn targeted_resource_scope_records_exact_partial_and_success_coverage()
     -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = test_database()?;
         let projects = mailpit_projects(tempdir.path(), &mut database)?;
         let [acme, beta, unrelated] = &projects;
         let mut settings = Settings::clone_current();
@@ -2499,7 +2454,7 @@ mod tests {
         );
         let warnings = database
             .project_env_observed_state(&beta.id)?
-            .ok_or_else(|| anyhow::anyhow!("expected recovered Beta observation"))?
+            .context("expected recovered Beta observation")?
             .warnings
             .into_iter()
             .map(|warning| (warning.kind, warning.message))
@@ -2624,30 +2579,17 @@ mod tests {
     async fn targeted_resource_job_fails_when_project_lookup_failure_cannot_be_recorded()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths) = test_home()?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = test_database()?;
         let [acme, beta, unrelated] = mailpit_projects(tempdir.path(), &mut database)?;
         ready_mailpit(&mut database)?;
         let catalog = RuntimeCatalog::without_adapters()?;
         let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
-        let run = || {
-            run_background_reconciliation_job(
-                paths.clone(),
-                &gateway_listeners,
-                ReconciliationQueue::new(),
-                scope.clone(),
-                &catalog,
-            )
-        };
-        run().await?;
+        let run = || background_job(&paths, &gateway_listeners, scope.clone(), &catalog);
+        let (_, result) = run().await?;
+        result?;
         let beta_before = database.project_env_observed_state(&beta.id)?.unwrap();
         assert_eq!(beta_before.status, ProjectEnvObservedStatus::Rendered);
         let beta_env = read_dotenv(&beta)?;
-        let previous_ids = database
-            .recent_jobs()?
-            .into_iter()
-            .map(|job| job.id)
-            .collect::<BTreeSet<_>>();
         write_fixture(&acme.path.join(".env"), PREVIOUS_ENV)?;
         let connection = Connection::open(paths.db().as_std_path())?;
         connection.execute_batch(&format!(
@@ -2659,7 +2601,8 @@ mod tests {
              BEGIN SELECT RAISE(FAIL, 'fixture rejected Project lookup failure observation'); END;",
             acme.id, beta.id, beta.id,
         ))?;
-        let error = run().await.unwrap_err();
+        let (job, result) = run().await?;
+        let error = result.unwrap_err();
         assert!(
             matches!(&error,
                 DaemonError::ProjectEnvFailureRecordingFailed { project_id, reconciliation, recording }
@@ -2669,20 +2612,6 @@ mod tests {
             ),
             "{error:?}"
         );
-        let jobs = database
-            .recent_jobs()?
-            .into_iter()
-            .filter(|job| !previous_ids.contains(&job.id))
-            .collect::<Vec<_>>();
-        let [job] = jobs.as_slice() else {
-            return Err(anyhow::anyhow!(
-                "expected one new reconciliation job: {jobs:#?}"
-            ));
-        };
-        assert_eq!(job.kind, "reconcile");
-        assert_eq!(job.scope, "resource:mailpit:1.0");
-        assert_eq!(job.status, JobStatus::Failed);
-        assert_eq!(job.error, Some(error.to_string()));
         let covered: i64 = connection.query_row(
             "SELECT COUNT(*) FROM job_diagnostic_outcomes WHERE job_id = ?1 AND outcome = 'success'",
             [&job.id], |row| row.get(0)
@@ -2918,8 +2847,7 @@ mod tests {
 
     #[test]
     fn system_coverage_excludes_failed_projects_and_their_resources() -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = test_database()?;
         let successful_path = tempdir.path().join("successful");
         let successful =
             database.link_project(project_input(&successful_path, "successful.test", None))?;
@@ -3510,9 +3438,7 @@ mod tests {
             let job_id = "system-cleanup-failure-test";
             let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id).await;
 
-            let error = result
-                .err()
-                .ok_or_else(|| anyhow::anyhow!("expected cleanup failure"))?;
+            let error = result.err().context("expected cleanup failure")?;
             if fail_gateway {
                 let DaemonError::SystemReconciliationFailures { failures } = error else {
                     anyhow::bail!("expected both cleanup and Gateway errors: {error}");
@@ -3550,8 +3476,7 @@ mod tests {
 
     #[test]
     fn discovery_is_read_only_and_combines_shared_and_last_valid_demand() -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = test_database()?;
         for name in ["first", "second"] {
             link_named_project(&paths, tempdir.path(), name, MAILPIT_PROJECT)?;
         }
@@ -3704,8 +3629,7 @@ mod tests {
     #[tokio::test]
     async fn resource_scoped_reconciliation_stages_project_apply_around_resources()
     -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = test_database()?;
         // Desired but missing, and unrelated to the scope, so it must not be installed here.
         database.record_managed_resource_track_desired(
             "redis",
@@ -3800,7 +3724,7 @@ mod tests {
         let finalization = events
             .iter()
             .find(|event| event["phase"] == "finalization")
-            .ok_or_else(|| anyhow::anyhow!("missing finalization phase"))?;
+            .context("missing finalization phase")?;
         assert_eq!(finalization["outcome"], "failed");
         assert_phase_time_within_execution(&events)
     }
@@ -4342,7 +4266,7 @@ mod tests {
         // Admission and writes can take hundreds of milliseconds on a busy runner.
         let line = real::timeout(Duration::from_secs(10), reader.next())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("job stream ended early"))??;
+            .context("job stream ended early")??;
         Ok(serde_json::from_str(&line)?)
     }
 
@@ -4583,9 +4507,9 @@ mod tests {
     async fn duplicate_foreground_requests_only_share_reconciliation_job_ids() -> anyhow::Result<()>
     {
         let (_tempdir, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
-        let _update = queued(queue.enqueue(&paths, QueueRequest::UpdateSystem)?)?;
-        let reconcile = queue_system(&paths, &queue)?;
+        let queue = ReconciliationQueue::new(paths.clone(), None);
+        let _update = queued(queue.enqueue(QueueRequest::UpdateSystem)?)?;
+        let reconcile = queue_system(&queue)?;
         let listeners = test_gateway_listeners()?;
         let catalog = RuntimeCatalog::production()?;
         for (kind, expected) in [
@@ -4607,7 +4531,6 @@ mod tests {
         ] {
             let (client, server) = UnixStream::pair()?;
             let duplicate = run_job(
-                paths.clone(),
                 &listeners,
                 queue.clone(),
                 protocol::transport(server),
@@ -4696,8 +4619,8 @@ mod tests {
     #[test]
     fn abandonment_failure_writes_structured_daemon_log() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
-        let waiting = queue_system(&paths, &queue)?;
+        let queue = ReconciliationQueue::new(paths.clone(), None);
+        let waiting = queue_system(&queue)?;
         let job_id = waiting.job_id().to_owned();
         Connection::open(paths.db().as_std_path())?
             .execute("DELETE FROM jobs WHERE id = ?1", [&job_id])?;
@@ -4714,17 +4637,12 @@ mod tests {
 
     #[tokio::test]
     async fn background_reconciliation_rejects_jobs_lock_without_job() -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
         let (_tempdir, paths) = test_home()?;
         let jobs_lock = JobsLock::acquire(&paths)?;
-        let result = run_background_reconciliation_job(
-            paths.clone(),
-            &gateway_listeners,
-            ReconciliationQueue::new(),
+        let result = enqueue_background_reconciliation_job(
+            &ReconciliationQueue::new(paths.clone(), None),
             ReconciliationScope::System,
-            &RuntimeCatalog::production()?,
-        )
-        .await;
+        );
 
         assert!(matches!(
             result,
@@ -4748,9 +4666,8 @@ mod tests {
 
         let result = ScheduledReconciliation::Startup
             .run(
-                &paths,
                 &gateway_listeners,
-                &ReconciliationQueue::new(),
+                &ReconciliationQueue::new(paths.clone(), None),
                 &RuntimeCatalog::production()?,
                 shutdown_receiver,
             )
@@ -4769,25 +4686,21 @@ mod tests {
     async fn background_reconciliation_discards_removed_project_scopes() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths) = test_home()?;
-        Database::open(&paths)?;
-
-        run_background_reconciliation_job(
-            paths.clone(),
-            &gateway_listeners,
-            ReconciliationQueue::new(),
-            ReconciliationScope::project("removed-before-admission")?,
-            &RuntimeCatalog::production()?,
-        )
-        .await?;
+        let queue = ReconciliationQueue::new(paths.clone(), None);
+        assert!(
+            enqueue_background_reconciliation_job(
+                &queue,
+                ReconciliationScope::project("removed-before-admission")?,
+            )?
+            .is_none()
+        );
         assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
 
-        let queue = ReconciliationQueue::new();
-        let running = queue_system(&paths, &queue)?.wait_for_turn().await;
-        let (project_id, waiting) = queue_background_project(&paths, &queue, tempdir.path())?;
+        let running = queue_system(&queue)?.wait_for_turn().await;
+        let (project_id, waiting) = queue_background_project(&queue, tempdir.path())?;
         let job_id = waiting.job_id().to_string();
         Database::open(&paths)?.unlink_project(&project_id)?;
         let foreground_result = enqueue_foreground_reconciliation_job(
-            &paths,
             &queue,
             &ReconciliationScope::project(project_id.clone())?,
         );
@@ -4799,7 +4712,6 @@ mod tests {
         running.finish();
 
         complete_queued_background_reconciliation_job(
-            &paths,
             &gateway_listeners,
             waiting,
             &RuntimeCatalog::production()?,
@@ -4826,13 +4738,12 @@ mod tests {
     #[tokio::test]
     async fn startup_shutdown_wins_ready_queue_handoff() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
-        let blocker = queued(queue.enqueue(
-            &paths,
-            QueueRequest::Reconcile(ReconciliationScope::project("blocker")?),
-        )?)?;
+        let queue = ReconciliationQueue::new(paths.clone(), None);
+        let blocker = queued(queue.enqueue(QueueRequest::Reconcile(
+            ReconciliationScope::project("blocker")?,
+        ))?)?;
         let running = blocker.wait_for_turn().await;
-        let startup = queued(queue.enqueue(&paths, QueueRequest::StartupSystem)?)?;
+        let startup = queued(queue.enqueue(QueueRequest::StartupSystem)?)?;
         let startup_job_id = startup.job_id().to_string();
         let (_sender, mut shutdown_receiver) = watch::channel(true);
         running.finish();
@@ -4849,9 +4760,9 @@ mod tests {
     async fn queued_background_reconciliation_reserves_only_jobs_lock_and_coalesces()
     -> anyhow::Result<()> {
         let (tempdir, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
-        let running = queue_system(&paths, &queue)?.wait_for_turn().await;
-        let (project_id, waiting) = queue_background_project(&paths, &queue, tempdir.path())?;
+        let queue = ReconciliationQueue::new(paths.clone(), None);
+        let running = queue_system(&queue)?.wait_for_turn().await;
+        let (project_id, waiting) = queue_background_project(&queue, tempdir.path())?;
         let update_lock = UpdateLock::acquire(&paths)?;
         assert!(matches!(
             JobsLock::acquire(&paths),
@@ -4860,18 +4771,18 @@ mod tests {
         drop(update_lock);
 
         let scope = ReconciliationScope::project(project_id)?;
-        let repeated = enqueue_background_reconciliation_job(&paths, &queue, scope.clone())?;
-        assert!(
-            matches!(repeated, Some(EnqueueResult::Coalesced(job)) if job.job_id() == waiting.job_id())
-        );
-        run_background_reconciliation_job(
-            paths.clone(),
-            &test_gateway_listeners()?,
-            queue.clone(),
-            scope,
-            &RuntimeCatalog::production()?,
-        )
-        .await?;
+        let repeated = enqueue_background_reconciliation_job(&queue, scope.clone())?;
+        assert!(matches!(repeated, Some(EnqueueResult::Coalesced(id)) if id == waiting.job_id()));
+        let (_sender, shutdown) = watch::channel(false);
+        ScheduledReconciliation::Debounced(scope)
+            .run(
+                &test_gateway_listeners()?,
+                &queue,
+                &RuntimeCatalog::production()?,
+                shutdown,
+            )
+            .await
+            .map_err(JobError::into_error)?;
         assert_eq!(Database::open(&paths)?.recent_jobs()?.len(), 2);
         drop(waiting);
         running.finish();
@@ -4885,11 +4796,11 @@ mod tests {
         let clock = clock::install_fake_for_test();
         for disconnect in [false, true] {
             let (_tempdir, paths) = test_home()?;
-            let queue = ReconciliationQueue::new();
-            let running = queued(queue.enqueue(&paths, QueueRequest::UpdateSystem)?)?
+            let queue = ReconciliationQueue::new(paths.clone(), None);
+            let running = queued(queue.enqueue(QueueRequest::UpdateSystem)?)?
                 .wait_for_turn()
                 .await;
-            let waiting = queue_system(&paths, &queue)?;
+            let waiting = queue_system(&queue)?;
             let id = waiting.job_id().to_string();
             let (client, server) = duplex(if disconnect { 1 } else { 1024 });
             let mut reader = protocol::transport(client);
@@ -4947,11 +4858,10 @@ mod tests {
             ("update", "system", "manifest finalization"),
         ] {
             let (_tempdir, paths) = test_home()?;
-            let queue = ReconciliationQueue::new();
-            let running = queue_system(&paths, &queue)?.wait_for_turn().await;
+            let queue = ReconciliationQueue::new(paths.clone(), None);
+            let running = queue_system(&queue)?.wait_for_turn().await;
             let (client, server) = UnixStream::pair()?;
             let job = run_job(
-                paths.clone(),
                 &listeners,
                 queue,
                 protocol::transport(server),
@@ -4999,9 +4909,8 @@ mod tests {
             let (client, server) = UnixStream::pair()?;
             drop(client);
             run_job(
-                paths.clone(),
                 &listeners,
-                ReconciliationQueue::new(),
+                ReconciliationQueue::new(paths.clone(), None),
                 protocol::transport(server),
                 "reconcile",
                 &scope.to_string(),
@@ -5181,11 +5090,8 @@ mod tests {
         .await
     }
 
-    fn queue_system(
-        paths: &PvPaths,
-        queue: &ReconciliationQueue,
-    ) -> anyhow::Result<QueuedReconciliation> {
-        queued(queue.enqueue(paths, QueueRequest::Reconcile(ReconciliationScope::System))?)
+    fn queue_system(queue: &Arc<ReconciliationQueue>) -> anyhow::Result<QueuedReconciliation> {
+        queued(queue.enqueue(QueueRequest::Reconcile(ReconciliationScope::System))?)
     }
 
     fn link_background_test_project(
@@ -5203,29 +5109,53 @@ mod tests {
     }
 
     fn queue_background_project(
-        paths: &PvPaths,
-        queue: &ReconciliationQueue,
+        queue: &Arc<ReconciliationQueue>,
         root: &Utf8Path,
     ) -> anyhow::Result<(String, QueuedReconciliation)> {
         let id = link_background_test_project(
-            paths,
+            &queue.paths,
             &root.join("queued-project"),
             "queued-project.test",
         )?;
         let scope = ReconciliationScope::project(id.clone())?;
-        let admission = enqueue_background_reconciliation_job(paths, queue, scope)?
-            .ok_or_else(|| anyhow::anyhow!("linked Project was skipped"))?;
+        let admission = enqueue_background_reconciliation_job(queue, scope)?
+            .context("linked Project was skipped")?;
         Ok((id, queued(admission)?))
     }
 
-    fn queued(result: EnqueueResult) -> anyhow::Result<QueuedReconciliation> {
-        match result {
-            EnqueueResult::Queued(queued) => Ok(queued),
-            EnqueueResult::Coalesced(job) => Err(anyhow::anyhow!(
-                "scope unexpectedly coalesced into {}",
-                job.job_id()
-            )),
-        }
+    /// Run one job on a fresh queue and verify the exact record accepted at admission.
+    pub(crate) async fn background_job(
+        paths: &PvPaths,
+        listeners: &GatewayListenerHolder,
+        scope: ReconciliationScope,
+        catalog: &RuntimeCatalog,
+    ) -> anyhow::Result<(JobRecord, Result<(), DaemonError>)> {
+        let database = Database::open(paths)?;
+        let before = database.recent_jobs()?.len();
+        let request = enqueue_background_reconciliation_job(
+            &ReconciliationQueue::new(paths.clone(), None),
+            scope.clone(),
+        )?
+        .context("scope was discarded")?;
+        let queued = queued(request)?;
+        let id = queued.job_id().to_owned();
+        let result = complete_queued_background_reconciliation_job(listeners, queued, catalog)
+            .await
+            .map_err(JobError::into_error);
+        let job = database.job(&id)?.context("missing background job")?;
+        assert_eq!(database.recent_jobs()?.len(), before + 1);
+        assert_eq!(job.kind, "reconcile");
+        assert_eq!(job.scope, scope.to_string());
+        assert_eq!(
+            job.status,
+            if result.is_ok() {
+                JobStatus::Succeeded
+            } else {
+                JobStatus::Failed
+            }
+        );
+        assert_eq!(job.error, result.as_ref().err().map(ToString::to_string));
+        Ok((job, result))
     }
 
     fn installation_failure<T>(
@@ -5274,9 +5204,8 @@ mod tests {
         let listeners = test_gateway_listeners()?;
         let (client, daemon) = UnixStream::pair()?;
         let stream = run_job(
-            paths.clone(),
             &listeners,
-            ReconciliationQueue::new(),
+            ReconciliationQueue::new(paths.clone(), None),
             protocol::transport(daemon),
             kind,
             &scope,
@@ -5432,7 +5361,7 @@ mod tests {
             .iter()
             .find(|event| event["phase"] == "finalization")
             .and_then(|event| event["total_execution_ms"].as_u64())
-            .ok_or_else(|| anyhow::anyhow!("missing finalization total_execution_ms"))?;
+            .context("missing finalization total_execution_ms")?;
 
         assert!(
             phase_total <= total_execution,

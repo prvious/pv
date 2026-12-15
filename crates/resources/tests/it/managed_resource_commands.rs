@@ -1,6 +1,6 @@
 use std::io::ErrorKind;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 
@@ -497,12 +497,12 @@ fn prefetched_update_reports_blockers_and_retries_both_tracks_with_one_download(
         .tracks
         .iter()
         .find(|track| track.resource == rustfs.resource_name().as_str())
-        .ok_or_else(|| anyhow::anyhow!("expected a RustFS update check"))?;
+        .context("expected a RustFS update check")?;
     assert_eq!(checked_rustfs.status, ManagedResourceUpdateStatus::Blocked);
     let check_reason = checked_rustfs
         .reason
         .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("expected a RustFS blocker reason"))?;
+        .context("expected a RustFS blocker reason")?;
     let snapshot =
         commands.manifest_snapshot(AllowCached, &manifest_client, &NoDownloadProgress)?;
     // Mailpit succeeds, but the same bytes are wrong for the shared Redis archive.

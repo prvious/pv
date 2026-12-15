@@ -142,8 +142,8 @@ async fn file_exists(path: &Utf8Path) -> Result<()> {
 }
 
 async fn reconcile(paths: &PvPaths, scope: &str) -> Result<()> {
-    let job = daemon::submit_job(paths.clone(), "reconcile", scope).await?;
-    let completed = wait_for_finished_job(paths, &job.id).await?;
+    let job_id = daemon::submit_job(paths, "reconcile", scope).await?;
+    let completed = wait_for_finished_job(paths, &job_id).await?;
     anyhow::ensure!(
         completed.status == JobStatus::Succeeded,
         "reconciliation failed: {:?}",
@@ -164,7 +164,7 @@ async fn shutdown_after(
 ) -> Result<()> {
     let outcome = checks.await;
     let shutdown = daemon.shutdown().await;
-    let cleanup = daemon::stop_recorded_runtimes(paths.clone()).await;
+    let cleanup = daemon::stop_recorded_runtimes(paths).await;
     anyhow::ensure!(
         shutdown.is_ok() && cleanup.is_ok(),
         "daemon shutdown {shutdown:?}, runtime cleanup {cleanup:?}, test outcome {outcome:?}"
@@ -312,7 +312,7 @@ async fn setup_runs_after_own_apply_when_an_unrelated_project_fails() -> Result<
         assert_eq!(job.status, JobStatus::Failed);
         let project = Database::open(&fixture.paths)?
             .project_by_path(&path)?
-            .ok_or_else(|| anyhow!("ready Project missing"))?;
+            .context("ready Project missing")?;
         assert!(!project.is_held());
         fixture.wait_for_hooks(1, JobStatus::Succeeded).await?;
         Ok(())
@@ -503,7 +503,7 @@ async fn queued_setup_is_recorded_and_interrupted_startup_keeps_its_log_path() -
     with_daemon(&fixture.paths, async {
         let job = Database::open(&fixture.paths)?
             .job(&lost.id)?
-            .ok_or_else(|| anyhow!("lost hook job missing"))?;
+            .context("lost hook job missing")?;
         assert_eq!(job.status, JobStatus::Failed);
         assert!(
             job.error
@@ -535,7 +535,7 @@ async fn removed_worktree_stops_its_hook_before_removing_the_project_and_logs() 
             .hook_jobs()?
             .into_iter()
             .find(|job| job.scope == format!("project:{}", project.id))
-            .ok_or_else(|| anyhow!("setup job missing"))?;
+            .context("setup job missing")?;
         state::fs::delete_dir_all(&fixture.source.path.join(".git/worktrees/removed"))?;
         eventually(|| {
             Ok(Database::open(&fixture.paths)?
@@ -547,7 +547,7 @@ async fn removed_worktree_stops_its_hook_before_removing_the_project_and_logs() 
         assert!(!process_is_alive(pid)?);
         let job = Database::open(&fixture.paths)?
             .job(&setup_job.id)?
-            .ok_or_else(|| anyhow!("setup job missing"))?;
+            .context("setup job missing")?;
         assert_eq!(job.status, JobStatus::Failed);
         assert!(!fixture.paths.project_hook_log(&project.id).exists());
         assert!(
@@ -656,7 +656,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
         daemon::RunningDaemon::start(fixture.paths.clone(), crate::host::test_host()?).await?;
     shutdown_after(daemon, &fixture.paths, async {
         file_exists(&path.join("started")).await?;
-        let project = Database::open(&fixture.paths)?.project_by_path(&path)?.ok_or_else(|| anyhow!("worktree Project missing"))?;
+        let project = Database::open(&fixture.paths)?.project_by_path(&path)?.context("worktree Project missing")?;
         let allocation = Database::open(&fixture.paths)?.resource_allocations(&project.id, "postgres")?.remove(0);
         let database_file = fixture.paths.resource_data_dir("postgres", "18").join("databases").join(allocation.generated_name);
         assert!(database_file.exists());

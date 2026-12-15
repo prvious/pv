@@ -236,14 +236,11 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
         let gateway_config = fake_admin_current_bytes(&paths.gateway_root_config())?;
         let gateway_loads = fake_admin_load_bodies(&paths.gateway_root_config())?;
         let assigned_ports = database.assigned_ports()?;
-        let restart = |track: &'static str| {
-            let paths = paths.clone();
-            tokio::task::spawn_blocking(move || {
-                daemon::run_job_blocking(paths, "restart", &format!("resource:php:{track}"))
-            })
+        let restart = async |track: &str| {
+            daemon::run_job(paths, "restart", &format!("resource:php:{track}"), &mut ()).await
         };
 
-        let Err(no_workers) = restart("8.3").await? else {
+        let Err(no_workers) = restart("8.3").await else {
             bail!("no worker runs on PHP 8.3");
         };
         assert!(matches!(&no_workers, DaemonError::DaemonRejected { .. }));
@@ -260,7 +257,7 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
             &defaults.conf_dir.join("extra.ini"),
             "display_errors = On\n",
         )?;
-        let completed = restart("8.4").await??;
+        let completed = restart("8.4").await?;
         let replacement_workers = capture_workers()?;
         assert_ne!(replacement_workers[0], original_workers[0]);
         assert_ne!(replacement_workers[1], original_workers[1]);
@@ -273,7 +270,7 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
 
         let readiness_failure = readiness_marker(paths, "8.4", "fail");
         write_fixture(&readiness_failure, "")?;
-        let Err(failure) = restart("8.4").await? else {
+        let Err(failure) = restart("8.4").await else {
             bail!("the base worker exited during readiness");
         };
         assert!(matches!(&failure, DaemonError::DaemonRejected { .. }));
@@ -316,8 +313,8 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
         );
 
         fs::remove_file(&readiness_failure)?;
-        let reconciliation = daemon::submit_job(paths.clone(), "reconcile", "system").await?;
-        let recovered = wait_for_finished_job(paths, &reconciliation.id).await?;
+        let reconciliation_id = daemon::submit_job(paths, "reconcile", "system").await?;
+        let recovered = wait_for_finished_job(paths, &reconciliation_id).await?;
         assert_eq!(recovered.status, JobStatus::Succeeded, "{recovered:?}");
         assert_eq!(
             database
@@ -358,13 +355,13 @@ async fn php_restart_refuses_a_pending_worker_configuration_change() -> Result<(
         // Fall back to the Project directory without queuing a config file watch event.
         fs::delete_dir_all(&project.path.join("public"))?;
         pv_fake::write_gateway_control(&worker_config, json!({"load_statuses": [422]}))?;
-        let reconciliation = daemon::submit_job(paths.clone(), "reconcile", "system").await?;
-        let rejected = wait_for_finished_job(paths, &reconciliation.id).await?;
+        let reconciliation_id = daemon::submit_job(paths, "reconcile", "system").await?;
+        let rejected = wait_for_finished_job(paths, &reconciliation_id).await?;
         assert_eq!(rejected.status, JobStatus::Failed, "{rejected:?}");
         assert_eq!(fs::read_to_string(&fragment)?, previous_fragment);
         assert_eq!(fake_admin_load_bodies(&worker_config)?.len(), 1);
 
-        let refusal = daemon::submit_job(paths.clone(), "restart", "resource:php:8.4").await;
+        let refusal = daemon::submit_job(paths, "restart", "resource:php:8.4").await;
         let Err(DaemonError::DaemonRejected { message }) = refusal else {
             bail!("expected the daemon to refuse the PHP restart, got {refusal:?}");
         };
@@ -394,10 +391,10 @@ async fn php_restart_refuses_or_skips_a_pair_pending_removal() -> Result<()> {
         let original_pids = workers.iter().map(|path| runtime_pid(path))
             .collect::<Result<Vec<_>>>()?;
         write_fixture(readiness_gate, "")?;
-        let blocker = daemon::submit_job(paths.clone(), "restart", "resource:php:8.5").await?;
-        let pending = daemon::submit_job(paths.clone(), "restart", "resource:php:8.4").await?;
+        let blocker_id = daemon::submit_job(paths, "restart", "resource:php:8.5").await?;
+        let pending_id = daemon::submit_job(paths, "restart", "resource:php:8.4").await?;
         assert_eq!(
-            database.job(&blocker.id)?.context("missing blocking restart")?.status,
+            database.job(&blocker_id)?.context("missing blocking restart")?.status,
             JobStatus::Running
         );
         database.record_managed_resource_tracks_removal_intent(
@@ -406,10 +403,10 @@ async fn php_restart_refuses_or_skips_a_pair_pending_removal() -> Result<()> {
             true,
         )?;
         fs::remove_file(readiness_gate)?;
-        let blocker = wait_for_finished_job(paths, &blocker.id).await?;
+        let blocker = wait_for_finished_job(paths, &blocker_id).await?;
         assert_eq!(blocker.status, JobStatus::Succeeded, "{blocker:?}");
-        let skipped = wait_for_finished_job(paths, &pending.id).await?;
-        let refusal = daemon::submit_job(paths.clone(), "restart", "resource:php:8.4").await;
+        let skipped = wait_for_finished_job(paths, &pending_id).await?;
+        let refusal = daemon::submit_job(paths, "restart", "resource:php:8.4").await;
         let Err(DaemonError::DaemonRejected { message }) = refusal else {
             bail!("expected the daemon to refuse the PHP restart, got {refusal:?}; queued job: {skipped:?}");
         };
@@ -1765,7 +1762,7 @@ async fn gateway_reconciliation_preserves_project_fragments_for_invalid_project_
     let database = Database::open(&paths)?;
     let observed = database
         .project_env_observed_state(&project.id)?
-        .ok_or_else(|| anyhow::anyhow!("expected Project env observed failure"))?;
+        .context("expected Project env observed failure")?;
     drop(database);
     let gateway_root_config = fs::read_to_string(&paths.gateway_root_config())?;
 
@@ -1884,7 +1881,7 @@ async fn gateway_reconciliation_skips_invalid_project_without_preserved_fragment
     let database = Database::open(&paths)?;
     let observed = database
         .project_env_observed_state(&broken.id)?
-        .ok_or_else(|| anyhow::anyhow!("expected Project env observed failure"))?;
+        .context("expected Project env observed failure")?;
     assert!(matches!(
         observed.status,
         state::ProjectEnvObservedStatus::Failed

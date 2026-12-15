@@ -45,9 +45,8 @@ const REQUEST_LINE_TIMEOUT: Limit = Limit::new("daemon request line", Duration::
 
 #[derive(Clone)]
 struct ServerJobs {
-    paths: PvPaths,
     gateway_listeners: Arc<GatewayListenerHolder>,
-    queue: ReconciliationQueue,
+    queue: Arc<ReconciliationQueue>,
     runtime_catalog: Arc<RuntimeCatalog>,
 }
 
@@ -66,16 +65,15 @@ pub(crate) async fn serve(
     let mut connections = JoinSet::new();
     let mut background_tasks = JoinSet::new();
     let hooks = DaemonHooks::new(paths.clone());
-    let queue = ReconciliationQueue::watching_project_configs(
-        project_config_watcher.clone(),
-        hooks.clone(),
-    );
     let jobs = ServerJobs {
-        paths,
         gateway_listeners,
-        queue,
+        queue: ReconciliationQueue::new(
+            paths,
+            Some((project_config_watcher.clone(), hooks.clone())),
+        ),
         runtime_catalog,
     };
+    let paths = &jobs.queue.paths;
     let (background_shutdown, startup_shutdown_receiver) = watch::channel(false);
     let mut startup_task = Some(tokio::spawn(
         jobs.clone()
@@ -131,7 +129,7 @@ pub(crate) async fn serve(
             }
             Some(result) = OptionFuture::from(startup_task.as_mut()) => {
                 startup_task = None;
-                if let Err(error) = handle_startup_task_result(&jobs.paths, result) {
+                if let Err(error) = handle_startup_task_result(paths, result) {
                     break Err(error);
                 }
                 next_health_scan = Some(recovery_backoff.next_scan_at(clock::now()));
@@ -147,18 +145,18 @@ pub(crate) async fn serve(
                         }
                     }
                     Ok(Err(error)) => {
-                        structured_log::runtime_health_scan_failed(&jobs.paths, &error.to_string());
+                        structured_log::runtime_health_scan_failed(paths, &error.to_string());
                     }
                     Err(error) if error.is_panic() => break Err(error.into()),
                     Err(error) => {
-                        structured_log::runtime_health_scan_failed(&jobs.paths, &error.to_string());
+                        structured_log::runtime_health_scan_failed(paths, &error.to_string());
                     }
                 }
                 next_health_scan = Some(recovery_backoff.next_scan_at(now));
             }
             Some(()) = OptionFuture::from(health_timer) => {
                 next_health_scan = None;
-                let health_paths = jobs.paths.clone();
+                let health_paths = paths.clone();
                 let health_runtime_catalog = jobs.runtime_catalog.clone();
                 let health_hooks = hooks.clone();
                 let gateway_ports = jobs.gateway_listeners.source().ports();
@@ -182,7 +180,7 @@ pub(crate) async fn serve(
                 }));
             }
             Some(scope) = background_scope_receiver.recv() => {
-                let paths = jobs.paths.clone();
+                let queue = jobs.queue.clone();
                 let scope_text = scope.to_string();
                 let job = jobs.clone().scheduled(
                     ScheduledReconciliation::Debounced(scope),
@@ -190,7 +188,7 @@ pub(crate) async fn serve(
                 );
                 background_tasks.spawn(async move {
                     let _result =
-                        handle_background_reconciliation_result(&paths, &scope_text, job.await);
+                        handle_background_reconciliation_result(&queue.paths, &scope_text, job.await);
                 });
             }
             accepted = listener.accept() => match accepted {
@@ -225,7 +223,7 @@ pub(crate) async fn serve(
     }
     background_shutdown.send_replace(true);
     let startup_result = match startup_task {
-        Some(task) => handle_startup_task_result(&jobs.paths, task.await),
+        Some(task) => handle_startup_task_result(paths, task.await),
         None => Ok(()),
     };
     connections.abort_all();
@@ -243,7 +241,7 @@ pub(crate) async fn serve(
         if let Err(error) = secondary {
             if result.is_err() {
                 structured_log::runtime_config_cleanup_failed(
-                    &jobs.paths,
+                    paths,
                     "daemon shutdown",
                     &error.to_string(),
                 );
@@ -256,15 +254,14 @@ pub(crate) async fn serve(
 }
 
 fn enqueue_runtime_recovery_job(
-    paths: &PvPaths,
-    queue: &ReconciliationQueue,
+    queue: &Arc<ReconciliationQueue>,
     recovery_backoff: &mut RuntimeRecoveryBackoff,
     now: Instant,
     scan: &RuntimeHealthScan,
     scope: &ReconciliationScope,
 ) -> Result<Option<EnqueueResult>, JobError> {
-    let result = enqueue_background_reconciliation_job(paths, queue, scope.clone())
-        .map_err(JobError::admission)?;
+    let result =
+        enqueue_background_reconciliation_job(queue, scope.clone()).map_err(JobError::admission)?;
     if matches!(&result, Some(EnqueueResult::Queued(_))) {
         recovery_backoff.record_accepted_recovery(now, scan, scope);
     }
@@ -329,7 +326,6 @@ impl ServerJobs {
     ) -> Result<(), JobError> {
         request
             .run(
-                &self.paths,
                 &self.gateway_listeners,
                 &self.queue,
                 &self.runtime_catalog,
@@ -345,7 +341,7 @@ impl ServerJobs {
         now: Instant,
         scan: &RuntimeHealthScan,
     ) {
-        let paths = &self.paths;
+        let paths = &self.queue.paths;
         for error in &scan.errors {
             structured_log::runtime_health_probe_failed(
                 paths,
@@ -362,19 +358,18 @@ impl ServerJobs {
         }
         for scope in backoff.scopes_due(now, scan) {
             let scope_text = scope.to_string();
-            match enqueue_runtime_recovery_job(paths, &self.queue, backoff, now, scan, &scope) {
+            match enqueue_runtime_recovery_job(&self.queue, backoff, now, scan, &scope) {
                 Ok(Some(EnqueueResult::Queued(queued))) => {
                     let jobs = self.clone();
                     tasks.spawn(async move {
                         let result = complete_queued_background_reconciliation_job(
-                            &jobs.paths,
                             &jobs.gateway_listeners,
                             queued,
                             &jobs.runtime_catalog,
                         )
                         .await;
                         let _result = handle_background_reconciliation_result(
-                            &jobs.paths,
+                            &jobs.queue.paths,
                             &scope_text,
                             result,
                         );
@@ -427,7 +422,6 @@ impl ServerJobs {
             DaemonCommand::Health => DaemonResponse::ok("daemon healthy"),
             DaemonCommand::RunJob { kind, scope } => {
                 return run_job(
-                    self.paths,
                     &self.gateway_listeners,
                     self.queue,
                     transport,
@@ -438,8 +432,9 @@ impl ServerJobs {
                 .await;
             }
             DaemonCommand::ManagedResourceUpdateCheck => {
+                let paths = self.queue.paths.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    crate::managed_resources::update_check(self.paths, &self.runtime_catalog)
+                    crate::managed_resources::update_check(paths, &self.runtime_catalog)
                 })
                 .await?;
                 match result {
@@ -550,7 +545,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use anyhow::{Result, anyhow};
+    use anyhow::{Context, Result, anyhow};
     use platform::clock::{self, real};
 
     use state::testing::{project_input, test_home};
@@ -595,7 +590,7 @@ mod tests {
             gateway_listeners.source().ports(),
         )
         .await?;
-        let queue = ReconciliationQueue::new();
+        let queue = ReconciliationQueue::new(paths.clone(), None);
         let mut backoff = RuntimeRecoveryBackoff::default();
         let detected_at = clock::now();
         assert!(backoff.scopes_due(detected_at, &scan).is_empty());
@@ -605,16 +600,10 @@ mod tests {
             .scopes_due(first_attempt_at, &scan)
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow!("expected a due runtime recovery scope"))?;
-        let first_result = enqueue_runtime_recovery_job(
-            &paths,
-            &queue,
-            &mut backoff,
-            first_attempt_at,
-            &scan,
-            &scope,
-        )
-        .map_err(JobError::into_error)?;
+            .context("expected a due runtime recovery scope")?;
+        let first_result =
+            enqueue_runtime_recovery_job(&queue, &mut backoff, first_attempt_at, &scan, &scope)
+                .map_err(JobError::into_error)?;
         let Some(EnqueueResult::Queued(first_queued)) = first_result else {
             return Err(anyhow!("expected the first recovery to be queued"));
         };
@@ -625,15 +614,8 @@ mod tests {
 
         let coalesced_at = first_attempt_at + Duration::from_secs(5);
         assert!(matches!(
-            enqueue_runtime_recovery_job(
-                &paths,
-                &queue,
-                &mut backoff,
-                coalesced_at,
-                &scan,
-                &scope,
-            )
-            .map_err(JobError::into_error)?,
+            enqueue_runtime_recovery_job(&queue, &mut backoff, coalesced_at, &scan, &scope,)
+                .map_err(JobError::into_error)?,
             Some(EnqueueResult::Coalesced(_))
         ));
         assert_eq!(
@@ -645,7 +627,7 @@ mod tests {
         let jobs_lock = JobsLock::acquire(&paths)?;
         let rejected_at = coalesced_at + Duration::from_secs(1);
         assert!(matches!(
-            enqueue_runtime_recovery_job(&paths, &queue, &mut backoff, rejected_at, &scan, &scope,),
+            enqueue_runtime_recovery_job(&queue, &mut backoff, rejected_at, &scan, &scope,),
             Err(JobError::Admission(_))
         ));
         assert_eq!(
@@ -656,7 +638,7 @@ mod tests {
 
         let accepted_at = rejected_at + Duration::from_secs(1);
         assert!(matches!(
-            enqueue_runtime_recovery_job(&paths, &queue, &mut backoff, accepted_at, &scan, &scope,)
+            enqueue_runtime_recovery_job(&queue, &mut backoff, accepted_at, &scan, &scope,)
                 .map_err(JobError::into_error)?,
             Some(EnqueueResult::Queued(_))
         ));
@@ -669,7 +651,7 @@ mod tests {
         Database::open(&paths)?.unlink_project(&project.id)?;
         let obsolete_at = accepted_at + Duration::from_secs(15);
         assert!(
-            enqueue_runtime_recovery_job(&paths, &queue, &mut backoff, obsolete_at, &scan, &scope,)
+            enqueue_runtime_recovery_job(&queue, &mut backoff, obsolete_at, &scan, &scope,)
                 .map_err(JobError::into_error)?
                 .is_none()
         );
@@ -709,11 +691,11 @@ mod tests {
             let project =
                 link_named_project(&paths, tempdir.path(), "invalid-project", "php: [\n")?;
             let lock = JobsLock::acquire(&paths)?;
-            let queue = ReconciliationQueue::new();
+            let queue = ReconciliationQueue::new(paths.clone(), None);
             let (shutdown, receiver) = watch::channel(false);
             let catalog = RuntimeCatalog::production()?;
             let job = ScheduledReconciliation::Debounced(ReconciliationScope::project(project.id)?);
-            let run = job.run(&paths, &gateway_listeners, &queue, &catalog, receiver);
+            let run = job.run(&gateway_listeners, &queue, &catalog, receiver);
             tokio::pin!(run);
             // Poll through the first admission attempt while the lock is held.
             assert!(futures_util::poll!(&mut run).is_pending());

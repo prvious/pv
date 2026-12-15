@@ -56,7 +56,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     let gateway_listeners = crate::host::test_gateway_listeners()?;
     preserve_gateway_request_result(
         verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await,
-        daemon::stop_recorded_runtimes(paths.clone())
+        daemon::stop_recorded_runtimes(&paths)
             .await
             .map_err(Into::into),
         || real_artifact_diagnostics(&paths, &worker_runtime_keys),
@@ -154,19 +154,14 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         Ok(())
     }.await;
     let shutdown = daemon.shutdown().await;
-    let stop = daemon::stop_recorded_runtimes(paths.clone()).await;
+    let stop = daemon::stop_recorded_runtimes(&paths).await;
     preserve_gateway_request_result(request, shutdown.and(stop).map_err(Into::into), || {
         real_artifact_diagnostics(&paths, &[])
     })
 }
 
 async fn reconcile(paths: &PvPaths, scope: &str) -> Result<daemon::CompletedJob> {
-    let paths = paths.clone();
-    let scope = scope.to_owned();
-    Ok(
-        tokio::task::spawn_blocking(move || daemon::run_job_blocking(paths, "reconcile", &scope))
-            .await??,
-    )
+    Ok(daemon::run_job(paths, "reconcile", scope, &mut ()).await?)
 }
 
 async fn echo_proxy_request(upstream: TcpListener) -> Result<()> {

@@ -5,7 +5,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 #[cfg(target_os = "macos")]
@@ -100,7 +100,7 @@ fn process_watch_reports_exec_then_exit_without_reaping() -> Result<()> {
         .0
         .stdin
         .take()
-        .ok_or_else(|| anyhow!("bash stdin was not piped"))?
+        .context("bash stdin was not piped")?
         .write_all(b"go\n")?;
     let exec = wait_for_events(&mut watch, |events| events.exec)?;
     let identity = inspect_child(&mut child)?;
@@ -153,7 +153,7 @@ async fn pidfd_readiness_holds_exact_exit_status_until_the_parent_reaps() -> Res
                 .0
                 .stdin
                 .take()
-                .ok_or_else(|| anyhow!("missing child stdin"))?
+                .context("missing child stdin")?
                 .write_all(b"go\n")?;
         }
         {
@@ -162,7 +162,7 @@ async fn pidfd_readiness_holds_exact_exit_status_until_the_parent_reaps() -> Res
         let status = watch
             .get_mut()
             .try_exit_status()?
-            .ok_or_else(|| anyhow!("missing exit status"))?;
+            .context("missing exit status")?;
         assert_eq!(status.code(), if killed { None } else { Some(37) });
         assert_eq!(status.signal(), killed.then_some(9));
         assert_eq!(watch.get_mut().try_exit_status()?, Some(status));

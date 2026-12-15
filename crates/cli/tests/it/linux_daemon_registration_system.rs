@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use cli::{Environment, ProcessEnvironment, run_with_environment};
+use daemon::{ProtocolCheck, block_on, wait_until_healthy};
 use platform::{DaemonRegistrationConfig, PlatformError};
 use pv_fake::{FakeSettings, Persona, Scenario};
 use serde_json::Value;
@@ -29,7 +30,7 @@ fn systemd_user_registration_preserves_monitors_and_refuses_foreign_units() -> R
     }
     let binary = environment
         .var_os("PV_LINUX_SYSTEM_PV")
-        .ok_or_else(|| anyhow!("PV_LINUX_SYSTEM_PV must name the built pv executable"))?;
+        .context("PV_LINUX_SYSTEM_PV must name the built pv executable")?;
     let binary = Utf8PathBuf::from_path_buf(binary.into())
         .map_err(|path| anyhow!("non-UTF-8 PV executable: {path:?}"))?;
     ensure!(binary.is_absolute(), "PV_LINUX_SYSTEM_PV must be absolute");
@@ -99,7 +100,7 @@ fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -
     environment.enable_daemon_registration(&fixture.unit)?;
     assert_eq!(fs::read_link(&enabled_link)?, fixture.unit);
     environment.restart_daemon_registration()?;
-    daemon::wait_until_healthy_blocking(fixture.paths.clone())?;
+    block_on(wait_until_healthy(&fixture.paths, ProtocolCheck::Current))?;
     let (first_job, monitor) = wait_for_redis_monitor(&fixture.paths, None)?;
     fixture.monitor_record = Some(monitor.clone());
 
@@ -113,7 +114,7 @@ fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -
     let (_, preserved_monitor) = wait_for_redis_monitor(&fixture.paths, None)?;
     assert_eq!(preserved_monitor, monitor);
     environment.restart_daemon_registration()?;
-    daemon::wait_until_healthy_blocking(fixture.paths.clone())?;
+    block_on(wait_until_healthy(&fixture.paths, ProtocolCheck::Current))?;
     let (_, preserved_monitor) = wait_for_redis_monitor(&fixture.paths, Some(&first_job))?;
     assert_eq!(preserved_monitor, monitor);
 
@@ -266,10 +267,7 @@ impl RegistrationFixture {
         fs::write_sensitive_file(&self.unit, &config.render()?)?;
         environment.enable_daemon_registration(&self.unit)?;
         environment.stop_daemon_registration()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(daemon::stop_recorded_runtimes(self.paths.clone()))?;
+        block_on(daemon::stop_recorded_runtimes(&self.paths))?;
         if let Some(record) = &self.monitor_record {
             require_recorded_processes_exited(record)?;
         }

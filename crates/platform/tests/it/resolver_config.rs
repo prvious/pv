@@ -1,6 +1,6 @@
 use std::io::Cursor;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use platform::{
@@ -166,7 +166,7 @@ fn first_certificate_der(certificate_pem: &str) -> Result<Vec<u8>> {
     let certificate = rustls_pemfile::certs(&mut reader)
         .next()
         .transpose()?
-        .ok_or_else(|| anyhow::anyhow!("missing certificate"))?;
+        .context("missing certificate")?;
 
     Ok(certificate.as_ref().to_vec())
 }

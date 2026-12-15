@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use daemon::{block_on, run_job};
 use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ManifestPolicy, ResourceName,
     TargetPlatform, TrackName, TrackSelector,
@@ -110,8 +111,7 @@ pub(crate) fn setup(
         return Ok(ExitCode::FAILURE);
     }
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
-    let completed =
-        ::daemon::run_job_with_events_blocking(paths.clone(), "reconcile", "system", &mut progress);
+    let completed = block_on(run_job(&paths, "reconcile", "system", &mut progress));
     drop(progress);
     let php_default_after_install = if has_php_default {
         Ok(true)

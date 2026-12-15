@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use pv_fake::register_worktree;
@@ -220,7 +220,7 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
     let mut database = Database::open(&fixture.paths)?;
     let removed_project = database
         .project_by_path(&fixture.root.join("worktrees/removed"))?
-        .ok_or_else(|| anyhow!("missing removed Project"))?;
+        .context("missing removed Project")?;
     database.replace_project_resource_allocations(
         &removed_project.id,
         "mysql",
@@ -229,7 +229,7 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
     )?;
     let opted_out_project = database
         .project_by_path(&fixture.root.join("worktrees/opted-out"))?
-        .ok_or_else(|| anyhow!("missing opted-out Project"))?;
+        .context("missing opted-out Project")?;
     database.unlink_project(&opted_out_project.id)?;
     let expected_opt_outs = [(
         source.id.clone(),

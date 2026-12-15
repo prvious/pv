@@ -14,7 +14,7 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use cli::Environment;
-use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, supervisor};
+use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, block_on, supervisor};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
@@ -301,10 +301,7 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
     // A runtime that stopped earlier leaves only its config proofs.
     let retained_proof = resource.metadata_path.clone();
     let mut stopped = RuntimeFixture::start(&paths, resource)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    assert!(runtime.block_on(supervisor::stop_subject(&paths, &retained_proof))?);
+    assert!(block_on(supervisor::stop_subject(&paths, &retained_proof))?);
     stopped.cleanup()?;
     assert!(state::fs::path_entry_exists(&retained_proof)?);
     let mut watch = platform::ProcessExitWatch::new(fixtures[0].descendant_pid()?)?;
@@ -355,11 +352,8 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
     )?;
     let mut runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
     let daemon_record = state::fs::read_to_string(&paths.daemon_process_record())?;
-    let bootstrap_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     assert!(
-        matches!(bootstrap_runtime.block_on(daemon::RunningDaemon::start(paths.clone(), crate::support::test_host()?)),
+        matches!(block_on(daemon::RunningDaemon::start(paths.clone(), crate::support::test_host()?)),
         Err(daemon::DaemonError::RuntimeCleanupUnproven { pid: recorded_pid, .. }) if recorded_pid == pid)
     );
     assert_eq!(

@@ -99,13 +99,12 @@ pub(super) async fn wait_for_succeeded_job_count(
     paths: &PvPaths,
     scope: &str,
     count: usize,
-) -> Result<()> {
+) -> Result<JobRecord> {
     wait_for_jobs(paths, count, |job| {
         job.scope == scope && job.status == JobStatus::Succeeded
     })
     .await
-    .with_context(|| format!("expected {count} succeeded jobs with scope {scope:?}"))?;
-    Ok(())
+    .with_context(|| format!("expected {count} succeeded jobs with scope {scope:?}"))
 }
 
 /// Returns the most recent match once at least `count` jobs match.

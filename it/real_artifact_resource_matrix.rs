@@ -280,10 +280,7 @@ fn setup_track_selector(resource: &str) -> Result<TrackSelector> {
 }
 
 async fn run_reconciliation_job(paths: &PvPaths, scope: &str) -> Result<()> {
-    let paths = paths.clone();
-    let scope = scope.to_owned();
-    tokio::task::spawn_blocking(move || daemon::run_job_blocking(paths, "reconcile", &scope))
-        .await??;
+    daemon::run_job(paths, "reconcile", scope, &mut ()).await?;
     Ok(())
 }
 

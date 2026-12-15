@@ -534,7 +534,7 @@ mod tests {
     use camino::{Utf8Path, Utf8PathBuf};
     use platform::clock::{self, real};
     use pv_fake::Persona;
-    use state::testing::{project_input, test_home};
+    use state::testing::{project_input, test_database, test_home};
     use state::{Database, ManagedResourceDesiredState, PortRequest, ResourceTrack};
     use state::{
         PvPaths,
@@ -679,8 +679,7 @@ mod tests {
             (Failed, "", RUNTIME_RECOVERY_EXHAUSTED),
             (Failed, diagnostic, diagnostic),
         ] {
-            let (_tempdir, paths) = test_home()?;
-            let mut database = Database::open(&paths)?;
+            let (_tempdir, paths, mut database) = test_database()?;
             database.record_runtime_observed_snapshot(subject.clone(), status, Some(message))?;
             let mut backoff = RuntimeRecoveryBackoff::default();
             let mut now = clock::now();
@@ -858,8 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn scanner_reports_workers_without_assigning_missing_ports() -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = test_database()?;
         let id = link_runtime_project(&mut database, tempdir.path(), "health", "8.4")?;
         database.record_managed_resource_track_installed(
             "frankenphp",

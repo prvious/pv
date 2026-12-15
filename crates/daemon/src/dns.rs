@@ -14,76 +14,23 @@ use state::{Database, PortOwner, PortRequest, PvPaths};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream, UdpSocket as TokioUdpSocket};
 use tokio::sync::oneshot;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 
-use crate::{DaemonError, DnsRepair, structured_log};
+use crate::{DaemonError, DaemonTask, DnsRepair, structured_log};
 
 pub const DNS_TTL_SECONDS: u32 = 5;
 const DNS_TCP_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const DNS_BIND_ATTEMPTS: usize = 10;
 const UDP_PACKET_BUFFER_BYTES: usize = 512;
 
-#[derive(Debug)]
-pub struct RunningDnsResolver {
-    shutdown: Option<oneshot::Sender<()>>,
-    task: JoinHandle<Result<(), DaemonError>>,
-}
-
-impl RunningDnsResolver {
-    pub async fn start(paths: PvPaths, dns_repair: DnsRepair) -> Result<Self, DaemonError> {
-        let (udp_socket, tcp_listener) = bind_assigned_dns_sockets(&paths, dns_repair).await?;
-        let (shutdown, shutdown_receiver) = oneshot::channel();
-        let task = tokio::spawn(run_dns_resolver(
-            udp_socket,
-            tcp_listener,
-            shutdown_receiver,
-        ));
-
-        Ok(Self {
-            shutdown: Some(shutdown),
-            task,
-        })
-    }
-
-    pub async fn shutdown(mut self) -> Result<(), DaemonError> {
-        self.signal_shutdown();
-        self.wait_for_completion().await
-    }
-
-    pub async fn wait_for_completion(&mut self) -> Result<(), DaemonError> {
-        (&mut self.task).await?
-    }
-
-    pub(crate) fn signal_shutdown(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_for_test() -> Self {
-        let (shutdown, shutdown_receiver) = oneshot::channel();
-        let task = tokio::spawn(async {
-            let _ = shutdown_receiver.await;
-            Ok(())
-        });
-
-        Self {
-            shutdown: Some(shutdown),
-            task,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn failed_for_test(error: io::Error) -> Self {
-        let (shutdown, _shutdown_receiver) = oneshot::channel();
-        let task = tokio::spawn(async { Err(DaemonError::Io(error)) });
-
-        Self {
-            shutdown: Some(shutdown),
-            task,
-        }
-    }
+pub(super) async fn start(
+    paths: &PvPaths,
+    dns_repair: DnsRepair,
+) -> Result<DaemonTask, DaemonError> {
+    let (udp_socket, tcp_listener) = bind_assigned_dns_sockets(paths, dns_repair).await?;
+    Ok(DaemonTask::spawn(|shutdown| {
+        run_dns_resolver(udp_socket, tcp_listener, shutdown)
+    }))
 }
 
 async fn bind_assigned_dns_sockets(

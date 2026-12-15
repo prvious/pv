@@ -13,7 +13,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use assert_cmd::Command;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
@@ -399,7 +399,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         );
         let ordinary = Database::open(&paths)?
             .project_by_path(&project)?
-            .ok_or_else(|| anyhow::anyhow!("ordinary Project missing"))?;
+            .context("ordinary Project missing")?;
         assert!(ordinary.worktree.is_none());
         // A later config change must not let the outstanding daemon prepare run setup for an
         // ordinary Project, even after the terminal has released the directory.
@@ -423,8 +423,8 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         })
         .await??;
         for _ in 0..2 {
-            let accepted = daemon::submit_job(paths.clone(), "reconcile", "system").await?;
-            wait_for_finished_job(&paths, &accepted.id).await?;
+            let accepted_id = daemon::submit_job(&paths, "reconcile", "system").await?;
+            wait_for_finished_job(&paths, &accepted_id).await?;
         }
         let database = Database::open(&paths)?;
         assert_eq!(
@@ -1015,13 +1015,9 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
                 .map(|child| &child.source_project_id),
             Some(&source.id)
         );
-        let repeated = daemon::submit_job(
-            paths.clone(),
-            "reconcile",
-            &format!("project:{}", linked.id),
-        )
-        .await?;
-        wait_for_finished_job(&paths, &repeated.id).await?;
+        let repeated_id =
+            daemon::submit_job(&paths, "reconcile", &format!("project:{}", linked.id)).await?;
+        wait_for_finished_job(&paths, &repeated_id).await?;
         let setup_count = state::fs::read_to_string(&project.join("setup-count"))?;
         assert_eq!(setup_count, "setup\n");
         assert_eq!(
@@ -1176,7 +1172,7 @@ fn fake_link_reconciliation(
         if !matches!(outcome, LinkJobOutcome::Running) {
             clock::poll_blocking(Duration::from_millis(50));
             let mut database = Database::open(&paths)?;
-            let linked = database.project_by_path(&state::fs::canonicalize(&project)?)?.ok_or_else(|| anyhow::anyhow!("Project not recorded before reconciliation"))?;
+            let linked = database.project_by_path(&state::fs::canonicalize(&project)?)?.context("Project not recorded before reconciliation")?;
             match outcome {
                 LinkJobOutcome::Failed => database.fail_job(&job.id, "fixture reconciliation failed")?,
                 LinkJobOutcome::FailedWithProject(status) => {
@@ -1581,13 +1577,9 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
         let project = Database::open(&paths)?
             .link_project(project_input(&workspace, "workspace.test", Some("8.4")))?
             .project;
-        let accepted = daemon::submit_job(
-            paths.clone(),
-            "reconcile",
-            &format!("project:{}", project.id),
-        )
-        .await?;
-        let completed = wait_for_finished_job(&paths, &accepted.id).await?;
+        let accepted_id =
+            daemon::submit_job(&paths, "reconcile", &format!("project:{}", project.id)).await?;
+        let completed = wait_for_finished_job(&paths, &accepted_id).await?;
         let applied = Database::open(&paths)?.require_project(&project.id)?;
         // The offline daemon has no Gateway artifact. Check the Project Apply result.
         assert_eq!(
@@ -1668,16 +1660,16 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     let doctor_json: Value = serde_json::from_str(&doctor.stdout)?;
     let daemon_checks = doctor_json["sections"][2]["checks"]
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("missing daemon checks"))?;
+        .context("missing daemon checks")?;
     let doctor_check = daemon_checks
         .iter()
         .find(|check| check["name"] == "Worktree discovery")
-        .ok_or_else(|| anyhow::anyhow!("missing worktree discovery check"))?;
+        .context("missing worktree discovery check")?;
     let discovery = status_plain
         .stdout
         .split_once("Worktree discovery:")
         .and_then(|(_, rest)| rest.split_once("Recent errors:"))
-        .ok_or_else(|| anyhow::anyhow!("missing worktree discovery section"))?
+        .context("missing worktree discovery section")?
         .0;
     // An outdated `pv.db` needs a migration, which the sandbox doesn't allow.
     let migration_removed = Command::new("/usr/bin/sqlite3")

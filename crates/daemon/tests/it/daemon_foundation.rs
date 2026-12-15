@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use daemon::{DaemonError, HostIntegration, RunningDaemon, RuntimeCatalog};
+use futures_util::StreamExt;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
@@ -20,19 +21,21 @@ use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 #[cfg(target_os = "macos")]
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError};
+use protocol::DaemonResponse;
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
 use resources::ResourceHttpClient;
 use resources::testing::{ObservedClient, Request, ScriptedClient};
 use rusqlite::{Connection, params};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
-use state::testing::{project_input, test_home};
+use state::testing::{project_input, test_database, test_home};
 use state::{
-    DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortRequest, PvPaths,
-    RUNTIME_PORTS, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+    DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortRequest, ProjectRecord,
+    PvPaths, RUNTIME_PORTS, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
 };
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+use std::pin::pin;
 use std::process::Stdio;
 use std::str::FromStr;
 #[cfg(target_os = "macos")]
@@ -41,7 +44,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket, UnixListener, UnixStream};
 use tokio::sync::mpsc::unbounded_channel;
 #[cfg(target_os = "linux")]
@@ -135,8 +138,7 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
 #[tokio::test]
 async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Result<()> {
     let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
+    let (_tempdir, paths, mut database) = test_database()?;
     database.record_managed_resource_track_installed(
         "caddy",
         "2",
@@ -204,34 +206,40 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
 }
 
 #[tokio::test]
-async fn invalid_job_requests_return_errors_without_recording_jobs() -> Result<()> {
+async fn rejected_requests_leave_the_daemon_healthy_and_the_queue_empty() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    let jobs_lock = JobsLock::acquire(&paths)?;
+    let _jobs_lock = JobsLock::acquire(&paths)?;
     let daemon = start_daemon(&paths).await?;
 
-    let mut replies = Vec::new();
-    let long_scope = format!("project:{}:", "x".repeat(256));
-    for (kind, scope) in [
-        ("unsupported", "system"),
-        ("reconcile", "project:"),
-        ("reconcile", "project:missing"),
-        ("reconcile", long_scope.as_str()),
-        ("update", "project:project_1"),
+    let version = daemon::PROTOCOL_VERSION;
+    let duplicate = format!(
+        r#"{{"command":"health","protocol_version":{version},"protocol_version":{version}}}"#
+    );
+    let mut replies = vec![
+        request_lines_from_bytes(&paths, b"not-json").await?,
+        request_lines_from_bytes(&paths, b"\xff").await?,
+        request_lines_from_bytes(&paths, duplicate.as_bytes()).await?,
+    ];
+    daemon::health(&paths).await?;
+
+    let mut old_job = job_request("reconcile", "system");
+    old_job["protocol_version"] = json!(version - 1);
+    for request in [
+        json!({"protocol_version": version, "command": "unknown"}),
+        json!({"protocol_version": version - 1, "command": "health"}),
+        old_job,
+        job_request("unsupported", "system"),
+        job_request("reconcile", "project:"),
+        job_request("reconcile", "project:missing"),
+        job_request("reconcile", &format!("project:{}:", "x".repeat(256))),
+        job_request("update", "project:project_1"),
     ] {
-        replies.push(request_lines(&paths, job_request(kind, scope)).await?);
+        replies.push(request_lines(&paths, request).await?);
     }
-    let client_paths = paths.clone();
-    let (client_result, health) = tokio::task::spawn_blocking(move || {
-        (
-            daemon::submit_job_blocking(client_paths.clone(), "unsupported", "system"),
-            daemon::health_blocking(client_paths),
-        )
-    })
-    .await?;
+    let client_result = daemon::submit_job(&paths, "unsupported", "system").await;
+    let health = daemon::health(&paths).await;
 
     daemon.shutdown().await?;
-    drop(jobs_lock);
-
     assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
     health?;
     assert_debug_snapshot!(replies);
@@ -335,6 +343,24 @@ async fn daemon_shutdown_cancels_startup_reconciliation_waiting_for_jobs_lock() 
     Ok(())
 }
 
+async fn shutdown_waits_for_release<E>(
+    shutdown: impl Future<Output = Result<(), E>>,
+    release: impl FnOnce() -> Result<()>,
+) -> Result<()>
+where
+    anyhow::Error: From<E>,
+{
+    let mut shutdown = pin!(shutdown);
+    let early = real::timeout(Duration::from_millis(100), &mut shutdown).await;
+    release()?;
+    if let Ok(result) = early {
+        result?;
+        bail!("daemon shutdown finished while the job was blocked");
+    }
+    real::timeout(Duration::from_secs(5), shutdown).await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn daemon_shutdown_drains_active_startup_reconciliation() -> Result<()> {
     let host = crate::host::test_host()?;
@@ -347,27 +373,11 @@ async fn daemon_shutdown_drains_active_startup_reconciliation() -> Result<()> {
         wait_for_fake_hold(&caddy).await?;
         wait_for_job_scope_status(&paths, "system", JobStatus::Running).await?;
 
-        let shutdown_was_pending = {
-            let mut shutdown = Box::pin(gateway_guard.shutdown_daemon());
-            let early_shutdown = real::timeout(Duration::from_millis(100), &mut shutdown).await;
-            write_fixture(&release_validation, "release\n")?;
-            match early_shutdown {
-                Ok(result) => {
-                    result?;
-                    false
-                }
-                Err(_) => {
-                    real::timeout(Duration::from_secs(5), shutdown)
-                        .await
-                        .context("waiting for startup reconciliation during daemon shutdown")??;
-                    true
-                }
-            }
-        };
-
+        shutdown_waits_for_release(gateway_guard.shutdown_daemon(), || {
+            write_fixture(&release_validation, "release\n")
+        })
+        .await?;
         let job = wait_for_succeeded_job_scope(&paths, "system").await?;
-        assert!(shutdown_was_pending);
-        assert_eq!(job.status, JobStatus::Succeeded);
         assert_eq!(job.error, None);
         assert!(fake_ran_after_hold(&caddy)?);
         assert!(paths.gateway_runtime_metadata().exists());
@@ -590,14 +600,10 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
         wait_for_job_scope_status(&paths, &format!("project:{project_id}"), JobStatus::Running)
             .await?;
 
-    let mut shutdown_task = tokio::spawn(daemon.shutdown());
-    let early_shutdown = real::timeout(Duration::from_millis(100), &mut shutdown_task).await;
-    let shutdown_completed_before_recovery = early_shutdown.is_ok();
-    write_fixture(&release_validation, "release\n")?;
-    match early_shutdown {
-        Ok(result) => result??,
-        Err(_elapsed) => shutdown_task.await??,
-    }
+    shutdown_waits_for_release(daemon.shutdown(), || {
+        write_fixture(&release_validation, "release\n")
+    })
+    .await?;
     let job = wait_for_job_id_status(&paths, &job.id, JobStatus::Failed).await?;
     assert!(
         job.error
@@ -608,8 +614,7 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     clock::poll(Duration::from_millis(100)).await;
     assert!(!fake_ran_after_hold(&worker_fake)?);
     assert!(!paths.worker_runtime_metadata("8.4").exists());
-    daemon::stop_recorded_runtimes(paths.clone()).await?;
-    assert!(!shutdown_completed_before_recovery);
+    daemon::stop_recorded_runtimes(&paths).await?;
 
     Ok(())
 }
@@ -636,29 +641,17 @@ async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Re
     let release = real::timeout(Duration::from_secs(5), downloads.recv())
         .await?
         .expect("no startup download");
-    let mut shutdown = Box::pin(daemon.shutdown());
-    let early_shutdown = real::timeout(Duration::from_millis(100), &mut shutdown).await;
-    let jobs_lock_held = matches!(
-        JobsLock::acquire(&paths),
-        Err(state::StateError::CoordinationLockHeld { .. })
-    );
-    release.send(())?;
-    let shutdown_was_pending = match early_shutdown {
-        Ok(result) => {
-            result?;
-            false
-        }
-        Err(_) => {
-            real::timeout(Duration::from_secs(5), shutdown).await??;
-            true
-        }
-    };
+    shutdown_waits_for_release(daemon.shutdown(), || {
+        let lock = JobsLock::acquire(&paths);
+        release.send(())?;
+        assert!(matches!(lock, Err(StateError::CoordinationLockHeld { .. })));
+        Ok(())
+    })
+    .await?;
     let job = wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await?;
     let _jobs_lock = JobsLock::acquire(&paths)?;
-    assert_debug_snapshot!((shutdown_was_pending, jobs_lock_held, job.status, job.error), @r#"
+    assert_debug_snapshot!((job.status, job.error), @r#"
     (
-        true,
-        true,
         Failed,
         Some(
             "Managed Resource default installs failed: caddy 2: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/caddy-2.11.4-pv1-any.tar.gz`",
@@ -993,43 +986,33 @@ async fn daemon_start_writes_migration_failed_startup_marker() -> Result<()> {
 }
 
 #[tokio::test]
-async fn daemon_start_removes_stale_startup_marker_before_health() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    write_fixture(
-        &paths.daemon_startup_error(),
-        r#"{"kind":"startup_failed","message":"stale"}"#,
-    )?;
+async fn startup_only_fails_abandoned_jobs_after_claiming_the_socket() -> Result<()> {
+    let (_tempdir, paths, mut database) = test_database()?;
+    let reconcile = database.start_job("reconcile", "system")?;
+    let update = database.start_job("update", "system")?;
+    let listener = UnixListener::bind(paths.daemon_socket())?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    let attempted = RunningDaemon::start_with_catalog(
+        paths.clone(),
+        crate::host::test_host()?,
+        RuntimeCatalog::without_adapters()?,
+    )
+    .await;
+    assert!(
+        matches!(attempted, Err(DaemonError::SocketInUse { path }) if path == paths.daemon_socket())
+    );
+    assert_eq!(database.recent_jobs()?, [update, reconcile]);
+    assert!(state::fs::path_entry_exists(&paths.daemon_startup_error())?);
 
-    let daemon = start_without_adapters(&paths, host).await?;
-    let health_lines = health_request(&paths).await?;
-    daemon.shutdown().await?;
-
-    assert_eq!(health_lines[0]["status"], json!("ok"));
+    // The second attempt inherits a stale socket, a failure marker and both interrupted jobs.
+    drop(listener);
+    let _jobs_lock = JobsLock::acquire(&paths)?;
+    let daemon = start_without_adapters(&paths, crate::host::test_host()?).await?;
+    daemon::health(&paths).await?;
     assert!(!state::fs::path_entry_exists(
         &paths.daemon_startup_error()
     )?);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn daemon_start_marks_abandoned_running_jobs_failed() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    database.start_job("reconcile", "system")?;
-    database.start_job("update", "system")?;
-    drop(database);
-    let jobs_lock = JobsLock::acquire(&paths)?;
-
-    let daemon = start_without_adapters(&paths, host).await?;
     daemon.shutdown().await?;
-    drop(jobs_lock);
-
-    let database = Database::open(&paths)?;
-
     assert_with_normalized_timestamps(
         "daemon_start_marks_abandoned_running_jobs_failed",
         database.recent_jobs()?,
@@ -1037,45 +1020,22 @@ async fn daemon_start_marks_abandoned_running_jobs_failed() -> Result<()> {
 }
 
 #[tokio::test]
-async fn duplicate_daemon_start_does_not_fail_live_running_jobs() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    database.start_job("reconcile", "system")?;
-    drop(database);
-
-    let _listener = UnixListener::bind(paths.daemon_socket())?;
-
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let result =
-        RunningDaemon::start_with_catalog(paths.clone(), host, RuntimeCatalog::without_adapters()?)
-            .await;
-
-    assert!(matches!(
-        result,
-        Err(daemon::DaemonError::SocketInUse { path }) if path == paths.daemon_socket()
-    ));
-
-    let database = Database::open(&paths)?;
-    let jobs = database.recent_jobs()?;
-
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].status, JobStatus::Running);
-    assert!(jobs[0].finished_at.is_none());
-    assert!(jobs[0].error.is_none());
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn managed_resource_update_check_returns_success_response() -> Result<()> {
+async fn jobs_lock_blocks_updates_but_allows_manifest_checks() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
-    let manifest_client = ScriptedClient::default()
-        .with_text(EMPTY_ARTIFACT_MANIFEST)
-        .with_text(EMPTY_ARTIFACT_MANIFEST);
+    let manifest_client = ScriptedClient::serving(EMPTY_ARTIFACT_MANIFEST.to_owned(), []);
     let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
+
+    let lines = request_lines(&paths, job_request("update", "system")).await?;
+    assert_with_normalized_timestamps(
+        "jobs_lock_rejects_update_jobs_before_manifest_refresh",
+        (
+            normalize_lock_path(lines, paths.jobs_lock().as_str(), "<jobs-lock>"),
+            Database::open(&paths)?.recent_jobs()?,
+            manifest_client.text_request_count(),
+        ),
+    )?;
 
     let lines = request_lines(
         &paths,
@@ -1086,11 +1046,7 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
     )
     .await?;
     let raw_manifest_requests = manifest_client.text_request_count();
-    let client_paths = paths.clone();
-    let update_check = tokio::task::spawn_blocking(move || {
-        daemon::managed_resource_update_check_blocking(client_paths)
-    })
-    .await??;
+    let update_check = daemon::managed_resource_update_check(&paths).await?;
 
     daemon.shutdown().await?;
     drop(jobs_lock);
@@ -1106,8 +1062,7 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
 }
 
 #[tokio::test]
-async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_success() -> Result<()>
-{
+async fn update_job_refreshes_the_manifest_and_persists_a_current_install() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     let caddy_path = paths.resources().join("caddy/2/releases/2.11.4-pv1");
@@ -1124,12 +1079,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
 
     let manifest_client = ScriptedClient::default().with_text(CADDY_ARTIFACT_MANIFEST);
     let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
-    let client_paths = paths.clone();
-
-    let completed = tokio::task::spawn_blocking(move || {
-        daemon::run_job_blocking(client_paths, "update", "system")
-    })
-    .await??;
+    let completed = daemon::run_job(&paths, "update", "system", &mut ()).await?;
     if let Some(gateway) =
         daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
     {
@@ -1141,15 +1091,8 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
     let job = wait_for_succeeded_job_id(&paths, &completed.id).await?;
     let caddy_record = database.managed_resource_track("caddy", "2")?;
 
-    assert_eq!(completed.summary, "current");
-    assert!(!completed.summary.contains("updated"));
-    assert_eq!(job.kind, "update");
-    assert_eq!(job.scope, "system");
-    assert_eq!(job.status, JobStatus::Succeeded);
-    assert_eq!(manifest_client.text_request_count(), 1);
-    assert_eq!(database.recent_jobs()?.len(), 2);
     assert_with_normalized_timestamps(
-        "update_job_refreshes_manifest_without_installed_tracks_and_persists_success",
+        "update_job_refreshes_the_manifest_and_persists_a_current_install",
         (
             completed.summary,
             job.kind,
@@ -1159,34 +1102,8 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
             manifest_client.text_request_count(),
             caddy_record.desired_state,
             caddy_record.installed_version,
-            caddy_record.current_artifact_path.is_some(),
+            caddy_record.current_artifact_path == Some(caddy_path),
             database.recent_jobs()?.len(),
-        ),
-    )
-}
-
-#[tokio::test]
-async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    let jobs_lock = JobsLock::acquire(&paths)?;
-    let manifest_client = ScriptedClient::default().with_text(EMPTY_ARTIFACT_MANIFEST);
-    let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
-
-    let lines = request_lines(&paths, job_request("update", "system")).await?;
-
-    daemon.shutdown().await?;
-    drop(jobs_lock);
-
-    let lines = normalize_lock_path(lines, paths.jobs_lock().as_str(), "<jobs-lock>");
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
-        "jobs_lock_rejects_update_jobs_before_manifest_refresh",
-        (
-            lines,
-            database.recent_jobs()?,
-            manifest_client.text_request_count(),
         ),
     )
 }
@@ -1431,7 +1348,7 @@ impl<'a> SeededGatewayGuard<'a> {
 
     async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
         let result = propagate_after_cleanup(result, self.shutdown_daemon().await);
-        let cleanup = match daemon::stop_recorded_runtimes(self.paths.clone()).await {
+        let cleanup = match daemon::stop_recorded_runtimes(self.paths).await {
             Err(error) => {
                 if let DaemonError::State(StateError::CoordinationLockHeld { path }) = &error {
                     let diagnostics = cleanup_lock_diagnostics(self.paths, path).await;
@@ -1518,14 +1435,8 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     gateway_guard.start(host).await?;
-    let client_paths = paths.clone();
     let completed_result = async {
-        let completed = tokio::task::spawn_blocking(move || {
-            daemon::run_job_blocking(client_paths, "reconcile", "system")
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result.map_err(anyhow::Error::from))?;
+        let completed = daemon::run_job(&paths, "reconcile", "system", &mut ()).await?;
         wait_for_seeded_worker(&paths, php_track, worker_port).await?;
         Ok(completed)
     }
@@ -1723,166 +1634,51 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
 }
 
 #[tokio::test]
-async fn blocking_client_rejects_protocol_mismatch_response() -> Result<()> {
+async fn client_rejects_a_protocol_mismatch_and_times_out_on_silence() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     let listener = UnixListener::bind(paths.daemon_socket())?;
-    let server = tokio::spawn(async move {
-        let (mut stream, _address) = listener.accept().await?;
-        let mut request = String::new();
-        let mut reader = BufReader::new(&mut stream);
-        reader.read_line(&mut request).await?;
-        drop(reader);
-        stream
-            .write_all(
-                format!(
-                    "{}\n",
-                    json!({
-                        "type": "response",
-                        "protocol_version": daemon::PROTOCOL_VERSION + 1,
-                        "status": "accepted",
-                        "message": "job accepted",
-                        "job_id": "job_1",
-                    })
-                )
-                .as_bytes(),
-            )
-            .await?;
+    let clock = clock::install_fake_for_test();
+    let mut mismatch = DaemonResponse::accepted("job accepted", "job_1");
+    mismatch.protocol_version += 1;
 
-        Ok::<(), anyhow::Error>(())
-    });
-    let client_paths = paths.clone();
-
-    let result = tokio::task::spawn_blocking(move || {
-        daemon::submit_job_blocking(client_paths, "reconcile", "system")
-    })
-    .await?;
-
-    server.await??;
-    assert!(matches!(
-        result,
-        Err(daemon::DaemonError::ProtocolMismatch {
-            expected: daemon::PROTOCOL_VERSION,
-            actual,
-        }) if actual == daemon::PROTOCOL_VERSION + 1
-    ));
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn blocking_client_times_out_when_daemon_withholds_response() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    let listener = UnixListener::bind(paths.daemon_socket())?;
-    let server = tokio::spawn(async move {
-        let (mut stream, _address) = listener.accept().await?;
-        let mut request = String::new();
-        let mut reader = BufReader::new(&mut stream);
-        reader.read_line(&mut request).await?;
-        std::future::pending::<()>().await;
-
-        Ok::<(), anyhow::Error>(())
-    });
-    clock::install_fake_for_test()
-        .advance_when_waiting_in_background(&daemon::DAEMON_RESPONSE_TIMEOUT);
-    let client_paths = paths.clone();
-    let client = tokio::task::spawn_blocking(move || {
-        daemon::submit_job_blocking(client_paths, "reconcile", "system")
-    });
-
-    let result = real::timeout(Duration::from_secs(5), client).await??;
-
-    server.abort();
-    assert!(matches!(
-        result,
-        Err(daemon::DaemonError::ProtocolTimedOut { phase }) if phase == "response"
-    ));
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let _jobs_lock = JobsLock::acquire(&paths)?;
-    let daemon = start_daemon(&paths).await?;
-
-    let mut lines = request_lines(
-        &paths,
-        json!({
-            "protocol_version": 3,
-            "command": "health",
-        }),
-    )
-    .await?;
-    lines.extend(
-        request_lines(
-            &paths,
-            json!({
-                "protocol_version": 3,
-                "command": "run_job",
-                "kind": "reconcile",
-                "scope": "system",
-            }),
-        )
-        .await?,
-    );
-
-    daemon.shutdown().await?;
-
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
-        "protocol_mismatch_returns_restart_guidance_without_creating_a_job",
-        (lines, database.recent_jobs()?),
-    )
-}
-
-#[tokio::test]
-async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let _jobs_lock = JobsLock::acquire(&paths)?;
-    let daemon = start_daemon(&paths).await?;
-
-    let invalid_json = request_lines_from_bytes(&paths, b"not-json").await?;
-    let invalid_encoding = request_lines_from_bytes(&paths, b"\xff").await?;
-    let unknown_command = request_lines(
-        &paths,
-        json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "unknown",
-        }),
-    )
-    .await?;
-    let duplicate_version_request = format!(
-        r#"{{"command":"health","protocol_version":{version},"protocol_version":{version}}}"#,
-        version = daemon::PROTOCOL_VERSION,
-    );
-    let duplicate_version =
-        request_lines_from_bytes(&paths, duplicate_version_request.as_bytes()).await?;
-    let client_paths = paths.clone();
-    let health = tokio::task::spawn_blocking(move || daemon::health_blocking(client_paths)).await?;
-
-    daemon.shutdown().await?;
-
-    assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
-    health?;
-    for reply in [
-        &invalid_json,
-        &invalid_encoding,
-        &unknown_command,
-        &duplicate_version,
-    ] {
-        assert_eq!(reply.len(), 1, "expected one error reply, got {reply:?}");
+    for reply in [Some(mismatch), None] {
+        let server = async {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = protocol::transport(stream);
+            let request = stream
+                .next()
+                .await
+                .context("client did not send a request")??;
+            assert_eq!(
+                serde_json::from_str::<Value>(&request)?,
+                job_request("reconcile", "system")
+            );
+            if let Some(response) = &reply {
+                protocol::write_line(&mut stream, response).await?;
+            } else {
+                clock
+                    .advance_when_waiting(&daemon::DAEMON_RESPONSE_TIMEOUT)
+                    .await?;
+            }
+            // Keep the socket open until the client has observed the timeout.
+            anyhow::Ok(stream)
+        };
+        let (server, result) = real::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, daemon::submit_job(&paths, "reconcile", "system"))
+        })
+        .await?;
+        server?;
+        match reply {
+            Some(_) => assert!(matches!(result, Err(DaemonError::ProtocolMismatch {
+                expected: daemon::PROTOCOL_VERSION, actual,
+            }) if actual == daemon::PROTOCOL_VERSION + 1)),
+            None => assert!(matches!(
+                result,
+                Err(DaemonError::ProtocolTimedOut { phase: "response" })
+            )),
+        }
     }
-    assert_debug_snapshot!((
-        invalid_json,
-        invalid_encoding,
-        unknown_command,
-        duplicate_version
-    ));
-
     Ok(())
 }
 
@@ -2035,74 +1831,45 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
 }
 
 #[tokio::test]
-async fn project_config_watcher_enqueues_project_reconciliation() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project_path = tempdir.path().join("project");
-    let config_path = project_path.join("pv.yml");
-    write_fixture(&config_path, "php: '8.3'\n")?;
-    let project = Database::open(&paths)?
-        .link_project(project_input(&project_path, "project.test", None))?
-        .project;
-    let scope = format!("project:{}", project.id);
-    let daemon = start_daemon(&paths).await?;
+async fn project_config_watcher_follows_projects_linked_before_and_after_startup() -> Result<()> {
+    let (tempdir, paths, mut database) = test_database()?;
+    let mut link = |name: &str| -> Result<ProjectRecord> {
+        let path = tempdir.path().join(name);
+        write_fixture(&path.join("pv.yml"), "php: '8.3'\n")?;
+        Ok(database
+            .link_project(project_input(&path, &format!("{name}.test"), None))?
+            .project)
+    };
+    let check = async |project: ProjectRecord, count| -> Result<()> {
+        write_file_after_modified_time_tick(
+            &project.config_path,
+            "env:\n  APP_URL: \"${url}\"\n  APP_NAME: watched\n",
+        )
+        .await?;
+        let scope = format!("project:{}", project.id);
+        let job = wait_for_succeeded_job_count(&paths, &scope, count).await?;
+        assert_eq!(job.kind, "reconcile");
+        assert_eq!(job.summary.as_deref(), Some("Project env rendered"));
+        let name = project.path.file_name().unwrap();
+        assert_eq!(
+            state::fs::read_to_string(&project.path.join(".env"))?,
+            format!(
+                "# >>> PV MANAGED\nAPP_NAME=watched\nAPP_URL=https://{name}.test\n# <<< PV MANAGED\n"
+            )
+        );
+        Ok(())
+    };
 
-    write_file_after_modified_time_tick(
-        &config_path,
-        "env:\n  APP_URL: \"${url}\"\n  APP_NAME: watched\n",
-    )
-    .await?;
-
-    let job = wait_for_succeeded_job_scope(&paths, &scope).await?;
-
-    daemon.shutdown().await?;
-
-    assert_eq!(job.kind, "reconcile");
-    assert_eq!(job.scope, scope);
-    assert_eq!(job.status, JobStatus::Succeeded);
-    assert_eq!(job.summary.as_deref(), Some("Project env rendered"));
-    assert_eq!(
-        state::fs::read_to_string(&project_path.join(".env"))?,
-        "# >>> PV MANAGED\nAPP_NAME=watched\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn project_config_watcher_follows_a_project_linked_after_startup() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (tempdir, paths) = test_home()?;
-    let project_path = tempdir.path().join("project");
-    let config_path = project_path.join("pv.yml");
-    write_fixture(&config_path, "php: '8.3'\n")?;
-    let daemon = start_without_adapters(&paths, host).await?;
+    let first = link("first")?;
+    let daemon = start_without_adapters(&paths, crate::host::test_host()?).await?;
+    check(first, 1).await?;
 
     // `pv link` commits the Project, then asks the daemon to reconcile it.
-    let project = Database::open(&paths)?
-        .link_project(project_input(&project_path, "project.test", None))?
-        .project;
-    let scope = format!("project:{}", project.id);
-    let client_paths = paths.clone();
-    let linked_scope = scope.clone();
-    let linked = tokio::task::spawn_blocking(move || {
-        daemon::submit_job_blocking(client_paths, "reconcile", &linked_scope)
-    })
-    .await??;
-    wait_for_succeeded_job_id(&paths, &linked.id).await?;
-    write_fixture(
-        &config_path,
-        "env:\n  APP_URL: \"${url}\"\n  APP_NAME: watched\n",
-    )?;
-    let watched = wait_for_succeeded_job_count(&paths, &scope, 2).await;
-
-    daemon.shutdown().await?;
-    watched?;
-    assert_eq!(
-        state::fs::read_to_string(&project_path.join(".env"))?,
-        "# >>> PV MANAGED\nAPP_NAME=watched\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
-    );
-
-    Ok(())
+    let next = link("next")?;
+    let job = daemon::submit_job(&paths, "reconcile", &format!("project:{}", next.id)).await?;
+    wait_for_succeeded_job_id(&paths, &job).await?;
+    check(next, 2).await?;
+    Ok(daemon.shutdown().await?)
 }
 
 #[tokio::test]

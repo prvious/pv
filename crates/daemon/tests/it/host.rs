@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 
 use crate::{
     DaemonError, GatewayListenerHolder, HostIntegration, ProcessSpec, ReconciliationPhaseLog,
-    gateway, stop_recorded_runtimes,
+    block_on, gateway, stop_recorded_runtimes,
 };
 
 /// The daemon's host for a test: two test ports for the Gateway instead of ports 80 and 443, and
@@ -60,7 +60,7 @@ impl RuntimeGuard {
 
     pub(crate) async fn cleanup(&mut self) -> Result<()> {
         if let Some(paths) = &self.0 {
-            stop_recorded_runtimes(paths.clone()).await?;
+            stop_recorded_runtimes(paths).await?;
             self.0 = None;
         }
         Ok(())
@@ -72,18 +72,13 @@ impl Drop for RuntimeGuard {
         let Some(paths) = self.0.take() else {
             return;
         };
-        let cleanup_paths = paths.clone();
+        let log_path = paths.daemon_log();
         let cleanup = || -> Result<()> {
             std::thread::Builder::new()
-                .spawn(move || -> Result<()> {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?
-                        .block_on(stop_recorded_runtimes(cleanup_paths))?;
-                    Ok(())
-                })?
+                .spawn(move || block_on(stop_recorded_runtimes(&paths)))?
                 .join()
-                .map_err(|_| anyhow!("cleanup thread panicked"))?
+                .map_err(|_| anyhow!("cleanup thread panicked"))??;
+            Ok(())
         };
         if let Err(error) = cleanup() {
             let record = json!({
@@ -92,7 +87,7 @@ impl Drop for RuntimeGuard {
                 "event": "fixture_runtime_cleanup_failed",
                 "message": format!("{error:#}"),
             });
-            if let Ok(mut log) = fs::open_append_file(&paths.daemon_log()) {
+            if let Ok(mut log) = fs::open_append_file(&log_path) {
                 let _result = writeln!(log, "{record}");
             }
             let _result = writeln!(std::io::stderr().lock(), "{record}");

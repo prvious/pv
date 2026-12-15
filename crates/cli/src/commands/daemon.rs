@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use ::daemon::MonitorHooks;
+use ::daemon::{MonitorHooks, ProtocolCheck, block_on, submit_job, wait_until_healthy};
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::{DAEMON_REGISTRATION_NAME, DaemonRegistrationConfig, DaemonRegistrationFileState};
 use state::PvPaths;
@@ -39,7 +39,7 @@ pub(super) fn start(
                     environment,
                     &paths,
                     &path,
-                    DaemonHealthCheck::RequireCompatibleProtocol,
+                    ProtocolCheck::Current,
                 )?;
             } else {
                 #[cfg(target_os = "linux")]
@@ -74,13 +74,13 @@ pub(super) fn start(
         (false, true) => "PV started · starts at login",
         (false, false) => "Daemon started",
     })?;
-    ::daemon::wait_until_healthy_blocking(paths.clone())?;
+    block_on(wait_until_healthy(&paths, ProtocolCheck::Current))?;
     output.success("Daemon healthy")?;
 
     // Setup runs its own foreground reconciliation with progress.
     if reason != StartReason::Setup {
-        let submitted = ::daemon::submit_job_blocking(paths, RECONCILE_KIND, super::SYSTEM_SCOPE)?;
-        super::write_reconciliation_requested(output, &submitted.id)?;
+        let job_id = block_on(submit_job(&paths, RECONCILE_KIND, super::SYSTEM_SCOPE))?;
+        super::write_reconciliation_requested(output, &job_id)?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -129,7 +129,7 @@ pub(crate) fn disable(
 fn stop_daemon_and_runtimes(environment: &impl Environment) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     unload_and_wait_for_daemon(environment, &paths)?;
-    ::daemon::stop_recorded_runtimes_blocking(paths)?;
+    block_on(::daemon::stop_recorded_runtimes(&paths))?;
     Ok(())
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn unload_and_wait_for_daemon(
     // open new ones when the LaunchAgent loads again. The next daemon starts the Gateway again, so
     // `.test` is down for a few seconds; workers and resources keep running.
     #[cfg(target_os = "macos")]
-    ::daemon::stop_recorded_gateway_blocking(paths.clone())?;
+    block_on(::daemon::stop_recorded_gateway(paths))?;
     Ok(())
 }
 
@@ -242,26 +242,12 @@ pub(super) fn restart_daemon_without_reconciliation(
     environment: &impl Environment,
     paths: &PvPaths,
     daemon_registration_path: &Utf8Path,
-    health_check: DaemonHealthCheck,
+    protocol: ProtocolCheck,
 ) -> Result<(), ExecuteError> {
     unload_and_wait_for_daemon(environment, paths)?;
     environment.enable_daemon_registration(daemon_registration_path)?;
     state::fs::remove_file_if_exists(&paths.daemon_startup_error())?;
     environment.restart_daemon_registration()?;
-    match health_check {
-        DaemonHealthCheck::RequireCompatibleProtocol => {
-            ::daemon::wait_until_healthy_blocking(paths.clone())?
-        }
-        DaemonHealthCheck::AcceptProtocolMismatch => {
-            ::daemon::wait_until_healthy_allowing_protocol_mismatch_blocking(paths.clone())?;
-        }
-    }
-
+    block_on(wait_until_healthy(paths, protocol))?;
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DaemonHealthCheck {
-    RequireCompatibleProtocol,
-    AcceptProtocolMismatch,
 }

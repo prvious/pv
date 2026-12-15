@@ -2,7 +2,7 @@ use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ::daemon::DaemonError;
+use ::daemon::{DaemonError, block_on, submit_job};
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
     ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceCommands, ManagedResourceInstall,
@@ -196,13 +196,13 @@ async fn submit_reconciliation(
     paths: &PvPaths,
     scope: &str,
     stderr: &mut Output<'_>,
-) -> Result<Option<::daemon::SubmittedJob>, ExecuteError> {
+) -> Result<Option<String>, ExecuteError> {
     let mut deferred = false;
     loop {
-        let submitted = ::daemon::submit_job(paths.clone(), RECONCILE_KIND, scope).await;
+        let submitted = submit_job(paths, RECONCILE_KIND, scope).await;
         match submitted {
             Ok(job) => return Ok(Some(job)),
-            Err(::daemon::DaemonError::Io(error)) if daemon_is_unavailable(&error) => {
+            Err(DaemonError::Io(error)) if daemon_is_unavailable(&error) => {
                 if stderr.surface.decorated {
                     let _ = stderr.warning("PV is not running. Start it with `pv setup`");
                 } else {
@@ -211,7 +211,7 @@ async fn submit_reconciliation(
 
                 return Ok(None);
             }
-            Err(::daemon::DaemonError::DaemonRejected { message })
+            Err(DaemonError::DaemonRejected { message })
                 if message.contains(paths.jobs_lock().as_str()) =>
             {
                 if !deferred {
@@ -231,13 +231,8 @@ fn request_system_reconciliation(
     paths: &PvPaths,
     streams: &mut Streams<'_>,
 ) -> Result<(), ExecuteError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    if let Some(job) =
-        runtime.block_on(submit_reconciliation(paths, SYSTEM_SCOPE, &mut streams.err))?
-    {
-        write_reconciliation_requested(&mut streams.out, &job.id)?;
+    if let Some(job_id) = block_on(submit_reconciliation(paths, SYSTEM_SCOPE, &mut streams.err))? {
+        write_reconciliation_requested(&mut streams.out, &job_id)?;
     }
 
     Ok(())
@@ -249,10 +244,7 @@ fn request_project_reconciliation(
     project: &state::ProjectRecord,
     streams: &mut Streams<'_>,
 ) -> Result<(), ExecuteError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(request_project_reconciliation_async(
+    block_on(request_project_reconciliation_async(
         paths, project, streams,
     ))?;
     Ok(())
@@ -262,18 +254,18 @@ async fn request_project_reconciliation_async(
     paths: &PvPaths,
     project: &state::ProjectRecord,
     streams: &mut Streams<'_>,
-) -> Result<Option<::daemon::SubmittedJob>, ExecuteError> {
+) -> Result<Option<String>, ExecuteError> {
     let scope = format!("project:{}", project.id);
-    let job = submit_reconciliation(paths, &scope, &mut streams.err).await?;
-    if let Some(job) = &job {
+    let submitted = submit_reconciliation(paths, &scope, &mut streams.err).await?;
+    if let Some(job_id) = &submitted {
         streams.out.follow_up(
             Line::from("Queued reconciliation ")
-                .value(&job.id)
+                .value(job_id)
                 .text(format!(" for {}", project_display_name(project))),
         )?;
     }
 
-    Ok(job)
+    Ok(submitted)
 }
 
 /// Whether the operating system refused to connect to the daemon socket, as an agent sandbox does,
