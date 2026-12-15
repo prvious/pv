@@ -702,7 +702,7 @@ async fn symlinked_logs_are_rejected_before_the_runtime_starts() -> Result<()> {
     let target = harness.tempdir.path().join("elsewhere.log");
     state::fs::write_sensitive_file(&target, "")?;
     let start = harness.start_for(fake.executable(), &[])?;
-    symlink(&target, &start.log_path)?;
+    fs_err::os::unix::fs::symlink(&target, &start.log_path)?;
 
     let started = harness.start(start).await;
 
@@ -1079,16 +1079,6 @@ fn process_exists(pid: u32) -> Result<bool> {
 
 fn pid_of(pid: u32) -> Result<Pid> {
     Pid::from_raw(i32::try_from(pid)?).ok_or_else(|| anyhow!("pid {pid} is not positive"))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "monitor tests plant a symlinked log the monitor must refuse"
-)]
-fn symlink(target: &Utf8Path, link: &Utf8Path) -> Result<()> {
-    std::os::unix::fs::symlink(target, link)?;
-
-    Ok(())
 }
 
 struct ChildGuard(std::process::Child);

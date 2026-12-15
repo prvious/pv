@@ -13,9 +13,7 @@ use crate::support::php_cli::{
     record_installed_php, record_installed_php_with_extensions, register_project,
     with_tempdir_filters,
 };
-use crate::support::resource_cli::{
-    ScriptedClient, create_dir, pv_paths, resource_record_snapshots,
-};
+use crate::support::resource_cli::{ScriptedClient, pv_paths, resource_record_snapshots};
 use crate::support::run_pv;
 
 fn composer_exec_env(home: &Utf8Path, php_track: &str) -> anyhow::Result<Vec<(String, String)>> {
@@ -47,7 +45,7 @@ fn composer_install_uses_manifest_default_php_track_without_cached_manifest() ->
     let home = tempdir.path().join("home");
     let terminal_home = tempdir.path().join("terminal-home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let php_artifacts = php_pair_artifacts("8.4.8-pv1");
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
     let manifest = composer_manifest("8.4", &php_artifacts, &[&composer_artifact]);
@@ -99,7 +97,7 @@ fn composer_install_prefers_global_php_default_track() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let php83_artifacts = php_pair_artifacts("8.3.24-pv1");
     let php84_artifacts = php_pair_artifacts("8.4.8-pv1");
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
@@ -144,7 +142,7 @@ fn composer_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> 
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
     record_installed_artifact(&home, "2", &composer_artifact)?;
     let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
@@ -174,7 +172,7 @@ fn composer_uninstall_reports_preserved_home_on_both_surfaces() -> anyhow::Resul
     let home = tempdir.path().join("home");
     let terminal_home = tempdir.path().join("terminal-home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     record_installed_artifact(&home, "2", &composer_fixture_artifact("2.8.1-pv1"))?;
     record_installed_artifact(&terminal_home, "2", &composer_fixture_artifact("2.8.1-pv1"))?;
     let plain_environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
@@ -202,7 +200,7 @@ fn composer_shim_fails_clearly_when_composer_is_missing() -> anyhow::Result<()> 
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
 
     let output = run_pv(&["shim:composer", "--version"], &environment)?;
@@ -222,7 +220,7 @@ fn composer_shim_execs_installed_phar_through_php_shim() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let php_release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
     let composer_release = record_installed_artifact(&home, "2", &composer_artifact)?;
@@ -265,7 +263,7 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(
         &project.join("pv.yml"),
         "php:\n  version: 8.4\n  extensions: [redis]\n",
@@ -308,7 +306,7 @@ fn composer_shim_sets_pv_owned_env_overlay() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let php_release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
     let composer_release = record_installed_artifact(&home, "2", &composer_artifact)?;

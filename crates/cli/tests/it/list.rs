@@ -76,8 +76,8 @@ fn list_json_outputs_linked_projects() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "mysql:\n  version: \"8.0\"\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "mysql:\n  version: \"8.0\"\n")?;
     let paths = PvPaths::for_home(home.clone());
     let environment = TestEnvironment::new(&home, &project);
     seed_project(&paths, &project)?;
@@ -95,9 +95,9 @@ fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> 
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "env_file: development.env\nenv:\n  APP_URL: \"${url}\"\n",
     )?;
     let paths = PvPaths::for_home(&home);
@@ -118,9 +118,9 @@ fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> 
         Some("Project config error: missing Project env context"),
         &[],
     )?;
-    write_file(&project.path.join("pv.yml"), "env_file: development.env\n")?;
-    write_file(
-        &project.path.join("development.env"),
+    fs_err::write(project.path.join("pv.yml"), "env_file: development.env\n")?;
+    fs_err::write(
+        project.path.join("development.env"),
         "# >>> PV MANAGED\nAPP_URL=https://old.test\n",
     )?;
     let before_reconciliation = parse_json_output(run_pv(&["list", "--json"], &environment)?)?;
@@ -178,9 +178,9 @@ fn list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel() -> 
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Resource Project");
-    create_dir(&project.join("config"))?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(project.join("config"))?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nenv_file: config/development.env\n",
     )?;
     let paths = PvPaths::for_home(home.clone());
@@ -222,13 +222,13 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
     let home = tempdir.path().join("home");
     let served = tempdir.path().join("acme");
     let resource_only = tempdir.path().join("Billing Worker");
-    create_dir(&served)?;
-    create_dir(&resource_only)?;
-    write_file(
-        &served.join("pv.yml"),
+    fs_err::create_dir_all(&served)?;
+    fs_err::create_dir_all(&resource_only)?;
+    fs_err::write(
+        served.join("pv.yml"),
         "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\nredis:\n  version: \"7.4\"\n",
     )?;
-    write_file(&resource_only.join("pv.yml"), "unexpected: true\n")?;
+    fs_err::write(resource_only.join("pv.yml"), "unexpected: true\n")?;
     let paths = PvPaths::for_home(home.clone());
     let environment = TestEnvironment::new(&home, &served);
     let empty = render_list_on_terminal(&environment, 80)?;
@@ -271,8 +271,8 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
     let wide = render_list_on_terminal(&environment, 200)?;
     let narrow = render_list_on_terminal(&environment, 60)?;
     let compact = render_list_on_terminal(&environment, 40)?;
-    write_file(
-        &served.join("pv.yml"),
+    fs_err::write(
+        served.join("pv.yml"),
         "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\n",
     )?;
     let edited = render_list_on_terminal(&environment, 60)?;
@@ -294,8 +294,8 @@ fn list_reports_global_php_default_on_both_surfaces() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "")?;
     let paths = PvPaths::for_home(home.clone());
     let environment = TestEnvironment::new(&home, &project);
     let mut database = Database::open(&paths)?;
@@ -436,26 +436,6 @@ fn seed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {
         PortRequest::resource_port("mysql", "8.0", "tcp", 3306, 45000, 48999),
         |_| true,
     )?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI list tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI list tests write fixture config files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
 
     Ok(())
 }

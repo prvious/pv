@@ -5874,12 +5874,8 @@ fn runtime_files_exist_for_resource(
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon runtime tests assert runtime file cleanup directly"
-)]
 fn path_exists(path: &Utf8Path) -> Result<bool> {
-    match std::fs::symlink_metadata(path) {
+    match fs_err::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),

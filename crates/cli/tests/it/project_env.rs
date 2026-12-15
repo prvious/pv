@@ -67,9 +67,9 @@ fn project_env_renders_current_project_values_to_stdout() -> anyhow::Result<()> 
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
     let nested = project.join("nested");
-    create_dir(&nested)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&nested)?;
+    fs_err::write(
+        project.join("pv.yml"),
         r#"env:
   APP_URL: "${url}"
   APP_ENV: local
@@ -101,9 +101,9 @@ fn project_env_resolves_hostname_and_resource_values() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(
+        project.join("pv.yml"),
         r#"env:
   APP_URL: "${url}"
 mysql:
@@ -140,8 +140,8 @@ fn project_env_returns_empty_output_for_no_mappings() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "php: 8.4\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
     let project_record = register_project(&home, &project, "acme.test")?;
     let environment = TestEnvironment::new(&home, &project_record.path);
 
@@ -163,9 +163,9 @@ fn project_env_resolves_resource_only_slug_and_reads_configured_env_file() -> an
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Resource Project");
-    create_dir(&project.join("config"))?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(project.join("config"))?;
+    fs_err::write(
+        project.join("pv.yml"),
         r#"serve: false
 env_file: config/development.env
 env:
@@ -175,7 +175,7 @@ env:
     )?;
     let env_path = project.join("config/development.env");
     let env_before = "USER_VALUE=kept\n";
-    write_file(&env_path, env_before)?;
+    fs_err::write(&env_path, env_before)?;
     register_project_with_mode(&home, &project, "ignored.test", ProjectMode::ResourceOnly)?;
     let environment = TestEnvironment::new(&home, &project);
 
@@ -184,7 +184,7 @@ env:
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(output.stdout, "APP_NAME=resource-project\n");
     assert!(output.stderr.is_empty());
-    assert_eq!(read_file(&env_path)?, env_before);
+    assert_eq!(fs_err::read_to_string(&env_path)?, env_before);
     assert_debug_snapshot!((output, env_before));
 
     Ok(())
@@ -197,14 +197,14 @@ fn project_env_rejects_bare_slug_hostname_ambiguity() -> anyhow::Result<()> {
     let resource_only = tempdir.path().join("acme");
     let served = tempdir.path().join("web");
     let outside = tempdir.path().join("outside");
-    create_dir(&resource_only)?;
-    create_dir(&served)?;
-    create_dir(&outside)?;
-    write_file(
-        &resource_only.join("pv.yml"),
+    fs_err::create_dir_all(&resource_only)?;
+    fs_err::create_dir_all(&served)?;
+    fs_err::create_dir_all(&outside)?;
+    fs_err::write(
+        resource_only.join("pv.yml"),
         "serve: false\nenv:\n  PROJECT_KIND: resource\n",
     )?;
-    write_file(&served.join("pv.yml"), "env:\n  PROJECT_KIND: served\n")?;
+    fs_err::write(served.join("pv.yml"), "env:\n  PROJECT_KIND: served\n")?;
     register_project_with_mode(
         &home,
         &resource_only,
@@ -232,17 +232,17 @@ fn project_env_previews_conflicting_keys_without_mutating_dotenv() -> anyhow::Re
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
     let env_path = project.join(".env");
     let existing_env = "APP_URL=https://user.test\nOTHER=value\n";
-    write_file(&env_path, existing_env)?;
+    fs_err::write(&env_path, existing_env)?;
     let project_record = register_project(&home, &project, "acme.test")?;
     let environment = TestEnvironment::new(&home, &project_record.path);
 
     let output = run_pv(&["project:env"], &environment)?;
     let json = run_pv(&["project:env", "--json"], &environment)?;
-    let env_after = read_file(&env_path)?;
+    let env_after = fs_err::read_to_string(&env_path)?;
     let database = Database::open(&pv_paths(&home))?;
     let jobs = database.recent_jobs()?;
 
@@ -260,10 +260,10 @@ fn project_env_reports_config_errors_to_stderr() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
     let project_record = register_project(&home, &project, "acme.test")?;
-    write_file(&project.join("pv.yml"), "unexpected: true\n")?;
+    fs_err::write(project.join("pv.yml"), "unexpected: true\n")?;
     let environment = TestEnvironment::new(&home, &project_record.path);
 
     let output = run_pv(&["project:env"], &environment)?;
@@ -280,16 +280,16 @@ fn project_env_reports_malformed_env_blocks_without_stdout() -> anyhow::Result<(
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
     let env_path = project.join(".env");
     let existing_env = "# >>> PV MANAGED\nAPP_URL=old\n";
-    write_file(&env_path, existing_env)?;
+    fs_err::write(&env_path, existing_env)?;
     let project_record = register_project(&home, &project, "acme.test")?;
     let environment = TestEnvironment::new(&home, &project_record.path);
 
     let output = run_pv(&["project:env"], &environment)?;
-    let env_after = read_file(&env_path)?;
+    let env_after = fs_err::read_to_string(&env_path)?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(output.stdout.is_empty());
@@ -397,32 +397,4 @@ fn project_root_from_config_path(config_path: &Utf8Path) -> anyhow::Result<Utf8P
 
 fn pv_paths(home: &Utf8Path) -> PvPaths {
     PvPaths::for_home(home.to_path_buf())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project env tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project env tests write fixture files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project env tests read fixture files"
-)]
-fn read_file(path: &Utf8Path) -> anyhow::Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }

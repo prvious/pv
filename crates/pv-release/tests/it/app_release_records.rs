@@ -38,7 +38,7 @@ fn app_release_records_generate_self_update_manifest() -> Result<()> {
 
     let output = fixture.generate_manifest()?;
     assert_command_success(&output, "generate-app-manifest")?;
-    let manifest_json = read_file(&fixture.output)?;
+    let manifest_json = fs_err::read_to_string(&fixture.output)?;
 
     assert_snapshot!(manifest_json);
 
@@ -92,7 +92,7 @@ fn app_release_record_writer_serializes_binary_metadata() -> Result<()> {
         .context("failed to execute pv-release write-app-release-record")?;
 
     assert_command_success(&output, "write-app-release-record")?;
-    let json = read_file(&record)?;
+    let json = fs_err::read_to_string(&record)?;
     assert_snapshot!(json);
 
     Ok(())
@@ -198,7 +198,7 @@ impl AppManifestFixture {
         let tempdir = tempdir()?;
         let records = tempdir.path().join("records");
         let output = tempdir.path().join("pv-app-manifest.json");
-        create_dir_all(&records)?;
+        fs_err::create_dir_all(&records)?;
 
         Ok(Self {
             tempdir,
@@ -208,7 +208,7 @@ impl AppManifestFixture {
     }
 
     fn write_record(&self, name: &str, content: &str) -> Result<()> {
-        write_file(&self.records.join(name), content)
+        Ok(fs_err::write(self.records.join(name), content)?)
     }
 
     fn generate_manifest(&self) -> Result<Output> {
@@ -247,39 +247,9 @@ fn normalize_command_stderr(stderr: &[u8], tempdir: &Utf8Path) -> Result<String>
     Ok(stderr.replace(tempdir.as_str(), "<tempdir>"))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create local fixture directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local fixture metadata records"
-)]
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local fixture binaries"
-)]
 fn write_binary_file(path: &Utf8Path, content: &[u8]) -> Result<()> {
-    std::fs::write(path, content)?;
+    fs_err::write(path, content)?;
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read generated app manifests"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }
 
 const PV_APP_ARM64: &str = r#"{

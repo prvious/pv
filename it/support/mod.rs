@@ -17,45 +17,25 @@ pub(crate) fn run_pv_in(args: &[&str], current_dir: &Utf8Path, home: &Utf8Path) 
     Ok(command.args(args).output()?)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI integration tests create fixture directories"
-)]
-pub(crate) fn create_dir(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI integration tests write fixture files"
-)]
-pub(crate) fn write_file(path: &Utf8Path, contents: &str) -> Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
-}
-
 /// A minimal Laravel Project with Vite and Managed Resource env keys.
 pub(crate) fn create_laravel_init_fixture(project: &Utf8Path) -> Result<()> {
-    create_dir(&project.join("bootstrap"))?;
-    create_dir(&project.join("config"))?;
-    create_dir(&project.join("public"))?;
-    write_file(&project.join("artisan"), "")?;
-    write_file(&project.join("bootstrap/app.php"), "<?php\n")?;
-    write_file(&project.join("config/app.php"), "<?php\n")?;
-    write_file(&project.join("public/index.php"), "<?php\n")?;
-    write_file(
-        &project.join("composer.json"),
+    fs_err::create_dir_all(project.join("bootstrap"))?;
+    fs_err::create_dir_all(project.join("config"))?;
+    fs_err::create_dir_all(project.join("public"))?;
+    fs_err::write(project.join("artisan"), "")?;
+    fs_err::write(project.join("bootstrap/app.php"), "<?php\n")?;
+    fs_err::write(project.join("config/app.php"), "<?php\n")?;
+    fs_err::write(project.join("public/index.php"), "<?php\n")?;
+    fs_err::write(
+        project.join("composer.json"),
         r#"{"require":{"php":"^8.4","laravel/framework":"^12.0"}}"#,
     )?;
-    write_file(
-        &project.join("package.json"),
+    fs_err::write(
+        project.join("package.json"),
         r#"{"devDependencies":{"vite":"^7.0.0","laravel-vite-plugin":"^2.0.0"}}"#,
     )?;
-    write_file(
-        &project.join(".env.example"),
+    fs_err::write(
+        project.join(".env.example"),
         r#"APP_URL=http://localhost
 DB_CONNECTION=mysql
 REDIS_HOST=127.0.0.1

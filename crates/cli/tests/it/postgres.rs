@@ -8,9 +8,8 @@ use insta::{Settings, assert_debug_snapshot};
 use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse, write_line};
 use state::Database;
 use support::resource_cli::{
-    ResourceCliSpec, ScriptedClient, TestEnvironment, create_dir, fixture_artifact,
-    managed_resource_records, prepare_existing_release, pv_paths, resource_manifest,
-    resource_record_snapshots,
+    ResourceCliSpec, ScriptedClient, TestEnvironment, fixture_artifact, managed_resource_records,
+    prepare_existing_release, pv_paths, resource_manifest, resource_record_snapshots,
 };
 
 use crate::support;
@@ -52,7 +51,7 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let artifact = fixture_artifact(NEW_VERSION);
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
     let environment = TestEnvironment::new(
@@ -82,7 +81,7 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     let home = tempdir.path().join("home");
     let paths = pv_paths(&home);
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let first = fixture_artifact(NEW_VERSION);
     let second = fixture_artifact("16.5-pv1");
     prepare_existing_release(&home, DEFAULT_TRACK, &first, RESOURCE)?;

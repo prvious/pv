@@ -15,7 +15,7 @@ use insta::assert_snapshot;
 use platform::clock::{self, real};
 use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
 use state::{Database, LinkProjectInput, ProjectMode, PvPaths};
-use support::{create_dir, create_laravel_init_fixture, run_pv_in, write_file};
+use support::{create_laravel_init_fixture, run_pv_in};
 
 mod support;
 
@@ -173,9 +173,9 @@ fn link_shows_hooks_to_approve_when_stdout_is_redirected() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
     )?;
     let mut command = CommandBuilder::new("/bin/sh");
@@ -199,9 +199,9 @@ fn link_asks_once_to_approve_hooks_and_remembers_the_answer() -> Result<()> {
         let tempdir = tempdir()?;
         let home = tempdir.path().join("home");
         let project = tempdir.path().join("acme");
-        create_dir(&project)?;
-        write_file(
-            &project.join("pv.yml"),
+        fs_err::create_dir_all(&project)?;
+        fs_err::write(
+            project.join("pv.yml"),
             "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
         )?;
         let mut session = Session::spawn(&["link"], &project, &home)?;
@@ -238,9 +238,9 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let config = "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - \"touch set-up # \\e[2K\\rhidden\"\n";
-    write_file(&project.join("pv.yml"), config)?;
+    fs_err::write(project.join("pv.yml"), config)?;
     let mut session = Session::spawn(&["hooks:trust"], &project, &home)?;
     session.wait_for(CONFIRM_HINT)?;
     assert_screen_snapshot("hooks_trust_approval_prompt", directory.path(), &session);
@@ -286,9 +286,9 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
         &[],
     )?;
     let jobs = database.recent_jobs()?;
-    write_file(&project.join(".env"), "APP_KEY=existing-project-value\n")?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(project.join(".env"), "APP_KEY=existing-project-value\n")?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  setup:\n    - touch prepared\n    - touch edited\n",
     )?;
     let mut edited = Session::spawn(&["hooks:trust"], &project, &home)?;
@@ -306,8 +306,8 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
     );
 
     // Removing/reordering commands or moving them between phases needs no approval.
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch edited\n    - touch prepared\n",
     )?;
     let repeated = run_pv_in(&["hooks:trust"], &project, &home)?;
@@ -326,9 +326,9 @@ fn hooks_trust_decline_default_and_cancellation_save_no_approvals() -> Result<()
         let directory = tempdir()?;
         let home = directory.path().join("home");
         let project = directory.path().join("acme");
-        create_dir(&project)?;
-        write_file(
-            &project.join("pv.yml"),
+        fs_err::create_dir_all(&project)?;
+        fs_err::write(
+            project.join("pv.yml"),
             "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
         )?;
         let mut session = Session::spawn(&["hooks:trust"], &project, &home)?;
@@ -362,17 +362,17 @@ fn hooks_trust_worktree_uses_its_main_checkout_project_folder() -> Result<()> {
     let main = root.join("main");
     let worktree = root.join("elsewhere/feature");
     let entry = main.join(".git/worktrees/feature");
-    create_dir(&entry)?;
-    create_dir(&worktree)?;
-    write_file(&entry.join("commondir"), "../..\n")?;
-    write_file(&entry.join("gitdir"), &format!("{worktree}/.git\n"))?;
-    write_file(&worktree.join(".git"), &format!("gitdir: {entry}\n"))?;
+    fs_err::create_dir_all(&entry)?;
+    fs_err::create_dir_all(&worktree)?;
+    fs_err::write(entry.join("commondir"), "../..\n")?;
+    fs_err::write(entry.join("gitdir"), format!("{worktree}/.git\n"))?;
+    fs_err::write(worktree.join(".git"), format!("gitdir: {entry}\n"))?;
     let config = "serve: false\nhooks:\n  prepare:\n    - touch prepared\n";
     let main_project = main.join("apps/web");
     let worktree_project = worktree.join("apps/web");
     for project in [&main_project, &worktree_project] {
-        create_dir(project)?;
-        write_file(&project.join("pv.yml"), config)?;
+        fs_err::create_dir_all(project)?;
+        fs_err::write(project.join("pv.yml"), config)?;
     }
     let mut session = Session::spawn(&["hooks:trust"], &worktree_project, &home)?;
     session.wait_for(CONFIRM_HINT)?;
@@ -409,10 +409,10 @@ fn open_picker_lists_served_projects_and_escape_cancels() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let outside = tempdir.path().join("outside");
-    create_dir(&outside)?;
+    fs_err::create_dir_all(&outside)?;
     for (directory, hostname) in [("zeta-project", "zeta"), ("alpha-project", "alpha")] {
         let project = tempdir.path().join(directory);
-        create_dir(&project)?;
+        fs_err::create_dir_all(&project)?;
         let link = run_pv_in(&["link", "--hostname", hostname], &project, &home)?;
         assert!(link.status.success());
     }
@@ -439,7 +439,7 @@ fn linked_project_uses_full_https_url_and_grouped_list_report() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
 
     let mut link = Session::spawn(&["link", "--hostname", "acme"], &project, &home)?;
     link.wait_for("Start it with `pv setup`")?;

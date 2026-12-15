@@ -32,9 +32,9 @@ fn archive_validation_accepts_single_root_archive_and_computes_digest() -> Resul
 
     let validation = validate_archive(&archive, &["LICENSE"], &["NOTICE"])?;
     let record = tempdir.path().join("redis.json");
-    write_record(
+    fs_err::write(
         &record,
-        &release_record_json(validation.sha256(), validation.size()),
+        release_record_json(validation.sha256(), validation.size()),
     )?;
 
     assert_debug_snapshot!((
@@ -147,9 +147,9 @@ fn archive_validation_rejects_advertised_php_extension_modules_that_are_not_file
     )?;
     let (missing_sha256, missing_size) = archive_digest_and_size(&missing_module)?;
     let missing_record = tempdir.path().join("missing-module.json");
-    write_record(
+    fs_err::write(
         &missing_record,
-        &release_record_json_with_php_extensions(&missing_sha256, missing_size),
+        release_record_json_with_php_extensions(&missing_sha256, missing_size),
     )?;
 
     let directory_module = tempdir.path().join("directory-module.tar.gz");
@@ -164,9 +164,9 @@ fn archive_validation_rejects_advertised_php_extension_modules_that_are_not_file
     )?;
     let (directory_sha256, directory_size) = archive_digest_and_size(&directory_module)?;
     let directory_record = tempdir.path().join("directory-module.json");
-    write_record(
+    fs_err::write(
         &directory_record,
-        &release_record_json_with_php_extensions(&directory_sha256, directory_size),
+        release_record_json_with_php_extensions(&directory_sha256, directory_size),
     )?;
 
     assert_debug_snapshot!((
@@ -202,9 +202,9 @@ fn archive_validation_rejects_php_extension_records_without_matching_artifact_me
     )?;
     let (missing_sha256, missing_size) = archive_digest_and_size(&missing_metadata)?;
     let missing_record = tempdir.path().join("missing-extension-metadata.json");
-    write_record(
+    fs_err::write(
         &missing_record,
-        &release_record_json_with_php_extensions(&missing_sha256, missing_size),
+        release_record_json_with_php_extensions(&missing_sha256, missing_size),
     )?;
     let mismatched_metadata = tempdir.path().join("mismatched-extension-metadata.tar.gz");
     write_archive(
@@ -226,9 +226,9 @@ fn archive_validation_rejects_php_extension_records_without_matching_artifact_me
     )?;
     let (mismatched_sha256, mismatched_size) = archive_digest_and_size(&mismatched_metadata)?;
     let mismatched_record = tempdir.path().join("mismatched-extension-metadata.json");
-    write_record(
+    fs_err::write(
         &mismatched_record,
-        &release_record_json_with_php_extensions(&mismatched_sha256, mismatched_size),
+        release_record_json_with_php_extensions(&mismatched_sha256, mismatched_size),
     )?;
 
     assert_debug_snapshot!(
@@ -279,7 +279,7 @@ fn archive_validation_runs_smoke_hook_against_extracted_archive_root() -> Result
     )?;
     let (sha256, size) = archive_digest_and_size(&archive)?;
     let record = tempdir.path().join("redis.json");
-    write_record(&record, &release_record_json(&sha256, size))?;
+    fs_err::write(&record, release_record_json(&sha256, size))?;
     let hook = tempdir.path().join("smoke.sh");
     write_executable(
         &hook,
@@ -366,12 +366,8 @@ fn relative_path(path: &Utf8Path, root: &Utf8Path) -> String {
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create fixture archives directly"
-)]
 fn write_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -388,12 +384,8 @@ fn write_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create directory-only fixture archives directly"
-)]
 fn write_directory_archive(path: &Utf8Path, entries: &[&str]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -411,16 +403,12 @@ fn write_directory_archive(path: &Utf8Path, entries: &[&str]) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create mixed fixture archives directly"
-)]
 fn write_mixed_archive(
     path: &Utf8Path,
     files: &[(&str, &[u8])],
     directories: &[&str],
 ) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -446,12 +434,8 @@ fn write_mixed_archive(
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create malformed fixture archives directly"
-)]
 fn write_unchecked_path_archive(path: &Utf8Path, entry_path: &str, content: &[u8]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     let mut header = Header::new_gnu();
@@ -468,12 +452,8 @@ fn write_unchecked_path_archive(path: &Utf8Path, entry_path: &str, content: &[u8
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create special-entry fixture archives directly"
-)]
 fn write_special_archive(path: &Utf8Path, entry_type: EntryType) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     let mut header = Header::new_gnu();
@@ -492,36 +472,19 @@ fn write_special_archive(path: &Utf8Path, entry_type: EntryType) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local fixture metadata records"
-)]
-fn write_record(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read local fixture archives to seed matching release records"
-)]
 fn archive_digest_and_size(path: &Utf8Path) -> Result<(String, u64)> {
-    let bytes = std::fs::read(path)?;
+    let bytes = fs_err::read(path)?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
 
     Ok((HEXLOWER.encode(&hasher.finalize()), bytes.len() as u64))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create executable smoke hook fixtures"
-)]
 fn write_executable(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    let mut permissions = std::fs::metadata(path)?.permissions();
+    fs_err::write(path, content)?;
+    let mut permissions = fs_err::metadata(path)?.permissions();
     permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions)?;
+    fs_err::set_permissions(path, permissions)?;
     Ok(())
 }
 

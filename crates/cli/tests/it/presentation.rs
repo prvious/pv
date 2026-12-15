@@ -119,8 +119,8 @@ fn linked_project_with_env_mappings(
     home: &Utf8Path,
     project: &Utf8Path,
 ) -> anyhow::Result<Utf8PathBuf> {
-    create_dir(project)?;
-    write_file(&project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    fs_err::create_dir_all(project)?;
+    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
     let environment = TestEnvironment::new(home, project, TERMINAL);
     let link = run_pv(&["link"], &environment)?;
     assert_eq!(link.exit_code, ExitCode::SUCCESS);
@@ -260,8 +260,8 @@ fn stdout_carries_results_and_stderr_carries_diagnostics_on_a_terminal() -> anyh
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "php: 8.4\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
     let uncolored = Terminals {
         no_color_env: true,
         ..TERMINAL
@@ -287,8 +287,8 @@ fn stdout_carries_results_and_stderr_carries_diagnostics_on_a_terminal() -> anyh
 fn state_errors_render_through_the_terminal_surface() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
-    create_dir(&home.join(".pv"))?;
-    write_file(&home.join(".pv/pv.db"), "not a database\n")?;
+    fs_err::create_dir_all(home.join(".pv"))?;
+    fs_err::write(home.join(".pv/pv.db"), "not a database\n")?;
     let uncolored = Terminals {
         no_color_env: true,
         ..TERMINAL
@@ -318,8 +318,8 @@ fn enter_on_a_destructive_confirmation_deletes_nothing() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let marker = home.join(".pv/logs/daemon.log");
-    create_dir(&home.join(".pv/logs"))?;
-    write_file(&marker, "kept\n")?;
+    fs_err::create_dir_all(home.join(".pv/logs"))?;
+    fs_err::write(&marker, "kept\n")?;
     let environment = TestEnvironment::new(
         &home,
         tempdir.path(),
@@ -344,26 +344,6 @@ fn enter_on_a_destructive_confirmation_deletes_nothing() -> anyhow::Result<()> {
         &state::PvPaths::for_home(&home).runtime_lifecycle_lock(),
     )?);
     assert_debug_snapshot!(output.stdout);
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI presentation tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI presentation tests write fixture config files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
 
     Ok(())
 }

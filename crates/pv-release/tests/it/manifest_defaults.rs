@@ -15,17 +15,17 @@ fn manifest_generator_uses_default_track_metadata_for_multi_track_resources() ->
     let defaults = tempdir.path().join("default-tracks.toml");
     let output = tempdir.path().join("manifests/manifest.json");
 
-    create_dir_all(&records_dir)?;
-    create_dir_all(&revocations_dir)?;
-    write_file(
-        &records_dir.join("php-8.3.31-pv1-darwin-arm64.json"),
+    fs_err::create_dir_all(&records_dir)?;
+    fs_err::create_dir_all(&revocations_dir)?;
+    fs_err::write(
+        records_dir.join("php-8.3.31-pv1-darwin-arm64.json"),
         PHP_8_3_RECORD,
     )?;
-    write_file(
-        &records_dir.join("php-8.4.20-pv1-darwin-arm64.json"),
+    fs_err::write(
+        records_dir.join("php-8.4.20-pv1-darwin-arm64.json"),
         PHP_8_4_RECORD,
     )?;
-    write_file(
+    fs_err::write(
         &defaults,
         r#"
 [[resource]]
@@ -41,7 +41,7 @@ default_track = "8.4"
         &output,
         "https://artifacts.example.test",
     )?;
-    let manifest_json = read_file(&output)?;
+    let manifest_json = fs_err::read_to_string(&output)?;
     ArtifactManifest::parse(&manifest_json)?;
     let manifest: Value = serde_json::from_str(&manifest_json)?;
     let default_track = manifest["resources"]
@@ -103,13 +103,13 @@ fn generate_manifest_error_with_defaults(
     let defaults_path = tempdir.path().join("default-tracks.toml");
     let output = tempdir.path().join("manifests/manifest.json");
 
-    create_dir_all(&records_dir)?;
-    create_dir_all(&revocations_dir)?;
+    fs_err::create_dir_all(&records_dir)?;
+    fs_err::create_dir_all(&revocations_dir)?;
     for (name, content) in releases {
-        write_file(&records_dir.join(name), content)?;
+        fs_err::write(records_dir.join(name), content)?;
     }
     if let Some(defaults) = defaults {
-        write_file(&defaults_path, defaults)?;
+        fs_err::write(&defaults_path, defaults)?;
     }
 
     let error = manifest_error(generate_manifest_file_with_defaults(
@@ -131,32 +131,6 @@ fn manifest_error(result: ReleaseResult<()>) -> Result<ReleaseError> {
         )),
         Err(error) => Ok(error),
     }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create local metadata fixtures"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local metadata fixtures"
-)]
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read generated local manifests"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }
 
 fn path_exists(path: &Utf8Path) -> bool {

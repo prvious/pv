@@ -413,7 +413,7 @@ fn project_env_writer_updates_existing_env_preserving_permissions_and_normalizin
 -> Result<()> {
     let tempdir = tempdir()?;
     let env_path = tempdir.path().join(".env");
-    write_file(
+    fs_err::write(
         &env_path,
         "USER_ONLY=1\r\n# >>> PV MANAGED\r\nOLD_VALUE=stale\r\n# <<< PV MANAGED\r\nTAIL=1",
     )?;
@@ -427,7 +427,7 @@ fn project_env_writer_updates_existing_env_preserving_permissions_and_normalizin
 
     assert_debug_snapshot!((
         first_transform,
-        read_file(&env_path)?,
+        fs_err::read_to_string(&env_path)?,
         mode_string(&env_path)?,
         second_transform,
     ));
@@ -471,40 +471,14 @@ fn values(values: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project env tests read fixture files directly"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project env tests write fixture files directly"
-)]
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project env tests set fixture permissions directly"
-)]
 fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    fs_err::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project env tests inspect fixture permissions directly"
-)]
 fn mode_string(path: &Utf8Path) -> Result<String> {
-    let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+    let mode = fs_err::metadata(path)?.permissions().mode() & 0o777;
 
     Ok(format!("{mode:o}"))
 }

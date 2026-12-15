@@ -245,14 +245,10 @@ impl Drop for ChildGuard {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "platform integration test marks a controlled shebang fixture executable"
-)]
 fn set_executable(path: &Utf8Path) -> Result<()> {
-    let mut permissions = std::fs::metadata(path)?.permissions();
+    let mut permissions = fs_err::metadata(path)?.permissions();
     permissions.set_mode(0o700);
-    std::fs::set_permissions(path, permissions)?;
+    fs_err::set_permissions(path, permissions)?;
 
     Ok(())
 }

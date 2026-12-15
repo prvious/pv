@@ -150,7 +150,7 @@ fn artifact_installer_rejects_entries_that_can_escape_or_create_special_nodes() 
     let tempdir = tempdir()?;
     let resources_dir = tempdir.path().join("resources");
     let external_dir = tempdir.path().join("outside");
-    create_dir_all(&external_dir)?;
+    fs_err::create_dir_all(&external_dir)?;
     let installer = ArtifactInstaller::new(&resources_dir);
     let adapter = RequiredPathAdapter::new("redis", &[])?;
     let track = TrackName::new("7.2")?;
@@ -199,7 +199,7 @@ fn artifact_installer_rejects_relative_and_absolute_archive_paths() -> Result<()
     let tempdir = tempdir()?;
     let resources_dir = tempdir.path().join("resources");
     let external_dir = tempdir.path().join("outside");
-    create_dir_all(&external_dir)?;
+    fs_err::create_dir_all(&external_dir)?;
     let installer = ArtifactInstaller::new(&resources_dir);
     let adapter = RequiredPathAdapter::new("redis", &[])?;
     let artifact = redis_artifact()?;
@@ -297,8 +297,8 @@ fn artifact_installer_keeps_current_release_when_pruning_fails() -> Result<()> {
     )?;
     let releases_dir = tempdir.path().join("resources/redis/7.2/releases");
     let stale_locked_dir = releases_dir.join("7.2.4-pv1/locked");
-    create_dir_all(&stale_locked_dir)?;
-    write_file(&stale_locked_dir.join("file"), b"locked")?;
+    fs_err::create_dir_all(&stale_locked_dir)?;
+    fs_err::write(stale_locked_dir.join("file"), b"locked")?;
     set_dir_mode(&stale_locked_dir, 0o500)?;
 
     let result = installer.install(
@@ -343,7 +343,7 @@ fn artifact_installer_rejects_malformed_current_pointer_before_pruning() -> Resu
     )?;
     let track_dir = tempdir.path().join("resources/redis/7.2");
     let current_path = track_dir.join("current");
-    remove_file(&current_path)?;
+    fs_err::remove_file(&current_path)?;
     symlink_dir("../outside-current", &current_path)?;
 
     let result = installer.install(
@@ -458,12 +458,8 @@ fn sorted_file_names(path: &Utf8Path) -> Result<Vec<String>> {
     Ok(file_names)
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "resource install tests create fixture archives directly"
-)]
 fn write_fixture_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -481,12 +477,8 @@ fn write_fixture_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<(
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "resource install tests create malformed fixture archives directly"
-)]
 fn write_unchecked_path_archive(path: &Utf8Path, entry_path: &str, content: &[u8]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     let mut header = Header::new_gnu();
@@ -504,16 +496,12 @@ fn write_unchecked_path_archive(path: &Utf8Path, entry_path: &str, content: &[u8
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "resource install tests create fixture archives directly"
-)]
 fn write_symlink_escape_archive(
     path: &Utf8Path,
     root: &str,
     external_dir: &Utf8Path,
 ) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     let mut header = Header::new_gnu();
@@ -538,12 +526,8 @@ fn write_symlink_escape_archive(
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "resource install tests create fixture archives directly"
-)]
 fn write_link_archive(path: &Utf8Path, entry_type: EntryType) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     let mut header = Header::new_gnu();
@@ -563,72 +547,26 @@ fn write_link_archive(path: &Utf8Path, entry_type: EntryType) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource install tests create pruning failure fixtures directly"
-)]
 fn set_dir_mode(path: &Utf8Path, mode: u32) -> Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    fs_err::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource install tests create fixture directories directly"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource install tests create fixture files directly"
-)]
-fn write_file(path: &Utf8Path, content: &[u8]) -> Result<()> {
-    std::fs::write(path, content)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource install tests corrupt fixture files directly"
-)]
 fn remove_fixture_file(path: &Utf8Path) -> Result<()> {
-    std::fs::remove_file(path)?;
+    fs_err::remove_file(path)?;
 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource install tests replace current symlinks directly"
-)]
-fn remove_file(path: &Utf8Path) -> Result<()> {
-    std::fs::remove_file(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource install tests create current symlinks directly"
-)]
 fn symlink_dir(target: &str, link: &Utf8Path) -> Result<()> {
-    std::os::unix::fs::symlink(target, link)?;
+    fs_err::os::unix::fs::symlink(target, link)?;
 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource install tests inspect current symlink targets directly"
-)]
 fn read_link(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_link(path)?.to_string_lossy().into_owned())
+    Ok(fs_err::read_link(path)?.to_string_lossy().into_owned())
 }
 
 const VALID_MANIFEST: &str = r#"

@@ -2199,22 +2199,14 @@ fn read_optional_dotenv(project: &ProjectRecord) -> Result<Option<String>> {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon Project env tests set fixture permissions directly"
-)]
 fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    fs_err::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon Project env tests inspect fixture permissions directly"
-)]
 fn mode_string(path: &Utf8Path) -> Result<String> {
-    let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+    let mode = fs_err::metadata(path)?.permissions().mode() & 0o777;
 
     Ok(format!("{mode:o}"))
 }

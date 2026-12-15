@@ -503,21 +503,13 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "hook integration fixture marks a controlled fake login shell executable"
-)]
 fn fake_shell(directory: &Utf8Path, script: &str) -> Result<Utf8PathBuf> {
     let path = directory.join("shell");
     fs::write_sensitive_file(&path, &format!("#!/bin/sh\n{script}\n"))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    fs_err::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
     Ok(path)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "hook integration test inspects private fixture log permissions"
-)]
 fn file_mode(path: &Utf8Path) -> Result<u32> {
-    Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    Ok(fs_err::metadata(path)?.permissions().mode() & 0o777)
 }

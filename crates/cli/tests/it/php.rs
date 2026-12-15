@@ -25,9 +25,7 @@ use crate::support::php_cli::{
     release_path, revoked_artifact, runtime_fixture_artifact, with_tempdir_filters,
     write_extension_catalog,
 };
-use crate::support::resource_cli::{
-    ScriptedClient, create_dir, pv_paths, resource_record_snapshots,
-};
+use crate::support::resource_cli::{ScriptedClient, pv_paths, resource_record_snapshots};
 use crate::support::run_pv;
 use crate::support::test_host;
 
@@ -60,7 +58,7 @@ fn php_exec_env(home: &Utf8Path, track: &str) -> anyhow::Result<Vec<(String, Str
 fn php_shim_does_not_create_state_during_exclusive_shutdown() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
-    create_dir(&home)?;
+    fs_err::create_dir_all(&home)?;
     let paths = pv_paths(&home);
     let _exclusive = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
     let environment = TestEnvironment::new(&home, &home, ScriptedClient::new());
@@ -82,7 +80,7 @@ fn php_shim_fails_clearly_when_resolved_project_track_is_missing() -> anyhow::Re
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(&project.join("pv.yml"), "php: 8.4\n")?;
     let project_record = register_project(&home, &project, "acme.test")?;
     select_project_php_track(&home, &project_record, "8.4")?;
@@ -105,7 +103,7 @@ fn php_shim_execs_resolved_project_track() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(&project.join("pv.yml"), "php: 8.4\n")?;
     let project_record = register_project(&home, &project, "acme.test")?;
     select_project_php_track(&home, &project_record, "8.4")?;
@@ -181,7 +179,7 @@ fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let home = tempdir.path().join("home");
         let project = tempdir.path().join("acme");
-        create_dir(&project)?;
+        fs_err::create_dir_all(&project)?;
         write_fixture(&project.join("pv.yml"), config)?;
         let project_record = register_project(&home, &project, "acme.test")?;
         let release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
@@ -258,7 +256,7 @@ fn php_shim_uses_persisted_runtime_when_project_config_is_invalid() -> anyhow::R
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(
         &project.join("pv.yml"),
         "php:\n  version: 8.4\n  extensions: [redis]\n",
@@ -303,7 +301,7 @@ fn php_shim_resolves_config_track_when_recomputing_extensions() -> anyhow::Resul
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(
         &project.join("pv.yml"),
         "php:\n  version: 8.4\n  extensions: [xdebug]\n",
@@ -348,7 +346,7 @@ fn php_shim_recomputes_latest_extensions_against_persisted_track() -> anyhow::Re
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(
         &project.join("pv.yml"),
         "php:\n  version: latest\n  extensions: [redis]\n",
@@ -408,7 +406,7 @@ fn php_shim_resolves_global_default_track_for_extension_only_config() -> anyhow:
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(&project.join("pv.yml"), "php:\n  extensions: [redis]\n")?;
     let project_record = register_project(&home, &project, "acme.test")?;
     let old_release = record_installed_php(&home, "8.3", "8.3.25-pv1")?;
@@ -451,7 +449,7 @@ fn php_shim_execs_global_default_track_outside_project() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let release = record_installed_php(&home, "8.3", "8.3.12-pv1")?;
     {
         let mut database = Database::open(&pv_paths(&home))?;
@@ -488,7 +486,7 @@ fn php_shim_uses_global_fallback_for_resource_only_project_without_php() -> anyh
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("resources");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(&project.join("pv.yml"), "serve: false\n")?;
     let project_record =
         register_project_with_mode(&home, &project, "ignored.test", ProjectMode::ResourceOnly)?;
@@ -520,7 +518,7 @@ fn php_shim_forwards_help_and_version_flags() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
     {
         let mut database = Database::open(&pv_paths(&home))?;
@@ -570,7 +568,7 @@ fn php_shim_uses_cached_manifest_default_without_network() -> anyhow::Result<()>
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     cache_manifest(&home, &php_pair_manifest("8.4", &artifacts))?;
     let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
@@ -605,7 +603,7 @@ fn php_use_updates_project_config_state_and_reports_missing_daemon() -> anyhow::
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(
         &project.join("pv.yml"),
         "root: .\nhooks:\n  prepare:\n    - cp template.env .env\n  setup:\n    - composer install\n    - pnpm build\n",
@@ -669,8 +667,8 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
     let paths = pv_paths(&home);
     let project = root.join("project");
     let other = root.join("other");
-    create_dir(&project)?;
-    create_dir(&other)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&other)?;
     write_fixture(&project.join("pv.yml"), "serve: false\nphp: '8.4'\n")?;
     write_fixture(
         &other.join("pv.yml"),
@@ -789,7 +787,7 @@ fn php_use_latest_preserves_alias_in_config_and_records_resolved_track() -> anyh
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(&project.join("pv.yml"), "root: .\n")?;
     let project_record = register_project(&home, &project, "acme.test")?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
@@ -802,7 +800,7 @@ fn php_use_latest_preserves_alias_in_config_and_records_resolved_track() -> anyh
 
     let output = run_pv(&["php:use", "latest"], &environment)?;
     let config_file = ProjectConfigFile::read_from_root(&project)?;
-    let config_after = read_file(&project.join("pv.yml"))?;
+    let config_after = fs_err::read_to_string(project.join("pv.yml"))?;
     let database = Database::open(&pv_paths(&home))?;
     let project_after = database
         .project_by_id(&project_record.id)?
@@ -841,7 +839,7 @@ fn php_use_global_records_default_and_reports_missing_daemon() -> anyhow::Result
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
     let environment = TestEnvironment::new(
@@ -882,7 +880,7 @@ fn php_use_global_install_failure_leaves_default_and_state_unchanged() -> anyhow
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let existing_artifacts = php_pair_artifacts("8.3.24-pv1");
     let target_artifacts = php_pair_artifacts("8.4.8-pv1");
     record_installed_php_pair(&home, "8.3", &existing_artifacts)?;
@@ -925,7 +923,7 @@ fn php_use_install_failure_leaves_project_config_and_state_unchanged() -> anyhow
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let original_config = "php: '8.3'\nroot: .\n";
     write_fixture(&project.join("pv.yml"), original_config)?;
     let project_record = register_project(&home, &project, "acme.test")?;
@@ -933,7 +931,7 @@ fn php_use_install_failure_leaves_project_config_and_state_unchanged() -> anyhow
     let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
 
     let output = run_pv(&["php:use", "8.4"], &environment)?;
-    let config_after = read_file(&project.join("pv.yml"))?;
+    let config_after = fs_err::read_to_string(project.join("pv.yml"))?;
     let database = Database::open(&pv_paths(&home))?;
     let project_after = database
         .project_by_id(&project_record.id)?
@@ -965,7 +963,7 @@ fn php_use_config_conflict_leaves_project_config_and_state_unchanged() -> anyhow
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let preferred_config = "php: '8.3'\nroot: .\n";
     let alternate_config = "php: '8.2'\n";
     write_fixture(&project.join("pv.yml"), preferred_config)?;
@@ -981,8 +979,8 @@ fn php_use_config_conflict_leaves_project_config_and_state_unchanged() -> anyhow
     );
 
     let output = run_pv(&["php:use", "8.4"], &environment)?;
-    let preferred_after = read_file(&project.join("pv.yml"))?;
-    let alternate_after = read_file(&project.join("pv.yaml"))?;
+    let preferred_after = fs_err::read_to_string(project.join("pv.yml"))?;
+    let alternate_after = fs_err::read_to_string(project.join("pv.yaml"))?;
     let database = Database::open(&pv_paths(&home))?;
     let project_after = database
         .project_by_id(&project_record.id)?
@@ -1018,7 +1016,7 @@ fn php_install_uses_manifest_default_and_installs_pair_without_network() -> anyh
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
     let environment = TestEnvironment::new(
@@ -1048,7 +1046,7 @@ fn php_install_warns_when_newest_artifact_is_revoked() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let fallback_artifacts = php_pair_artifacts("8.4.8-pv1");
     let revoked_artifacts = PhpPairArtifacts {
         php: revoked_artifact(
@@ -1126,7 +1124,7 @@ fn php_update_reports_missing_daemon_after_resource_update() -> anyhow::Result<(
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let old_artifacts = php_pair_artifacts("8.4.7-pv1");
     let new_artifacts = php_pair_artifacts("8.4.8-pv1");
     record_installed_php_pair(&home, "8.4", &old_artifacts)?;
@@ -1158,7 +1156,7 @@ fn php_uninstall_refuses_project_selected_track_without_force() -> anyhow::Resul
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
     let environment = TestEnvironment::new(
@@ -1195,7 +1193,7 @@ fn php_uninstall_refuses_global_default_track_without_force() -> anyhow::Result<
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
     let environment = TestEnvironment::new(
@@ -1235,7 +1233,7 @@ fn php_uninstall_refuses_manifest_default_track_inherited_by_project_without_for
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     write_fixture(&project.join("pv.yml"), "root: .\n")?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     cache_manifest(&home, &php_pair_manifest("8.4", &artifacts))?;
@@ -1271,7 +1269,7 @@ fn php_uninstall_force_prune_queues_both_removal_intents_for_a_project_track() -
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
     let environment = TestEnvironment::new(
@@ -1312,7 +1310,7 @@ fn php_uninstall_prune_refuses_without_terminal() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     record_installed_php_pair(&home, "8.4", &artifacts)?;
     let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
@@ -1341,7 +1339,7 @@ fn php_uninstall_prune_defaults_to_no_on_a_terminal() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     record_installed_php_pair(&home, "8.4", &artifacts)?;
     let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
@@ -1368,8 +1366,8 @@ fn php_list_marks_global_default_track() -> anyhow::Result<()> {
     let home = tempdir.path().join("home");
     let explicit_project = tempdir.path().join("explicit");
     let default_project = tempdir.path().join("default");
-    create_dir(&explicit_project)?;
-    create_dir(&default_project)?;
+    fs_err::create_dir_all(&explicit_project)?;
+    fs_err::create_dir_all(&default_project)?;
     write_fixture(&explicit_project.join("pv.yml"), "root: .\n")?;
     write_fixture(&default_project.join("pv.yml"), "root: .\n")?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
@@ -1491,12 +1489,4 @@ fn php_pair_manifest(default_track: &str, artifacts: &PhpPairArtifacts) -> Strin
 fn cache_manifest(home: &Utf8Path, manifest: &str) -> anyhow::Result<()> {
     let paths = pv_paths(home);
     write_fixture(&paths.downloads().join("manifest.json"), manifest)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI PHP tests read fixture files"
-)]
-fn read_file(path: &Utf8Path) -> anyhow::Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }

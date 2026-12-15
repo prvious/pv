@@ -1,4 +1,3 @@
-use std::fs::symlink_metadata;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -356,10 +355,6 @@ async fn setup_runs_after_own_apply_when_an_unrelated_project_fails() -> Result<
 }
 
 #[tokio::test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "permission assertions inspect the log and directory metadata without following symlinks"
-)]
 async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once() -> Result<()> {
     let fixture = Fixture::new()?;
     let prepare = format!(
@@ -452,9 +447,12 @@ async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once
             })
             .collect::<Result<Vec<_>>>()?;
         let log = fixture.paths.project_hook_log(&discovered[0].project_id);
-        assert_eq!(symlink_metadata(&log)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(
-            symlink_metadata(log.parent().ok_or_else(|| anyhow!("log parent missing"))?)?
+            fs_err::symlink_metadata(&log)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs_err::symlink_metadata(log.parent().ok_or_else(|| anyhow!("log parent missing"))?)?
                 .permissions()
                 .mode()
                 & 0o777,

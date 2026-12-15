@@ -1,12 +1,10 @@
 use anyhow::Result;
-use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_snapshot;
 use pv_release::record::ReleaseRecord;
 use pv_release::record_writer::{
     PhpExtensionRecordRequest, SourceInputRequest, WriteReleaseRecordRequest, write_release_record,
 };
-use std::fs;
 
 #[test]
 fn release_record_writer_serializes_record_metadata() -> Result<()> {
@@ -15,7 +13,7 @@ fn release_record_writer_serializes_record_metadata() -> Result<()> {
     let record = tempdir
         .path()
         .join("records/php/8.4/8.4.20-pv1/darwin-arm64/php-8.4.20-pv1-darwin-arm64.json");
-    write_file(&archive, b"artifact bytes")?;
+    fs_err::write(&archive, b"artifact bytes")?;
 
     write_release_record(&WriteReleaseRecordRequest {
         record: record.clone(),
@@ -60,7 +58,7 @@ fn release_record_writer_serializes_record_metadata() -> Result<()> {
         }],
     })?;
 
-    let json = read_to_string(&record)?;
+    let json = fs_err::read_to_string(&record)?;
     let parsed = ReleaseRecord::from_json(&record, &json)?;
 
     assert_eq!(parsed.provenance().build_run_id(), "run\"with\\escaping");
@@ -68,21 +66,4 @@ fn release_record_writer_serializes_record_metadata() -> Result<()> {
     assert_eq!(parsed.php_extensions().len(), 2);
     assert_snapshot!(json);
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local fixture archives"
-)]
-fn write_file(path: &Utf8Path, content: &[u8]) -> Result<()> {
-    fs::write(path, content)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read generated records"
-)]
-fn read_to_string(path: &Utf8Path) -> Result<String> {
-    Ok(fs::read_to_string(path)?)
 }

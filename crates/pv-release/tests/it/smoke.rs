@@ -69,9 +69,9 @@ fn caddy_smoke_checks_the_packaged_gateway_and_stops_it() -> Result<()> {
     let command_bin = tempdir.path().join("commands");
     let caddy_log = tempdir.path().join("caddy.log");
 
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&command_bin)?;
-    write_file(&caddy_log, "")?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::create_dir_all(&command_bin)?;
+    fs_err::write(&caddy_log, "")?;
     write_fake_caddy(&artifact_bin.join("caddy"))?;
     write_executable(
         &command_bin.join("curl"),
@@ -104,7 +104,7 @@ esac
         command_output_debug(&output)
     );
     assert_eq!(
-        read_file(&caddy_log)?,
+        fs_err::read_to_string(&caddy_log)?,
         "version\nlist-modules\nrun\nhealth\nstop\n"
     );
 
@@ -119,9 +119,9 @@ fn php_smoke_validates_frankenphp_when_cli_binary_is_also_present() -> Result<()
     let command_bin = tempdir.path().join("commands");
     let frankenphp_log = tempdir.path().join("frankenphp.log");
 
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&command_bin)?;
-    write_file(&frankenphp_log, "")?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::create_dir_all(&command_bin)?;
+    fs_err::write(&frankenphp_log, "")?;
     write_executable(
         &artifact_bin.join("php"),
         r#"#!/bin/sh
@@ -209,7 +209,7 @@ exit 28
         .status()?;
 
     assert!(status.success(), "smoke hook exited with {status}");
-    let frankenphp_log = read_file(&frankenphp_log)?;
+    let frankenphp_log = fs_err::read_to_string(&frankenphp_log)?;
     assert!(frankenphp_log.starts_with(
         "php-cli -r version\nphp-cli -r extensions\nphp-cli -r mbregex\nphp-cli -r capabilities\nphp-server 127.0.0.1:"
     ));
@@ -229,10 +229,10 @@ fn php_smoke_requires_frankenphp_optional_metadata_names_to_load() -> Result<()>
     let command_bin = tempdir.path().join("commands");
     let frankenphp_log = tempdir.path().join("frankenphp.log");
 
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&command_bin)?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::create_dir_all(&command_bin)?;
     write_optional_modules(&artifact_root, &[("redis", "extension")])?;
-    write_file(&frankenphp_log, "")?;
+    fs_err::write(&frankenphp_log, "")?;
     write_executable(
         &artifact_bin.join("frankenphp"),
         r#"#!/bin/sh
@@ -294,7 +294,7 @@ exit 28
 fn run_php_cli_smoke(required: &str, optional: &[(&str, &str)], responses: &str) -> Result<Output> {
     let tempdir = tempdir()?;
     let artifact = tempdir.path().join("artifact");
-    create_dir_all(&artifact.join("bin"))?;
+    fs_err::create_dir_all(artifact.join("bin"))?;
     write_optional_modules(&artifact, optional)?;
     write_executable(
         &artifact.join("bin/php"),
@@ -327,18 +327,18 @@ fn write_optional_modules(artifact: &Utf8Path, modules: &[(&str, &str)]) -> Resu
     if modules.is_empty() {
         return Ok(());
     }
-    create_dir_all(&artifact.join("share/pv"))?;
-    create_dir_all(&artifact.join("lib/php/extensions"))?;
+    fs_err::create_dir_all(artifact.join("share/pv"))?;
+    fs_err::create_dir_all(artifact.join("lib/php/extensions"))?;
     let mut metadata = Vec::new();
     for (name, kind) in modules {
         let path = format!("lib/php/extensions/{name}.so");
-        write_file(&artifact.join(&path), &format!("{name} module\n"))?;
+        fs_err::write(artifact.join(&path), format!("{name} module\n"))?;
         metadata.push(serde_json::json!({"name": name, "load_kind": kind, "path": path}));
     }
-    write_file(
-        &artifact.join("share/pv/php-extensions.json"),
+    Ok(fs_err::write(
+        artifact.join("share/pv/php-extensions.json"),
         &serde_json::to_string(&metadata)?,
-    )
+    )?)
 }
 
 fn assert_php_smoke_failure(output: &Output, code: i32, diagnostic: &str) {
@@ -471,12 +471,12 @@ fn php_frankenphp_smoke_checks_extensions_and_ini_path_over_http() -> Result<()>
     let artifact_bin = artifact_root.join("bin");
     let command_bin = tempdir.path().join("commands");
 
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&command_bin)?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::create_dir_all(&command_bin)?;
     let metadata_dir = artifact_root.join("share/pv");
-    create_dir_all(&metadata_dir)?;
-    write_file(
-        &metadata_dir.join("php-extensions.json"),
+    fs_err::create_dir_all(&metadata_dir)?;
+    fs_err::write(
+        metadata_dir.join("php-extensions.json"),
         r#"[
   {"name":"sqlsrv","load_kind":"extension","path":"lib/php/extensions/sqlsrv.so"},
   {"name":"pdo_sqlsrv","load_kind":"extension","path":"lib/php/extensions/pdo_sqlsrv.so"}
@@ -566,8 +566,8 @@ fn composer_smoke_requires_php_binary() -> Result<()> {
     let tempdir = tempdir()?;
     let artifact_root = tempdir.path().join("artifact");
 
-    create_dir_all(&artifact_root)?;
-    write_file(&artifact_root.join("composer.phar"), "composer fixture\n")?;
+    fs_err::create_dir_all(&artifact_root)?;
+    fs_err::write(artifact_root.join("composer.phar"), "composer fixture\n")?;
 
     let output = StdCommand::new(composer_smoke_hook())
         .arg(&artifact_root)
@@ -1135,17 +1135,17 @@ fn common_recipe_helper_ad_hoc_signs_macho_files() -> Result<()> {
     let common =
         Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes/common.sh");
 
-    create_dir_all(&fake_bin)?;
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&artifact_lib)?;
-    write_file(&artifact_bin.join("mysql"), "mach-o fixture\n")?;
-    write_file(&artifact_bin.join("mysqladmin"), "mach-o fixture\n")?;
-    write_file(&artifact_bin.join("README"), "plain text\n")?;
-    write_file(
-        &artifact_lib.join("libmysqlclient.dylib"),
+    fs_err::create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::create_dir_all(&artifact_lib)?;
+    fs_err::write(artifact_bin.join("mysql"), "mach-o fixture\n")?;
+    fs_err::write(artifact_bin.join("mysqladmin"), "mach-o fixture\n")?;
+    fs_err::write(artifact_bin.join("README"), "plain text\n")?;
+    fs_err::write(
+        artifact_lib.join("libmysqlclient.dylib"),
         "mach-o fixture\n",
     )?;
-    write_file(&sign_log, "")?;
+    fs_err::write(&sign_log, "")?;
     write_fake_signing_otool(&fake_bin.join("otool"))?;
     write_fake_macho_file(&fake_bin.join("file"))?;
     write_fake_codesign(&fake_bin.join("codesign"))?;
@@ -1172,7 +1172,7 @@ pv_recipe_ad_hoc_sign_macho_tree "$PV_TEST_ARTIFACT_ROOT"
         "signing helper failed: {}",
         command_output_debug(&output)
     );
-    let mut signed_files = read_file(&sign_log)?
+    let mut signed_files = fs_err::read_to_string(&sign_log)?
         .lines()
         .map(|line| line.replace(tempdir.path().as_str(), "<tmp>"))
         .collect::<Vec<_>>();
@@ -1196,12 +1196,12 @@ fn common_recipe_helper_removes_only_unmanaged_macho_rpaths() -> Result<()> {
     let common =
         Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes/common.sh");
 
-    create_dir_all(&fake_bin)?;
-    create_dir_all(&artifact_bin)?;
-    write_file(&artifact_bin.join("postgres"), "mach-o fixture\n")?;
-    write_file(&deleted_rpath_log, "")?;
-    write_file(&removed_rpaths_log, "")?;
-    write_file(&install_name_log, "")?;
+    fs_err::create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::write(artifact_bin.join("postgres"), "mach-o fixture\n")?;
+    fs_err::write(&deleted_rpath_log, "")?;
+    fs_err::write(&removed_rpaths_log, "")?;
+    fs_err::write(&install_name_log, "")?;
     write_fake_otool(&fake_bin.join("otool"))?;
     write_fake_macho_file(&fake_bin.join("file"))?;
     write_fake_install_name_tool(&fake_bin.join("install_name_tool"))?;
@@ -1236,10 +1236,11 @@ pv_recipe_cleanup_macho_rpaths_tree "$PV_TEST_ARTIFACT_ROOT"
         "Mach-O rpath cleanup failed: {}",
         command_output_debug(&output)
     );
-    let normalized_log = read_file(&deleted_rpath_log)?.replace(tempdir.path().as_str(), "<tmp>");
+    let normalized_log =
+        fs_err::read_to_string(&deleted_rpath_log)?.replace(tempdir.path().as_str(), "<tmp>");
     assert_debug_snapshot!(normalized_log);
 
-    write_file(&deleted_rpath_log, "")?;
+    fs_err::write(&deleted_rpath_log, "")?;
     let output = command.env("PV_TEST_MACHO_RPATHS", "").output()?;
 
     assert!(
@@ -1247,7 +1248,7 @@ pv_recipe_cleanup_macho_rpaths_tree "$PV_TEST_ARTIFACT_ROOT"
         "Mach-O cleanup without rpaths failed: {}",
         command_output_debug(&output)
     );
-    assert_eq!(read_file(&deleted_rpath_log)?, "");
+    assert_eq!(fs_err::read_to_string(&deleted_rpath_log)?, "");
 
     Ok(())
 }
@@ -1267,23 +1268,20 @@ fn common_recipe_helper_rewrites_nested_macho_install_names() -> Result<()> {
     let common =
         Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes/common.sh");
 
-    create_dir_all(&fake_bin)?;
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&artifact_lib)?;
-    create_dir_all(&artifact_plugin)?;
-    create_dir_all(&artifact_postgresql)?;
-    write_file(&artifact_bin.join("mysql"), "mach-o fixture\n")?;
-    write_file(
-        &artifact_lib.join("libmysqlclient.dylib"),
+    fs_err::create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::create_dir_all(&artifact_lib)?;
+    fs_err::create_dir_all(&artifact_plugin)?;
+    fs_err::create_dir_all(&artifact_postgresql)?;
+    fs_err::write(artifact_bin.join("mysql"), "mach-o fixture\n")?;
+    fs_err::write(
+        artifact_lib.join("libmysqlclient.dylib"),
         "mach-o fixture\n",
     )?;
-    write_file(&artifact_lib.join("libssl.3.dylib"), "mach-o fixture\n")?;
-    write_file(&artifact_plugin.join("auth.so"), "mach-o fixture\n")?;
-    write_file(
-        &artifact_postgresql.join("extension.so"),
-        "mach-o fixture\n",
-    )?;
-    write_file(&install_name_log, "")?;
+    fs_err::write(artifact_lib.join("libssl.3.dylib"), "mach-o fixture\n")?;
+    fs_err::write(artifact_plugin.join("auth.so"), "mach-o fixture\n")?;
+    fs_err::write(artifact_postgresql.join("extension.so"), "mach-o fixture\n")?;
+    fs_err::write(&install_name_log, "")?;
     write_fake_install_name_otool(&fake_bin.join("otool"))?;
     write_fake_macho_file(&fake_bin.join("file"))?;
     write_fake_install_name_tool(&fake_bin.join("install_name_tool"))?;
@@ -1314,7 +1312,7 @@ rewrite_macho_install_names "$PV_TEST_ARTIFACT_ROOT" "$PV_TEST_INSTALL_DIR" "$PV
         command_output_debug(&output)
     );
 
-    let mut rewrites = read_file(&install_name_log)?
+    let mut rewrites = fs_err::read_to_string(&install_name_log)?
         .lines()
         .map(|line| {
             line.replace(tempdir.path().as_str(), "<tmp>")
@@ -1338,14 +1336,14 @@ fn common_recipe_helper_fails_when_signing_one_macho_file_fails() -> Result<()> 
     let common =
         Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes/common.sh");
 
-    create_dir_all(&fake_bin)?;
-    create_dir_all(&artifact_bin)?;
-    write_file(&artifact_bin.join("mysql"), "mach-o fixture\n")?;
-    write_file(&artifact_bin.join("mysqladmin"), "mach-o fixture\n")?;
+    fs_err::create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::write(artifact_bin.join("mysql"), "mach-o fixture\n")?;
+    fs_err::write(artifact_bin.join("mysqladmin"), "mach-o fixture\n")?;
     write_fake_signing_otool(&fake_bin.join("otool"))?;
     write_fake_macho_file(&fake_bin.join("file"))?;
     write_fake_first_call_failing_codesign(&fake_bin.join("codesign"))?;
-    write_file(&sign_count, "0\n")?;
+    fs_err::write(&sign_count, "0\n")?;
     write_executable(
         &harness,
         r#"#!/bin/sh
@@ -1384,14 +1382,14 @@ fn common_recipe_helper_fails_when_install_name_rewrite_fails() -> Result<()> {
     let common =
         Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes/common.sh");
 
-    create_dir_all(&fake_bin)?;
-    create_dir_all(&artifact_lib)?;
-    write_file(&artifact_lib.join("liba.dylib"), "mach-o fixture\n")?;
-    write_file(&artifact_lib.join("libz.dylib"), "mach-o fixture\n")?;
+    fs_err::create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&artifact_lib)?;
+    fs_err::write(artifact_lib.join("liba.dylib"), "mach-o fixture\n")?;
+    fs_err::write(artifact_lib.join("libz.dylib"), "mach-o fixture\n")?;
     write_fake_rewrite_failure_otool(&fake_bin.join("otool"))?;
     write_fake_macho_file(&fake_bin.join("file"))?;
     write_fake_first_call_failing_install_name_tool(&fake_bin.join("install_name_tool"))?;
-    write_file(&install_name_count, "0\n")?;
+    fs_err::write(&install_name_count, "0\n")?;
     write_executable(
         &harness,
         r#"#!/bin/sh
@@ -1428,8 +1426,8 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
     let command_bin = tempdir.path().join("commands");
     let query_log = tempdir.path().join("query.log");
 
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&command_bin)?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::create_dir_all(&command_bin)?;
     write_fake_mysql_server(&artifact_bin.join("mysqld"))?;
     write_fake_mysqladmin_requires_tcp(&artifact_bin.join("mysqladmin"))?;
     write_fake_mysql_requires_tcp(&artifact_bin.join("mysql"))?;
@@ -1449,7 +1447,7 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
         "MySQL smoke should validate TCP readiness and SELECT 1: {}",
         command_output_debug(&output)
     );
-    assert_eq!(read_file(&query_log)?, "SELECT 1\n");
+    assert_eq!(fs_err::read_to_string(&query_log)?, "SELECT 1\n");
 
     Ok(())
 }
@@ -1463,7 +1461,7 @@ fn postgres_dependency_cache_contract_is_exact_and_track_independent() -> Result
     let dependency_script =
         workspace_root.join("release/artifacts/recipes/postgres/dependencies.sh");
 
-    create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&fake_bin)?;
     write_fake_compiler(&compiler)?;
     write_fake_uname(&fake_bin.join("uname"))?;
     write_fake_xcrun(&fake_bin.join("xcrun"))?;
@@ -1562,7 +1560,7 @@ fn postgres_dependency_cache_contract_is_exact_and_track_independent() -> Result
     let common_script_sha256 =
         file_sha256(&workspace_root.join("release/artifacts/recipes/common.sh"))?;
     let dependencies_script_sha256 = file_sha256(&dependency_script)?;
-    let contract = read_file(&contract_path)?
+    let contract = fs_err::read_to_string(&contract_path)?
         .replace(compiler.as_str(), "<compiler>")
         .replace(&common_script_sha256, "<common-script>")
         .replace(&dependencies_script_sha256, "<dependencies-script>");
@@ -1646,7 +1644,7 @@ fn postgres_linux_dependency_contract_uses_native_toolchain() -> Result<()> {
     ));
 
     let contract_path = tempdir.path().join("first/openssl-contract.txt");
-    let contract = read_file(&contract_path)?;
+    let contract = fs_err::read_to_string(&contract_path)?;
     let description = String::from_utf8(first.stdout)?;
     let expected_cache_key = format!(
         "cache_key=postgres-openssl-v1-{platform}-{}",
@@ -1694,7 +1692,7 @@ fn postgres_smoke_uses_pv_auth_and_validates_supplied_extensions() -> Result<()>
     let (initdb_log, pg_ctl_log, psql_log, _) = run_postgres_smoke_fixture("darwin-arm64", false)?;
     let extension_catalog = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../release/artifacts/recipes/postgres/catalogs/17.txt");
-    let expected_extension_creates = read_file(&extension_catalog)?
+    let expected_extension_creates = fs_err::read_to_string(&extension_catalog)?
         .lines()
         .filter(|extension| !extension.is_empty() && *extension != "plpgsql")
         .count();
@@ -2807,7 +2805,7 @@ fn run_redis_build_recipe_smoke(options: RedisBuildRecipeOptions) -> Result<Redi
     let validate_log = tempdir.path().join("validate.log");
     let codesign_log = tempdir.path().join("codesign.log");
 
-    create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&fake_bin)?;
     write_redis_source_archive_with_options(
         &source_archive,
         options.include_fast_float_legal_header,
@@ -2822,9 +2820,9 @@ fn run_redis_build_recipe_smoke(options: RedisBuildRecipeOptions) -> Result<Redi
     write_fake_codesign(&fake_bin.join("codesign"))?;
     write_fake_cpu_tools(&fake_bin)?;
     write_fake_uname(&fake_bin.join("uname"))?;
-    write_file(&curl_log, "")?;
-    write_file(&validate_log, "")?;
-    write_file(&codesign_log, "")?;
+    fs_err::write(&curl_log, "")?;
+    fs_err::write(&validate_log, "")?;
+    fs_err::write(&codesign_log, "")?;
 
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../release/artifacts/recipes/redis/build.sh");
@@ -2874,8 +2872,8 @@ fn run_redis_build_recipe_smoke(options: RedisBuildRecipeOptions) -> Result<Redi
     Ok(RedisBuildRecipeRun {
         output,
         record_json: read_optional_file(&record)?,
-        validate_log: read_file(&validate_log)?,
-        codesign_log: read_file(&codesign_log)?,
+        validate_log: fs_err::read_to_string(&validate_log)?,
+        codesign_log: fs_err::read_to_string(&codesign_log)?,
         archive_entries,
         archive_exists,
     })
@@ -2902,9 +2900,9 @@ fn run_postgres_smoke_fixture(
     let extension_catalog =
         workspace_root.join("release/artifacts/recipes/postgres/catalogs/17.txt");
 
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&artifact_postgresql)?;
-    create_dir_all(&command_bin)?;
+    fs_err::create_dir_all(&artifact_bin)?;
+    fs_err::create_dir_all(&artifact_postgresql)?;
+    fs_err::create_dir_all(&command_bin)?;
     write_executable(&artifact_bin.join("postgres"), "#!/bin/sh\nexit 0\n")?;
     write_fake_postgres_initdb(&artifact_bin.join("initdb"))?;
     write_fake_postgres_pg_ctl(&artifact_bin.join("pg_ctl"))?;
@@ -2930,20 +2928,17 @@ for archive do :; done
     )?;
     let target = TargetPlatform::new(platform)?;
     for library in target.openssl_library_names() {
-        write_file(
-            &artifact_root.join("lib").join(library),
-            "library fixture\n",
-        )?;
+        fs_err::write(artifact_root.join("lib").join(library), "library fixture\n")?;
     }
     for module in ["pg_trgm", "pgcrypto", "sslinfo", "vector"] {
-        write_file(
-            &artifact_postgresql.join(format!("{module}{}", target.shared_library_suffix())),
+        fs_err::write(
+            artifact_postgresql.join(format!("{module}{}", target.shared_library_suffix())),
             "module fixture\n",
         )?;
     }
     if platform.starts_with("linux-") {
         let source = tempdir.path().join("module.c");
-        write_file(&source, "int fixture(void) { return 1; }\n")?;
+        fs_err::write(&source, "int fixture(void) { return 1; }\n")?;
         let output = StdCommand::new("cc")
             .args(["-shared", "-fPIC"])
             .arg(&source)
@@ -2967,10 +2962,10 @@ for archive do :; done
         write_fake_otool(&command_bin.join("otool"))?;
     }
     write_executable(&command_bin.join("sleep"), "#!/bin/sh\nexit 0\n")?;
-    write_file(&codesign_log, "")?;
-    write_file(&initdb_log, "")?;
-    write_file(&pg_ctl_log, "")?;
-    write_file(&psql_log, "")?;
+    fs_err::write(&codesign_log, "")?;
+    fs_err::write(&initdb_log, "")?;
+    fs_err::write(&pg_ctl_log, "")?;
+    fs_err::write(&psql_log, "")?;
 
     let output = StdCommand::new(postgres_smoke_hook())
         .arg(&artifact_root)
@@ -3015,9 +3010,9 @@ for archive do :; done
         error
     };
     Ok((
-        read_file(&initdb_log)?,
-        read_file(&pg_ctl_log)?,
-        read_file(&psql_log)?,
+        fs_err::read_to_string(&initdb_log)?,
+        fs_err::read_to_string(&pg_ctl_log)?,
+        fs_err::read_to_string(&psql_log)?,
         error.replace(artifact_root.as_str(), "<artifact>"),
     ))
 }
@@ -3065,7 +3060,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     let extension_catalog_17 =
         workspace_root.join("release/artifacts/recipes/postgres/catalogs/17.txt");
 
-    create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&fake_bin)?;
     write_postgres_source_archive(&source_archive)?;
     write_openssl_source_archive(&openssl_source_archive)?;
     write_zlib_source_archive(&zlib_source_archive)?;
@@ -3101,7 +3096,7 @@ fn run_postgres_build_recipe_smoke_with_options(
         &deleted_rpaths_log,
         &removed_rpaths_log,
     ] {
-        write_file(log, "")?;
+        fs_err::write(log, "")?;
     }
 
     let dependency_script =
@@ -3139,15 +3134,15 @@ fn run_postgres_build_recipe_smoke_with_options(
         remove_openssl_header_from_bundle(&dependency_bundle, &dependency_prefix, tempdir.path())?;
     }
     if options.corrupt_producer_contract {
-        write_file(
-            &dependency_work_dir.join("openssl-contract.txt"),
+        fs_err::write(
+            dependency_work_dir.join("openssl-contract.txt"),
             "wrong contract\n",
         )?;
     }
     if options.corrupt_postgres_source_cache {
-        create_dir_all(&source_cache_dir)?;
-        write_file(
-            &source_cache_dir.join("postgresql-17.12.tar.gz"),
+        fs_err::create_dir_all(&source_cache_dir)?;
+        fs_err::write(
+            source_cache_dir.join("postgresql-17.12.tar.gz"),
             "corrupted source cache fixture",
         )?;
     }
@@ -3251,7 +3246,7 @@ fn run_postgres_build_recipe_smoke_with_options(
 
     if options.platform.starts_with("linux-") && archive_exists {
         let relocated = tempdir.path().join("relocated");
-        create_dir_all(&relocated)?;
+        fs_err::create_dir_all(&relocated)?;
         let output = StdCommand::new("tar")
             .arg("-xzf")
             .arg(&archive)
@@ -3294,12 +3289,12 @@ fn run_postgres_build_recipe_smoke_with_options(
         output,
         dependency_output,
         record_json: read_optional_file(&record)?,
-        configure_log: read_file(&configure_log)?,
-        make_log: read_file(&make_log)?,
-        openssl_build_log: read_file(&openssl_build_log)?,
-        validate_log: read_file(&validate_log)?,
-        deleted_rpaths_log: read_file(&deleted_rpaths_log)?,
-        codesign_log: read_file(&codesign_log)?,
+        configure_log: fs_err::read_to_string(&configure_log)?,
+        make_log: fs_err::read_to_string(&make_log)?,
+        openssl_build_log: fs_err::read_to_string(&openssl_build_log)?,
+        validate_log: fs_err::read_to_string(&validate_log)?,
+        deleted_rpaths_log: fs_err::read_to_string(&deleted_rpaths_log)?,
+        codesign_log: fs_err::read_to_string(&codesign_log)?,
         archive_entries,
         archive_exists,
     })
@@ -3314,7 +3309,7 @@ fn remove_openssl_header_from_bundle(
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("OpenSSL dependency prefix has no basename"))?;
     let extract_dir = temp_dir.join("corrupt-openssl-bundle");
-    create_dir_all(&extract_dir)?;
+    fs_err::create_dir_all(&extract_dir)?;
     let extract_status = StdCommand::new("tar")
         .arg("-xzf")
         .arg(bundle)
@@ -3324,8 +3319,8 @@ fn remove_openssl_header_from_bundle(
     if !extract_status.success() {
         anyhow::bail!("failed to extract reusable OpenSSL test bundle");
     }
-    remove_file(
-        &extract_dir
+    fs_err::remove_file(
+        extract_dir
             .join(bundle_root_name)
             .join("include/openssl/ssl.h"),
     )?;
@@ -3367,7 +3362,7 @@ fn run_mysql_build_recipe_smoke_with_options(
     let validate_log = tempdir.path().join("validate.log");
     let codesign_log = tempdir.path().join("codesign.log");
 
-    create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&fake_bin)?;
     write_single_file_archive(&source_archive, "mysql-source/LICENSE", b"license fixture")?;
     write_openssl_source_archive(&openssl_source_archive)?;
     write_source_archive(&boost_source_gzip, "boost-source")?;
@@ -3399,11 +3394,11 @@ fn run_mysql_build_recipe_smoke_with_options(
     write_fake_mysql_make(&fake_bin.join("make"))?;
     write_fake_openssl_perl(&fake_bin.join("perl"))?;
     write_fake_cpu_tools(&fake_bin)?;
-    write_file(&curl_log, "")?;
-    write_file(&cmake_log, "")?;
-    write_file(&openssl_build_log, "")?;
-    write_file(&validate_log, "")?;
-    write_file(&codesign_log, "")?;
+    fs_err::write(&curl_log, "")?;
+    fs_err::write(&cmake_log, "")?;
+    fs_err::write(&openssl_build_log, "")?;
+    fs_err::write(&validate_log, "")?;
+    fs_err::write(&codesign_log, "")?;
 
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../release/artifacts/recipes/mysql/build.sh");
@@ -3474,10 +3469,10 @@ fn run_mysql_build_recipe_smoke_with_options(
         output,
         record_json: read_optional_file(&record)?,
         bison_executable: bison_executable.to_string(),
-        cmake_log: read_file(&cmake_log)?,
-        openssl_build_log: read_file(&openssl_build_log)?,
+        cmake_log: fs_err::read_to_string(&cmake_log)?,
+        openssl_build_log: fs_err::read_to_string(&openssl_build_log)?,
         openssl_prefix: openssl_prefix.to_string(),
-        validate_log: read_file(&validate_log)?,
+        validate_log: fs_err::read_to_string(&validate_log)?,
         archive_exists: path_exists(&archive),
     })
 }
@@ -3521,10 +3516,10 @@ fn run_backing_build_recipe_smoke(
     let validate_log = tempdir.path().join("validate.log");
     let codesign_log = tempdir.path().join("codesign.log");
 
-    create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&fake_bin)?;
     match source_extension {
         "tar.gz" => write_single_binary_source_archive(&source_archive, binary_name)?,
-        "zip" => write_file(&source_archive, "zip fixture\n")?,
+        "zip" => fs_err::write(&source_archive, "zip fixture\n")?,
         _ => anyhow::bail!("unsupported source extension: {source_extension}"),
     }
     write_fake_cargo(&fake_bin.join("cargo"))?;
@@ -3534,9 +3529,9 @@ fn run_backing_build_recipe_smoke(
     write_fake_macho_file(&fake_bin.join("file"))?;
     write_fake_codesign(&fake_bin.join("codesign"))?;
     write_fake_unzip(&fake_bin.join("unzip"))?;
-    write_file(&curl_log, "")?;
-    write_file(&validate_log, "")?;
-    write_file(&codesign_log, "")?;
+    fs_err::write(&curl_log, "")?;
+    fs_err::write(&validate_log, "")?;
+    fs_err::write(&codesign_log, "")?;
 
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../release/artifacts/recipes/{resource}/build.sh"
@@ -3571,8 +3566,8 @@ fn run_backing_build_recipe_smoke(
         out_dir: out_dir.to_string(),
         output,
         record_json: read_optional_file(&record)?,
-        signed_files: codesigned_file_names(&read_file(&codesign_log)?),
-        validate_log: read_file(&validate_log)?,
+        signed_files: codesigned_file_names(&fs_err::read_to_string(&codesign_log)?),
+        validate_log: fs_err::read_to_string(&validate_log)?,
         archive_exists: path_exists(&archive),
     })
 }
@@ -3586,12 +3581,12 @@ fn run_composer_build_recipe_smoke() -> Result<ComposerBuildRecipeRun> {
     let curl_log = tempdir.path().join("curl.log");
     let validate_log = tempdir.path().join("validate.log");
 
-    create_dir_all(&fake_bin)?;
-    write_file(&source_file, "composer fixture\n")?;
+    fs_err::create_dir_all(&fake_bin)?;
+    fs_err::write(&source_file, "composer fixture\n")?;
     write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
-    write_file(&curl_log, "")?;
-    write_file(&validate_log, "")?;
+    fs_err::write(&curl_log, "")?;
+    fs_err::write(&validate_log, "")?;
 
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../release/artifacts/recipes/composer/build.sh");
@@ -3622,8 +3617,8 @@ fn run_composer_build_recipe_smoke() -> Result<ComposerBuildRecipeRun> {
         out_dir: out_dir.to_string(),
         output,
         record_json: read_optional_file(&record)?,
-        curl_log: read_file(&curl_log)?,
-        validate_log: read_file(&validate_log)?,
+        curl_log: fs_err::read_to_string(&curl_log)?,
+        validate_log: fs_err::read_to_string(&validate_log)?,
         platform_archive_exists: path_exists(
             &out_dir.join(format!("{platform_artifact_basename}.tar.gz")),
         ),
@@ -3644,7 +3639,7 @@ fn run_backing_build_recipe_payload_smoke(
     let sign_log = tempdir.path().join("codesign.log");
     let validate_log = tempdir.path().join("validate.log");
 
-    create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&fake_bin)?;
     write_backing_source_archive(&source_archive, recipe, invalid_elf_rpath)?;
     write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
@@ -3658,9 +3653,9 @@ fn run_backing_build_recipe_payload_smoke(
         write_fake_uname(&fake_bin.join("uname"))?;
         write_fake_unzip(&fake_bin.join("unzip"))?;
     }
-    write_file(&curl_log, "")?;
-    write_file(&sign_log, "")?;
-    write_file(&validate_log, "")?;
+    fs_err::write(&curl_log, "")?;
+    fs_err::write(&sign_log, "")?;
+    fs_err::write(&validate_log, "")?;
 
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../release/artifacts/recipes")
@@ -3694,8 +3689,8 @@ fn run_backing_build_recipe_payload_smoke(
         out_dir: out_dir.to_string(),
         output,
         record_json: read_optional_file(&record)?,
-        signed_files: codesigned_file_names(&read_file(&sign_log)?),
-        validate_log: read_file(&validate_log)?,
+        signed_files: codesigned_file_names(&fs_err::read_to_string(&sign_log)?),
+        validate_log: fs_err::read_to_string(&validate_log)?,
         archive_exists: path_exists(&archive),
     })
 }
@@ -3744,7 +3739,7 @@ fn run_php_build_recipe_smoke_with_options(
     let install_name_log = tempdir.path().join("install-name.log");
     let removed_rpaths_log = tempdir.path().join("removed-rpaths.log");
 
-    create_dir_all(&fake_bin)?;
+    fs_err::create_dir_all(&fake_bin)?;
     if options.platform.starts_with("linux-") {
         write_single_file_archive(
             &source_archive,
@@ -3767,18 +3762,18 @@ fn run_php_build_recipe_smoke_with_options(
     }
     let spc = tempdir.path().join("spc");
     write_fake_spc(&spc)?;
-    write_single_file_archive(&spc_archive, "spc", &read_bytes(&spc)?)?;
+    write_single_file_archive(&spc_archive, "spc", &fs_err::read(&spc)?)?;
     write_single_file_archive(&xcaddy_archive, "xcaddy", b"xcaddy fixture")?;
-    write_file(&curl_log, "")?;
-    write_file(&deleted_rpath_log, "")?;
-    write_file(&install_name_log, "")?;
-    write_file(&removed_rpaths_log, "")?;
-    write_file(&spc_log, "")?;
-    write_file(&validate_log, "")?;
+    fs_err::write(&curl_log, "")?;
+    fs_err::write(&deleted_rpath_log, "")?;
+    fs_err::write(&install_name_log, "")?;
+    fs_err::write(&removed_rpaths_log, "")?;
+    fs_err::write(&spc_log, "")?;
+    fs_err::write(&validate_log, "")?;
 
     let recipes = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes");
     let fixture_recipes = tempdir.path().join("release/artifacts/recipes");
-    create_dir_all(&fixture_recipes)?;
+    fs_err::create_dir_all(&fixture_recipes)?;
     let copy = StdCommand::new("cp")
         .arg("-R")
         .arg(recipes.join("common.sh"))
@@ -3794,9 +3789,9 @@ fn run_php_build_recipe_smoke_with_options(
     let source_checksum = file_sha256(&source_archive)?;
     let xcaddy_checksum = file_sha256(&xcaddy_archive)?;
     let fixture_recipe = fixture_recipes.join("php");
-    write_file(
-        &fixture_recipe.join("staticphp.env"),
-        &format!(
+    fs_err::write(
+        fixture_recipe.join("staticphp.env"),
+        format!(
             "PV_STATICPHP_VERSION=0.0.0\n\
              PV_STATICPHP_MACOS_AARCH64_SHA256={spc_checksum}\n\
              PV_STATICPHP_MACOS_X86_64_SHA256={spc_checksum}\n\
@@ -3916,7 +3911,7 @@ fn run_php_build_recipe_smoke_with_options(
 
     if options.platform.starts_with("linux-") && output.status.success() {
         let relocated = tempdir.path().join("relocated");
-        create_dir_all(&relocated)?;
+        fs_err::create_dir_all(&relocated)?;
         for archive in [&php_archive, &frankenphp_archive] {
             let extraction = StdCommand::new("tar")
                 .arg("-xzf")
@@ -3959,7 +3954,7 @@ fn run_php_build_recipe_smoke_with_options(
     }
 
     let inputs = if output.status.success() {
-        let inputs = read_file(&out_dir.join(format!(
+        let inputs = fs_err::read_to_string(out_dir.join(format!(
             "php-pair-{recipe_track}-{}-inputs.txt",
             options.platform
         )))?;
@@ -3980,12 +3975,12 @@ fn run_php_build_recipe_smoke_with_options(
         frankenphp_record_json,
         php_notice,
         frankenphp_notice,
-        spc_log: read_file(&spc_log)?,
+        spc_log: fs_err::read_to_string(&spc_log)?,
         inputs,
-        curl_log: read_file(&curl_log)?,
-        validate_log: read_file(&validate_log)?,
-        deleted_rpath_log: read_file(&deleted_rpath_log)?,
-        removed_rpaths_log: read_file(&removed_rpaths_log)?,
+        curl_log: fs_err::read_to_string(&curl_log)?,
+        validate_log: fs_err::read_to_string(&validate_log)?,
+        deleted_rpath_log: fs_err::read_to_string(&deleted_rpath_log)?,
+        removed_rpaths_log: fs_err::read_to_string(&removed_rpaths_log)?,
         php_archive_exists: path_exists(&php_archive),
         frankenphp_archive_exists: path_exists(&frankenphp_archive),
     })
@@ -5401,12 +5396,8 @@ exit 0
     )
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_source_archive(path: &Utf8Path, top_level_dir: &str) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     let content = b"source fixture";
@@ -5422,12 +5413,8 @@ fn write_source_archive(path: &Utf8Path, top_level_dir: &str) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_rar_source_archive(path: &Utf8Path) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     append_archive_file(
@@ -5441,12 +5428,8 @@ fn write_rar_source_archive(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_zlib_source_archive(path: &Utf8Path) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     append_archive_file(&mut builder, "zlib-source/LICENSE", b"zlib fixture\n")?;
@@ -5464,12 +5447,8 @@ case " $CFLAGS " in *' -fPIC '*) ;; *) exit 78 ;; esac
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_pgvector_source_archive(path: &Utf8Path) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     append_archive_file(
@@ -5486,12 +5465,8 @@ fn write_pgvector_source_archive(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_postgres_source_archive(path: &Utf8Path) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -5538,12 +5513,8 @@ printf '%s\n' "$prefix" >.pv-postgres-prefix
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_openssl_source_archive(path: &Utf8Path) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -5574,7 +5545,7 @@ fn write_backing_source_archive(
     if recipe.platform.starts_with("linux-") {
         let source = path.with_extension("c");
         let binary = path.with_extension("elf");
-        write_file(&source, "int main(void) { return 0; }\n")?;
+        fs_err::write(&source, "int main(void) { return 0; }\n")?;
         let mut command = StdCommand::new("cc");
         command.arg(&source).arg("-o").arg(&binary);
         if invalid_elf_rpath {
@@ -5603,21 +5574,17 @@ fn write_backing_source_archive(
             );
             return Ok(());
         }
-        return write_single_file_archive(path, recipe.resource, &read_bytes(&binary)?);
+        return write_single_file_archive(path, recipe.resource, &fs_err::read(&binary)?);
     }
     if matches!(recipe.source_kind, BackingSourceKind::ZipBinary) {
-        write_file(path, "zip fixture\n")
+        Ok(fs_err::write(path, "zip fixture\n")?)
     } else {
         write_single_file_archive(path, recipe.resource, b"binary fixture")
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_single_file_archive(path: &Utf8Path, entry_path: &str, content: &[u8]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     let mut header = Header::new_gnu();
@@ -5632,12 +5599,8 @@ fn write_single_file_archive(path: &Utf8Path, entry_path: &str, content: &[u8]) 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_single_binary_source_archive(path: &Utf8Path, binary_name: &str) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
     append_archive_file(&mut builder, binary_name, b"#!/bin/sh\n")?;
@@ -5647,16 +5610,12 @@ fn write_single_binary_source_archive(path: &Utf8Path, binary_name: &str) -> Res
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
 fn write_redis_source_archive_with_options(
     path: &Utf8Path,
     include_fast_float_legal_header: bool,
     invalid_elf_rpath: bool,
 ) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -5769,12 +5728,8 @@ fn append_archive_executable<W: std::io::Write>(
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests inspect archive contents"
-)]
 fn archive_entries(path: &Utf8Path) -> Result<Vec<String>> {
-    let file = std::fs::File::open(path)?;
+    let file = fs_err::File::open(path)?;
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut entries = Vec::new();
@@ -5787,16 +5742,8 @@ fn archive_entries(path: &Utf8Path) -> Result<Vec<String>> {
     Ok(entries)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read local source archives and compiled fixture payloads"
-)]
-fn read_bytes(path: &Utf8Path) -> Result<Vec<u8>> {
-    Ok(std::fs::read(path)?)
-}
-
 fn file_sha256(path: &Utf8Path) -> Result<String> {
-    let bytes = read_bytes(path)?;
+    let bytes = fs_err::read(path)?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
 
@@ -5853,59 +5800,16 @@ fn file_name(path: &str) -> String {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create executable smoke hook fixtures"
-)]
 fn write_executable(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    let mut permissions = std::fs::metadata(path)?.permissions();
+    fs_err::write(path, content)?;
+    let mut permissions = fs_err::metadata(path)?.permissions();
     permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions)?;
+    fs_err::set_permissions(path, permissions)?;
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create smoke hook fixture directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create and inspect smoke hook fixtures"
-)]
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests corrupt a reusable dependency fixture"
-)]
-fn remove_file(path: &Utf8Path) -> Result<()> {
-    std::fs::remove_file(path)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create and inspect smoke hook fixtures"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests inspect optional smoke hook outputs"
-)]
 fn read_optional_file(path: &Utf8Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(path) {
+    match fs_err::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),

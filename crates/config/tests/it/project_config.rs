@@ -52,7 +52,7 @@ fn project_config_rejects_invalid_hooks() -> Result<()> {
 fn project_config_writer_preserves_hooks_when_updating_php() -> Result<()> {
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let source = r#"
 php: 8.3
 hooks:
@@ -62,13 +62,13 @@ hooks:
     - composer install
     - pnpm build
 "#;
-    write_file(&project.join("pv.yml"), source)?;
+    fs_err::write(project.join("pv.yml"), source)?;
     let original = ProjectConfig::parse(source)?;
     let updated = write_project_php_track(&project, "8.4")?;
     let reloaded = ProjectConfigFile::read_from_root(&project)?;
     assert_eq!(updated.config.hooks, original.hooks);
     assert_eq!(reloaded.config, updated.config);
-    assert_snapshot!(read_file(&project.join("pv.yml"))?);
+    assert_snapshot!(fs_err::read_to_string(project.join("pv.yml"))?);
     Ok(())
 }
 
@@ -319,9 +319,9 @@ fn project_config_writer_updates_php_in_discovered_file() -> Result<()> {
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");
     let public = project.join("public");
-    create_dir(&public)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&public)?;
+    fs_err::write(
+        project.join("pv.yml"),
         r#"
 php:
   version: 8.2
@@ -360,7 +360,7 @@ postgresql:
         updated.config,
         reloaded.config,
     ));
-    assert_snapshot!(read_file(&project.join("pv.yml"))?);
+    assert_snapshot!(fs_err::read_to_string(project.join("pv.yml"))?);
 
     Ok(())
 }
@@ -369,8 +369,8 @@ postgresql:
 fn resource_only_config_defers_root_existence_validation() -> Result<()> {
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "serve: false\nroot: missing\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "serve: false\nroot: missing\n")?;
 
     let config_file = ProjectConfigFile::read_from_root(&project)?;
 
@@ -388,10 +388,10 @@ fn project_config_validates_env_file_parent_and_symlink_boundaries() -> Result<(
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");
     let outside = tempdir.path().join("outside");
-    create_dir(&project)?;
-    create_dir(&outside)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&outside)?;
 
-    write_file(&project.join("pv.yml"), "env_file: missing/.env\n")?;
+    fs_err::write(project.join("pv.yml"), "env_file: missing/.env\n")?;
     assert!(matches!(
         ProjectConfigFile::read_from_root(&project),
         Err(ConfigError::EnvFileParentNotDirectory { env_file })
@@ -399,9 +399,9 @@ fn project_config_validates_env_file_parent_and_symlink_boundaries() -> Result<(
     ));
 
     let outside_env = outside.join(".env");
-    write_file(&outside_env, "")?;
-    create_symlink(&outside_env, &project.join(".env.link"))?;
-    write_file(&project.join("pv.yml"), "env_file: .env.link\n")?;
+    fs_err::write(&outside_env, "")?;
+    fs_err::os::unix::fs::symlink(&outside_env, project.join(".env.link"))?;
+    fs_err::write(project.join("pv.yml"), "env_file: .env.link\n")?;
     assert!(matches!(
         ProjectConfigFile::read_from_root(&project),
         Err(ConfigError::EnvFileEscapesProject { env_file })
@@ -415,8 +415,8 @@ fn project_config_validates_env_file_parent_and_symlink_boundaries() -> Result<(
 fn project_config_distinguishes_missing_roots_from_filesystem_errors() -> Result<()> {
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "root: missing\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "root: missing\n")?;
 
     let missing = ProjectConfigFile::read_from_root(&project);
 
@@ -426,8 +426,8 @@ fn project_config_distinguishes_missing_roots_from_filesystem_errors() -> Result
             if root.as_str() == "missing"
     ));
 
-    write_file(&project.join("not-a-directory"), "")?;
-    write_file(&project.join("pv.yml"), "root: not-a-directory/public\n")?;
+    fs_err::write(project.join("not-a-directory"), "")?;
+    fs_err::write(project.join("pv.yml"), "root: not-a-directory/public\n")?;
     let filesystem_error = ProjectConfigFile::read_from_root(&project);
 
     assert!(matches!(
@@ -435,44 +435,6 @@ fn project_config_distinguishes_missing_roots_from_filesystem_errors() -> Result
         Err(ConfigError::Filesystem { source, .. })
             if source.kind() == io::ErrorKind::NotADirectory
     ));
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project config tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project config tests write fixture files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project config tests read fixture files"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project config tests create symlink fixtures"
-)]
-fn create_symlink(target: &Utf8Path, link: &Utf8Path) -> Result<()> {
-    std::os::unix::fs::symlink(target, link)?;
 
     Ok(())
 }

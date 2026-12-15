@@ -3,11 +3,8 @@ mod update_tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::ffi::OsString;
-    #[expect(
-        clippy::disallowed_types,
-        reason = "rollback tests keep a directory handle open while removing read permission"
-    )]
-    use std::fs::File;
+
+    use fs_err::File;
     use std::fs::Permissions;
     use std::io::{self, BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
@@ -1882,10 +1879,6 @@ mod update_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "test must restore directory permissions through an already-open handle"
-    )]
     fn update_completes_rollback_after_release_activation_sync_fails() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let home = tempdir.path().join("home");
@@ -2700,25 +2693,17 @@ mod update_tests {
             .collect())
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "update tests write raw binary fixture bytes"
-    )]
     fn write_bytes(path: &Utf8Path, content: &[u8]) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             state::fs::ensure_user_dir(parent)?;
         }
-        std::fs::write(path, content)?;
+        fs_err::write(path, content)?;
 
         Ok(())
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "update tests force cleanup failures with temporary permissions"
-    )]
     fn set_permissions(path: &Utf8Path, mode: u32) -> anyhow::Result<()> {
-        std::fs::set_permissions(path, Permissions::from_mode(mode))?;
+        fs_err::set_permissions(path, Permissions::from_mode(mode))?;
 
         Ok(())
     }

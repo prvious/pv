@@ -60,24 +60,24 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
 
     for (managed_resource_key, expected_content) in managed_resource_sentinels() {
         assert_eq!(
-            read_file(&stage.join(managed_resource_key))?,
+            fs_err::read_to_string(stage.join(managed_resource_key))?,
             expected_content
         );
     }
 
     assert_eq!(
-        read_file(&stage.join("publication-plan.json"))?,
+        fs_err::read_to_string(stage.join("publication-plan.json"))?,
         format!("{expected_plan}\n")
     );
     assert_eq!(
-        read_file(&stage.join("pv-app-manifest.json"))?,
+        fs_err::read_to_string(stage.join("pv-app-manifest.json"))?,
         app_manifest_json()?
     );
     assert_eq!(
-        read_file(&stage.join("pv/manifests/runs/987654321/pv-app-manifest.json"))?,
+        fs_err::read_to_string(stage.join("pv/manifests/runs/987654321/pv-app-manifest.json"))?,
         app_manifest_json()?
     );
-    assert_snapshot!(installer_entrypoint_summary(&read_file(&stage.join("install.sh"))?), @r#"
+    assert_snapshot!(installer_entrypoint_summary(&fs_err::read_to_string(stage.join("install.sh"))?), @r#"
     version_present=true
     base_url_present=true
     arm64_url_present=true
@@ -173,7 +173,7 @@ fn stage_app_publication_uses_exact_object_key_paths_for_binaries() -> Result<()
     }
 
     assert_eq!(
-        read_file(&fixture.stage.join("pv/0.2.0/pv-darwin-arm64"))?,
+        fs_err::read_to_string(fixture.stage.join("pv/0.2.0/pv-darwin-arm64"))?,
         "pv arm64"
     );
 
@@ -333,9 +333,9 @@ fn stage_app_publication_publishes_new_helper_for_current_app() -> Result<()> {
         bail!("stage-app-publication rejected a valid helper-only release");
     }
 
-    let manifest = read_file(&fixture.stage.join("pv-app-manifest.json"))?;
-    let plan = read_file(&fixture.stage.join("publication-plan.json"))?;
-    let installer = read_file(&fixture.stage.join("install.sh"))?;
+    let manifest = fs_err::read_to_string(fixture.stage.join("pv-app-manifest.json"))?;
+    let plan = fs_err::read_to_string(fixture.stage.join("publication-plan.json"))?;
+    let installer = fs_err::read_to_string(fixture.stage.join("install.sh"))?;
     assert_snapshot!(format!(
         "manifest:\n{manifest}plan:\n{plan}installer:\n{}",
         helper_only_installer_summary(&installer)
@@ -486,8 +486,9 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            let manifest =
-                AppUpdateManifest::parse(&read_file(&fixture.stage.join("pv-app-manifest.json"))?)?;
+            let manifest = AppUpdateManifest::parse(&fs_err::read_to_string(
+                fixture.stage.join("pv-app-manifest.json"),
+            )?)?;
             let platforms = manifest
                 .assets()
                 .iter()
@@ -536,8 +537,8 @@ impl AppPublicationFixture {
         let candidate_records = tempdir.path().join("candidate-records");
         let stage = tempdir.path().join("stage");
 
-        create_dir_all(&source_binaries)?;
-        create_dir_all(&candidate_records)?;
+        fs_err::create_dir_all(&source_binaries)?;
+        fs_err::create_dir_all(&candidate_records)?;
 
         Ok(Self {
             tempdir,
@@ -652,7 +653,7 @@ impl AppPublicationFixture {
 
     fn rewrite_record_build_run_id(&self, record_name: &str, build_run_id: &str) -> Result<()> {
         let record_path = self.candidate_records.join(record_name);
-        let record = read_file(&record_path)?;
+        let record = fs_err::read_to_string(&record_path)?;
         write_file(
             &record_path,
             &record.replace(
@@ -907,45 +908,20 @@ fn sha256(content: &[u8]) -> String {
     HEXLOWER.encode(&hasher.finalize())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create local app publication fixture directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local app publication fixtures"
-)]
 fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)?;
+    fs_err::write(path, content)?;
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local app publication binary fixtures"
-)]
 fn write_bytes(path: &Utf8Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)?;
+    fs_err::write(path, content)?;
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read generated app publication outputs"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }
 
 fn path_exists(path: &Utf8Path) -> bool {

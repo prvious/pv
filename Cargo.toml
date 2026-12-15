@@ -47,6 +47,7 @@ fastrand = "2"
 futures-util = { version = "0", features = ["sink"] }
 getrandom = "0.4.2"
 flate2 = "1.1.9"
+fs-err = "3"
 hickory-proto = "0.26.1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -115,6 +116,7 @@ camino = { workspace = true }
 camino-tempfile = { workspace = true }
 config = { path = "crates/config" }
 daemon = { path = "crates/daemon" }
+fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "crates/platform", features = ["test-support"] }
 portable-pty = { workspace = true }

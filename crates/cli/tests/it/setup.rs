@@ -1991,12 +1991,8 @@ fn shell_profile_backups(profile_path: &Utf8Path) -> anyhow::Result<Vec<String>>
     Ok(backups)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI setup tests inspect shim executable permissions"
-)]
 fn file_mode(path: &Utf8Path) -> anyhow::Result<u32> {
-    Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    Ok(fs_err::metadata(path)?.permissions().mode() & 0o777)
 }
 
 fn shell_quote(value: &str) -> String {

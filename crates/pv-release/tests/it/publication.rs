@@ -32,10 +32,10 @@ fn publication_stage_rekeys_flat_archives_and_writes_upload_plan() -> Result<()>
     let defaults = tempdir.path().join("default-tracks.toml");
     let stage = tempdir.path().join("stage");
 
-    create_dir_all(&source_archives.join("downloaded-artifact"))?;
-    create_dir_all(&candidate_records)?;
-    create_dir_all(&published_records)?;
-    create_dir_all(&published_revocations)?;
+    fs_err::create_dir_all(source_archives.join("downloaded-artifact"))?;
+    fs_err::create_dir_all(&candidate_records)?;
+    fs_err::create_dir_all(&published_records)?;
+    fs_err::create_dir_all(&published_revocations)?;
     write_file(
         &defaults,
         r#"
@@ -119,25 +119,26 @@ default_track = "8.2"
     assert!(path_exists(&stage.join(
         "records/resources/redis/8.2/8.2.1-pv1/darwin-amd64/redis-8.2.1-pv1-darwin-amd64.json"
     )));
-    let versioned_manifest = read_file(&stage.join("manifests/runs/123456789/manifest.json"))?;
-    let stable_manifest = read_file(&stage.join("manifest.json"))?;
+    let versioned_manifest =
+        fs_err::read_to_string(stage.join("manifests/runs/123456789/manifest.json"))?;
+    let stable_manifest = fs_err::read_to_string(stage.join("manifest.json"))?;
     ArtifactManifest::parse(&versioned_manifest)?;
     ArtifactManifest::parse(&stable_manifest)?;
     assert_eq!(versioned_manifest, stable_manifest);
     assert_eq!(
-        read_file(&stage.join(
+        fs_err::read_to_string(stage.join(
             "records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json"
         ))?,
         arm64_record_json
     );
     assert_eq!(
-        read_file(&stage.join(
+        fs_err::read_to_string(stage.join(
             "records/resources/redis/8.2/8.2.1-pv1/darwin-amd64/redis-8.2.1-pv1-darwin-amd64.json"
         ))?,
         amd64_record_json
     );
 
-    assert_snapshot!(read_file(&stage.join("publication-plan.json"))?);
+    assert_snapshot!(fs_err::read_to_string(stage.join("publication-plan.json"))?);
 
     Ok(())
 }
@@ -160,12 +161,12 @@ fn publication_stage_merges_published_records_revocations_and_candidates() -> Re
         &fixture.request_with_keys("manifests/runs/123456789/manifest.json", "manifest.json"),
     )?;
 
-    let versioned_manifest = read_file(
-        &fixture
+    let versioned_manifest = fs_err::read_to_string(
+        fixture
             .stage()
             .join("manifests/runs/123456789/manifest.json"),
     )?;
-    let stable_manifest = read_file(&fixture.stage().join("manifest.json"))?;
+    let stable_manifest = fs_err::read_to_string(fixture.stage().join("manifest.json"))?;
     ArtifactManifest::parse(&versioned_manifest)?;
     ArtifactManifest::parse(&stable_manifest)?;
     assert_eq!(versioned_manifest, stable_manifest);
@@ -181,7 +182,7 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
     fixture.write_valid_candidate()?;
     let bucket = fixture.root().join("bucket");
     let records = bucket.join("records");
-    create_dir_all(&records)?;
+    fs_err::create_dir_all(&records)?;
 
     let mut manifests = Vec::new();
     for attempt in [1, 2] {
@@ -193,8 +194,9 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
         request.stage = fixture.root().join(format!("stage-{attempt}"));
         prepare_publication(&request)?;
 
-        let plan: Value =
-            serde_json::from_str(&read_file(&request.stage.join("publication-plan.json"))?)?;
+        let plan: Value = serde_json::from_str(&fs_err::read_to_string(
+            request.stage.join("publication-plan.json"),
+        )?)?;
         let immutable_uploads = plan["immutable_uploads"]
             .as_array()
             .context("missing immutable uploads")?;
@@ -217,14 +219,16 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
             );
         }
 
-        manifests.push(read_file(&bucket.join(&request.versioned_manifest_key))?);
+        manifests.push(fs_err::read_to_string(
+            bucket.join(&request.versioned_manifest_key),
+        )?);
     }
     assert_eq!(manifests[0], manifests[1]);
 
     let record_key =
         "records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json";
     let record = bucket.join(record_key);
-    let original_bytes = read_file(&record)?;
+    let original_bytes = fs_err::read_to_string(&record)?;
     let different_bytes = original_bytes.replacen('\n', "\t", 1);
     assert_eq!(different_bytes.len(), original_bytes.len());
     assert_ne!(different_bytes, original_bytes);
@@ -248,7 +252,7 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
     let output = upload_to_test_bucket(&bucket, &staged_record, record_key)?;
     assert!(!output.status.success());
     assert_snapshot!(String::from_utf8(output.stderr)?, @"immutable object already exists with different content: records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json");
-    assert_eq!(read_file(&record)?, different_bytes);
+    assert_eq!(fs_err::read_to_string(&record)?, different_bytes);
 
     Ok(())
 }
@@ -313,7 +317,7 @@ fn publication_stage_allows_configured_native_platform_subset() -> Result<()> {
         vec![ArtifactPlatform::DarwinArm64],
     ))?;
 
-    let stable_manifest = read_file(&fixture.stage().join("manifest.json"))?;
+    let stable_manifest = fs_err::read_to_string(fixture.stage().join("manifest.json"))?;
     ArtifactManifest::parse(&stable_manifest)?;
 
     assert_snapshot!(stable_manifest);
@@ -331,10 +335,10 @@ fn publication_stage_rejects_missing_archive_before_manifest_write() -> Result<(
     let defaults = tempdir.path().join("default-tracks.toml");
     let stage = tempdir.path().join("stage");
 
-    create_dir_all(&source_archives)?;
-    create_dir_all(&candidate_records)?;
-    create_dir_all(&published_records)?;
-    create_dir_all(&published_revocations)?;
+    fs_err::create_dir_all(&source_archives)?;
+    fs_err::create_dir_all(&candidate_records)?;
+    fs_err::create_dir_all(&published_records)?;
+    fs_err::create_dir_all(&published_revocations)?;
     write_file(
         &defaults,
         r#"
@@ -525,10 +529,10 @@ impl PublicationFixture {
         let defaults = tempdir.path().join("default-tracks.toml");
         let stage = tempdir.path().join("stage");
 
-        create_dir_all(&source_archives.join("downloaded-artifact"))?;
-        create_dir_all(&candidate_records)?;
-        create_dir_all(&published_records)?;
-        create_dir_all(&published_revocations)?;
+        fs_err::create_dir_all(source_archives.join("downloaded-artifact"))?;
+        fs_err::create_dir_all(&candidate_records)?;
+        fs_err::create_dir_all(&published_records)?;
+        fs_err::create_dir_all(&published_revocations)?;
         write_file(
             &defaults,
             r#"
@@ -812,45 +816,20 @@ fn relative_path(path: &Utf8Path, root: &Utf8Path) -> String {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create local publication fixture directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local publication fixtures"
-)]
 fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)?;
+    fs_err::write(path, content)?;
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read generated publication outputs"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }
 
 fn path_exists(path: &Utf8Path) -> bool {
     path.exists()
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create fixture archives directly"
-)]
 fn write_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
+    let file = fs_err::File::create(path)?;
     let encoder = GzEncoder::new(file, Compression::default());
     let mut builder = Builder::new(encoder);
 
@@ -867,12 +846,8 @@ fn write_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read local fixture archives to seed matching release records"
-)]
 fn archive_digest_and_size(path: &Utf8Path) -> Result<(String, u64)> {
-    let bytes = std::fs::read(path)?;
+    let bytes = fs_err::read(path)?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
 

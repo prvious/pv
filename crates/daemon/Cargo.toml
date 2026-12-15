@@ -44,6 +44,7 @@ anyhow = { workspace = true }
 camino = { workspace = true }
 camino-tempfile = { workspace = true }
 flate2 = { workspace = true }
+fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }
 pv-fake = { path = "../pv-fake" }

@@ -2847,12 +2847,8 @@ fn published_at_for(version: &str) -> &'static str {
 
 const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test replaces a prefetched archive to prove install does not hash it again"
-)]
 fn write_fixture_bytes(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes)?;
+    fs_err::write(path, bytes)?;
 
     Ok(())
 }
@@ -2879,24 +2875,16 @@ fn current_path(paths: &PvPaths, resource_name: &str, track: &str) -> Utf8PathBu
         .join("current")
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "managed resource command tests inspect fixture filesystem state"
-)]
 fn path_exists(path: &Utf8Path) -> Result<bool> {
-    match std::fs::symlink_metadata(path) {
+    match fs_err::symlink_metadata(path) {
         Ok(_metadata) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "managed resource command tests inspect fixture current symlinks"
-)]
 fn symlink_target(path: &Utf8Path) -> Result<Option<String>> {
-    match std::fs::read_link(path) {
+    match fs_err::read_link(path) {
         Ok(target) => Ok(Some(target.to_string_lossy().into_owned())),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),

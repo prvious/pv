@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
-use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use config::{
     AllocationEnvContext, ConfigError, ProjectEnvContext, ProjectInitResourceName,
@@ -24,8 +23,8 @@ fn project_init_selects_a_database_only_from_a_named_connection() -> Result<()> 
         ("pgsql", "DB_CONNECTION=pgsql\n"),
     ] {
         let project = tempdir.path().join(case);
-        create_dir(&project)?;
-        write_file(&project.join(".env.example"), env_example)?;
+        fs_err::create_dir_all(&project)?;
+        fs_err::write(project.join(".env.example"), env_example)?;
 
         let detection = detect_project_init(&project)?;
         let database = |name| {
@@ -62,10 +61,10 @@ fn project_init_maps_only_clear_composer_php_constraints() -> Result<()> {
 
     for (name, constraint, expected) in cases {
         let project = tempdir.path().join(name);
-        create_dir(&project)?;
-        write_file(
-            &project.join("composer.json"),
-            &format!(r#"{{"require":{{"php":"{constraint}"}}}}"#),
+        fs_err::create_dir_all(&project)?;
+        fs_err::write(
+            project.join("composer.json"),
+            format!(r#"{{"require":{{"php":"{constraint}"}}}}"#),
         )?;
 
         let detection = detect_project_init(&project)?;
@@ -111,9 +110,9 @@ fn project_init_generates_resource_defaults_with_prefixed_secondary_allocations(
     for (name, existing_config, selections) in cases {
         let tempdir = tempdir()?;
         let project = tempdir.path().join("acme");
-        create_dir(&project)?;
+        fs_err::create_dir_all(&project)?;
         if let Some(existing_config) = existing_config {
-            write_file(&project.join("pv.yml"), existing_config)?;
+            fs_err::write(project.join("pv.yml"), existing_config)?;
         }
 
         let detection = detect_project_init(&project)?;
@@ -134,9 +133,9 @@ fn project_init_generates_resource_defaults_with_prefixed_secondary_allocations(
 fn project_init_preserves_existing_config_values_when_merging_defaults() -> Result<()> {
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");
-    create_dir(&project.join("web"))?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(project.join("web"))?;
+    fs_err::write(
+        project.join("pv.yml"),
         r#"php:
   version: "8.3"
   extensions:
@@ -159,12 +158,12 @@ redis:
     CUSTOM_REDIS: preserved
 "#,
     )?;
-    write_file(
-        &project.join(".env.example"),
+    fs_err::write(
+        project.join(".env.example"),
         "APP_URL=http://localhost\nDB_CONNECTION=mysql\nMAIL_HOST=127.0.0.1\n",
     )?;
-    write_file(
-        &project.join("package.json"),
+    fs_err::write(
+        project.join("package.json"),
         r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
     )?;
 
@@ -192,10 +191,10 @@ fn project_init_preserves_proxy_configs_without_adding_serving_defaults() -> Res
         ),
     ] {
         let project = tempdir.path().join(case);
-        create_dir(&project.join("public"))?;
-        write_file(&project.join("pv.yml"), original)?;
-        write_file(
-            &project.join("package.json"),
+        fs_err::create_dir_all(project.join("public"))?;
+        fs_err::write(project.join("pv.yml"), original)?;
+        fs_err::write(
+            project.join("package.json"),
             r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
         )?;
 
@@ -213,9 +212,9 @@ fn project_init_preserves_proxy_configs_without_adding_serving_defaults() -> Res
 fn project_init_generated_defaults_preserve_effective_ancestor_env_values() -> Result<()> {
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(
+        project.join("pv.yml"),
         r#"env:
   DB_CONNECTION: custom-root
 mysql:
@@ -265,8 +264,8 @@ mysql:
 fn project_init_returns_typed_error_for_invalid_json() -> Result<()> {
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("composer.json"), "{invalid")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("composer.json"), "{invalid")?;
 
     let result = detect_project_init(&project);
     let Err(ConfigError::InvalidInitJson { path, reason }) = result else {
@@ -327,24 +326,4 @@ fn mysql_project_env_context() -> ProjectEnvContext {
             },
         )]),
     }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project init tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project init tests write fixture files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
 }

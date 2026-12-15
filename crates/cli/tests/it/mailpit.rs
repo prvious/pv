@@ -72,8 +72,8 @@ fn mailpit_open_opens_running_dashboard_without_mutating_state() -> anyhow::Resu
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "mailpit:\n  version: \"1.0\"\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "mailpit:\n  version: \"1.0\"\n")?;
     let paths = PvPaths::for_home(home.clone());
     let project = record_linked_mailpit_project(&paths, &project)?;
     let environment = TestEnvironment::new(&home, &project.path);
@@ -155,24 +155,4 @@ fn observed_mailpit_state(
         database.managed_resource_track("mailpit", "1.0")?,
         database.runtime_observed_states()?,
     ))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI Mailpit tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI Mailpit tests write fixture config files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
 }

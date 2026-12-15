@@ -580,7 +580,7 @@ fn spawn_health_server(
     socket_path: &Utf8Path,
 ) -> anyhow::Result<thread::JoinHandle<anyhow::Result<()>>> {
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
 
     let listener = UnixListener::bind(socket_path.as_std_path())?;
@@ -621,15 +621,11 @@ fn join_health_server(handle: thread::JoinHandle<anyhow::Result<()>>) -> anyhow:
         .map_err(|error| anyhow::anyhow!("health server thread panicked: {error:?}"))?
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI doctor tests create fixture files"
-)]
 fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    std::fs::write(path, contents)?;
+    fs_err::write(path, contents)?;
 
     Ok(())
 }

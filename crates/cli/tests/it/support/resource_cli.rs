@@ -193,7 +193,7 @@ pub(crate) fn prepare_existing_release(
     let parent = executable
         .parent()
         .ok_or_else(|| anyhow::anyhow!("fixture executable has no parent: {executable}"))?;
-    create_dir(parent)?;
+    fs_err::create_dir_all(parent)?;
     write_file(&executable, "fixture executable\n")?;
     for (relative_path, contents) in spec.support_files {
         write_file(&release.join(relative_path), contents)?;
@@ -385,25 +385,11 @@ pub(crate) fn pv_paths(home: &Utf8Path) -> PvPaths {
     PvPaths::for_home(home.to_path_buf())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI resource tests create fixture directories"
-)]
-pub(crate) fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI resource tests write fixture files"
-)]
 fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    std::fs::write(path, contents)?;
+    fs_err::write(path, contents)?;
 
     Ok(())
 }

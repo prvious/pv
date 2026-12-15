@@ -5,7 +5,6 @@ use data_encoding::HEXLOWER;
 use insta::assert_snapshot;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 
@@ -35,11 +34,17 @@ fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> R
             "{}",
             command_output_summary(&output)
         );
-        assert_eq!(read_file(&fixture.release_binary())?, fake_pv_binary());
-        assert_eq!(read_file(&fixture.release_helper())?, fake_helper_binary());
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&read_file(
-                &fixture.release_helper_metadata()
+            fs_err::read_to_string(fixture.release_binary())?,
+            fake_pv_binary()
+        );
+        assert_eq!(
+            fs_err::read_to_string(fixture.release_helper())?,
+            fake_helper_binary()
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fs_err::read_to_string(
+                fixture.release_helper_metadata()
             )?)?,
             json!({"version": "1.0.0", "protocol_version": 1, "sha256": helper_sha256()})
         );
@@ -47,7 +52,7 @@ fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> R
             &fixture.active_binary(),
             &fixture.release_binary()
         )?);
-        let checksum_log = read_file(&fixture.checksum_log)?;
+        let checksum_log = fs_err::read_to_string(&fixture.checksum_log)?;
         let checksum_tools = checksum_log
             .lines()
             .filter_map(|line| line.split_whitespace().next())
@@ -122,10 +127,18 @@ fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result
         "installer should succeed with --no-setup: {}",
         command_output_summary(&output)
     );
-    assert_eq!(read_file(&fixture.release_binary())?, fake_pv_binary());
-    assert_eq!(read_file(&fixture.release_helper())?, fake_helper_binary());
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&read_file(&fixture.release_helper_metadata())?)?,
+        fs_err::read_to_string(fixture.release_binary())?,
+        fake_pv_binary()
+    );
+    assert_eq!(
+        fs_err::read_to_string(fixture.release_helper())?,
+        fake_helper_binary()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fs_err::read_to_string(
+            fixture.release_helper_metadata()
+        )?)?,
         json!({
             "version": "1.0.0",
             "protocol_version": 1,
@@ -218,12 +231,15 @@ fn installer_delegates_setup_flags_and_shell_profiles_to_pv_setup() -> Result<()
             "installer {flags:?} should delegate setup: {}",
             command_output_summary(&output)
         );
-        assert_eq!(read_file(&fixture.release_binary())?, fake_pv_binary());
+        assert_eq!(
+            fs_err::read_to_string(fixture.release_binary())?,
+            fake_pv_binary()
+        );
         assert!(active_pv_symlink_points_to_release(
             &fixture.active_binary(),
             &fixture.release_binary()
         )?);
-        assert_eq!(read_file(&profile)?, original_profile);
+        assert_eq!(fs_err::read_to_string(&profile)?, original_profile);
         let logs = fixture.command_logs()?;
         let pv_calls = logs
             .split_once("pv:\n")
@@ -393,7 +409,7 @@ impl AppInstallerFixture {
         let (arm64_sha256, arm64_size) = digest_and_size(arm64_binary.as_bytes());
         let (amd64_sha256, amd64_size) = digest_and_size(amd64_binary.as_bytes());
 
-        create_dir_all(&records)?;
+        fs_err::create_dir_all(&records)?;
         write_app_record(
             &records.join("pv-0.9.0-darwin-arm64.json"),
             "darwin-arm64",
@@ -452,7 +468,7 @@ impl AppInstallerFixture {
             ));
         }
 
-        read_file(&self.output)
+        Ok(fs_err::read_to_string(&self.output)?)
     }
 }
 
@@ -480,9 +496,9 @@ impl InstallerExecutionFixture {
         let checksum_log = app.tempdir.path().join("checksum.log");
         let pv_log = app.tempdir.path().join("pv.log");
 
-        create_dir_all(&home)?;
-        create_dir_all(&fake_bin)?;
-        create_dir_all(download_source.parent().context("download source parent")?)?;
+        fs_err::create_dir_all(&home)?;
+        fs_err::create_dir_all(&fake_bin)?;
+        fs_err::create_dir_all(download_source.parent().context("download source parent")?)?;
         write_executable(&download_source, fake_pv_binary())?;
         write_executable(
             &amd64_download_source,
@@ -573,9 +589,9 @@ impl InstallerExecutionFixture {
         )?;
         let systemd_dir = self.app.tempdir.path().join("systemd");
         if systemd {
-            create_dir_all(&systemd_dir)?;
+            fs_err::create_dir_all(&systemd_dir)?;
         }
-        let installer = read_file(&self.app.output)?;
+        let installer = fs_err::read_to_string(&self.app.output)?;
         assert!(installer.contains("/run/systemd/system"));
         let installer = installer.replace("/run/systemd/system", systemd_dir.as_str());
         write_executable(&self.app.output, &installer)?;
@@ -926,7 +942,7 @@ fn normalize_log_file(path: &Utf8Path, fixture: &InstallerExecutionFixture) -> R
         return Ok("<missing>".to_string());
     }
 
-    let log = read_file(path)?;
+    let log = fs_err::read_to_string(path)?;
     Ok(log
         .lines()
         .map(|line| normalize_log_line(line, fixture))
@@ -1009,7 +1025,7 @@ fn active_pv_symlink_points_to_release(active: &Utf8Path, release: &Utf8Path) ->
 }
 
 fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {
-    let log = read_file(curl_log)?;
+    let log = fs_err::read_to_string(curl_log)?;
     for line in log.lines() {
         let Some(output) = line.strip_prefix("output=") else {
             continue;
@@ -1029,68 +1045,35 @@ fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "installer contract tests create local fixture directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<()> {
-    fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "installer contract tests write local fixture files"
-)]
 fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    fs::write(path, content)?;
+    fs_err::write(path, content)?;
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "installer contract tests create executable shell fixtures"
-)]
 fn write_executable(path: &Utf8Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    fs::write(path, content)?;
-    let mut permissions = fs::metadata(path)?.permissions();
+    fs_err::write(path, content)?;
+    let mut permissions = fs_err::metadata(path)?.permissions();
     permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions)?;
+    fs_err::set_permissions(path, permissions)?;
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "installer contract tests read generated files and command logs"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(fs::read_to_string(path)?)
 }
 
 fn path_exists(path: &Utf8Path) -> bool {
     path.exists()
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "installer contract tests inspect the generated active symlink"
-)]
 fn is_symlink(path: &Utf8Path) -> Result<bool> {
-    Ok(fs::symlink_metadata(path)?.file_type().is_symlink())
+    Ok(fs_err::symlink_metadata(path)?.file_type().is_symlink())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "installer contract tests inspect the generated active symlink target"
-)]
 fn read_link(path: &Utf8Path) -> Result<Utf8PathBuf> {
-    let target = fs::read_link(path)?;
+    let target = fs_err::read_link(path)?;
     Utf8PathBuf::from_path_buf(target)
         .map_err(|path| anyhow::anyhow!("symlink target is not UTF-8: {path:?}"))
 }

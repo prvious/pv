@@ -95,7 +95,7 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         "https://artifacts.example.test",
     ])?;
     assert_command_success(&manifest_output, "generate-manifest")?;
-    ArtifactManifest::parse(&read_to_string(&manifest)?)?;
+    ArtifactManifest::parse(&fs_err::read_to_string(&manifest)?)?;
 
     Ok(())
 }
@@ -118,12 +118,4 @@ fn assert_command_success(output: &Output, label: &str) -> Result<()> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read generated local manifests"
-)]
-fn read_to_string(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }

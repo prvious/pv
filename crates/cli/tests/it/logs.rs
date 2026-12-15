@@ -389,15 +389,11 @@ fn write_log(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
     write_file(path, content)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI logs tests create fixture files"
-)]
 fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)?;
+    fs_err::write(path, content)?;
 
     Ok(())
 }

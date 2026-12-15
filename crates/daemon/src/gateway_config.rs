@@ -784,8 +784,8 @@ mod tests {
             let root_config = tempdir.path().join("Caddyfile");
             let active_dir = tempdir.path().join("active-fragments");
             let candidate_dir = tempdir.path().join("candidate-fragments");
-            create_dir_all(&active_dir)?;
-            create_dir_all(&candidate_dir)?;
+            fs_err::create_dir_all(&active_dir)?;
+            fs_err::create_dir_all(&candidate_dir)?;
             state::fs::write_sensitive_file(&root_config, "previous\n")?;
             state::fs::write_sensitive_file(&active_dir.join("project.Caddyfile"), "old\n")?;
             state::fs::write_sensitive_file(&candidate_dir.join("project.Caddyfile"), "new\n")?;
@@ -802,7 +802,7 @@ mod tests {
             let fragment_backup_path = promoted.fragments.backup_dir.clone();
             let (failed_path, cleaned_path) = if root_delete_fails {
                 state::fs::delete_file(&root_backup_path)?;
-                create_dir(&root_backup_path)?;
+                fs_err::create_dir(&root_backup_path)?;
                 (&root_backup_path, &fragment_backup_path)
             } else {
                 rustix::fs::chmod(
@@ -835,26 +835,6 @@ mod tests {
                 "new\n"
             );
         }
-
-        Ok(())
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test fixture blocks root config rollback by replacing the file with a directory"
-    )]
-    fn create_dir(path: &Utf8Path) -> Result<(), DaemonError> {
-        std::fs::create_dir(path)?;
-
-        Ok(())
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test fixture creates the candidate fragment tree"
-    )]
-    fn create_dir_all(path: &Utf8Path) -> Result<(), DaemonError> {
-        std::fs::create_dir_all(path)?;
 
         Ok(())
     }

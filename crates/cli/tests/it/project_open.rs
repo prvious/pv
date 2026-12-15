@@ -97,8 +97,8 @@ fn open_primary_hostname_argument_normalizes_and_opens_project() -> anyhow::Resu
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
     let outside = tempdir.path().join("outside");
-    create_dir(&project)?;
-    create_dir(&outside)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&outside)?;
     let environment = TestEnvironment::new(&home, &project);
 
     let link = run_pv(&["link"], &environment)?;
@@ -126,7 +126,7 @@ fn project_intent_is_recorded_while_reconciliation_holds_jobs_lock() -> anyhow::
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let paths = PvPaths::for_home(&home);
     let _jobs_lock = state::JobsLock::acquire(&paths)?;
     let environment = TestEnvironment::new(&home, &project);
@@ -154,7 +154,7 @@ fn link_rejects_update_lock_without_recording_project() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let paths = PvPaths::for_home(home.clone());
     state::fs::ensure_layout(&paths)?;
     let _update_lock = state::UpdateLock::acquire(&paths)?;
@@ -182,13 +182,13 @@ fn link_rejects_invalid_mode_change_without_replacing_served_state() -> anyhow::
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let paths = PvPaths::for_home(home.clone());
     let environment = TestEnvironment::new(&home, &project);
 
     let initial_link = run_pv(&["link"], &environment)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(
+        project.join("pv.yml"),
         r#"serve: false
 postgres:
   allocations:
@@ -231,9 +231,9 @@ fn link_rejects_malformed_managed_env_blocks() -> anyhow::Result<()> {
     ] {
         let home = tempdir.path().join(name).join("home");
         let project = tempdir.path().join(name).join("acme");
-        create_dir(&project)?;
-        write_file(&project.join("pv.yml"), config)?;
-        write_file(&project.join(env_file), "# >>> PV MANAGED\nAPP_NAME=old\n")?;
+        fs_err::create_dir_all(&project)?;
+        fs_err::write(project.join("pv.yml"), config)?;
+        fs_err::write(project.join(env_file), "# >>> PV MANAGED\nAPP_NAME=old\n")?;
         let environment = TestEnvironment::new(&home, &project);
 
         let link = run_pv(&["link"], &environment)?;
@@ -258,8 +258,8 @@ fn open_subdomain_argument_does_not_resolve_parent_project() -> anyhow::Result<(
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
     let outside = tempdir.path().join("outside");
-    create_dir(&project)?;
-    create_dir(&outside)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&outside)?;
     let environment = TestEnvironment::new(&home, &project);
 
     let link = run_pv(&["link"], &environment)?;
@@ -287,7 +287,7 @@ fn open_without_hostname_uses_current_project_primary_hostname() -> anyhow::Resu
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
     let nested = project.join("nested");
-    create_dir(&nested)?;
+    fs_err::create_dir_all(&nested)?;
     let environment = TestEnvironment::new(&home, &project);
 
     let link = run_pv(&["link"], &environment)?;
@@ -320,10 +320,10 @@ fn open_rejects_resource_only_target_and_excludes_it_from_picker() -> anyhow::Re
     let resource_only = root.join("resources");
     let served = root.join("web");
     let outside = root.join("outside");
-    create_dir(&resource_only)?;
-    create_dir(&served)?;
-    create_dir(&outside)?;
-    write_file(&resource_only.join("pv.yml"), "serve: false\n")?;
+    fs_err::create_dir_all(&resource_only)?;
+    fs_err::create_dir_all(&served)?;
+    fs_err::create_dir_all(&outside)?;
+    fs_err::write(resource_only.join("pv.yml"), "serve: false\n")?;
     let environment = TestEnvironment::new(&home, &resource_only).interactive([Step::Accept]);
 
     let link_resource_only = run_pv(&["link"], &environment)?;
@@ -365,9 +365,9 @@ fn open_project_picker_sorts_projects_by_primary_hostname() -> anyhow::Result<()
     let first_by_slug = tempdir.path().join("alpha-project");
     let second_by_slug = tempdir.path().join("zeta-project");
     let outside = tempdir.path().join("outside");
-    create_dir(&first_by_slug)?;
-    create_dir(&second_by_slug)?;
-    create_dir(&outside)?;
+    fs_err::create_dir_all(&first_by_slug)?;
+    fs_err::create_dir_all(&second_by_slug)?;
+    fs_err::create_dir_all(&outside)?;
     let environment = TestEnvironment::new(&home, &first_by_slug)
         .interactive([Step::Answer(Answer::Selected(1))]);
 
@@ -407,8 +407,8 @@ fn open_without_current_project_fails_when_non_interactive() -> anyhow::Result<(
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
     let outside = tempdir.path().join("outside");
-    create_dir(&project)?;
-    create_dir(&outside)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&outside)?;
     let environment = TestEnvironment::new(&home, &project);
 
     let link = run_pv(&["link"], &environment)?;
@@ -431,32 +431,8 @@ fn open_without_current_project_fails_when_non_interactive() -> anyhow::Result<(
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project open tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project open tests write fixture config files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project open tests mirror std::env::current_dir canonical paths"
-)]
 fn canonical_path(path: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
-    let path = std::fs::canonicalize(path)?;
+    let path = fs_err::canonicalize(path)?;
     Utf8PathBuf::from_path_buf(path)
         .map_err(|path| anyhow::anyhow!("non-UTF-8 fixture path `{}`", path.display()))
 }

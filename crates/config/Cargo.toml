@@ -19,6 +19,7 @@ yaml_serde = { workspace = true }
 anyhow = { workspace = true }
 camino-tempfile = { workspace = true }
 divan = { version = "4.7.0", package = "codspeed-divan-compat" }
+fs-err = { workspace = true }
 insta = { workspace = true }
 
 [[bench]]

@@ -259,7 +259,7 @@ fn recipe_metadata_rejects_strict_php_metadata() -> Result<()> {
 fn print_recipe_env_php() -> Result<()> {
     let tempdir = tempdir()?;
     let php = tempdir.path().join("tracks.toml");
-    write_file(&php, VALID_PHP_TOML)?;
+    fs_err::write(&php, VALID_PHP_TOML)?;
 
     let env = php_recipe_env(&php, "php", "8.4", "darwin-arm64")?;
 
@@ -274,7 +274,7 @@ fn print_recipe_env_php() -> Result<()> {
 fn print_recipe_env_frankenphp() -> Result<()> {
     let tempdir = tempdir()?;
     let php = tempdir.path().join("tracks.toml");
-    write_file(&php, VALID_PHP_TOML)?;
+    fs_err::write(&php, VALID_PHP_TOML)?;
 
     let env = php_recipe_env(&php, "frankenphp", "8.4", "darwin-arm64")?;
     let php_source_env = env
@@ -297,7 +297,7 @@ fn print_recipe_env_frankenphp() -> Result<()> {
 fn print_backing_recipe_env_mailpit() -> Result<()> {
     let tempdir = tempdir()?;
     let mailpit = tempdir.path().join("recipe.toml");
-    write_file(&mailpit, VALID_MAILPIT_TOML)?;
+    fs_err::write(&mailpit, VALID_MAILPIT_TOML)?;
 
     let env = backing_recipe_env(
         &mailpit,
@@ -319,7 +319,7 @@ fn print_composer_recipe_env_quotes_shell_values() -> Result<()> {
         "https://getcomposer.org/download/2.11.4/composer.phar",
         "https://getcomposer.org/download/2.11.4/composer.phar?mirror=primary&fallback=1",
     );
-    write_file(&composer, &source_url_with_query)?;
+    fs_err::write(&composer, &source_url_with_query)?;
 
     let env = composer_recipe_env(&composer, "composer", "2", "any")?;
 
@@ -377,15 +377,6 @@ fn assert_php_staticphp_build_extensions(php: &PhpRecipe) {
         missing.is_empty(),
         "PHP build_extensions missing StaticPHP inputs for PV required extensions: {missing:?}"
     );
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local recipe metadata"
-)]
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    Ok(())
 }
 
 const VALID_PHP_TOML: &str = r#"

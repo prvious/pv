@@ -1,5 +1,4 @@
 use anyhow::Result;
-use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_release::ReleaseError;
@@ -14,21 +13,21 @@ fn manifest_generator_merges_release_and_revocation_records() -> Result<()> {
     let revocations_dir = tempdir.path().join("revocations");
     let output = tempdir.path().join("dist/manifest.json");
 
-    create_dir_all(&records_dir)?;
-    create_dir_all(&revocations_dir)?;
-    write_file(
-        &records_dir.join("redis-7.2.5-pv1-darwin-arm64.json"),
+    fs_err::create_dir_all(&records_dir)?;
+    fs_err::create_dir_all(&revocations_dir)?;
+    fs_err::write(
+        records_dir.join("redis-7.2.5-pv1-darwin-arm64.json"),
         REDIS_7_2_5_ARM64,
     )?;
-    write_file(
-        &revocations_dir.join("redis-7.2.5-pv1-darwin-arm64.json"),
+    fs_err::write(
+        revocations_dir.join("redis-7.2.5-pv1-darwin-arm64.json"),
         REDIS_7_2_5_REVOCATION,
     )?;
 
     for (artifact_minimum, expected_floor) in [("0.3.1", "0.3.1"), ("999.0.0", "0.3.2")] {
-        write_file(
-            &records_dir.join("redis-7.2.6-pv1-darwin-arm64.json"),
-            &REDIS_7_2_6_ARM64.replacen(
+        fs_err::write(
+            records_dir.join("redis-7.2.6-pv1-darwin-arm64.json"),
+            REDIS_7_2_6_ARM64.replacen(
                 r#""minimum_pv_version": "0.1.0""#,
                 &format!(r#""minimum_pv_version": "{artifact_minimum}""#),
                 1,
@@ -41,7 +40,7 @@ fn manifest_generator_merges_release_and_revocation_records() -> Result<()> {
             &output,
             "https://artifacts.example.test",
         )?;
-        let manifest: Value = serde_json::from_str(&read_file(&output)?)?;
+        let manifest: Value = serde_json::from_str(&fs_err::read_to_string(&output)?)?;
         assert_eq!(
             string_field(&manifest, "minimum_pv_version")?,
             expected_floor
@@ -55,7 +54,7 @@ fn manifest_generator_merges_release_and_revocation_records() -> Result<()> {
         );
     }
 
-    let manifest_json = read_file(&output)?;
+    let manifest_json = fs_err::read_to_string(&output)?;
     assert_manifest_includes_release_operation_metadata(&manifest_json)?;
 
     assert_snapshot!(manifest_json);
@@ -75,10 +74,10 @@ fn manifest_generator_includes_php_extension_metadata() -> Result<()> {
         1,
     );
 
-    create_dir_all(&records_dir)?;
-    create_dir_all(&revocations_dir)?;
-    write_file(
-        &records_dir.join("php-8.4.20-pv1-darwin-arm64.json"),
+    fs_err::create_dir_all(&records_dir)?;
+    fs_err::create_dir_all(&revocations_dir)?;
+    fs_err::write(
+        records_dir.join("php-8.4.20-pv1-darwin-arm64.json"),
         &php_with_extensions,
     )?;
 
@@ -89,7 +88,7 @@ fn manifest_generator_includes_php_extension_metadata() -> Result<()> {
         &output,
         "https://artifacts.example.test",
     )?;
-    let manifest_json = read_file(&output)?;
+    let manifest_json = fs_err::read_to_string(&output)?;
     ArtifactManifest::parse(&manifest_json)?;
     let manifest: Value = serde_json::from_str(&manifest_json)?;
     let artifact = artifact_by_version(&manifest, "8.4.20-pv1")?;
@@ -168,13 +167,13 @@ fn generate_manifest_error_with(
     let revocations_dir = tempdir.path().join("revocations");
     let output = tempdir.path().join("dist/manifest.json");
 
-    create_dir_all(&records_dir)?;
-    create_dir_all(&revocations_dir)?;
+    fs_err::create_dir_all(&records_dir)?;
+    fs_err::create_dir_all(&revocations_dir)?;
     for (name, content) in releases {
-        write_file(&records_dir.join(name), content)?;
+        fs_err::write(records_dir.join(name), content)?;
     }
     for (name, content) in revocations {
-        write_file(&revocations_dir.join(name), content)?;
+        fs_err::write(revocations_dir.join(name), content)?;
     }
 
     manifest_error(generate_manifest_file_with_defaults(
@@ -268,32 +267,6 @@ fn string_field<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
         .get(field)
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("field `{field}` must be a string"))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create local fixture directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local fixture metadata records"
-)]
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests read generated manifest files"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }
 
 const REDIS_7_2_5_ARM64: &str = r#"{

@@ -545,12 +545,8 @@ fn app_release_pruning_keeps_active_and_previous_releases() -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "state foundation tests inspect fixture file permissions"
-)]
 fn file_mode(path: &Utf8Path) -> Result<String> {
-    let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+    let mode = fs_err::metadata(path)?.permissions().mode() & 0o777;
 
     Ok(format!("{mode:o}"))
 }
@@ -657,15 +653,12 @@ fn helper_lifecycle_lock_rejects_concurrent_holder_and_ignores_stale_file() -> R
 }
 
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "coordination lock test verifies that acquisition preserves existing home permissions"
-)]
+
 fn helper_lifecycle_lock_preserves_home_directory_permissions() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     state::fs::ensure_user_dir(&home)?;
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))?;
+    fs_err::set_permissions(&home, std::fs::Permissions::from_mode(0o755))?;
     let paths = PvPaths::for_home(&home);
 
     let lock = HelperLifecycleLock::acquire(&paths)?;
@@ -4008,10 +4001,6 @@ fn closing_the_last_connection_keeps_the_wal_files_and_empties_the_wal() -> Resu
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "state foundation tests inspect fixture file sizes"
-)]
 fn file_len(path: &Utf8Path) -> Result<u64> {
-    Ok(std::fs::metadata(path)?.len())
+    Ok(fs_err::metadata(path)?.len())
 }

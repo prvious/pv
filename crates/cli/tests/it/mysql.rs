@@ -23,7 +23,7 @@ use support::resource_cli::{
     ResourceCliSpec, fixture_artifact, managed_resource_records, prepare_existing_release,
     resource_manifest, resource_record_snapshots,
 };
-use support::resource_cli::{ScriptedClient, TestEnvironment, create_dir, pv_paths};
+use support::resource_cli::{ScriptedClient, TestEnvironment, pv_paths};
 
 use crate::support;
 #[cfg(target_os = "macos")]
@@ -73,7 +73,7 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
         let tempdir = tempdir()?;
         let home = tempdir.path().join("home");
         let current_dir = tempdir.path().join("outside");
-        create_dir(&current_dir)?;
+        fs_err::create_dir_all(&current_dir)?;
         let paths = pv_paths(&home);
         let _jobs_lock = JobsLock::acquire(&paths)?;
         let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
@@ -105,7 +105,7 @@ fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Re
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let paths = pv_paths(&home);
     let artifact = fixture_artifact(NEW_VERSION);
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
@@ -162,7 +162,7 @@ fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow:
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
+    fs_err::create_dir_all(&current_dir)?;
     let paths = pv_paths(&home);
     let artifact = fixture_artifact(NEW_VERSION);
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;

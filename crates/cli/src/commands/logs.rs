@@ -641,8 +641,8 @@ mod tests {
         let tempdir = tempdir()?;
         let daemon_log = tempdir.path().join("daemon.log");
         let gateway_log = tempdir.path().join("gateway.log");
-        write_test_file(&daemon_log, "before follow\n")?;
-        write_test_file(&gateway_log, "")?;
+        fs_err::write(&daemon_log, "before follow\n")?;
+        fs_err::write(&gateway_log, "")?;
         let sources = vec![
             LogSource {
                 label: "daemon".to_string(),
@@ -682,7 +682,7 @@ mod tests {
     fn followed_log_resumes_after_a_rotation_truncates_the_log() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let gateway_log = tempdir.path().join("gateway.log");
-        write_test_file(&gateway_log, "")?;
+        fs_err::write(&gateway_log, "")?;
         let source = LogSource {
             label: "gateway".to_string(),
             active_path: gateway_log.clone(),
@@ -705,7 +705,7 @@ mod tests {
     fn followed_log_drains_the_renamed_file_before_reading_its_replacement() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let daemon_log = tempdir.path().join("daemon.log");
-        write_test_file(&daemon_log, "before follow\n")?;
+        fs_err::write(&daemon_log, "before follow\n")?;
         let source = LogSource {
             label: "daemon".to_string(),
             active_path: daemon_log.clone(),
@@ -719,7 +719,7 @@ mod tests {
             &daemon_log,
             &tempdir.path().join("daemon-20261208-120000-000.log"),
         )?;
-        write_test_file(&daemon_log, "first active line\n")?;
+        fs_err::write(&daemon_log, "first active line\n")?;
 
         let mut stdout = log.read_new_lines()?.concat();
         append_test_file(&daemon_log, "next active line\n")?;
@@ -745,7 +745,7 @@ mod tests {
         std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 real::sleep_blocking(FOLLOWER_START);
-                write_test_file(&worker_log, "first line\nsecond ")?;
+                fs_err::write(&worker_log, "first line\nsecond ")?;
                 real::sleep_blocking(FOLLOWER_START);
                 append_test_file(&worker_log, "line\n")
             });
@@ -764,7 +764,7 @@ mod tests {
     fn follow_sources_writes_stored_bytes_unchanged() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let mysql_log = tempdir.path().join("mysql.log");
-        write_test_file(&mysql_log, "")?;
+        fs_err::write(&mysql_log, "")?;
         let sources = vec![LogSource {
             label: "mysql:8.4".to_string(),
             active_path: mysql_log.clone(),
@@ -788,12 +788,8 @@ mod tests {
         Ok(())
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "logs tests truncate fixture logs as rotation does"
-    )]
     fn truncate_test_file(path: &Utf8Path) -> anyhow::Result<()> {
-        std::fs::OpenOptions::new()
+        fs_err::OpenOptions::new()
             .write(true)
             .open(path)?
             .set_len(0)?;
@@ -801,19 +797,8 @@ mod tests {
         Ok(())
     }
 
-    #[expect(clippy::disallowed_methods, reason = "logs tests create fixture files")]
-    fn write_test_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-        std::fs::write(path, contents)?;
-
-        Ok(())
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "logs tests append fixture log lines"
-    )]
     fn append_test_file(path: &Utf8Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
-        let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+        let mut file = fs_err::OpenOptions::new().append(true).open(path)?;
         file.write_all(contents.as_ref())?;
 
         Ok(())

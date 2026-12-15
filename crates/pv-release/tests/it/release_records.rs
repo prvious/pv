@@ -160,8 +160,8 @@ fn release_record_with_php_extensions() -> String {
 #[test]
 fn release_record_loader_rejects_duplicate_artifact_identity() -> Result<()> {
     let tempdir = tempdir()?;
-    write_file(&tempdir.path().join("one.json"), VALID_RELEASE_RECORD)?;
-    write_file(&tempdir.path().join("two.json"), VALID_RELEASE_RECORD)?;
+    fs_err::write(tempdir.path().join("one.json"), VALID_RELEASE_RECORD)?;
+    fs_err::write(tempdir.path().join("two.json"), VALID_RELEASE_RECORD)?;
 
     assert_debug_snapshot!(load_release_records(tempdir.path()));
 
@@ -211,19 +211,10 @@ fn revocation_loader_rejects_conflicting_revocations() -> Result<()> {
 
 fn load_revocation_pair(second_record: &str) -> Result<ReleaseResult<Vec<RevocationRecord>>> {
     let tempdir = tempdir()?;
-    write_file(&tempdir.path().join("one.json"), VALID_REVOCATION_RECORD)?;
-    write_file(&tempdir.path().join("two.json"), second_record)?;
+    fs_err::write(tempdir.path().join("one.json"), VALID_REVOCATION_RECORD)?;
+    fs_err::write(tempdir.path().join("two.json"), second_record)?;
 
     Ok(load_revocation_records(tempdir.path()))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests write local fixture metadata records"
-)]
-fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
-    Ok(())
 }
 
 const VALID_RELEASE_RECORD: &str = r#"{

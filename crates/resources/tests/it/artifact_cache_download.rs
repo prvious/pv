@@ -239,7 +239,7 @@ fn artifact_downloader_replaces_corrupt_cached_artifact_with_verified_download()
 
     assert!(!downloaded.is_from_cache());
     assert_eq!(downloaded.path(), cached_path);
-    assert_eq!(read_test_file(&cached_path)?, ARTIFACT_BYTES);
+    assert_eq!(fs_err::read(&cached_path)?, ARTIFACT_BYTES);
 
     Ok(())
 }
@@ -457,25 +457,13 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Result<()> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource integration tests seed cache fixtures directly"
-)]
 fn write_test_file(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
-    std::fs::write(path, bytes)?;
+    fs_err::write(path, bytes)?;
 
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource integration tests inspect cache fixture bytes directly"
-)]
-fn read_test_file(path: &Utf8Path) -> Result<Vec<u8>> {
-    Ok(std::fs::read(path)?)
 }
 
 const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";

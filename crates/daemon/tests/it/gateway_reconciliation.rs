@@ -1070,7 +1070,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     let gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
     let base_worker_pid =
         required_runtime_metadata_pid(&paths.worker_runtime_metadata(&base_runtime_key))?;
-    let gateway_root = read_test_bytes(paths.gateway_root_config())?;
+    let gateway_root = fs_err::read(paths.gateway_root_config())?;
     let gateway_load_count = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
 
     let source_fragment = paths
@@ -1149,7 +1149,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         })
         .map(|record| record.status);
     let gateway_pid_after = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let gateway_root_after = read_test_bytes(paths.gateway_root_config())?;
+    let gateway_root_after = fs_err::read(paths.gateway_root_config())?;
     let gateway_load_count_after = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
     let redis_runtime_removed = !paths.worker_runtime_metadata(&redis_runtime_key).exists()
         && !paths.worker_runtime_metadata(&redis_runtime_key).exists();
@@ -1564,11 +1564,11 @@ async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     let gateway_dir = root_config
         .parent()
         .ok_or_else(|| anyhow::anyhow!("expected Gateway config parent"))?;
-    let root_bytes = read_test_bytes(root_config.clone())?;
-    let fragment_bytes = read_test_bytes(fragment.clone())?;
+    let root_bytes = fs_err::read(root_config.clone())?;
+    let fragment_bytes = fs_err::read(fragment.clone())?;
     let sentinel = fragments_dir.join("notes.txt");
     write_fixture(&sentinel, "preserve me\n")?;
-    let sentinel_bytes = read_test_bytes(sentinel.clone())?;
+    let sentinel_bytes = fs_err::read(sentinel.clone())?;
     let validation_count = fake_validator_spawns(&root_config)?;
 
     set_test_mode(&root_config, 0o644)?;
@@ -1580,11 +1580,11 @@ async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     let result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
     let second_gateway_pid = runtime_metadata_pid(&paths.gateway_runtime_metadata())?
         .ok_or_else(|| anyhow::anyhow!("expected gateway runtime metadata"))?;
-    let root_after = read_test_bytes(root_config.clone())?;
-    let fragment_after = read_test_bytes(fragment.clone())?;
+    let root_after = fs_err::read(root_config.clone())?;
+    let fragment_after = fs_err::read(fragment.clone())?;
     let validations_after = fake_validator_spawns(&root_config)?;
     let sentinel_after = if sentinel.exists() {
-        Some(read_test_bytes(sentinel)?)
+        Some(fs_err::read(sentinel)?)
     } else {
         None
     };
@@ -2258,9 +2258,9 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
     let initial_metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
-    let initial_root = read_test_bytes(paths.gateway_root_config())?;
+    let initial_root = fs_err::read(paths.gateway_root_config())?;
     let initial_current = fake_admin_current_bytes(&paths.gateway_root_config())?;
-    let initial_certificate = read_test_bytes(paths.ca_certificate())?;
+    let initial_certificate = fs_err::read(paths.ca_certificate())?;
 
     write_failing_validator(&executable)?;
     let unchanged_result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
@@ -2282,9 +2282,9 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
             result,
             metadata,
             Database::open(&paths)?.runtime_observed_states()?,
-            read_test_bytes(paths.gateway_root_config())?,
+            fs_err::read(paths.gateway_root_config())?,
             fake_admin_current_bytes(&paths.gateway_root_config())?,
-            read_test_bytes(paths.ca_certificate())?,
+            fs_err::read(paths.ca_certificate())?,
             fake_admin_load_bodies(&paths.gateway_root_config())?,
         ));
     }
@@ -3506,8 +3506,8 @@ root: public
     let worker_load_bodies = fake_admin_load_bodies(&paths.worker_root_config("8.4"))?;
     let gateway_requests = fake_admin_requests(&paths.gateway_root_config())?;
     let worker_requests = fake_admin_requests(&paths.worker_root_config("8.4"))?;
-    let gateway_root = read_test_bytes(paths.gateway_root_config())?;
-    let worker_root = read_test_bytes(paths.worker_root_config("8.4"))?;
+    let gateway_root = fs_err::read(paths.gateway_root_config())?;
+    let worker_root = fs_err::read(paths.worker_root_config("8.4"))?;
 
     stop_runtime(&paths.gateway_runtime_metadata()).await?;
     stop_runtime(&paths.worker_runtime_metadata("8.4")).await?;
@@ -5295,7 +5295,10 @@ fn fake_admin_load_bodies(config_path: &Utf8Path) -> Result<Vec<Vec<u8>>> {
         .collect::<Vec<_>>();
     paths.sort_unstable();
 
-    paths.into_iter().map(read_test_bytes).collect()
+    paths
+        .into_iter()
+        .map(|path| Ok(fs_err::read(path)?))
+        .collect()
 }
 
 fn fake_validator_spawns(config_path: &Utf8Path) -> Result<usize> {
@@ -5331,15 +5334,7 @@ fn fake_admin_current_bytes(config_path: &Utf8Path) -> Result<Vec<u8>> {
         .parent()
         .unwrap_or_else(|| Utf8Path::new("."))
         .join("fake-admin-current.bin");
-    read_test_bytes(path)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "stateful admin fixture assertions must compare exact request bytes"
-)]
-fn read_test_bytes(path: Utf8PathBuf) -> Result<Vec<u8>> {
-    Ok(std::fs::read(path)?)
+    Ok(fs_err::read(path)?)
 }
 
 fn shell_single_quoted(value: &str) -> String {
@@ -5511,40 +5506,28 @@ async fn wait_for_existing_path_count(paths: &[Utf8PathBuf], expected: usize) ->
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "integration test deliberately drifts generated config permissions"
-)]
 fn set_test_mode(path: &Utf8Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut permissions = std::fs::metadata(path)?.permissions();
+    let mut permissions = fs_err::metadata(path)?.permissions();
     permissions.set_mode(mode);
-    std::fs::set_permissions(path, permissions)?;
+    fs_err::set_permissions(path, permissions)?;
 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "integration test directly inspects generated config permissions"
-)]
 fn test_mode(path: &Utf8Path) -> Result<u32> {
     use std::os::unix::fs::PermissionsExt;
 
-    Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    Ok(fs_err::metadata(path)?.permissions().mode() & 0o777)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test fixture marks fake FrankenPHP validator executable"
-)]
 fn set_executable(path: &Utf8Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut permissions = std::fs::metadata(path)?.permissions();
+    let mut permissions = fs_err::metadata(path)?.permissions();
     permissions.set_mode(0o700);
-    std::fs::set_permissions(path, permissions)?;
+    fs_err::set_permissions(path, permissions)?;
 
     Ok(())
 }

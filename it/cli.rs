@@ -34,7 +34,7 @@ use state::{
 use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput, ProjectMode};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
-use support::{create_dir, create_laravel_init_fixture, run_pv_in, write_file};
+use support::{create_laravel_init_fixture, run_pv_in};
 
 mod real_artifact_resource_matrix;
 mod support;
@@ -136,9 +136,9 @@ fn hooks_trust_without_a_terminal_never_approves_or_links() -> Result<()> {
     let directory = tempdir()?;
     let project = directory.path().join("acme");
     let home = directory.path().join("home");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - touch set-up\n",
     )?;
     let output = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
@@ -166,11 +166,11 @@ fn hooks_trust_validates_config_and_handles_empty_hooks() -> Result<()> {
     let directory = tempdir()?;
     let project = directory.path().join("acme");
     let home = directory.path().join("home");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     let missing = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
-    write_file(&project.join("pv.yml"), "serve: false\nhooks: invalid\n")?;
+    fs_err::write(project.join("pv.yml"), "serve: false\nhooks: invalid\n")?;
     let invalid = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
-    write_file(&project.join("pv.yml"), "serve: false\n")?;
+    fs_err::write(project.join("pv.yml"), "serve: false\n")?;
     let empty = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
     let automatic = run_pv_in_dir_with_home(&["hooks:trust", "--yes"], &project, &home)?;
     assert_eq!(missing.code, Some(0));
@@ -190,8 +190,8 @@ fn hooks_trust_refuses_an_active_update() -> Result<()> {
     let directory = tempdir()?;
     let project = directory.path().join("acme");
     let home = directory.path().join("home");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "serve: false\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "serve: false\n")?;
     let _lock = UpdateLock::acquire(&PvPaths::for_home(&home))?;
     let output = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
     assert_eq!(output.code, Some(1));
@@ -301,9 +301,9 @@ fn project_link_list_and_unlink_use_injected_home() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Acme Store");
-    create_dir(&project.join("public"))?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(project.join("public"))?;
+    fs_err::write(
+        project.join("pv.yml"),
         "php: 8.4\nenv:\n  APP_URL: \"${url}\"\n",
     )?;
 
@@ -327,10 +327,10 @@ fn project_link_runs_prepare_and_warns_about_setup_without_a_daemon() -> Result<
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
-    create_dir(&home)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&home)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - printf 'prepare output\\n'\n    - printf prepared > prepared\n  setup:\n    - printf setup > setup\n",
     )?;
     let output = run_hook_pv(&["link"], &project, &home)?;
@@ -353,17 +353,17 @@ fn project_link_prepare_failure_preserves_existing_state_and_skip_hooks_bypasses
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
-    create_dir(&home)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&home)?;
     let source = "serve: false\nhooks:\n  prepare:\n    - printf 'prepare failed\\n'; exit 7\n  setup:\n    - printf setup > setup\n";
-    write_file(&project.join("pv.yml"), source)?;
+    fs_err::write(project.join("pv.yml"), source)?;
     let first = run_hook_pv(&["link"], &project, &home)?;
     let paths = PvPaths::for_home(&home);
     assert!(Database::open(&paths)?.projects()?.is_empty());
     assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
     let skipped = run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
     let before = Database::open(&paths)?.projects()?;
-    write_file(&project.join("pv.yml"), &format!("php: 8.4\n{source}"))?;
+    fs_err::write(project.join("pv.yml"), format!("php: 8.4\n{source}"))?;
     let relink = run_hook_pv(&["link"], &project, &home)?;
     let database = Database::open(&paths)?;
     assert_eq!(database.projects()?, before);
@@ -384,10 +384,10 @@ fn project_link_refuses_queued_daemon_hooks_unless_skipped() -> Result<()> {
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
-    create_dir(&home)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&home)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - printf ran > ran\n",
     )?;
     run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
@@ -396,7 +396,7 @@ fn project_link_refuses_queued_daemon_hooks_unless_skipped() -> Result<()> {
     let linked = database.projects()?.remove(0);
     let job = database.start_job("hooks", &format!("project:{}", linked.id))?;
     let refused = run_hook_pv(&["link"], &project, &home)?;
-    write_file(&project.join("pv.yml"), "serve: false\n")?;
+    fs_err::write(project.join("pv.yml"), "serve: false\n")?;
     let without_hooks = run_hook_pv(&["link"], &project, &home)?;
     assert_eq!(without_hooks.code, Some(0));
     let skipped = run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
@@ -421,9 +421,9 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
     let source_path = root.join("source");
     let project = root.join("feature");
     let entry = source_path.join(".git/worktrees/feature");
-    create_dir(&entry)?;
-    create_dir(&project)?;
-    write_file(&source_path.join("pv.yml"), "serve: false\n")?;
+    fs_err::create_dir_all(&entry)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(source_path.join("pv.yml"), "serve: false\n")?;
     let source = Database::open(&paths)?
         .link_project_with_mode(
             state::LinkProjectInput {
@@ -436,13 +436,13 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
             state::ProjectMode::ResourceOnly,
         )?
         .project;
-    write_file(&entry.join("gitdir"), &format!("{project}/.git\n"))?;
-    write_file(&entry.join("commondir"), "../..\n")?;
-    write_file(&project.join(".git"), &format!("gitdir: {entry}\n"))?;
+    fs_err::write(entry.join("gitdir"), format!("{project}/.git\n"))?;
+    fs_err::write(entry.join("commondir"), "../..\n")?;
+    fs_err::write(project.join(".git"), format!("gitdir: {entry}\n"))?;
     let prepare = "if [ -n \"${PV_SOURCE_PATH:-}\" ]; then touch daemon-started; attempt=0; while [ ! -f release ]; do [ \"$attempt\" -lt 1500 ] || exit 91; attempt=$((attempt + 1)); sleep 0.1; done; else printf terminal > terminal-prepare; fi";
-    write_file(
-        &project.join("pv.yml"),
-        &format!(
+    fs_err::write(
+        project.join("pv.yml"),
+        format!(
             "serve: false\nhooks:\n  prepare:\n    - {}\n",
             serde_json::to_string(prepare)?
         ),
@@ -487,11 +487,11 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         assert!(Database::open(&paths)?.discovered_projects()?.is_empty());
         // A later config change must not let the outstanding daemon prepare run setup for an
         // ordinary Project, even after the terminal has released the directory.
-        write_file(
-            &project.join("pv.yml"),
+        fs_err::write(
+            project.join("pv.yml"),
             "serve: false\nhooks:\n  setup:\n    - touch unexpected-daemon-setup\n",
         )?;
-        write_file(&project.join("release"), "")?;
+        fs_err::write(project.join("release"), "")?;
         real::timeout(Duration::from_secs(20), async {
             loop {
                 let database = Database::open(&paths)?;
@@ -561,10 +561,10 @@ fn project_link_waits_on_the_accepted_coalesced_job_then_runs_setup() -> Result<
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
-    create_dir(&home)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&home)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - printf 'prepare output\\n'\n  setup:\n    - test -f .env && printf 'setup output\\n' && printf setup > setup\n",
     )?;
     let paths = PvPaths::for_home(&home);
@@ -589,10 +589,10 @@ fn project_link_setup_failure_keeps_the_link_and_env_and_records_failure() -> Re
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
-    create_dir(&home)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&home)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  setup:\n    - printf 'setup failed\\n'; exit 9\n",
     )?;
     let paths = PvPaths::for_home(&home);
@@ -622,10 +622,10 @@ fn project_link_skipped_setup_does_not_clear_an_earlier_hook_failure() -> Result
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
-    create_dir(&home)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&home)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - printf prepared > prepared\n  setup:\n    - exit 9\n",
     )?;
     let paths = PvPaths::for_home(&home);
@@ -659,9 +659,9 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
     for phase in ["prepare", "reconciliation", "setup_only_submission"] {
         let home = directory.path().join(phase).join("home");
         let project = directory.path().join(phase).join("acme");
-        create_dir(&project)?;
-        create_dir(&home)?;
-        write_file(&project.join("pv.yml"), "serve: false\n")?;
+        fs_err::create_dir_all(&project)?;
+        fs_err::create_dir_all(&home)?;
+        fs_err::write(project.join("pv.yml"), "serve: false\n")?;
         run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
         let command = if phase == "prepare" {
             "touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done"
@@ -673,7 +673,7 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
         } else {
             format!("serve: false\nhooks:\n  prepare:\n    - {command}\n")
         };
-        write_file(&project.join("pv.yml"), &hooks)?;
+        fs_err::write(project.join("pv.yml"), &hooks)?;
         approve_project_hooks(&project, &home)?;
         let paths = PvPaths::for_home(&home);
         let retry_server = if phase != "prepare" {
@@ -805,7 +805,7 @@ fn reject_link_reconciliations(
                     // A second request proves the CLI consumed the first rejection and printed
                     // its warning before the test interrupts the next retry.
                     if responses >= 2 {
-                        write_file(&ready, "ready")?;
+                        fs_err::write(&ready, "ready")?;
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => clock::poll_blocking(Duration::from_millis(10)),
@@ -827,10 +827,10 @@ fn project_link_runs_setup_after_successful_job_without_fresh_env_observation() 
     ] {
         let home = directory.path().join(name).join("home");
         let project = directory.path().join(name).join("acme");
-        create_dir(&project)?;
-        create_dir(&home)?;
-        write_file(
-            &project.join("pv.yml"),
+        fs_err::create_dir_all(&project)?;
+        fs_err::create_dir_all(&home)?;
+        fs_err::write(
+            project.join("pv.yml"),
             "serve: false\nhooks:\n  setup:\n    - printf setup > setup\n",
         )?;
         let paths = PvPaths::for_home(&home);
@@ -852,9 +852,9 @@ fn project_link_without_setup_returns_while_the_accepted_job_is_running() -> Res
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
-    create_dir(&home)?;
-    write_file(&project.join("pv.yml"), "serve: false\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::create_dir_all(&home)?;
+    fs_err::write(project.join("pv.yml"), "serve: false\n")?;
     let paths = PvPaths::for_home(&home);
     let server = fake_link_reconciliation(&paths, &project, LinkJobOutcome::Running)?;
     let output = run_hook_pv(&["link"], &project, &home)?;
@@ -879,11 +879,11 @@ fn project_link_refuses_a_discovered_project_until_its_first_apply_without_readi
     let home = directory.path().join("home");
     let source = directory.path().join("source");
     let project = directory.path().join("worktree");
-    create_dir(&source)?;
-    create_dir(&project)?;
-    write_file(&source.join("pv.yml"), "serve: false\n")?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&source)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(source.join("pv.yml"), "serve: false\n")?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch unexpected-prepare\n  setup:\n    - touch unexpected-setup\n",
     )?;
     run_hook_pv(&["link", "--skip-hooks"], &source, &home)?;
@@ -904,7 +904,7 @@ fn project_link_refuses_a_discovered_project_until_its_first_apply_without_readi
     assert_eq!(database.project_by_id(&linked.id)?, Some(linked));
     assert!(database.recent_jobs()?.is_empty());
     // A Project without hooks can relink before its first successful reconciliation.
-    write_file(&project.join("pv.yml"), "serve: false\n")?;
+    fs_err::write(project.join("pv.yml"), "serve: false\n")?;
     let edited = run_hook_pv(&["link"], &project, &home)?;
     assert_eq!(edited.code, Some(0));
     let skipped = run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
@@ -923,11 +923,11 @@ fn project_link_keeps_a_worktree_that_discovery_links_during_prepare() -> Result
     let home = directory.path().join("home");
     let source = directory.path().join("source");
     let project = directory.path().join("worktree");
-    create_dir(&source)?;
-    create_dir(&project)?;
-    write_file(&source.join("pv.yml"), "serve: false\n")?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&source)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(source.join("pv.yml"), "serve: false\n")?;
+    fs_err::write(
+        project.join("pv.yml"),
         "hooks:\n  prepare:\n    - touch started; count=0; while test ! -f continue && test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done\n  setup:\n    - touch unexpected-setup\n",
     )?;
     run_hook_pv(&["link", "--skip-hooks"], &source, &home)?;
@@ -949,7 +949,7 @@ fn project_link_keeps_a_worktree_that_discovery_links_during_prepare() -> Result
         config_path: state::fs::canonicalize(&project)?.join("pv.yml"),
         mode: ProjectMode::Served,
     })?;
-    write_file(&project.join("continue"), "go")?;
+    fs_err::write(project.join("continue"), "go")?;
     let refused = command
         .join()
         .map_err(|_| anyhow::anyhow!("fixture CLI panicked"))??;
@@ -966,11 +966,11 @@ fn project_link_gives_an_adopted_worktree_its_source_path() -> Result<()> {
     let home = directory.path().join("home");
     let source = directory.path().join("source");
     let project = directory.path().join("worktree");
-    create_dir(&source)?;
-    create_dir(&project)?;
-    write_file(&source.join("pv.yml"), "serve: false\n")?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&source)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(source.join("pv.yml"), "serve: false\n")?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch started; count=0; while test ! -f continue && test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done\n  setup:\n    - printf '%s' \"$PV_SOURCE_PATH\" > source-path\n",
     )?;
     run_hook_pv(&["link", "--skip-hooks"], &source, &home)?;
@@ -1000,7 +1000,7 @@ fn project_link_gives_an_adopted_worktree_its_source_path() -> Result<()> {
         Ok(())
     })?;
     let server = fake_link_reconciliation(&paths, &project, LinkJobOutcome::Succeeded)?;
-    write_file(&project.join("continue"), "go")?;
+    fs_err::write(project.join("continue"), "go")?;
     let output = command
         .join()
         .map_err(|_| anyhow::anyhow!("fixture CLI panicked"))??;
@@ -1020,12 +1020,12 @@ fn project_link_shows_hidden_characters_in_unapproved_commands() -> Result<()> {
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
     // On a terminal, the carriage return and erase-line sequence would hide the real command.
     // The next two differ only in a literal `\u{a}` against a real newline, and the last two hide
     // a zero-width space and a Cyrillic `е` in what looks like `./bin/setup`.
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - \"touch hidden # \\e[2K\\recho safe-looking-hook\"\n    - 'true # \\u{a}exit 73'\n    - \"true # \\nexit 73\"\n    - \"./bin/\\u200bsetup\"\n    - \"./bin/s\\u0435tup\"\n",
     )?;
     let output = run_unapproved_hook_pv(&["link"], &project, &home)?;
@@ -1039,9 +1039,9 @@ fn project_link_skips_hooks_until_every_command_is_approved() -> Result<()> {
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let project = directory.path().join("acme");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
     )?;
     // Without a terminal nothing is approved, but linking doesn't wait.
@@ -1054,8 +1054,8 @@ fn project_link_skips_hooks_until_every_command_is_approved() -> Result<()> {
     );
     approve_project_hooks(&project, &home)?;
     // One new command keeps both lists from running, and only it is listed.
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - touch set-up\n",
     )?;
     let changed = run_unapproved_hook_pv(&["link"], &project, &home)?;
@@ -1088,9 +1088,9 @@ fn project_link_skips_setup_after_failed_job_even_with_successful_env_observatio
     ] {
         let home = directory.path().join(name).join("home");
         let project = directory.path().join(name).join("acme");
-        create_dir(&project)?;
-        write_file(
-            &project.join("pv.yml"),
+        fs_err::create_dir_all(&project)?;
+        fs_err::write(
+            project.join("pv.yml"),
             "serve: false\nhooks:\n  setup:\n    - touch setup-ran\n",
         )?;
         let paths = PvPaths::for_home(&home);
@@ -1123,16 +1123,16 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
     let source = root.join("source");
     let project = root.join("worktree");
     let entry = source.join(".git/worktrees/skip");
-    create_dir(&entry)?;
-    create_dir(&project)?;
-    write_file(&source.join("pv.yml"), "serve: false\n")?;
-    write_file(&entry.join("gitdir"), &format!("{project}/.git\n"))?;
-    write_file(&entry.join("pv-id"), "skipfirst\n")?;
-    write_file(&project.join(".git"), &format!("gitdir: {entry}\n"))?;
+    fs_err::create_dir_all(&entry)?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(source.join("pv.yml"), "serve: false\n")?;
+    fs_err::write(entry.join("gitdir"), format!("{project}/.git\n"))?;
+    fs_err::write(entry.join("pv-id"), "skipfirst\n")?;
+    fs_err::write(project.join(".git"), format!("gitdir: {entry}\n"))?;
     let setup = "grep -q '^READY=ready$' .env && printf 'setup\\n' >> setup-count";
-    write_file(
-        &project.join("pv.yml"),
-        &format!(
+    fs_err::write(
+        project.join("pv.yml"),
+        format!(
             "serve: false\nenv:\n  READY: ready\nhooks:\n  prepare:\n    - touch unexpected-prepare\n  setup:\n    - {}\n",
             serde_json::to_string(setup)?
         ),
@@ -1351,7 +1351,7 @@ fn fake_link_reconciliation(
             match outcome {
                 LinkJobOutcome::Failed => database.fail_job(&job.id, "fixture reconciliation failed")?,
                 LinkJobOutcome::FailedWithProject(status) => {
-                    write_file(&project.join(".env"), "READY=yes\n")?;
+                    fs_err::write(project.join(".env"), "READY=yes\n")?;
                     database.record_project_env_observed_snapshot(&linked.id, status, None, &[])?;
                     // A newer env observation is deliberately insufficient when the accepted job fails.
                     state::testing::transaction(&mut database, |transaction| {
@@ -1370,7 +1370,7 @@ fn fake_link_reconciliation(
                     database.complete_job(&job.id, "unrelated Project reconciled")?;
                 }
                 LinkJobOutcome::Succeeded => {
-                    write_file(&project.join(".env"), "READY=yes\n")?;
+                    fs_err::write(project.join(".env"), "READY=yes\n")?;
                     database.record_project_env_observed_snapshot(&linked.id, ProjectEnvObservedStatus::Rendered, None, &[])?;
                     database.complete_job(&job.id, "reconciled")?;
                 }
@@ -1389,9 +1389,9 @@ fn project_link_accepts_relative_path_arguments() -> Result<()> {
     let parent = tempdir.path().join("parent");
     let project = parent.join("Acme Store");
     let work = parent.join("work");
-    create_dir(&project.join("public"))?;
-    create_dir(&work)?;
-    write_file(&project.join("pv.yml"), "php: 8.4\n")?;
+    fs_err::create_dir_all(project.join("public"))?;
+    fs_err::create_dir_all(&work)?;
+    fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
 
     let link = run_pv_in_dir_with_home(&["link", "../Acme Store"], &work, &home)?;
     let list = run_pv_in_dir_with_home(&["list"], &work, &home)?;
@@ -1439,7 +1439,7 @@ fn project_init_yes_writes_detected_laravel_config() -> Result<()> {
     create_laravel_init_fixture(&project)?;
 
     let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
-    let config = read_file(&project.join("pv.yml"))?;
+    let config = fs_err::read_to_string(project.join("pv.yml"))?;
 
     assert_eq!(output.code, Some(0));
     assert!(output.stderr.is_empty());
@@ -1477,10 +1477,10 @@ fn project_init_accepts_relative_target_path_arguments() -> Result<()> {
     let project = parent.join("Acme Store");
     let work = parent.join("work");
     create_laravel_init_fixture(&project)?;
-    create_dir(&work)?;
+    fs_err::create_dir_all(&work)?;
 
     let output = run_pv_in_dir_with_home(&["init", "../Acme Store", "--yes"], &work, &home)?;
-    let config = read_file(&project.join("pv.yml"))?;
+    let config = fs_err::read_to_string(project.join("pv.yml"))?;
 
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(tempdir.path().as_str(), "<tempdir>");
@@ -1498,13 +1498,13 @@ fn project_init_updates_existing_pv_yaml_without_creating_pv_yml() -> Result<()>
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Acme Store");
     create_laravel_init_fixture(&project)?;
-    write_file(
-        &project.join("pv.yaml"),
+    fs_err::write(
+        project.join("pv.yaml"),
         "php: 8.3\nenv:\n  USER_VALUE: preserved\n",
     )?;
 
     let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
-    let config = read_file(&project.join("pv.yaml"))?;
+    let config = fs_err::read_to_string(project.join("pv.yaml"))?;
 
     assert!(!path_exists(&project.join("pv.yml"))?);
     let mut settings = insta::Settings::clone_current();
@@ -1525,13 +1525,13 @@ fn project_init_rejects_conflicting_config_files_without_writing() -> Result<()>
     create_laravel_init_fixture(&project)?;
     let preferred = "php: 8.3\n";
     let alternate = "php: 8.4\n";
-    write_file(&project.join("pv.yml"), preferred)?;
-    write_file(&project.join("pv.yaml"), alternate)?;
+    fs_err::write(project.join("pv.yml"), preferred)?;
+    fs_err::write(project.join("pv.yaml"), alternate)?;
 
     let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
 
-    assert_eq!(read_file(&project.join("pv.yml"))?, preferred);
-    assert_eq!(read_file(&project.join("pv.yaml"))?, alternate);
+    assert_eq!(fs_err::read_to_string(project.join("pv.yml"))?, preferred);
+    assert_eq!(fs_err::read_to_string(project.join("pv.yaml"))?, alternate);
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(tempdir.path().as_str(), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
@@ -1549,11 +1549,11 @@ fn project_init_rejects_invalid_existing_config_without_writing() -> Result<()> 
     let project = tempdir.path().join("Acme Store");
     create_laravel_init_fixture(&project)?;
     let config = "unexpected: true\n";
-    write_file(&project.join("pv.yml"), config)?;
+    fs_err::write(project.join("pv.yml"), config)?;
 
     let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
 
-    assert_eq!(read_file(&project.join("pv.yml"))?, config);
+    assert_eq!(fs_err::read_to_string(project.join("pv.yml"))?, config);
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(tempdir.path().as_str(), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
@@ -1570,9 +1570,9 @@ fn project_list_shows_project_and_mode_for_served_and_resource_only_projects() -
     let home = tempdir.path().join("home");
     let served = tempdir.path().join("Zulu Web");
     let resource_only = tempdir.path().join("Beta Data");
-    create_dir(&served)?;
-    create_dir(&resource_only)?;
-    write_file(&resource_only.join("pv.yml"), "serve: false\n")?;
+    fs_err::create_dir_all(&served)?;
+    fs_err::create_dir_all(&resource_only)?;
+    fs_err::write(resource_only.join("pv.yml"), "serve: false\n")?;
 
     let link_served = run_pv_in_dir_with_home(&["link", "--hostname", "alpha"], &served, &home)?;
     let link_resource_only = run_pv_in_dir_with_home(&["link"], &resource_only, &home)?;
@@ -1593,11 +1593,11 @@ fn project_list_reports_invalid_linked_config() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Acme Store");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "php: 8.4\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
 
     let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    write_file(&project.join("pv.yml"), "unexpected: true\n")?;
+    fs_err::write(project.join("pv.yml"), "unexpected: true\n")?;
     let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
 
     let mut settings = insta::Settings::clone_current();
@@ -1615,12 +1615,12 @@ fn project_list_reports_removed_hostnames_config_key() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Acme Store");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "php: 8.4\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
 
     let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(
+        project.join("pv.yml"),
         "php: 8.4\nhostnames:\n  - api.acme-store.test\n",
     )?;
     let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
@@ -1640,8 +1640,8 @@ fn project_list_reports_env_observed_status() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Acme Store");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
 
     let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
     let list_pending = run_pv_in_dir_with_home(&["list"], &project, &home)?;
@@ -1692,9 +1692,9 @@ fn project_list_reports_ignored_php_extensions() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Acme Store");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(
+        project.join("pv.yml"),
         "php:\n  extensions: [redis, missing]\n",
     )?;
 
@@ -1739,7 +1739,7 @@ fn project_list_clears_stale_env_status_without_mappings() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Acme Store");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
 
     let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
     let paths = PvPaths::for_home(home.clone());
@@ -1799,12 +1799,12 @@ fn project_list_reports_env_shape_validation_errors() -> Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("Acme Store");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    fs_err::create_dir_all(&project)?;
+    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
 
     let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(
+        project.join("pv.yml"),
         r#"mysql:
   env:
     DB_HOST: "${host}"
@@ -1825,20 +1825,8 @@ redis:
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI integration tests read fixture files"
-)]
-fn read_file(path: &Utf8Path) -> Result<String> {
-    Ok(std::fs::read_to_string(path)?)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI integration tests check fixture file presence"
-)]
 fn path_exists(path: &Utf8Path) -> Result<bool> {
-    match std::fs::symlink_metadata(path) {
+    match fs_err::symlink_metadata(path) {
         Ok(_metadata) => Ok(true),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(source.into()),
@@ -1856,19 +1844,19 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     let root = state::fs::canonicalize(tempdir.path())?;
     let home = root.join("home");
     let workspace = root.join("workspace");
-    create_dir(&workspace)?;
+    fs_err::create_dir_all(&workspace)?;
     let paths = PvPaths::for_home(&home);
     let release = paths.resources().join("php/8.4/releases/8.4.0-pv1");
-    create_dir(&release.join("bin"))?;
-    create_dir(&release.join("lib/php/extensions"))?;
-    create_dir(&release.join("share/pv"))?;
+    fs_err::create_dir_all(release.join("bin"))?;
+    fs_err::create_dir_all(release.join("lib/php/extensions"))?;
+    fs_err::create_dir_all(release.join("share/pv"))?;
     write_executable(
         &release.join("bin/php"),
         "#!/bin/sh\necho \"fake php $* with $PHP_INI_SCAN_DIR\"\n",
     )?;
-    write_file(&release.join("lib/php/extensions/redis.so"), "")?;
-    write_file(
-        &release.join("share/pv/php-extensions.json"),
+    fs_err::write(release.join("lib/php/extensions/redis.so"), "")?;
+    fs_err::write(
+        release.join("share/pv/php-extensions.json"),
         r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
     )?;
     let composer_release = paths.resources().join("composer/2/releases/2.9.0-pv1");
@@ -1882,8 +1870,8 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
         r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
     )?;
     // The workspace is a Project that loads an optional extension, so the shim uses an overlay.
-    write_file(
-        &workspace.join("pv.yml"),
+    fs_err::write(
+        workspace.join("pv.yml"),
         "php:\n  version: \"8.4\"\n  extensions: [redis]\n",
     )?;
     let mut database = Database::open(&paths)?;
@@ -2073,13 +2061,9 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
 }
 
 #[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI integration tests write an executable fixture"
-)]
 fn write_executable(path: &Utf8Path, contents: &str) -> Result<()> {
-    std::fs::write(path, contents)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    fs_err::write(path, contents)?;
+    fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
 
     Ok(())
 }
