@@ -395,11 +395,10 @@ fn collect_runtime_health_probes(
     match crate::worktrees::plan_worktree_changes(&database, &projects, hooks) {
         Ok(plan) => {
             if !plan.discovery_updates.is_empty()
-                || plan.changes.iter().any(|change| {
-                    !hooks.is_some_and(|hooks| {
-                        hooks.worktree_change_failed(&crate::worktrees::change_attempt(change))
-                    })
-                })
+                || plan
+                    .changes
+                    .iter()
+                    .any(|change| hooks.is_none_or(|hooks| !hooks.worktree_change_failed(change)))
             {
                 scan.maintenance_scopes.push(ReconciliationScope::System);
             }
@@ -546,6 +545,7 @@ mod tests {
     use crate::ReconciliationScope;
     use crate::gateway_config::worker_health_response;
     use crate::managed_resources::RuntimeCatalog;
+    use crate::supervisor::ConfigUpdate::{Applied, Pending, Restored};
     use crate::test_host::{RuntimeGuard, test_gateway_listeners, wait_until};
     use crate::{ProcessSpec, supervisor};
 
@@ -921,10 +921,10 @@ mod tests {
         supervisor::start(&paths, &spec).await?;
         let unrecorded_scan = scan_read_only(&paths).await?;
         record_applied_fixture_config(&paths, &spec, "sha256:v1:applied").await?;
-        supervisor::mark_replacement_required(&paths, &spec, "sha256:v1:staged")?;
+        Pending("sha256:v1:staged").record(&paths, &spec)?;
 
         let replacement_scan = scan_read_only(&paths).await?;
-        supervisor::record_restored_config(&paths, &spec, "sha256:v1:applied")?;
+        Restored(Some("sha256:v1:applied")).record(&paths, &spec)?;
         let unapplied_scan = scan_read_only(&paths).await?;
         record_applied_fixture_config(&paths, &spec, "sha256:v1:staged").await?;
         let mut database = Database::open(&paths)?;
@@ -1044,7 +1044,7 @@ mod tests {
         fingerprint: &str,
     ) -> anyhow::Result<()> {
         wait_until(Duration::from_secs(5), async || {
-            Ok(supervisor::record_applied_config(paths, spec, fingerprint)?)
+            Ok(Applied(fingerprint).record(paths, spec)?)
         })
         .await
         .with_context(|| format!("lost ownership of {} while recording config", spec.name))

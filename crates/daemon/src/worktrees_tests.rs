@@ -574,10 +574,14 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
     let fixture = Fixture::new()?;
     fixture.link("repo", "repo.test")?;
     fixture.add_worktree("feat", "worktrees/feat")?;
-    // This branch's config predates `root:`, so it can't be linked until it's updated.
-    fixture.add_worktree("old", "worktrees/old")?;
-    let old_config = fixture.root.join("worktrees/old/pv.yml");
-    state::fs::write_sensitive_file(&old_config, "document_root: public\n")?;
+    // Two branches predate `root:`. Repairing one should leave the other failure remembered.
+    for (name, file) in [("old", "pv.yml"), ("older", "pv.yaml")] {
+        fixture.add_worktree(name, name)?;
+        state::fs::write_sensitive_file(
+            &fixture.root.join(name).join(file),
+            "document_root: public\n",
+        )?;
+    }
     let hooks = DaemonHooks::new(fixture.paths.clone());
     let catalog =
         std::sync::Arc::new(crate::managed_resources::RuntimeCatalog::without_adapters()?);
@@ -592,13 +596,16 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
     };
     let system = crate::ReconciliationScope::System;
 
-    let before = scan().await?.maintenance_scopes;
+    assert!(scan().await?.maintenance_scopes.contains(&system));
     discover_worktrees(&fixture.paths, Some(&hooks))?;
-    let while_failing = scan().await?.maintenance_scopes;
-    state::fs::write_sensitive_file(&old_config, "serve: false\n")?;
-    let after_fix = scan().await?.maintenance_scopes;
-    discover_worktrees(&fixture.paths, Some(&hooks))?;
-    let after = scan().await?.maintenance_scopes;
+    for config in ["old/pv.yml", "older/pv.yaml"] {
+        assert!(!scan().await?.maintenance_scopes.contains(&system));
+        state::fs::write_sensitive_file(&fixture.root.join(config), "serve: false\n")?;
+        assert!(scan().await?.maintenance_scopes.contains(&system));
+        discover_worktrees(&fixture.paths, Some(&hooks))?;
+    }
+    assert!(!scan().await?.maintenance_scopes.contains(&system));
+    assert_eq!(fixture.discovered()?.len(), 3);
     // An entry without `gitdir` changes the observation without any pending link or removal.
     let incomplete = fixture.repo.join(".git/worktrees/new");
     state::fs::ensure_user_dir(&incomplete)?;
@@ -623,12 +630,6 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
     discover_worktrees(&fixture.paths, Some(&hooks))?;
     assert!(database.worktree_discovery_observations()?.is_empty());
     assert!(!scan().await?.maintenance_scopes.contains(&system));
-
-    assert!(before.contains(&system));
-    assert!(!while_failing.contains(&system));
-    assert!(after_fix.contains(&system));
-    assert!(!after.contains(&system));
-    assert_eq!(fixture.discovered()?.len(), 2);
 
     Ok(())
 }

@@ -16,13 +16,17 @@ use crate::{
     DaemonError, ProcessSpec, ReadinessCheck,
     jobs::tests::{background_job, download_progress, reconcile_project_env},
     managed_resources::{
-        ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
-        RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
+        MailpitRuntimeAdapter, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
+        RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RESOURCE_STOP_GRACE_PERIOD,
+        RuntimeCatalog, clean_up_removed_allocations,
+        install_missing_desired_resource_tracks_blocking,
         mysql_tests::{RecordingMysqlAdmin, seed_mysql_fixture_artifact},
-        reconcile_persisted_resource_track,
+        reconcile_persisted_resource_track, reconcile_project_resources,
+        reconcile_system_resources,
         redis::RedisRuntimeAdapter,
         rustfs::RustfsRuntimeAdapter,
         sql::{SqlEngine, sql_env},
+        stop_undemanded_system_resource_runtimes,
     },
     project_env::{ProjectApplyStage, SystemDemand, apply_project_env},
     reconciliation::{EnqueueResult, QueueRequest, ReconciliationQueue, ReconciliationScope},
@@ -124,7 +128,7 @@ fn setup_key((name, track, _): SetupDefault) -> (&'static str, &'static str) {
 
 #[test]
 fn caddy_updates_after_other_managed_resources() -> Result<()> {
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
     let resource_names = super::update_artifact_adapters(&catalog)?
         .into_iter()
         .map(|adapter| adapter.resource_name().as_str().to_owned())
@@ -223,10 +227,10 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
     let database_file = data_dir.join("databases/project_app_db");
     assert!(state::fs::path_entry_exists(&database_file)?);
     database.remove_discovered_project(&project.id)?;
-    super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_entry_exists(&database_file)?);
     reserve_postgres_port(&paths)?;
-    super::clean_up_removed_allocations(&paths, &catalog).await?;
+    clean_up_removed_allocations(&paths, &catalog).await?;
 
     assert_eq!(database.pending_cleanups()?, []);
     assert_eq!(
@@ -411,11 +415,11 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
     let data_dir = paths.resource_data_dir("postgres", "17");
     state::fs::ensure_user_dir(&data_dir)?;
 
-    super::clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
+    clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
     let waiting = Database::open(&paths)?.pending_cleanups()?;
     // `--prune` deletes the data directory, and the database with it.
     state::fs::delete_dir_all(&data_dir)?;
-    super::clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
+    clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
 
     assert_debug_snapshot!(waiting);
     assert_eq!(Database::open(&paths)?.pending_cleanups()?, []);
@@ -546,7 +550,7 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
             })
             .await?;
             database.unlink_project(&project.id)?;
-            super::stop_undemanded_system_resource_runtimes(&paths, &RuntimeCatalog::production()?)
+            stop_undemanded_system_resource_runtimes(&paths, &RuntimeCatalog::production()?)
                 .await?;
             database.complete_job(blocker.job_id(), "Stopped undemanded runtimes")?;
             blocker.finish();
@@ -831,7 +835,7 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     let mut database = Database::open(&paths)?;
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres.adapter());
-    super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_is_file(&config)?);
 
     for prune in [false, true] {
@@ -840,7 +844,7 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
             prune,
             true,
         )?;
-        super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+        stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
         assert_eq!(state::fs::path_is_file(&config)?, !prune);
     }
     Ok(())
@@ -884,7 +888,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         "expected the config change to replace Postgres"
     );
     assert!(
-        replaced_within < super::RESOURCE_STOP_GRACE_PERIOD,
+        replaced_within < RESOURCE_STOP_GRACE_PERIOD,
         "replacing Postgres waited {replaced_within:?} for an open client"
     );
     assert_eq!(
@@ -893,7 +897,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         "expected the final stop to remove the Postgres runtime records"
     );
     assert!(
-        stopped_within < super::RESOURCE_STOP_GRACE_PERIOD,
+        stopped_within < RESOURCE_STOP_GRACE_PERIOD,
         "stopping Postgres waited {stopped_within:?} for an open client"
     );
 
@@ -1000,7 +1004,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
     let pid = |track| runtime_pid(&paths.resource_runtime_metadata("mailpit", track));
     let current_pid = pid(current)?;
     let other_pid = pid(next)?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
     let reconcile = |track| reconcile_track(&paths, "mailpit", track, &catalog);
     reconcile(current).await?;
     assert_eq!(pid(current)?, current_pid);
@@ -1162,7 +1166,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
     let demand = SystemDemand::discover(&paths)?;
     let mut database = Database::open(&paths)?;
     database.replace_project_managed_resources(&project.id, &[])?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
     let pid_before_apply =
         state::fs::read_to_string(&paths.resource_runtime_metadata("mailpit", FAKE_MAILPIT_TRACK))?;
 
@@ -1193,13 +1197,8 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         let mut database = Database::open(&paths)?;
         database.unlink_project(&project.id)?;
 
-        super::reconcile_system_resources(
-            &paths,
-            &catalog,
-            &demand.tracks,
-            download_progress(&paths),
-        )
-        .await?;
+        reconcile_system_resources(&paths, &catalog, &demand.tracks, download_progress(&paths))
+            .await?;
         assert_eq!(
             runtime_files_exist(&paths, "mailpit", FAKE_MAILPIT_TRACK)?,
             RuntimeFilePresence {
@@ -1209,7 +1208,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
             "discovered demand should preserve the running runtime"
         );
 
-        reconcile_system_resources(&paths, &catalog).await?;
+        reconcile_without_demand(&paths, &catalog).await?;
 
         (
             database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
@@ -1235,7 +1234,7 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
     cache_setup_defaults(&paths, &SETUP_DEFAULTS)?;
     let setup_default_tracks = SETUP_DEFAULTS.map(setup_key);
     let database = desired_setup_tracks(&paths, &setup_default_tracks)?;
-    reconcile_system_resources(&paths, &offline_catalog()?).await?;
+    reconcile_without_demand(&paths, &offline_catalog()?).await?;
 
     assert_idle_setup_defaults(&database, &paths)
 }
@@ -1293,8 +1292,7 @@ async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Resul
         }
         Ok::<_, anyhow::Error>(())
     };
-    let (installed, checked) =
-        tokio::join!(reconcile_system_resources(&paths, &catalog), check_wave);
+    let (installed, checked) = tokio::join!(reconcile_without_demand(&paths, &catalog), check_wave);
     installed?;
     checked?;
     assert_eq!(client.peak.load(Ordering::SeqCst), 4);
@@ -1322,7 +1320,7 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
         client = client.with_download_status(404);
     }
     let progress = download_progress(&paths);
-    let result = super::install_missing_desired_resource_tracks_blocking(
+    let result = install_missing_desired_resource_tracks_blocking(
         catalog.commands(paths.clone()),
         &client,
         installs,
@@ -1347,7 +1345,7 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
         &paths,
         &Database::open(&paths)?,
         &catalog,
-        BTreeSet::new(),
+        &BTreeSet::new(),
         &progress,
     );
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = verification else {
@@ -1373,7 +1371,7 @@ fn setup_plan_keeps_unsupported_tracks_and_only_fetches_a_manifest_for_supported
         let (catalog, installs) = setup_plan(&paths, tracks)?;
         let client = ScriptedClient::default();
         let progress = download_progress(&paths);
-        let error = super::install_missing_desired_resource_tracks_blocking(
+        let error = install_missing_desired_resource_tracks_blocking(
             catalog.commands(paths),
             &client,
             installs,
@@ -1456,7 +1454,7 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
     cache_setup_defaults(&paths, &[DEFAULT_CADDY, DEFAULT_PHP])?;
     let pair = [setup_key(DEFAULT_FRANKENPHP), setup_key(DEFAULT_PHP)];
     let database = desired_setup_tracks(&paths, &pair)?;
-    let result = reconcile_system_resources(&paths, &offline_catalog()?).await;
+    let result = reconcile_without_demand(&paths, &offline_catalog()?).await;
     let Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(
         ResourcesError::ResourceNotInManifest { resource },
     ))) = result
@@ -1511,7 +1509,7 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
         ("unsupported", unsupported_track),
     ];
     let database = desired_setup_tracks(&paths, &tracks)?;
-    let result = reconcile_system_resources(&paths, &offline_catalog()?).await;
+    let result = reconcile_without_demand(&paths, &offline_catalog()?).await;
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
         bail!("expected multiple setup default install failures to be aggregated");
     };
@@ -1683,7 +1681,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         reserve_available_rustfs_ports(&paths)?;
         let catalog = RuntimeCatalog::without_adapters()?
             .with_adapter(RustfsRuntimeAdapter::DEFAULT)
-            .with_adapter(super::MailpitRuntimeAdapter);
+            .with_adapter(MailpitRuntimeAdapter);
         let database = Database::open(&paths)?;
         let capture = |project: &ProjectRecord| allocation_state(&database, project, "rustfs");
         let check_allocations =
@@ -1930,7 +1928,7 @@ async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
     reconcile_with_mailpit(&paths, &project.id).await?;
 
     // The same process answered the first probe but no longer serves the dashboard.
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
     let clock = clock::install_fake_for_test();
     let (result, advanced) = tokio::join!(
         reconcile_project_env(&paths, &project.id, &catalog),
@@ -2087,17 +2085,11 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
             )?
             .pop()
             .unwrap();
-        let catalog =
-            RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
+        let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
         let demands = BTreeSet::from([ResourceTrack::new(demanded_resource, "1.0")]);
 
-        let result = super::reconcile_system_resources(
-            &paths,
-            &catalog,
-            &demands,
-            download_progress(&paths),
-        )
-        .await;
+        let result =
+            reconcile_system_resources(&paths, &catalog, &demands, download_progress(&paths)).await;
 
         assert!(matches!(
             result,
@@ -2169,8 +2161,9 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&gate));
     let plan = tracks.map(|track| (ResourceTrack::new("mysql", track), BTreeMap::new()));
     let mut database = Database::open(&paths)?;
+    let demand = BTreeSet::new();
     let reconciliation =
-        super::reconcile_resource_tracks(&paths, &mut database, &catalog, &project, &plan);
+        reconcile_project_resources(&paths, &mut database, &catalog, &project, &plan, &demand);
     tokio::pin!(reconciliation);
 
     drive_until(&mut reconciliation, &gate.probe.arrivals, 4).await?;
@@ -2213,13 +2206,15 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     ]
     .map(|resource| (resource, BTreeMap::new()));
     let mut database = Database::open(&paths)?;
+    let demand = BTreeSet::new();
     {
-        let reconciliation = super::reconcile_resource_tracks(
+        let reconciliation = reconcile_project_resources(
             &paths,
             &mut database,
             &cancelled_catalog,
             &project,
             &plan,
+            &demand,
         );
         tokio::pin!(reconciliation);
 
@@ -2252,7 +2247,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&gate));
     let result = {
         let reconciliation =
-            super::reconcile_resource_tracks(&paths, &mut database, &catalog, &project, &plan);
+            reconcile_project_resources(&paths, &mut database, &catalog, &project, &plan, &demand);
         tokio::pin!(reconciliation);
 
         drive_until(&mut reconciliation, &gate.probe.arrivals, 2).await?;
@@ -2395,7 +2390,7 @@ fn runtime_project(config: &str) -> Result<(Utf8TempDir, PvPaths, RuntimeGuard, 
 }
 
 async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> crate::Result<()> {
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
     reconcile_project_env(paths, project_id, &catalog).await?;
     Ok(())
 }
@@ -2579,12 +2574,8 @@ fn seed_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> 
     seed_fake_mailpit_artifact_with(paths, track, Persona::Mailpit, FakeSettings::default())
 }
 
-async fn reconcile_system_resources(
-    paths: &PvPaths,
-    catalog: &RuntimeCatalog,
-) -> crate::Result<()> {
-    super::reconcile_system_resources(paths, catalog, &BTreeSet::new(), download_progress(paths))
-        .await
+async fn reconcile_without_demand(paths: &PvPaths, catalog: &RuntimeCatalog) -> crate::Result<()> {
+    reconcile_system_resources(paths, catalog, &BTreeSet::new(), download_progress(paths)).await
 }
 
 fn desired_setup_tracks(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<Database> {
@@ -2603,7 +2594,7 @@ fn setup_plan(
     let database = desired_setup_tracks(paths, tracks)?;
     let mut catalog = RuntimeCatalog::production()?;
     catalog.manifest_url = MANIFEST_URL.to_owned();
-    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
+    let installs = super::missing_desired_resource_installs(&database, &catalog, BTreeSet::new())?;
     Ok((catalog, installs))
 }
 

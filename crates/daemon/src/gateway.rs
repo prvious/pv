@@ -44,6 +44,7 @@ use crate::project_env::{
 use crate::structured_log::{
     self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, usize_as_u64,
 };
+use crate::supervisor::ConfigUpdate::{Applied, Pending, Restored};
 use crate::supervisor::{
     ManagedProcess, READINESS_PROBE_TIMEOUT, RUNTIME_READINESS_CONCURRENCY_LIMIT,
     RecordedConfigFingerprint, runtime_exited_before_readiness_error,
@@ -2044,10 +2045,7 @@ async fn reconcile_unchanged_runtime(
     };
 
     Ok(runtime.has_applied_desired_config()
-        || matches!(
-            supervisor::record_applied_config(paths, spec, &desired.fingerprint),
-            Ok(true)
-        ))
+        || matches!(Applied(&desired.fingerprint).record(paths, spec), Ok(true)))
 }
 
 async fn reconcile_runtime(
@@ -2097,12 +2095,8 @@ async fn reconcile_runtime(
             let rollback = promoted.rollback().and_then(|()| {
                 if restore_marker {
                     // A rejected or undelivered load leaves Caddy on its previous config.
-                    let recorded = match previous_fingerprint.as_deref() {
-                        Some(fingerprint) => {
-                            supervisor::record_restored_config(paths, &spec, fingerprint)
-                        }
-                        None => supervisor::clear_replacement_required(paths, &spec),
-                    }?;
+                    let recorded =
+                        Restored(previous_fingerprint.as_deref()).record(paths, &spec)?;
                     require_owned(&spec, recorded)?;
                 }
                 Ok(())
@@ -2158,10 +2152,7 @@ async fn reload_runtime(
     require_owned(spec, supervisor::verify_ownership(paths, spec)?.is_some())?;
     let active_content =
         pv_fs::read_bytes(&spec.config_path).map_err(|error| DaemonError::from(error.source))?;
-    require_owned(
-        spec,
-        supervisor::mark_replacement_required(paths, spec, desired_fingerprint)?,
-    )?;
+    require_owned(spec, Pending(desired_fingerprint).record(paths, spec)?)?;
     load_runtime_config(&readiness.admin_endpoint, active_content).await?;
     verify_runtime_ownership(paths, spec).map_err(PreservePending)?;
 
@@ -2211,7 +2202,7 @@ async fn start_runtime(
         None => supervisor::start(paths, spec).await?,
     };
     let ready = async {
-        if !supervisor::mark_replacement_required(paths, spec, desired_fingerprint)? {
+        if !Pending(desired_fingerprint).record(paths, spec)? {
             // A runtime that exits right after it starts is no longer PV's to mark.
             return Err(if process.has_exited()? {
                 runtime_exited_before_readiness_error(&spec.name)
@@ -2274,7 +2265,8 @@ fn record_applied_runtime_config(
     spec: &ProcessSpec,
     fingerprint: &str,
 ) -> std::result::Result<(), RuntimeTransactionError> {
-    supervisor::record_applied_config(paths, spec, fingerprint)
+    Applied(fingerprint)
+        .record(paths, spec)
         .and_then(|recorded| require_owned(spec, recorded))
         .map_err(PreservePending)
 }
@@ -2287,7 +2279,7 @@ async fn cleanup_fresh_runtime(
     readiness_error: DaemonError,
 ) -> RuntimeTransactionError {
     if let Err(cleanup_error) = process.stop(Duration::from_secs(1)).await {
-        match supervisor::mark_replacement_required(paths, spec, desired_fingerprint) {
+        match Pending(desired_fingerprint).record(paths, spec) {
             Ok(true) => {
                 // Keep the promoted config and marked runtime metadata when the process may still
                 // be alive. The next reconciliation replaces it without a disk/runtime split.

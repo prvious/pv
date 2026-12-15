@@ -282,12 +282,12 @@ fn handle_background_reconciliation_result(
             error,
             recording_error: Some(recording_error),
         }) => {
-            structured_log::job_recording_failed(
+            structured_log::job_failure_recording_failed(
                 paths,
                 &job_id,
                 "reconcile",
                 scope,
-                Err(&error.to_string()),
+                &error.to_string(),
                 &recording_error.to_string(),
             );
             Err(*recording_error)

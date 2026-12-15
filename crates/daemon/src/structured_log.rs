@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::Mutex;
@@ -5,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use camino::Utf8PathBuf;
 use platform::clock;
-use serde_json::{Map, Value};
+use serde::Serialize;
 use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, timestamp};
 use tokio::sync::watch;
 
@@ -47,7 +49,8 @@ pub struct ReconciliationPhaseLog {
     progress: Option<watch::Sender<Vec<ReconciliationPhase>>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum PhaseOutcome {
     Succeeded,
     Failed,
@@ -168,7 +171,40 @@ impl ReconciliationPhaseLog {
         counts: &[(&str, u64)],
         fields: &[(&str, &str)],
     ) {
-        if let Err(error) = append_phase(self, phase, subject, outcome, elapsed, counts, fields) {
+        let append_phase = || {
+            #[derive(Serialize)]
+            #[serde(untagged)]
+            enum Field<'a> {
+                Text(&'a str),
+                Count(u64),
+                Outcome(PhaseOutcome),
+            }
+
+            let timestamp = timestamp()?;
+            let mut record = BTreeMap::new();
+            for &(key, value) in fields {
+                record.insert(key, Field::Text(value));
+            }
+            for &(key, value) in counts {
+                record.insert(key, Field::Count(value));
+            }
+            record.extend([
+                ("timestamp", Field::Text(&timestamp)),
+                ("level", Field::Text("info")),
+                ("target", Field::Text("reconciliation")),
+                ("event", Field::Text("reconciliation_phase_completed")),
+                ("message", Field::Text("reconciliation phase completed")),
+                ("job_id", Field::Text(&self.job_id)),
+                ("kind", Field::Text(&self.kind)),
+                ("scope", Field::Text(&self.scope)),
+                ("phase", Field::Text(phase.as_str())),
+                ("outcome", Field::Outcome(outcome)),
+                ("elapsed_ms", Field::Count(elapsed_milliseconds(elapsed))),
+                ("subject", Field::Text(subject)),
+            ]);
+            append_line(&self.paths, &record_line(record)?)
+        };
+        if let Err(error) = append_phase() {
             let mut standard_error = io::stderr().lock();
             let _fallback_result = writeln!(
                 standard_error,
@@ -204,15 +240,6 @@ impl PhaseOutcome {
             Self::Succeeded
         } else {
             Self::Failed
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Skipped => "skipped",
-            Self::Fallback => "fallback",
         }
     }
 }
@@ -270,7 +297,8 @@ pub(crate) fn artifact_manifest_warning(paths: &PvPaths, warning: &str) {
 }
 
 // The function and argument names are the event and field names. Only events
-// with a fallback message report daemon log failures to stderr.
+// with a fallback message report daemon log failures to stderr. Its final
+// placeholder receives the log error.
 macro_rules! event {
     (
         $name:ident($($field:ident),*),
@@ -283,11 +311,7 @@ macro_rules! event {
             );
             $(
                 if let Err(log_error) = _append_result {
-                    let _fallback_result = writeln!(
-                        io::stderr().lock(),
-                        "{}; additionally failed to write the daemon log: {log_error}",
-                        format_args!($fallback),
-                    );
+                    let _fallback_result = writeln!(io::stderr().lock(), $fallback, log_error);
                 }
             )?
         }
@@ -319,50 +343,39 @@ event!(
     error
 );
 
-pub(crate) fn job_recording_failed(
+event!(
+    job_completion_recording_failed(job_id, kind, scope, summary, recording_error),
+    "error",
+    "reconciliation",
+    "failed to persist job completion",
+    "PV {kind} job {job_id} completed with {summary}; failed to persist the completion with {recording_error} and to write the daemon log with {}"
+);
+
+event!(
+    job_failure_recording_failed(job_id, kind, scope, error, recording_error),
+    "error",
+    "reconciliation",
+    "failed to persist job failure",
+    "PV {kind} job {job_id} failed with {error}; additionally failed to persist the failure with {recording_error} and to write the daemon log with {}"
+);
+
+pub(crate) fn job_finished(
     paths: &PvPaths,
     job_id: &str,
     kind: &str,
     scope: &str,
     outcome: std::result::Result<&str, &str>,
-    recording_error: &str,
+    recording_error: Option<&impl Display>,
 ) {
-    let (event, message, detail) = match outcome {
-        Ok(summary) => (
-            "job_completion_recording_failed",
-            "failed to persist job completion",
-            ("summary", summary),
-        ),
-        Err(error) => (
-            "job_failure_recording_failed",
-            "failed to persist job failure",
-            ("error", error),
-        ),
-    };
-    if let Err(log_error) = append(
-        paths,
-        "error",
-        "reconciliation",
-        event,
-        message,
-        &[
-            ("job_id", job_id),
-            ("kind", kind),
-            ("scope", scope),
-            detail,
-            ("recording_error", recording_error),
-        ],
-    ) {
-        let description = match outcome {
-            Ok(summary) => format!("completed with {summary}; failed to persist the completion"),
-            Err(error) => {
-                format!("failed with {error}; additionally failed to persist the failure")
-            }
-        };
-        let _fallback_result = writeln!(
-            io::stderr().lock(),
-            "PV {kind} job {job_id} {description} with {recording_error} and to write the daemon log with {log_error}"
-        );
+    match (outcome, recording_error) {
+        (Ok(summary), None) => job_completed(paths, job_id, kind, scope, summary),
+        (Err(error), None) => job_failed(paths, job_id, kind, scope, error),
+        (Ok(summary), Some(error)) => {
+            job_completion_recording_failed(paths, job_id, kind, scope, summary, &error.to_string())
+        }
+        (Err(message), Some(error)) => {
+            job_failure_recording_failed(paths, job_id, kind, scope, message, &error.to_string())
+        }
     }
 }
 
@@ -371,7 +384,7 @@ event!(
     "error",
     "reconciliation",
     "failed to persist abandoned job status",
-    "PV failed to persist abandoned {kind} job {job_id}: {error}"
+    "PV failed to persist abandoned {kind} job {job_id}: {error}; additionally failed to write the daemon log: {}"
 );
 
 event!(
@@ -557,7 +570,7 @@ event!(
     "error",
     "runtime",
     "runtime health scan failed",
-    "PV runtime health scan failed: {error}"
+    "PV runtime health scan failed: {error}; additionally failed to write the daemon log: {}"
 );
 
 event!(
@@ -565,7 +578,7 @@ event!(
     "error",
     "runtime",
     "runtime health probe failed",
-    "PV runtime health probe failed for {subject} ({scope}): {error}"
+    "PV runtime health probe failed for {subject} ({scope}): {error}; additionally failed to write the daemon log: {}"
 );
 
 event!(
@@ -573,7 +586,7 @@ event!(
     "error",
     "reconciliation",
     "failed to record background reconciliation error",
-    "PV background reconciliation failed for {scope}: {reconciliation_error}; additionally failed to record the error: {recording_error}"
+    "PV background reconciliation failed for {scope}: {reconciliation_error}; additionally failed to record the error: {recording_error}; additionally failed to write the daemon log: {}"
 );
 
 fn append(
@@ -604,46 +617,14 @@ fn event_line(
     ]
     .into_iter()
     .chain(fields.iter().copied())
-    .map(|(key, value)| (key.into(), value.into()))
     .collect();
-    Ok(record_line(record))
+    record_line(record)
 }
 
-fn append_phase(
-    log: &ReconciliationPhaseLog,
-    phase: ReconciliationPhase,
-    subject: &str,
-    outcome: PhaseOutcome,
-    elapsed: Duration,
-    counts: &[(&str, u64)],
-    fields: &[(&str, &str)],
-) -> Result<()> {
-    let mut record = Map::new();
-    for (key, value) in fields {
-        record.insert((*key).to_string(), Value::String((*value).to_string()));
-    }
-    for (key, value) in counts {
-        record.insert((*key).to_string(), Value::from(*value));
-    }
-    record.extend([
-        ("timestamp".into(), timestamp()?.into()),
-        ("level".into(), "info".into()),
-        ("target".into(), "reconciliation".into()),
-        ("event".into(), "reconciliation_phase_completed".into()),
-        ("message".into(), "reconciliation phase completed".into()),
-        ("job_id".into(), log.job_id.as_str().into()),
-        ("kind".into(), log.kind.as_str().into()),
-        ("scope".into(), log.scope.as_str().into()),
-        ("phase".into(), phase.as_str().into()),
-        ("outcome".into(), outcome.as_str().into()),
-        ("elapsed_ms".into(), elapsed_milliseconds(elapsed).into()),
-        ("subject".into(), subject.into()),
-    ]);
-    append_line(&log.paths, &record_line(record))
-}
-
-fn record_line(record: Map<String, Value>) -> String {
-    format!("{}\n", Value::Object(record))
+fn record_line(record: BTreeMap<&str, impl Serialize>) -> Result<String> {
+    let mut line = serde_json::to_string(&record)?;
+    line.push('\n');
+    Ok(line)
 }
 
 fn append_line(paths: &PvPaths, line: &str) -> Result<()> {

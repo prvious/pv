@@ -30,7 +30,9 @@ use crate::structured_log::{
 use crate::{DaemonError, GatewayListenerHolder, Result};
 use platform::clock::{self, Limit};
 use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, JobDownloadProgress, write_line};
-use resources::{ManagedResourceCommandError, ManagedResourceUpdate};
+use resources::{
+    ManagedResourceCommandError, ManagedResourceUpdate, ResourceOperation, ResourceOperationOutcome,
+};
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
     ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationStatus, ResourceTrack,
@@ -185,7 +187,7 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
         }));
     }
 
-    fn operation_started(&self, operation: resources::ResourceOperation<'_>) {
+    fn operation_started(&self, operation: ResourceOperation<'_>) {
         self.phase_log
             .report_progress(resource_operation_phase(operation));
     }
@@ -199,49 +201,48 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
         if self.suppress_operation_phases {
             // The owning phase already times this work, but a cached-manifest fallback still
             // has to be reported, so it is recorded as a plain diagnostic instead.
-            if let resources::ResourceOperation::Manifest = event.operation
-                && let resources::ResourceOperationOutcome::Fallback { reason } = event.outcome
+            if let ResourceOperation::Manifest = event.operation
+                && let ResourceOperationOutcome::Fallback { reason } = event.outcome
             {
                 phase_log.artifact_manifest_fallback(reason);
             }
 
             return;
         }
-        let manifest_operation = matches!(event.operation, resources::ResourceOperation::Manifest);
         let phase = resource_operation_phase(event.operation);
-        let (subject, counts) = match event.operation {
-            resources::ResourceOperation::Manifest => {
-                ("artifact_manifest".to_owned(), vec![("manifest_count", 1)])
+        let (subject, counts): (_, &[(&str, u64)]) = match event.operation {
+            ResourceOperation::Manifest => {
+                ("artifact_manifest".to_owned(), &[("manifest_count", 1)])
             }
-            resources::ResourceOperation::Download(artifact) => (
+            ResourceOperation::Download(artifact) => (
                 artifact_subject(artifact),
-                vec![("artifact_count", 1), ("artifact_bytes", artifact.size())],
+                &[("artifact_count", 1), ("artifact_bytes", artifact.size())],
             ),
-            resources::ResourceOperation::Install(artifact) => {
-                (artifact_subject(artifact), vec![("artifact_count", 1)])
+            ResourceOperation::Install(artifact) => {
+                (artifact_subject(artifact), &[("artifact_count", 1)])
             }
         };
-        let (outcome, fields) = match event.outcome {
-            resources::ResourceOperationOutcome::Succeeded if manifest_operation => {
-                (PhaseOutcome::Succeeded, vec![("manifest_source", "latest")])
+        let (outcome, fields): (_, &[(&str, &str)]) = match event.outcome {
+            ResourceOperationOutcome::Succeeded if phase == ReconciliationPhase::Manifest => {
+                (PhaseOutcome::Succeeded, &[("manifest_source", "latest")])
             }
-            resources::ResourceOperationOutcome::Succeeded => (PhaseOutcome::Succeeded, Vec::new()),
-            resources::ResourceOperationOutcome::Failed => (PhaseOutcome::Failed, Vec::new()),
-            resources::ResourceOperationOutcome::Skipped => (PhaseOutcome::Skipped, Vec::new()),
-            resources::ResourceOperationOutcome::Fallback { reason } => (
+            ResourceOperationOutcome::Succeeded => (PhaseOutcome::Succeeded, &[]),
+            ResourceOperationOutcome::Failed => (PhaseOutcome::Failed, &[]),
+            ResourceOperationOutcome::Skipped => (PhaseOutcome::Skipped, &[]),
+            ResourceOperationOutcome::Fallback { reason } => (
                 PhaseOutcome::Fallback,
-                vec![("manifest_source", "cached"), ("fallback_reason", reason)],
+                &[("manifest_source", "cached"), ("fallback_reason", reason)],
             ),
         };
-        phase_log.completed_with_fields(phase, &subject, outcome, event.elapsed, &counts, &fields);
+        phase_log.completed_with_fields(phase, &subject, outcome, event.elapsed, counts, fields);
     }
 }
 
-fn resource_operation_phase(operation: resources::ResourceOperation<'_>) -> ReconciliationPhase {
+fn resource_operation_phase(operation: ResourceOperation<'_>) -> ReconciliationPhase {
     match operation {
-        resources::ResourceOperation::Manifest => ReconciliationPhase::Manifest,
-        resources::ResourceOperation::Download(_artifact) => ReconciliationPhase::Download,
-        resources::ResourceOperation::Install(_artifact) => ReconciliationPhase::Install,
+        ResourceOperation::Manifest => ReconciliationPhase::Manifest,
+        ResourceOperation::Download(_artifact) => ReconciliationPhase::Download,
+        ResourceOperation::Install(_artifact) => ReconciliationPhase::Install,
     }
 }
 
@@ -999,22 +1000,15 @@ fn record_job_result(
         let recorded = Database::open(paths)
             .and_then(|mut database| database.finish_job(job_id, outcome, subjects))
             .map_err(DaemonError::from);
-        match (&recorded, outcome) {
-            (Ok(()), Ok(summary)) => {
-                structured_log::job_completed(paths, job_id, kind, scope, summary)
-            }
-            (Ok(()), Err(message)) => {
-                structured_log::job_failed(paths, job_id, kind, scope, message)
-            }
-            (Err(error), _) if update => structured_log::job_recording_failed(
+        if recorded.is_ok() || update {
+            structured_log::job_finished(
                 paths,
                 job_id,
                 kind,
                 scope,
                 outcome,
-                &error.to_string(),
-            ),
-            (Err(_), _) => {}
+                recorded.as_ref().err(),
+            );
         }
         recorded
     };
@@ -1664,7 +1658,7 @@ fn verify_system_resources_after_project_application(
         let (tracks, _) = discover_project_demand(paths, &database, &project)?;
         demand.extend(tracks);
     }
-    verify_system_resource_installations(paths, &database, catalog, demand, progress)
+    verify_system_resource_installations(paths, &database, catalog, &demand, progress)
 }
 
 fn with_blocked_tracks(error: DaemonError, blocked_tracks: String) -> DaemonError {

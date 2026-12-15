@@ -438,61 +438,47 @@ pub(crate) fn recorded_config_fingerprint(
         .map(RecordedConfigFingerprint::Applied))
 }
 
-pub fn mark_replacement_required(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    desired_config_fingerprint: &str,
-) -> Result<bool> {
-    set_config_application_state(paths, spec, true, None, Some(desired_config_fingerprint))
+/// A change in the proof attached to the runtime's configuration.
+pub enum ConfigUpdate<'a> {
+    Pending(&'a str),
+    Applied(&'a str),
+    /// The load was rejected. The previous applied fingerprint may be unknown.
+    Restored(Option<&'a str>),
 }
 
-pub fn clear_replacement_required(paths: &PvPaths, spec: &ProcessSpec) -> Result<bool> {
-    set_config_application_state(paths, spec, false, None, None)
-}
+impl ConfigUpdate<'_> {
+    pub fn record(self, paths: &PvPaths, spec: &ProcessSpec) -> Result<bool> {
+        let Some(mut metadata) = read_runtime_metadata(&spec.metadata_path)? else {
+            return Ok(false);
+        };
+        if !metadata.matches(spec)
+            || owned_monitor(paths, &spec.metadata_path, &metadata)?.is_none()
+        {
+            return Ok(false);
+        }
 
-pub fn record_applied_config(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    fingerprint: &str,
-) -> Result<bool> {
-    set_config_application_state(paths, spec, false, Some(fingerprint), Some(fingerprint))
-}
-
-pub(crate) fn record_restored_config(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    fingerprint: &str,
-) -> Result<bool> {
-    set_config_application_state(paths, spec, false, Some(fingerprint), None)
-}
-
-fn set_config_application_state(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    replacement_required: bool,
-    applied_config_fingerprint: Option<&str>,
-    desired_config_fingerprint: Option<&str>,
-) -> Result<bool> {
-    let Some(mut metadata) = read_runtime_metadata(&spec.metadata_path)? else {
-        return Ok(false);
-    };
-    if !metadata.matches(spec) || owned_monitor(paths, &spec.metadata_path, &metadata)?.is_none() {
-        return Ok(false);
+        metadata.replacement_required = matches!(self, Self::Pending(_));
+        let applied = match self {
+            Self::Pending(desired) => {
+                metadata.desired_config_fingerprint = Some(desired.to_owned());
+                None
+            }
+            Self::Applied(fingerprint) => {
+                metadata.desired_config_fingerprint = Some(fingerprint.to_owned());
+                Some(fingerprint)
+            }
+            Self::Restored(previous) => {
+                // Keep the newer desired fingerprint so the health tick can retry it.
+                if metadata.desired_config_fingerprint.is_none() {
+                    metadata.desired_config_fingerprint = previous.map(str::to_owned);
+                }
+                previous
+            }
+        };
+        metadata.applied_config_fingerprint = applied.map(str::to_owned);
+        fs::write_sensitive_file(&spec.metadata_path, &serde_json::to_string(&metadata)?)?;
+        Ok(true)
     }
-
-    metadata.replacement_required = replacement_required;
-    metadata.applied_config_fingerprint = applied_config_fingerprint.map(str::to_owned);
-    if let Some(desired_config_fingerprint) = desired_config_fingerprint {
-        metadata.desired_config_fingerprint = Some(desired_config_fingerprint.to_owned());
-    } else if metadata.desired_config_fingerprint.is_none()
-        && let Some(applied_config_fingerprint) = applied_config_fingerprint
-    {
-        metadata.desired_config_fingerprint = Some(applied_config_fingerprint.to_owned());
-    }
-    let encoded = serde_json::to_string(&metadata)?;
-    fs::write_sensitive_file(&spec.metadata_path, &encoded)?;
-
-    Ok(true)
 }
 
 /// The runtime recorded at `metadata_path`, if its monitor still runs it, whatever its
@@ -1210,14 +1196,9 @@ pub(crate) fn reap_process_if_child(pid: u32) -> Result<()> {
 }
 
 impl RuntimeMetadata {
-    fn recorded_config_fingerprint(&self) -> Option<RecordedConfigFingerprint> {
-        match (
-            self.replacement_required,
-            self.applied_config_fingerprint.as_deref(),
-        ) {
-            (false, Some(fingerprint)) => {
-                Some(RecordedConfigFingerprint::Applied(fingerprint.to_owned()))
-            }
+    fn recorded_config_fingerprint(self) -> Option<RecordedConfigFingerprint> {
+        match (self.replacement_required, self.applied_config_fingerprint) {
+            (false, Some(fingerprint)) => Some(RecordedConfigFingerprint::Applied(fingerprint)),
             (true, None) => Some(RecordedConfigFingerprint::Pending),
             _ => None,
         }
@@ -1270,74 +1251,39 @@ fn private_environment_fingerprint(environment: &BTreeMap<String, String>) -> Op
 mod tests {
     use std::time::Duration;
 
-    use crate::test_host::{IDLE_SHELL_LOOP, process_spec, wait_for_process_exit};
     use anyhow::Result;
-    use state::testing::test_home;
 
-    use super::{RecordedConfigFingerprint, monitor_subject};
-    use crate::monitor::{self, MonitorStart, MonitorStop};
-    use crate::{StopSignal, supervisor};
+    use super::{ConfigUpdate::Applied, RecordedConfigFingerprint};
+    use crate::supervisor;
+    use crate::test_host::{IDLE_SHELL_LOOP, RuntimeGuard, process_spec, wait_for_process_exit};
+
     #[tokio::test]
-    async fn start_replaces_a_monitor_left_without_a_record() -> Result<()> {
-        let (_tempdir, paths) = test_home()?;
-        state::fs::ensure_layout(&paths)?;
-        pv_fake::install_monitor(&paths)?;
+    async fn orphan_replacement_proves_its_applied_config_only_while_live() -> Result<()> {
+        let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let spec = process_spec(
             &paths,
             "orphaned",
             "/bin/sh",
             vec!["-c".to_owned(), IDLE_SHELL_LOOP.to_owned()],
         );
-        // As a start cancelled after its monitor began, before the runtime's record was written.
-        let orphan = monitor::start_monitor(
-            &paths,
-            &paths.active_pv_binary(),
-            MonitorStart {
-                subject: monitor_subject(&paths, &spec.metadata_path)?,
-                command: spec.command.clone(),
-                arguments: spec.arguments.clone(),
-                private_environment: spec.private_environment.clone(),
-                log_path: spec.log_path.clone(),
-                fallback_stop: MonitorStop {
-                    signal: StopSignal::Terminate,
-                    grace_ms: 1_000,
-                },
-                lifeline_fd: None,
-            },
-            None,
-        )
-        .await?;
-
+        let orphan = supervisor::start(&paths, &spec).await?;
+        // Recreate the gap after monitor startup but before publishing runtime metadata.
+        fs_err::remove_file(&spec.metadata_path)?;
         let process = supervisor::start(&paths, &spec).await?;
-        let orphan_exited = wait_for_process_exit(orphan.runtime_pid).await;
+        wait_for_process_exit(orphan.pid()).await?;
+        assert_ne!(process.pid(), orphan.pid());
+
+        // The first handle must not stop its replacement.
+        orphan.stop(Duration::from_secs(5)).await?;
         let owned = supervisor::verify_ownership(&paths, &spec)?;
-        let replacement_pid = process.pid();
-        process.stop(Duration::from_secs(5)).await?;
-
-        orphan_exited?;
-        assert_ne!(replacement_pid, orphan.runtime_pid);
-        assert_eq!(owned.map(|owned| owned.pid()), Some(replacement_pid));
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn recorded_fingerprint_accepts_prior_proof_only_while_process_is_live() -> Result<()> {
-        let (_tempdir, paths) = test_home()?;
-        state::fs::ensure_layout(&paths)?;
-        pv_fake::install_monitor(&paths)?;
-        let spec = process_spec(&paths, "prior-proof", "/bin/sleep", vec!["60".to_string()]);
-        let process = supervisor::start(&paths, &spec).await?;
-        assert!(supervisor::record_applied_config(
-            &paths,
-            &spec,
-            "sha256:v1:applied"
-        )?);
+        assert_eq!(owned.map(|owned| owned.pid()), Some(process.pid()));
+        assert!(Applied("sha256:v1:applied").record(&paths, &spec)?);
 
         // The installed artifact changed: strict proof against the new spec fails, but the
         // live prior recording still proves the old applied fingerprint.
         let mut changed_spec = spec.clone();
         changed_spec.command = "/bin/changed-artifact".into();
+        assert!(supervisor::verify_ownership(&paths, &changed_spec)?.is_none());
         assert_eq!(
             supervisor::recorded_config_fingerprint(&paths, &changed_spec)?,
             Some(RecordedConfigFingerprint::Applied(
@@ -1351,6 +1297,6 @@ mod tests {
         assert!(spec.metadata_path.exists());
         assert!(supervisor::recorded_config_fingerprint(&paths, &changed_spec)?.is_none());
 
-        Ok(())
+        runtimes.cleanup().await
     }
 }

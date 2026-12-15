@@ -288,22 +288,6 @@ impl RuntimeCatalog {
     }
 }
 
-pub(crate) async fn reconcile_project_resources(
-    paths: &PvPaths,
-    database: &mut Database,
-    project: &ProjectRecord,
-    plan: &[PlannedResource],
-    catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
-) -> Result<()> {
-    let mut demanded_tracks = demanded_tracks.clone();
-    demanded_tracks.extend(plan.iter().map(|(track, _)| track.clone()));
-
-    stop_undemanded_catalog_runtimes(paths, database, catalog, &demanded_tracks).await?;
-
-    reconcile_resource_tracks(paths, database, catalog, project, plan).await
-}
-
 /// Reconciles one resource track for an explicit set of dependent Projects, installing
 /// a missing artifact first when the catalog provides a runtime adapter. Returns
 /// whether an install ran alongside any per-Project allocation failures.
@@ -600,9 +584,10 @@ pub(crate) async fn reconcile_system_resources(
     let mut database = Database::open(paths)?;
     database.request_managed_resource_install("caddy", "2")?;
 
-    stop_undemanded_catalog_runtimes(paths, &mut database, catalog, demanded_tracks).await?;
+    let demand = track_keys(demanded_tracks);
+    stop_undemanded_catalog_runtimes(paths, &mut database, catalog, &demand).await?;
 
-    let installs = missing_desired_resource_installs(&database, catalog, demanded_tracks)?;
+    let installs = missing_desired_resource_installs(&database, catalog, demand)?;
     install_missing_desired_resource_tracks(paths, catalog, installs, progress).await?;
     Ok(())
 }
@@ -611,11 +596,12 @@ pub(crate) fn verify_system_resource_installations(
     paths: &PvPaths,
     database: &Database,
     catalog: &RuntimeCatalog,
-    mut demanded_tracks: BTreeSet<ResourceTrack>,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
     progress: &DaemonDownloadProgress,
 ) -> Result<()> {
-    demanded_tracks.insert(ResourceTrack::new("caddy", "2"));
-    let plan = missing_desired_resource_installs(database, catalog, &demanded_tracks)?;
+    let mut demand = track_keys(demanded_tracks);
+    demand.insert(("caddy", "2"));
+    let plan = missing_desired_resource_installs(database, catalog, demand)?;
     let mut failures = Vec::new();
     for install in plan.installs {
         let label = install.label();
@@ -795,11 +781,11 @@ pub(crate) async fn install_missing_resource_tracks(
     tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<bool> {
-    let tracks = tracks
-        .iter()
-        .filter(|track| catalog.has_adapter(track.resource_name.as_str()))
-        .map(|track| (track.resource_name.as_str(), track.track.as_str()))
-        .collect::<BTreeSet<_>>();
+    let tracks = track_keys(
+        tracks
+            .iter()
+            .filter(|track| catalog.has_adapter(&track.resource_name)),
+    );
     if tracks.is_empty() {
         return Ok(false);
     }
@@ -809,23 +795,28 @@ pub(crate) async fn install_missing_resource_tracks(
     install_missing_desired_resource_tracks(paths, catalog, installs, progress).await
 }
 
+fn track_keys<'a>(
+    tracks: impl IntoIterator<Item = &'a ResourceTrack>,
+) -> BTreeSet<(&'a str, &'a str)> {
+    tracks
+        .into_iter()
+        .map(|track| (track.resource_name.as_str(), track.track.as_str()))
+        .collect()
+}
+
 fn missing_desired_resource_installs(
     database: &Database,
     catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
+    demand: BTreeSet<(&str, &str)>,
 ) -> Result<DesiredResourceInstallPlan> {
     let records = database.managed_resource_tracks()?;
-    let demanded_tracks = demanded_tracks
-        .iter()
-        .map(|track| (track.resource_name.as_str(), track.track.as_str()))
-        .chain(
-            records
-                .iter()
-                .filter(|record| record.desired_state == ManagedResourceDesiredState::Installed)
-                .map(|record| (record.resource_name.as_str(), record.track.as_str())),
-        )
-        .collect();
-    missing_resource_installs(&records, catalog, demanded_tracks)
+    let mut required = demand;
+    for record in &records {
+        if record.desired_state == ManagedResourceDesiredState::Installed {
+            required.insert((record.resource_name.as_str(), record.track.as_str()));
+        }
+    }
+    missing_resource_installs(&records, catalog, required)
 }
 
 fn missing_resource_installs<'a>(
@@ -1005,13 +996,17 @@ async fn reconcile_resource_track(
         .map_err(|error| record_resource_runtime_failure(database, resource, error))
 }
 
-async fn reconcile_resource_tracks(
+pub(crate) async fn reconcile_project_resources(
     paths: &PvPaths,
     database: &mut Database,
     catalog: &RuntimeCatalog,
     project: &ProjectRecord,
     plan: &[PlannedResource],
+    demand: &BTreeSet<ResourceTrack>,
 ) -> Result<()> {
+    let required = track_keys(demand.iter().chain(plan.iter().map(|(track, _)| track)));
+    stop_undemanded_catalog_runtimes(paths, database, catalog, &required).await?;
+
     let mut pending = FuturesUnordered::new();
     let mut ready = VecDeque::new();
     let mut failures = Vec::new();
@@ -1378,23 +1373,18 @@ async fn stop_undemanded_catalog_runtimes(
     paths: &PvPaths,
     database: &mut Database,
     catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
+    demanded: &BTreeSet<(&str, &str)>,
 ) -> Result<()> {
-    let tracks = database.managed_resource_tracks()?;
-
-    for track in tracks {
+    for track in database.managed_resource_tracks()? {
         if !catalog.has_adapter(&track.resource_name) {
             continue;
         }
         let prune_postgres_config = track.resource_name == "postgres"
             && track.desired_state == ManagedResourceDesiredState::Removed
             && track.removal_prune;
-        if (track.usage_count > 0
-            || demanded_tracks.contains(&ResourceTrack::new(
-                track.resource_name.clone(),
-                track.track.clone(),
-            )))
-            && !prune_postgres_config
+        if !prune_postgres_config
+            && (track.usage_count > 0
+                || demanded.contains(&(track.resource_name.as_str(), track.track.as_str())))
         {
             continue;
         }

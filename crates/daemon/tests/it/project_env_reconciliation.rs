@@ -135,7 +135,7 @@ postgres:
     let database = Database::open(&paths)?;
     let reconciled = database.require_project(&project.id)?;
     let runtime_plan = daemon::gateway::build_runtime_plan(&paths)?;
-    let custom_env = state::fs::read_to_string(&project.path.join("config/development.env"))?;
+    let custom_env = read_to_string(&project.path.join("config/development.env"))?;
 
     assert!(runtime_plan.workers.is_empty());
     assert!(!state::fs::path_entry_exists(&project.path.join(".env"))?);
@@ -213,13 +213,10 @@ env:
 
     let result = run_project_reconciliation(&paths, &project).await;
     set_mode(&locked_directory, 0o700)?;
-    let lines = result?;
+    assert!(!result?.is_empty());
     let database = Database::open(&paths)?;
     let reconciled = database.require_project(&project.id)?;
-    let job = latest_job(&database, &project)?;
-
-    assert!(!lines.is_empty());
-    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(latest_job(&database, &project)?.status, JobStatus::Failed);
     assert_eq!(reconciled.mode, ProjectMode::Served);
     assert_eq!(reconciled.php_runtime.track.as_deref(), Some("8.4"));
 
@@ -272,13 +269,13 @@ async fn changing_env_file_and_unlinking_leave_previous_managed_blocks_untouched
     let original_env = read_dotenv(&project)?;
     write_project_config(&project, "env_file: .env.local\nenv:\n  APP_NAME: second\n")?;
     run_project_reconciliation(&paths, &project).await?;
-    let alternate_env = state::fs::read_to_string(&project.path.join(".env.local"))?;
+    let alternate_env = read_to_string(&project.path.join(".env.local"))?;
     let mut database = Database::open(&paths)?;
     database.unlink_project(&project.id)?;
 
     assert_eq!(read_dotenv(&project)?, original_env);
     assert_eq!(
-        state::fs::read_to_string(&project.path.join(".env.local"))?,
+        read_to_string(&project.path.join(".env.local"))?,
         alternate_env
     );
     assert_eq!(
@@ -352,36 +349,25 @@ async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result
 
 #[tokio::test]
 async fn serving_transition_clears_and_restores_all_dormant_env_entries() -> Result<()> {
-    let (_tempdir, paths, project) = linked_project("env:\n  APP_URL: \"${url}\"\n")?;
+    let config = "env:\n  APP_URL: \"${url}\"\n";
+    let (_tempdir, paths, project) = linked_project(config)?;
     write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
-    run_project_reconciliation(&paths, &project).await?;
-    assert_eq!(
-        read_dotenv(&project)?,
-        "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_URL=https://acme.test\n# <<< PV MANAGED\n"
-    );
-
-    write_project_config(&project, "serve: false\nenv:\n  APP_URL: \"${url}\"\n")?;
-    run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-    let resource_only = database.require_project(&project.id)?;
-    assert_eq!(resource_only.mode, ProjectMode::ResourceOnly);
-    assert_eq!(
-        read_dotenv(&project)?,
-        "USER_VALUE=kept\n# >>> PV MANAGED\n# <<< PV MANAGED\n"
-    );
-    drop(database);
-
-    write_project_config(&project, "env:\n  APP_URL: \"${url}\"\n")?;
-    run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-    let served = database.require_project(&project.id)?;
-    assert_eq!(served.mode, ProjectMode::Served);
-    assert_eq!(
-        read_dotenv(&project)?,
-        "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_URL=https://acme.test\n# <<< PV MANAGED\n"
-    );
-
+    let url = "APP_URL=https://acme.test\n";
+    for (serve, mode, entry) in [
+        ("", ProjectMode::Served, url),
+        ("serve: false\n", ProjectMode::ResourceOnly, ""),
+        ("", ProjectMode::Served, url),
+    ] {
+        write_project_config(&project, &format!("{serve}{config}"))?;
+        run_project_reconciliation(&paths, &project).await?;
+        let current = Database::open(&paths)?.require_project(&project.id)?;
+        assert_eq!(current.mode, mode);
+        assert_eq!(
+            read_dotenv(&project)?,
+            format!("USER_VALUE=kept\n# >>> PV MANAGED\n{entry}# <<< PV MANAGED\n")
+        );
+    }
     Ok(())
 }
 
@@ -490,8 +476,8 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
     assert_debug_snapshot!((
         lines,
         read_dotenv(&project)?,
-        state::fs::read_to_string(&original_path.join(".env"))?,
-        state::fs::read_to_string(&stored_config_path)?,
+        read_to_string(&original_path.join(".env"))?,
+        read_to_string(&stored_config_path)?,
         database.project_env_observed_state(&project.id)?,
         latest_job(&database, &project)?,
     ));
@@ -907,9 +893,14 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
     seed_postgres_context(&paths, &project)?;
     let initial_lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
-    let managed_resources_before = database.project_managed_resources(&project.id)?;
-    let allocations_before = database.resource_allocations(&project.id, "postgres")?;
-    let dotenv_before = read_dotenv(&project)?;
+    let state = |database: &Database| -> Result<_> {
+        Ok((
+            database.project_managed_resources(&project.id)?,
+            database.resource_allocations(&project.id, "postgres")?,
+            read_dotenv(&project)?,
+        ))
+    };
+    let before = state(&database)?;
 
     write_project_config(
         &project,
@@ -922,22 +913,12 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
 
     let invalid_lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
-    let managed_resources_after = database.project_managed_resources(&project.id)?;
-    let allocations_after = database.resource_allocations(&project.id, "postgres")?;
-    let dotenv_after = read_dotenv(&project)?;
-
+    let after = state(&database)?;
     assert_eq!(
-        managed_resources_before, managed_resources_after,
-        "invalid Project config must preserve the last valid managed resources"
+        before, after,
+        "invalid config must preserve resources and the rendered .env"
     );
-    assert_eq!(
-        allocations_before, allocations_after,
-        "invalid Project config must preserve the last valid Resource allocations"
-    );
-    assert_eq!(
-        dotenv_before, dotenv_after,
-        "invalid Project config must preserve the last rendered .env block"
-    );
+    let (managed_resources_after, allocations_after, dotenv_after) = after;
 
     let _settings = project_settings(&project).bind_to_scope();
     assert_debug_snapshot!((
@@ -1108,14 +1089,12 @@ fn update_project_primary_hostname(
     project: &ProjectRecord,
     primary_hostname: &str,
 ) -> Result<ProjectRecord> {
-    let mut database = Database::open(paths)?;
-    let result = database.link_project(relink_input(
+    let input = relink_input(
         project,
         Some(primary_hostname),
         project.php_runtime.track.as_deref(),
-    ))?;
-
-    Ok(result.project)
+    );
+    Ok(Database::open(paths)?.link_project(input)?.project)
 }
 
 fn seed_postgres_context(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
@@ -1175,7 +1154,7 @@ fn seed_manifest(paths: &PvPaths, default_track: &str) -> Result<()> {
 }
 
 fn read_project_config(project: &ProjectRecord) -> Result<String> {
-    state::fs::read_to_string(&project.config_path).map_err(Into::into)
+    read_to_string(&project.config_path).map_err(Into::into)
 }
 
 fn read_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<ProjectCertificate> {

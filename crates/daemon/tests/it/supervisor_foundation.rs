@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use daemon::gateway::gateway_readiness_check;
+use daemon::supervisor::ConfigUpdate::{Applied, Pending, Restored};
 use daemon::{DaemonError, MonitorStop, StopSignal};
 use daemon::{READINESS_PROBE_TIMEOUT, ReadinessCheck, supervisor};
 use insta::{Settings, assert_debug_snapshot};
@@ -318,7 +319,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
 
     let applied = "sha256:v1:applied";
     let pending = "sha256:v1:pending";
-    assert!(supervisor::record_applied_config(&paths, &spec, applied)?);
+    assert!(Applied(applied).record(&paths, &spec)?);
     assert_eq!(owned()?.applied_config_fingerprint(), Some(applied));
     let mut invalid_metadata = runtime_metadata(&spec.metadata_path)?;
     invalid_metadata["replacement_required"] = json!(true);
@@ -327,10 +328,8 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         &serde_json::to_string(&invalid_metadata)?,
     )?;
     assert!(owned()?.applied_config_fingerprint().is_none());
-    assert!(supervisor::record_applied_config(&paths, &spec, applied)?);
-    assert!(supervisor::mark_replacement_required(
-        &paths, &spec, pending
-    )?);
+    assert!(Applied(applied).record(&paths, &spec)?);
+    assert!(Pending(pending).record(&paths, &spec)?);
     let pending_metadata = runtime_metadata(&spec.metadata_path)?;
     assert_eq!(pending_metadata["replacement_required"], true);
     assert!(pending_metadata["applied_config_fingerprint"].is_null());
@@ -339,7 +338,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
     let replacement = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
         .context("replacement-required runtime was not adoptable by its record")?;
     assert_eq!(replacement.pid(), process.pid());
-    assert!(supervisor::clear_replacement_required(&paths, &spec)?);
+    assert!(Restored(None).record(&paths, &spec)?);
     let cleared_metadata = runtime_metadata(&spec.metadata_path)?;
     assert_eq!(cleared_metadata["desired_config_fingerprint"], pending);
     assert!(!owned()?.replacement_required());

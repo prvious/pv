@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use config::{
@@ -20,7 +21,7 @@ use state::{
 use crate::{DaemonError, Result};
 
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::{RuntimeCatalog, artifact_track};
+use crate::managed_resources::{RuntimeCatalog, artifact_track, reconcile_project_resources};
 use crate::structured_log;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -205,24 +206,19 @@ async fn reconcile_project(
     stage: ProjectApplyStage<'_>,
 ) -> Result<ProjectEnvReconciliationSummary> {
     // Another command may have changed or unlinked this Project since discovery.
-    let project = &database.require_project(project_id)?;
+    let project = database.require_project(project_id)?;
     let discovered_demand = demand.projects.get(project_id).and_then(Option::as_ref);
     let config_file = ProjectConfigFile::read_from_root(&project.path).inspect_err(|_| {
-        maintain_existing_project_tls_after_config_error(paths, project, false);
+        maintain_existing_project_tls_after_config_error(paths, &project, false);
     })?;
-    let candidate_project = project_with_config_mode(project, &config_file.config);
-    let serves_http = candidate_project.mode == ProjectMode::Served;
+    let config = &config_file.config;
+    let candidate = project_with_config_mode(&project, config);
     let installation_failure = |source| DaemonError::ProjectResourceInstallation {
         source: Box::new(source),
     };
     let preflight = (|| {
-        let (plan, php) = plan_project(
-            paths,
-            database,
-            &candidate_project,
-            &config_file,
-            discovered_demand,
-        )?;
+        let (plan, php) =
+            plan_project(paths, database, &candidate, &config_file, discovered_demand)?;
         // Only successful system discovery includes the PHP pair in the Resources phase.
         if discovered_demand.is_some()
             && let Some(php) = &php
@@ -234,27 +230,23 @@ async fn reconcile_project(
             .map_err(installation_failure)?;
         }
         let runtime = php
-            .map(|php| {
-                resolve_project_php_runtime_for_track(database, &config_file.config, php.track)
-            })
+            .map(|php| resolve_project_php_runtime_for_track(database, config, php.track))
             .transpose()?;
         Ok::<_, DaemonError>((plan, runtime))
     })();
-    let (plan, resolved_php_runtime) = preflight.inspect_err(|_| {
-        maintain_existing_project_tls_after_config_error(
-            paths,
-            project,
-            config_file.config.uses_tls_placeholders(),
-        );
+    let needs_tls = config.uses_tls_placeholders();
+    let (plan, php_runtime) = preflight.inspect_err(|_| {
+        maintain_existing_project_tls_after_config_error(paths, &project, needs_tls);
     })?;
-    let tls_maintenance_result = if serves_http && config_file.config.uses_tls_placeholders() {
-        ensure_project_tls_files(paths, &candidate_project)
+    let tls_maintenance_result = if needs_tls {
+        ensure_project_tls_files(paths, &candidate)
     } else {
         Ok(())
     };
-    let requested_php_extensions = !config_file.config.requested_php_extensions().is_empty();
-    let pre_render_result = async {
-        if let Some(runtime) = &resolved_php_runtime {
+    let requested_php_extensions = !config.requested_php_extensions().is_empty();
+
+    async {
+        if let Some(runtime) = &php_runtime {
             record_project_php_runtime_resource_requirements(database, &runtime.selection.track)?;
         }
         // Record Requirements resolves what the Project needs and returns it; it does not replace
@@ -268,7 +260,7 @@ async fn reconcile_project(
                 .map(|(resource, _)| (resource.resource_name.as_str(), resource.track.as_str()));
             require_project_artifacts(database, required).map_err(installation_failure)?;
             // The shims run standalone PHP, so their overlay names the standalone build's modules.
-            if let Some(runtime) = &resolved_php_runtime
+            if let Some(runtime) = &php_runtime
                 && !runtime.selection.loaded_extensions.is_empty()
                 && let Some(release) = installed_release(
                     &database.managed_resource_tracks()?,
@@ -282,14 +274,14 @@ async fn reconcile_project(
                 )?;
                 ensure_php_runtime_overlay(paths, &runtime.runtime_key, release, &modules)?;
             }
-            apply_project_resource_plan(database, &candidate_project.id, &plan)?;
+            apply_project_resource_plan(database, project_id, &plan)?;
 
-            crate::managed_resources::reconcile_project_resources(
+            reconcile_project_resources(
                 paths,
                 database,
-                &candidate_project,
-                &plan,
                 catalog,
+                &candidate,
+                &plan,
                 &demand.tracks,
             )
             .await?;
@@ -297,21 +289,20 @@ async fn reconcile_project(
 
         Ok::<_, DaemonError>(())
     }
-    .await;
-    if let Err(error) = pre_render_result {
-        if let Err(tls_error) = tls_maintenance_result {
+    .await
+    .inspect_err(|_| {
+        if let Err(tls_error) = &tls_maintenance_result {
             structured_log::project_tls_maintenance_failed(
                 paths,
-                &candidate_project.id,
+                project_id,
                 &tls_error.to_string(),
             );
         }
-        return Err(error);
-    }
+    })?;
     tls_maintenance_result?;
 
     let ProjectApplyStage::CompleteStagedApply(hooks) = stage else {
-        let php_track = resolved_php_runtime
+        let php_track = php_runtime
             .as_ref()
             .map(|runtime| runtime.selection.track.as_str());
         return Ok(ProjectEnvReconciliationSummary {
@@ -320,7 +311,7 @@ async fn reconcile_project(
             recorded_tracks: demand_tracks(plan.into_iter().map(|(track, _)| track), php_track),
         });
     };
-    let runtime_warnings = resolved_php_runtime
+    let runtime_warnings = php_runtime
         .as_ref()
         .map(|runtime| {
             ignored_php_extension_warnings(
@@ -334,20 +325,20 @@ async fn reconcile_project(
     let (env_message, summary) = render_project_env(
         paths,
         database,
-        &candidate_project,
+        &candidate,
         &config_file,
         &plan,
         has_warnings,
     )?;
     let (_, setup_job) =
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-            project_id: project.id.clone(),
+            project_id: project.id,
             config_path: config_file.path,
-            mode: candidate_project.mode,
-            proxy_port: config_file.config.active_proxy_port(),
-            setup_hook_log: (!config_file.config.hooks.setup.is_empty())
-                .then(|| paths.project_hook_log(&project.id)),
-            php_runtime: resolved_php_runtime.map(|runtime| runtime.selection),
+            mode: config.project_mode(),
+            proxy_port: config.active_proxy_port(),
+            setup_hook_log: (!config.hooks.setup.is_empty())
+                .then(|| paths.project_hook_log(project_id)),
+            php_runtime: php_runtime.map(|runtime| runtime.selection),
             env_status: if has_warnings {
                 ProjectEnvObservedStatus::Warning
             } else {
@@ -359,7 +350,7 @@ async fn reconcile_project(
     if let Some(job_id) = setup_job
         && let Some(hooks) = hooks
     {
-        hooks.queue_setup(&project.id, job_id, config_file.config.hooks)?;
+        hooks.queue_setup(project_id, job_id, config_file.config.hooks)?;
     }
 
     Ok(ProjectEnvReconciliationSummary {
@@ -719,7 +710,7 @@ pub(crate) fn plan_project_resources(
     }
     config::validate_project_env_shape(config)?;
 
-    let mut resources = Vec::new();
+    let mut resources = Vec::with_capacity(config.resources.len());
     let existing_resource_tracks = database
         .project_managed_resources(&project.id)?
         .into_iter()
@@ -758,13 +749,17 @@ pub(crate) fn plan_project_resources(
     Ok(resources)
 }
 
-fn project_with_config_mode(project: &ProjectRecord, config: &ProjectConfig) -> ProjectRecord {
-    let mut candidate = project.clone();
-    candidate.mode = config.project_mode();
-    if candidate.mode == ProjectMode::Served && candidate.primary_hostname.is_none() {
-        candidate.primary_hostname = Some(project.hostname_or_default());
+fn project_with_config_mode<'a>(
+    project: &'a ProjectRecord,
+    config: &ProjectConfig,
+) -> Cow<'a, ProjectRecord> {
+    let mut candidate = Cow::Borrowed(project);
+    if project.mode != config.project_mode() {
+        candidate.to_mut().mode = config.project_mode();
     }
-
+    if config.serve && project.primary_hostname.is_none() {
+        candidate.to_mut().primary_hostname = Some(project.hostname_or_default());
+    }
     candidate
 }
 

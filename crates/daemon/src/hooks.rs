@@ -32,7 +32,7 @@ struct HookState {
     active: BTreeMap<String, Arc<HookRun>>,
     prepares: BTreeMap<String, PrepareState>,
     /// The worktree discovery changes that failed in the last discovery run.
-    failed_worktree_changes: Vec<worktrees::ChangeAttempt>,
+    failed_worktree_changes: worktrees::FailedChanges,
 }
 
 struct PrepareState {
@@ -107,13 +107,14 @@ impl DaemonHooks {
             .remove(&worktree_scope(source, worktree));
     }
 
-    pub(crate) fn remember_failed_worktree_changes(&self, failed: Vec<worktrees::ChangeAttempt>) {
+    pub(crate) fn remember_failed_worktree_changes(&self, failed: worktrees::FailedChanges) {
         self.state().failed_worktree_changes = failed;
     }
 
-    /// Whether `attempt` failed in the last discovery run and nothing it depends on has changed.
-    pub(crate) fn worktree_change_failed(&self, attempt: &worktrees::ChangeAttempt) -> bool {
-        self.state().failed_worktree_changes.contains(attempt)
+    /// Whether `change` failed in the last discovery run and nothing it depends on has changed.
+    pub(crate) fn worktree_change_failed(&self, change: &worktrees::WorktreeChange) -> bool {
+        let config = worktrees::change_config(change);
+        self.state().failed_worktree_changes.get(change) == Some(&config)
     }
 
     pub(crate) fn queue_prepare(
@@ -497,23 +498,15 @@ impl DaemonHooks {
                 &[JobDiagnosticSubject::hooks(&run.scope)],
             )
         });
-        match (result, recording) {
-            (Ok(summary), Ok(())) => structured_log::job_completed(
-                &self.paths,
-                &run.job_id,
-                "hooks",
-                &run.scope,
-                summary,
-            ),
-            (_, Err(error)) => structured_log::job_recording_failed(
+        if result.is_ok() || recording.is_err() {
+            structured_log::job_finished(
                 &self.paths,
                 &run.job_id,
                 "hooks",
                 &run.scope,
                 result,
-                &error.to_string(),
-            ),
-            (Err(_), Ok(())) => {}
+                recording.as_ref().err(),
+            );
         }
     }
 }
