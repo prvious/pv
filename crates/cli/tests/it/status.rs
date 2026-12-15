@@ -356,9 +356,7 @@ fn seed_resource_state(paths: &PvPaths) -> anyhow::Result<()> {
         )?;
     }
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::PhpWorker {
-            php_track: "8.4".to_string(),
-        },
+        RuntimeSubject::php_worker("8.4"),
         RuntimeObservedStatus::Running,
         Some("PHP worker is ready"),
     )?;

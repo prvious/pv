@@ -178,20 +178,11 @@ fn installed_worker_sources(paths: &PvPaths) -> Result<Vec<LogSource>, ExecuteEr
     let Some(database) = Database::open_read_only(paths)? else {
         return Ok(Vec::new());
     };
-    let mut tracks = BTreeSet::new();
-
-    for state in database.runtime_observed_states()? {
-        match state.subject {
-            state::RuntimeSubject::PhpWorker { php_track } => {
-                tracks.insert(php_track);
-            }
-            state::RuntimeSubject::PhpRuntimeWorker { php_runtime_key } => {
-                tracks.insert(php_runtime_key);
-            }
-            state::RuntimeSubject::Gateway | state::RuntimeSubject::Resource { .. } => {}
-        }
-    }
-
+    let tracks = database
+        .runtime_observed_states()?
+        .into_iter()
+        .filter_map(|state| state.subject.into_worker_key())
+        .collect::<BTreeSet<_>>();
     Ok(tracks
         .into_iter()
         .map(|track| LogSource {

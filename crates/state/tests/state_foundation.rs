@@ -1893,16 +1893,12 @@ fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
         Some("gateway is ready"),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::PhpWorker {
-            php_track: "8.4".to_string(),
-        },
+        RuntimeSubject::php_worker("8.4"),
         RuntimeObservedStatus::Failed,
         Some("readiness timed out"),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::PhpRuntimeWorker {
-            php_runtime_key: "8.4+redis".to_string(),
-        },
+        RuntimeSubject::php_worker("8.4+redis"),
         RuntimeObservedStatus::Running,
         Some("extension worker is ready"),
     )?;

@@ -4,7 +4,6 @@ use std::time::Duration;
 use std::{fmt, future::Future, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use futures_util::{Stream, StreamExt, stream};
 use platform::clock::{self, Deadline, Limit};
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 use rustls::pki_types::ServerName;
@@ -644,19 +643,6 @@ pub(crate) async fn wait_for_started_runtime_readiness(
             return Err(error);
         }
     }
-}
-
-pub(crate) fn bounded_runtime_readiness<Item, Output, Wait, Readiness>(
-    items: impl IntoIterator<Item = Item>,
-    wait: Wait,
-) -> impl Stream<Item = Output>
-where
-    Wait: FnMut(Item) -> Readiness,
-    Readiness: Future<Output = Output>,
-{
-    stream::iter(items)
-        .map(wait)
-        .buffer_unordered(RUNTIME_READINESS_CONCURRENCY_LIMIT)
 }
 
 pub(crate) fn runtime_exited_before_readiness_error(runtime_name: &str) -> DaemonError {
@@ -1371,84 +1357,6 @@ fn timestamp() -> Result<String, DaemonError> {
         time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
 
     Ok(time::OffsetDateTime::now_utc().format(format)?)
-}
-
-#[cfg(test)]
-mod bounded_readiness_tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use std::time::Duration;
-
-    use anyhow::{Result, anyhow};
-    use platform::clock::real;
-    use tokio::sync::Semaphore;
-
-    use super::bounded_runtime_readiness;
-    use futures_util::StreamExt;
-
-    #[tokio::test]
-    async fn readiness_waits_overlap_at_the_fixed_bound() -> Result<()> {
-        let started = Arc::new(AtomicUsize::new(0));
-        let active = Arc::new(AtomicUsize::new(0));
-        let maximum_active = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(Semaphore::new(0));
-        let task = tokio::spawn(
-            bounded_runtime_readiness(0..8, {
-                let started = Arc::clone(&started);
-                let active = Arc::clone(&active);
-                let maximum_active = Arc::clone(&maximum_active);
-                let gate = Arc::clone(&gate);
-
-                move |item| {
-                    let started = Arc::clone(&started);
-                    let active = Arc::clone(&active);
-                    let maximum_active = Arc::clone(&maximum_active);
-                    let gate = Arc::clone(&gate);
-
-                    async move {
-                        started.fetch_add(1, Ordering::SeqCst);
-                        let active_now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        maximum_active.fetch_max(active_now, Ordering::SeqCst);
-                        let permit = gate
-                            .acquire_owned()
-                            .await
-                            .map_err(|error| anyhow!("readiness gate closed: {error}"))?;
-                        permit.forget();
-                        active.fetch_sub(1, Ordering::SeqCst);
-
-                        Ok::<_, anyhow::Error>(item)
-                    }
-                }
-            })
-            .collect::<Vec<_>>(),
-        );
-
-        real::timeout(Duration::from_secs(1), async {
-            while started.load(Ordering::SeqCst) < 4 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        for _attempt in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(started.load(Ordering::SeqCst), 4);
-        assert_eq!(active.load(Ordering::SeqCst), 4);
-        assert_eq!(maximum_active.load(Ordering::SeqCst), 4);
-
-        gate.add_permits(8);
-        let outcomes = real::timeout(Duration::from_secs(1), task)
-            .await??
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-
-        assert_eq!(outcomes.len(), 8);
-        assert_eq!(maximum_active.load(Ordering::SeqCst), 4);
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]

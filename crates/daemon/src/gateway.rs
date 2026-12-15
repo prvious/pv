@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{ProjectConfig, ProjectConfigFile};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
 use platform::{CommandGroup, GatewayListenerSource, GroupCommand};
@@ -43,9 +43,9 @@ use crate::project_env::{
 };
 use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog};
 use crate::supervisor::{
-    ManagedProcess, READINESS_PROBE_TIMEOUT, RecordedConfigFingerprint, bounded_runtime_readiness,
-    probe_readiness_once, runtime_exited_before_readiness_error, wait_for_readiness_while,
-    wait_for_started_runtime_readiness,
+    ManagedProcess, READINESS_PROBE_TIMEOUT, RUNTIME_READINESS_CONCURRENCY_LIMIT,
+    RecordedConfigFingerprint, probe_readiness_once, runtime_exited_before_readiness_error,
+    wait_for_readiness_while, wait_for_started_runtime_readiness,
 };
 use crate::{
     CaddyAdminError, CaddyAdminOperation, DaemonError, GatewayListenerHolder, ProcessSpec,
@@ -193,16 +193,20 @@ pub enum ProjectGatewayReconciliationOutcome {
     PromoteSystem,
 }
 
+// Each project owns one file per runtime. The filename order is part of the
+// fingerprint shared by desired configs and verified snapshots.
+type ProjectFragments = BTreeMap<String, String>;
+
 struct ActiveProjectGatewayImpact {
     served: bool,
     runtime_keys: BTreeSet<String>,
-    gateway_fragments: BTreeMap<String, String>,
-    worker_fragments: BTreeMap<String, BTreeMap<String, String>>,
+    gateway_fragments: ProjectFragments,
+    worker_fragments: BTreeMap<String, ProjectFragments>,
 }
 
 struct ActiveRuntimeConfigSnapshot {
     root: String,
-    fragments: BTreeMap<String, String>,
+    fragments: ProjectFragments,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -368,7 +372,7 @@ pub async fn reconcile_project_gateway_runtimes(
             {
                 return Err(record_primary_error(
                     paths,
-                    php_runtime_subject(previous_runtime_key),
+                    RuntimeSubject::php_worker(previous_runtime_key),
                     error,
                 ));
             }
@@ -493,70 +497,52 @@ pub async fn reconcile_gateway_runtimes(
     };
     let mut worker_commands = Vec::new();
     let mut worker_failures = Vec::new();
-    let mut moved_worker_fragments = BTreeMap::new();
+    let mut moved_workers = Vec::new();
 
     for worker in &plan.workers {
-        match required_installed_worker_runtime(paths, worker) {
-            Ok(worker_runtime) => {
-                let snapshot = worker_process_spec(
-                    paths,
-                    worker,
-                    &worker_runtime.command,
-                    &worker_runtime.artifact_root,
-                )
-                .and_then(|spec| {
-                    verified_recorded_applied_runtime_config(
-                        &supervisor,
-                        &spec,
-                        &paths.worker_root_config(&worker.runtime_key),
-                        &paths.worker_projects_config_dir(&worker.runtime_key),
-                    )
-                });
-                match snapshot.and_then(|snapshot| {
-                    snapshot
-                        .map(|snapshot| {
-                            moved_project_fragments(
-                                &plan,
-                                worker,
-                                previous_gateway.as_ref(),
-                                snapshot.fragments,
-                            )
-                        })
-                        .transpose()
-                }) {
-                    Ok(Some(moved)) if !moved.is_empty() => {
-                        moved_worker_fragments.insert(worker.runtime_key.clone(), moved);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        if let Err(recording) =
-                            record_runtime_error(paths, worker_runtime_subject(worker), &error)
-                        {
-                            worker_failures.push((worker.runtime_key.clone(), recording));
-                        }
-                        worker_failures.push((worker.runtime_key.clone(), error));
-                        continue;
-                    }
-                }
-                worker_commands.push((worker.clone(), worker_runtime));
+        let runtime = match required_installed_worker_runtime(paths, worker) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                worker_failures.push((worker.runtime_key.clone(), error));
+                continue;
             }
-            Err(error) => worker_failures.push((worker.runtime_key.clone(), error)),
+        };
+        match moved_project_fragments(
+            paths,
+            &supervisor,
+            &plan,
+            worker,
+            &runtime,
+            previous_gateway.as_ref(),
+        ) {
+            Ok(moved) => {
+                if !moved.is_empty() {
+                    moved_workers.push(worker);
+                }
+                worker_commands.push((worker.clone(), runtime, moved));
+            }
+            Err(error) => {
+                if let Err(recording) = record_runtime_error(
+                    paths,
+                    RuntimeSubject::php_worker(&worker.runtime_key),
+                    &error,
+                ) {
+                    worker_failures.push((worker.runtime_key.clone(), recording));
+                }
+                worker_failures.push((worker.runtime_key.clone(), error));
+            }
         }
     }
-
-    let workers = bounded_runtime_readiness(worker_commands, |(worker, worker_runtime)| {
-        let moved_fragments = moved_worker_fragments.get(&worker.runtime_key);
-        async move {
-            let result =
-                reconcile_planned_worker(paths, &worker, &worker_runtime, None, moved_fragments)
-                    .await;
-            (worker.runtime_key.clone(), result)
-        }
-    });
-    tokio::pin!(workers);
-    while let Some((runtime_key, result)) = workers.next().await {
-        if let Err(error) = result {
-            worker_failures.push((runtime_key, error));
+    let mut workers = stream::iter(worker_commands)
+        .map(|(worker, runtime, moved)| async move {
+            reconcile_planned_worker(paths, &worker, &runtime, None, Some(moved))
+                .await
+                .map_err(|error| (worker.runtime_key, error))
+        })
+        .buffer_unordered(RUNTIME_READINESS_CONCURRENCY_LIMIT);
+    while let Some(result) = workers.next().await {
+        if let Err(failure) = result {
+            worker_failures.push(failure);
         }
     }
     if !worker_failures.is_empty() {
@@ -598,18 +584,14 @@ pub async fn reconcile_gateway_runtimes(
     );
 
     let cleanup_timer = phase_log.start(ReconciliationPhase::Workers, "stale_workers");
-    let mut cleanup_failures: Vec<(String, DaemonError)> = Vec::new();
-    for worker in &plan.workers {
-        if moved_worker_fragments.contains_key(&worker.runtime_key) {
-            let result = match required_installed_worker_runtime(paths, worker) {
-                Ok(worker_runtime) => {
-                    reconcile_planned_worker(paths, worker, &worker_runtime, None, None).await
-                }
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                cleanup_failures.push((worker.runtime_key.clone(), error));
-            }
+    let mut cleanup_failures = Vec::new();
+    for worker in moved_workers {
+        let result = match required_installed_worker_runtime(paths, worker) {
+            Ok(runtime) => reconcile_planned_worker(paths, worker, &runtime, None, None).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            cleanup_failures.push((worker.runtime_key.clone(), error));
         }
     }
     cleanup_failures.extend(stop_stale_worker_runtimes(paths, &supervisor, &plan).await?);
@@ -672,11 +654,7 @@ async fn recover_previous_gateway(
             Ok(Some(_)) | Err(_) => return Ok(()),
         }
     };
-    let mut fragments = snapshot
-        .fragments
-        .iter()
-        .map(|(file_name, content)| preserved_project_config_fragment(file_name, content))
-        .collect::<Vec<_>>();
+    let mut fragments = snapshot.fragments.clone();
     // Leave a live Gateway on its previous config. A fresh start must not serve
     // a retired site simply because it was part of the last applied snapshot.
     if !fragments.is_empty() && supervisor.verify_ownership(&gateway_spec)?.is_none() {
@@ -691,7 +669,7 @@ async fn recover_previous_gateway(
                 if saved_project_upstream(paths, &database, &project, &file_name, fragment)?
                     .is_none()
                 {
-                    fragments.retain(|fragment| fragment.file_name != file_name);
+                    fragments.remove(&file_name);
                 }
             }
         }
@@ -706,7 +684,7 @@ async fn recover_previous_gateway(
         candidate_content: snapshot
             .root
             .replace(active_dir.as_str(), candidate_dir.as_str()),
-        fingerprint: desired_runtime_config_fingerprint(&snapshot.root, &fragments),
+        fingerprint: runtime_config_fingerprint(&snapshot.root, &fragments),
         active_content: snapshot.root.clone(),
         active_dir,
         candidate_dir,
@@ -720,7 +698,7 @@ async fn reconcile_planned_gateway(
     listeners: &GatewayListenerHolder,
     plan: &RuntimePlan,
     gateway_command: &CaddyCliCommand,
-    preserved_fragments: Option<&BTreeMap<String, String>>,
+    preserved_fragments: Option<&ProjectFragments>,
 ) -> Result<(), DaemonError> {
     let desired = desired_gateway_config(paths, plan, preserved_fragments)
         .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
@@ -842,7 +820,8 @@ pub(crate) async fn restart_running_php_workers(
                 runtime_key: runtime_key.clone(),
                 source: Box::new(source),
             };
-            let error = record_primary_error(paths, php_runtime_subject(&runtime_key), error);
+            let error =
+                record_primary_error(paths, RuntimeSubject::php_worker(&runtime_key), error);
             failures.push((runtime_key, error));
         }
     }
@@ -878,7 +857,7 @@ async fn restart_php_worker(
         reason: format!("could not read the active config for PHP worker {runtime_key}"),
     })?;
     // Restart from the existing worker config, keeping the routes already pointed at it.
-    let fingerprint = config.fingerprint();
+    let fingerprint = runtime_config_fingerprint(&config.root, &config.fragments);
     start_runtime(
         paths,
         supervisor,
@@ -891,7 +870,7 @@ async fn restart_php_worker(
     .map_err(|transaction| *transaction.error)?;
     record_runtime_observed(
         paths,
-        php_runtime_subject(runtime_key),
+        RuntimeSubject::php_worker(runtime_key),
         RuntimeObservedStatus::Running,
         Some("PHP worker is ready"),
     )
@@ -901,10 +880,10 @@ async fn reconcile_planned_worker(
     paths: &PvPaths,
     worker: &PhpWorkerRuntimePlan,
     worker_runtime: &InstalledFrankenphpRuntime,
-    preserved_fragments: Option<&BTreeMap<String, String>>,
-    moved_fragments: Option<&BTreeMap<String, String>>,
+    preserved_fragments: Option<&ProjectFragments>,
+    moved_fragments: Option<ProjectFragments>,
 ) -> Result<(), DaemonError> {
-    let subject = worker_runtime_subject(worker);
+    let subject = RuntimeSubject::php_worker(&worker.runtime_key);
     let record_error = |error| record_primary_error(paths, subject.clone(), error);
     let spec = worker_process_spec(
         paths,
@@ -945,7 +924,7 @@ fn required_installed_worker_runtime(
     paths: &PvPaths,
     worker: &PhpWorkerRuntimePlan,
 ) -> Result<InstalledFrankenphpRuntime, DaemonError> {
-    let subject = worker_runtime_subject(worker);
+    let subject = RuntimeSubject::php_worker(&worker.runtime_key);
     match installed_frankenphp_runtime_for_track(paths, &worker.php_track) {
         Ok(Some(runtime)) => Ok(runtime),
         Ok(None) => {
@@ -1698,12 +1677,9 @@ fn failed_worker_outside_target(
             if state.status != RuntimeObservedStatus::Failed {
                 return false;
             }
-            let runtime_key = match state.subject {
-                RuntimeSubject::PhpWorker { php_track } => php_track,
-                RuntimeSubject::PhpRuntimeWorker { php_runtime_key } => php_runtime_key,
-                RuntimeSubject::Gateway | RuntimeSubject::Resource { .. } => return false,
+            let Some(runtime_key) = state.subject.into_worker_key() else {
+                return false;
             };
-
             tracked_workers.contains(&runtime_key)
                 && Some(runtime_key.as_str()) != targeted.current_runtime_key.as_deref()
                 && !active_impact.runtime_keys.contains(&runtime_key)
@@ -1817,20 +1793,10 @@ fn verified_runtime_config_snapshot(
     recorded_fingerprint: &str,
 ) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
     Ok(
-        active_runtime_config_snapshot(root_path, fragments_directory)?
-            .filter(|snapshot| snapshot.fingerprint() == recorded_fingerprint),
+        active_runtime_config_snapshot(root_path, fragments_directory)?.filter(|snapshot| {
+            runtime_config_fingerprint(&snapshot.root, &snapshot.fragments) == recorded_fingerprint
+        }),
     )
-}
-
-impl ActiveRuntimeConfigSnapshot {
-    fn fingerprint(&self) -> String {
-        runtime_config_fingerprint(
-            &self.root,
-            self.fragments
-                .iter()
-                .map(|(name, content)| (name.as_str(), content.as_str())),
-        )
-    }
 }
 
 fn active_runtime_config_snapshot(
@@ -2182,17 +2148,33 @@ struct DesiredRuntimeConfigTree {
     candidate_dir: Utf8PathBuf,
     active_content: String,
     candidate_content: String,
-    fragments: Vec<ProjectConfigFragment>,
+    fragments: ProjectFragments,
     fingerprint: String,
 }
 
 fn desired_gateway_config(
     paths: &PvPaths,
     plan: &RuntimePlan,
-    preserved_fragments: Option<&BTreeMap<String, String>>,
+    preserved_fragments: Option<&ProjectFragments>,
 ) -> Result<DesiredRuntimeConfigTree, DaemonError> {
     let active_dir = paths.gateway_projects_config_dir();
-    let mut fragments = gateway_project_config_fragments(paths, plan, preserved_fragments)?;
+    let mut fragments = ProjectFragments::new();
+
+    for route in gateway_project_routes(plan) {
+        let file_name = project_config_file_name(&route.id);
+        let content = if route.render_config {
+            Some(render_gateway_project_config(
+                paths,
+                &route.primary_hostname,
+                route.upstream,
+            )?)
+        } else {
+            preserved_fragment(&active_dir, &file_name, preserved_fragments, "Gateway")?
+        };
+        if let Some(content) = content {
+            fragments.insert(file_name, content);
+        }
+    }
     enforce_project_bind_policy(&mut fragments, GATEWAY_HTTPS_LISTENER);
     let import_project_configs = !fragments.is_empty();
     render_config_tree(active_dir, fragments, import_project_configs, |dir| {
@@ -2203,26 +2185,34 @@ fn desired_gateway_config(
 fn desired_worker_config(
     paths: &PvPaths,
     worker: &PhpWorkerRuntimePlan,
-    preserved_fragments: Option<&BTreeMap<String, String>>,
-    moved_fragments: Option<&BTreeMap<String, String>>,
+    preserved_fragments: Option<&ProjectFragments>,
+    moved_fragments: Option<ProjectFragments>,
 ) -> Result<DesiredRuntimeConfigTree, DaemonError> {
     let active_dir = paths.worker_projects_config_dir(&worker.runtime_key);
-    let mut fragments = worker_project_config_fragments(paths, worker, preserved_fragments)?;
-    fragments.extend(
-        moved_fragments
-            .into_iter()
-            .flatten()
-            .map(|(file_name, content)| preserved_project_config_fragment(file_name, content)),
-    );
+    let mut fragments = ProjectFragments::new();
+
+    for project in &worker.projects {
+        let file_name = project_config_file_name(&project.id);
+        let content = if project.render_config {
+            Some(render_php_worker_project_config(
+                &project.primary_hostname,
+                &project.root,
+                worker.port,
+            )?)
+        } else {
+            preserved_fragment(&active_dir, &file_name, preserved_fragments, "PHP worker")?
+        };
+        if let Some(content) = content {
+            fragments.insert(file_name, content);
+        }
+    }
+    // Only this worker's own projects enable the import. Moved sites stay available
+    // while the Gateway still points here, but can't activate an otherwise idle worker.
+    let import_project_configs = !fragments.is_empty();
+    if let Some(moved) = moved_fragments {
+        fragments.extend(moved);
+    }
     enforce_project_bind_policy(&mut fragments, "127.0.0.1");
-    let fragment_project_ids = fragments
-        .iter()
-        .map(|fragment| fragment.project_id.as_str())
-        .collect::<BTreeSet<_>>();
-    let import_project_configs = worker
-        .projects
-        .iter()
-        .any(|project| fragment_project_ids.contains(project.id.as_str()));
     let admin_socket = paths.worker_admin_socket(&worker.runtime_key);
     render_config_tree(active_dir, fragments, import_project_configs, |dir| {
         render_php_worker_config(&admin_socket, worker.port, dir)
@@ -2231,14 +2221,14 @@ fn desired_worker_config(
 
 fn render_config_tree(
     active_dir: Utf8PathBuf,
-    fragments: Vec<ProjectConfigFragment>,
+    fragments: ProjectFragments,
     import_project_configs: bool,
     render: impl Fn(Option<&Utf8Path>) -> Result<String, DaemonError>,
 ) -> Result<DesiredRuntimeConfigTree, DaemonError> {
     let candidate_dir = candidate_config_dir_for(&active_dir);
     let active_content = render(import_project_configs.then_some(&active_dir))?;
     let candidate_content = render(import_project_configs.then_some(&candidate_dir))?;
-    let fingerprint = desired_runtime_config_fingerprint(&active_content, &fragments);
+    let fingerprint = runtime_config_fingerprint(&active_content, &fragments);
 
     Ok(DesiredRuntimeConfigTree {
         active_dir,
@@ -2255,13 +2245,25 @@ fn render_config_tree(
 /// worker keeps serving them until the Gateway switches, so a new worker that fails to start leaves
 /// the site working where it was. A renamed Project keeps nothing, so no hostname is defined twice.
 fn moved_project_fragments(
+    paths: &PvPaths,
+    supervisor: &ProcessSupervisor,
     plan: &RuntimePlan,
     worker: &PhpWorkerRuntimePlan,
+    runtime: &InstalledFrankenphpRuntime,
     previous_gateway: Option<&ActiveRuntimeConfigSnapshot>,
-    previous_fragments: BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>, DaemonError> {
+) -> Result<ProjectFragments, DaemonError> {
+    let spec = worker_process_spec(paths, worker, &runtime.command, &runtime.artifact_root)?;
+    let Some(snapshot) = verified_recorded_applied_runtime_config(
+        supervisor,
+        &spec,
+        &spec.config_path,
+        &paths.worker_projects_config_dir(&worker.runtime_key),
+    )?
+    else {
+        return Ok(ProjectFragments::new());
+    };
     let mut moved_fragments = BTreeMap::new();
-    for (file_name, content) in previous_fragments {
+    for (file_name, content) in snapshot.fragments {
         let hostname = plan
             .workers
             .iter()
@@ -2292,12 +2294,11 @@ fn moved_project_fragments(
     Ok(moved_fragments)
 }
 
-fn enforce_project_bind_policy(fragments: &mut [ProjectConfigFragment], bind: &str) {
+fn enforce_project_bind_policy(fragments: &mut ProjectFragments, bind: &str) {
     // Preserved routes keep their last valid roots, but use PV's current bind policy.
     // Change desired bytes before fingerprinting; rollback still uses the exact backup.
-    for fragment in fragments {
-        fragment.content = fragment
-            .content
+    for content in fragments.values_mut() {
+        *content = content
             .split_inclusive('\n')
             .map(|line| {
                 let directive = line.trim_start();
@@ -2902,44 +2903,7 @@ fn proxy_route(id: String, primary_hostname: String, port: u16) -> GatewayProjec
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ProjectConfigFragment {
-    project_id: String,
-    file_name: String,
-    primary_hostname: String,
-    content: String,
-}
-
-fn preserved_project_config_fragment(file_name: &str, content: &str) -> ProjectConfigFragment {
-    ProjectConfigFragment {
-        project_id: file_name.trim_end_matches(".Caddyfile").to_owned(),
-        file_name: file_name.to_owned(),
-        primary_hostname: content
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .trim_end_matches(',')
-            .to_owned(),
-        content: content.to_owned(),
-    }
-}
-
-fn desired_runtime_config_fingerprint(root: &str, fragments: &[ProjectConfigFragment]) -> String {
-    runtime_config_fingerprint(
-        root,
-        fragments
-            .iter()
-            .map(|fragment| (fragment.file_name.as_str(), fragment.content.as_str())),
-    )
-}
-
-fn runtime_config_fingerprint<'a>(
-    root: &str,
-    fragments: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> String {
-    let mut fragments = fragments.into_iter().collect::<Vec<_>>();
-    fragments.sort_unstable_by_key(|(file_name, _content)| *file_name);
-
+fn runtime_config_fingerprint(root: &str, fragments: &ProjectFragments) -> String {
     let mut hasher = Sha256::new();
     update_fingerprint_component(&mut hasher, RUNTIME_CONFIG_FINGERPRINT_SCHEME);
     update_fingerprint_component(&mut hasher, root.as_bytes());
@@ -2959,7 +2923,7 @@ fn update_fingerprint_component(hasher: &mut Sha256, component: &[u8]) {
 fn preserved_fragment(
     active_dir: &Utf8Path,
     file_name: &str,
-    preserved: Option<&BTreeMap<String, String>>,
+    preserved: Option<&ProjectFragments>,
     runtime: &str,
 ) -> Result<Option<String>, DaemonError> {
     let Some(verified) = preserved else {
@@ -2976,99 +2940,23 @@ fn preserved_fragment(
     Ok(Some(content.clone()))
 }
 
-fn gateway_project_config_fragments(
-    paths: &PvPaths,
-    plan: &RuntimePlan,
-    preserved_fragments: Option<&BTreeMap<String, String>>,
-) -> Result<Vec<ProjectConfigFragment>, DaemonError> {
-    let active_dir = paths.gateway_projects_config_dir();
-    let mut fragments = Vec::new();
-
-    for route in gateway_project_routes(plan) {
-        let file_name = project_config_file_name(&route.id);
-        let content = if route.render_config {
-            Some(render_gateway_project_config(
-                paths,
-                &route.primary_hostname,
-                route.upstream,
-            )?)
-        } else {
-            preserved_fragment(&active_dir, &file_name, preserved_fragments, "Gateway")?
-        };
-        let Some(content) = content else {
-            continue;
-        };
-
-        fragments.push(ProjectConfigFragment {
-            project_id: route.id,
-            file_name,
-            primary_hostname: route.primary_hostname,
-            content,
-        });
-    }
-
-    Ok(fragments)
-}
-
-fn worker_project_config_fragments(
-    paths: &PvPaths,
-    worker: &PhpWorkerRuntimePlan,
-    preserved_fragments: Option<&BTreeMap<String, String>>,
-) -> Result<Vec<ProjectConfigFragment>, DaemonError> {
-    let active_dir = paths.worker_projects_config_dir(&worker.runtime_key);
-    let mut fragments = Vec::new();
-
-    for project in &worker.projects {
-        let file_name = project_config_file_name(&project.id);
-        let content = if project.render_config {
-            Some(render_php_worker_project_config(
-                &project.primary_hostname,
-                &project.root,
-                worker.port,
-            )?)
-        } else {
-            preserved_fragment(&active_dir, &file_name, preserved_fragments, "PHP worker")?
-        };
-        let Some(content) = content else {
-            continue;
-        };
-
-        fragments.push(ProjectConfigFragment {
-            project_id: project.id.clone(),
-            file_name,
-            primary_hostname: project.primary_hostname.clone(),
-            content,
-        });
-    }
-
-    Ok(fragments)
-}
-
 fn active_runtime_config_matches(
     config_path: &Utf8Path,
     desired: &DesiredRuntimeConfigTree,
 ) -> Result<bool, DaemonError> {
     let root = fs::read_to_string(config_path)?;
-    let fragments = fs::read_dir_paths(&desired.active_dir)?
-        .into_iter()
-        .filter(|path| path.as_str().ends_with(".Caddyfile"))
-        .map(|path| {
+    let mut fragments = ProjectFragments::new();
+    for path in fs::read_dir_paths(&desired.active_dir)? {
+        if path.as_str().ends_with(".Caddyfile") {
             let file_name =
                 path.file_name()
                     .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
                         reason: format!("config fragment path `{path}` has no file name"),
                     })?;
-            let content = fs::read_to_string(&path)?;
-
-            Ok((file_name.to_owned(), content))
-        })
-        .collect::<Result<Vec<_>, DaemonError>>()?;
-    let fingerprint = runtime_config_fingerprint(
-        &root,
-        fragments
-            .iter()
-            .map(|(file_name, content)| (file_name.as_str(), content.as_str())),
-    );
+            fragments.insert(file_name.to_owned(), fs::read_to_string(&path)?);
+        }
+    }
+    let fingerprint = runtime_config_fingerprint(&root, &fragments);
 
     Ok(fingerprint == desired.fingerprint)
 }
@@ -3097,8 +2985,8 @@ fn harden_generated_runtime_config(
     fs::ensure_user_dir(config_directory)?;
     fs::ensure_user_dir(&desired.active_dir)?;
     fs::secure_sensitive_file(config_path)?;
-    for fragment in &desired.fragments {
-        fs::secure_sensitive_file(&desired.active_dir.join(&fragment.file_name))?;
+    for file_name in desired.fragments.keys() {
+        fs::secure_sensitive_file(&desired.active_dir.join(file_name))?;
     }
 
     Ok(())
@@ -3106,7 +2994,7 @@ fn harden_generated_runtime_config(
 
 fn write_project_config_fragments(
     directory: &Utf8Path,
-    fragments: &[ProjectConfigFragment],
+    fragments: &ProjectFragments,
 ) -> Result<(), DaemonError> {
     if fragments.is_empty() {
         let marker_path = directory.join(".pv-empty");
@@ -3116,8 +3004,8 @@ fn write_project_config_fragments(
         return Ok(());
     }
 
-    for fragment in fragments {
-        fs::write_sensitive_file(&directory.join(&fragment.file_name), &fragment.content)?;
+    for (file_name, content) in fragments {
+        fs::write_sensitive_file(&directory.join(file_name), content)?;
     }
 
     Ok(())
@@ -3139,7 +3027,7 @@ async fn stop_stale_worker_runtimes(
         if desired_runtime_keys.contains(runtime_key.as_str()) {
             continue;
         }
-        let subject = php_runtime_subject(&runtime_key);
+        let subject = RuntimeSubject::php_worker(&runtime_key);
 
         let result: Result<(), DaemonError> = async {
             supervisor
@@ -3187,7 +3075,7 @@ async fn stop_worker_if_undemanded(
         .await?;
     record_runtime_observed(
         paths,
-        php_runtime_subject(runtime_key),
+        RuntimeSubject::php_worker(runtime_key),
         RuntimeObservedStatus::Stopped,
         Some("PHP worker stopped; no Projects remain on this runtime"),
     )?;
@@ -3207,30 +3095,6 @@ fn cleanup_stale_worker_runtime(paths: &PvPaths, runtime_key: &str) -> Result<()
     fs::remove_file_if_exists(&paths.worker_runtime_metadata(runtime_key))?;
 
     Ok(())
-}
-
-fn worker_runtime_subject(worker: &PhpWorkerRuntimePlan) -> RuntimeSubject {
-    if worker.runtime_key == worker.php_track {
-        RuntimeSubject::PhpWorker {
-            php_track: worker.php_track.clone(),
-        }
-    } else {
-        RuntimeSubject::PhpRuntimeWorker {
-            php_runtime_key: worker.runtime_key.clone(),
-        }
-    }
-}
-
-fn php_runtime_subject(runtime_key: &str) -> RuntimeSubject {
-    if runtime_key.contains('+') {
-        RuntimeSubject::PhpRuntimeWorker {
-            php_runtime_key: runtime_key.to_owned(),
-        }
-    } else {
-        RuntimeSubject::PhpWorker {
-            php_track: runtime_key.to_owned(),
-        }
-    }
 }
 
 fn project_config_file_name(project_id: &str) -> String {
@@ -3421,10 +3285,10 @@ fn record_primary_error(
 ) -> DaemonError {
     let runtime = match &subject {
         RuntimeSubject::Gateway => "gateway".to_owned(),
-        RuntimeSubject::PhpWorker { php_track } => format!("php-worker-{php_track}"),
-        RuntimeSubject::PhpRuntimeWorker { php_runtime_key } => {
-            format!("php-worker-{php_runtime_key}")
-        }
+        RuntimeSubject::PhpWorker { php_track: key }
+        | RuntimeSubject::PhpRuntimeWorker {
+            php_runtime_key: key,
+        } => format!("php-worker-{key}"),
         RuntimeSubject::Resource { name, track } => format!("{name}-{track}"),
     };
     match record_runtime_error(paths, subject, &error) {
@@ -3481,7 +3345,7 @@ fn frankenphp_worker_environment(
     paths: &PvPaths,
     worker: &PhpWorkerRuntimePlan,
     artifact_root: &Utf8Path,
-) -> Result<BTreeMap<String, String>, DaemonError> {
+) -> Result<ProjectFragments, DaemonError> {
     let mut environment = caddy_xdg_environment(paths);
     // Persisted runtime keys can name extensions that the installed serving artifact lacks.
     let modules = if let Some((_, extensions)) = worker.runtime_key.split_once('+') {
@@ -3507,7 +3371,7 @@ fn worker_config_private_environment(
     paths: &PvPaths,
     worker: &PhpWorkerRuntimePlan,
     artifact_root: &Utf8Path,
-) -> Result<BTreeMap<String, String>, DaemonError> {
+) -> Result<ProjectFragments, DaemonError> {
     resources::ensure_php_track_defaults(paths, &worker.php_track)?;
 
     frankenphp_worker_environment(paths, worker, artifact_root)
@@ -3526,9 +3390,8 @@ mod tests {
     use crate::DaemonError;
 
     use super::{
-        GATEWAY_HTTPS_LISTENER, PhpWorkerRuntimePlan, ProjectConfigFragment, RuntimeProject,
-        build_target_runtime_plan, combined_runtime_reconciliation_error, desired_worker_config,
-        enforce_project_bind_policy,
+        GATEWAY_HTTPS_LISTENER, PhpWorkerRuntimePlan, RuntimeProject, build_target_runtime_plan,
+        combined_runtime_reconciliation_error, desired_worker_config, enforce_project_bind_policy,
     };
     use crate::gateway_config::promote_validated_config_tree_async;
 
@@ -3605,16 +3468,10 @@ mod tests {
                 "http://old.test:8000 {\n    bind 127.0.0.1\n    root * /project\n}\n",
             ),
         ] {
-            let mut fragments = vec![ProjectConfigFragment {
-                project_id: "project".to_owned(),
-                file_name: "project.Caddyfile".to_owned(),
-                primary_hostname: "old.test".to_owned(),
-                content: site.to_owned(),
-            }];
-
+            let mut fragments = BTreeMap::from([("project.Caddyfile".to_owned(), site.to_owned())]);
             enforce_project_bind_policy(&mut fragments, bind);
 
-            assert_eq!(fragments[0].content, expected);
+            assert_eq!(fragments["project.Caddyfile"], expected);
         }
     }
 
@@ -3643,18 +3500,16 @@ mod tests {
                 "project.Caddyfile".to_owned(),
                 desired.to_owned(),
             )])),
-            Some(&BTreeMap::from([(
+            Some(BTreeMap::from([(
                 "moved.Caddyfile".to_owned(),
                 previous.to_owned(),
             )])),
         )?
         .fragments;
-        assert_debug_snapshot!(
-            fragments
-                .iter()
-                .map(|fragment| fragment.content.as_str())
-                .collect::<Vec<_>>()
-        );
+        assert_debug_snapshot!([
+            &fragments["project.Caddyfile"],
+            &fragments["moved.Caddyfile"]
+        ]);
         let normalized = fragments.clone();
         enforce_project_bind_policy(&mut fragments, "127.0.0.1");
         assert_eq!(fragments, normalized);
@@ -3666,7 +3521,7 @@ mod tests {
         state::fs::write_sensitive_file(&active_dir.join("moved.Caddyfile"), previous)?;
         state::fs::write_sensitive_file(
             &candidate_dir.join("moved.Caddyfile"),
-            &fragments[1].content,
+            &fragments["moved.Caddyfile"],
         )?;
         let promoted = promote_validated_config_tree_async(
             &root,

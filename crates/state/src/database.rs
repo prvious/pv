@@ -2992,6 +2992,25 @@ impl PortOwner {
 }
 
 impl RuntimeSubject {
+    pub fn php_worker(key: &str) -> Self {
+        if key.contains('+') {
+            Self::PhpRuntimeWorker {
+                php_runtime_key: key.to_owned(),
+            }
+        } else {
+            Self::PhpWorker {
+                php_track: key.to_owned(),
+            }
+        }
+    }
+    pub fn into_worker_key(self) -> Option<String> {
+        match self {
+            Self::PhpWorker { php_track } => Some(php_track),
+            Self::PhpRuntimeWorker { php_runtime_key } => Some(php_runtime_key),
+            Self::Gateway | Self::Resource { .. } => None,
+        }
+    }
+
     pub fn resource(name: impl Into<String>, track: impl Into<String>) -> Self {
         Self::Resource {
             name: name.into(),

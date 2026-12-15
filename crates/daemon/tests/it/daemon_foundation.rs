@@ -934,10 +934,7 @@ async fn a_held_gateway_port_fails_the_gateway_and_still_starts_the_worker() -> 
         )
     );
     assert!(states.iter().any(|state| {
-        state.subject
-            == RuntimeSubject::PhpWorker {
-                php_track: "8.4".to_owned(),
-            }
+        state.subject == RuntimeSubject::php_worker("8.4")
             && state.status == RuntimeObservedStatus::Running
     }));
 
@@ -1907,10 +1904,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
         assert_eq!(job.status, JobStatus::Failed);
         assert_eq!(state::fs::read_to_string(&config_path)?, "php: [\n");
         assert!(runtime_states.iter().any(|state| {
-            state.subject
-                == RuntimeSubject::PhpWorker {
-                    php_track: "8.4".to_owned(),
-                }
+            state.subject == RuntimeSubject::php_worker("8.4")
                 && state.status == RuntimeObservedStatus::Running
         }));
 

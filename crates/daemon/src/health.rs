@@ -408,7 +408,7 @@ fn collect_runtime_health_probes(
             true,
         );
         probes.push(DesiredRuntimeProbe {
-            subject: php_runtime_subject(&runtime_key),
+            subject: RuntimeSubject::php_worker(&runtime_key),
             scopes,
             current,
             error,
@@ -631,18 +631,6 @@ fn readiness_probe_outcome(
         Ok(Ok(())) => (true, existing_error),
         Ok(Err(error)) => (false, Some(error.to_string())),
         Err(error) => (false, Some(error.to_string())),
-    }
-}
-
-fn php_runtime_subject(runtime_key: &str) -> RuntimeSubject {
-    if runtime_key.contains('+') {
-        RuntimeSubject::PhpRuntimeWorker {
-            php_runtime_key: runtime_key.to_owned(),
-        }
-    } else {
-        RuntimeSubject::PhpWorker {
-            php_track: runtime_key.to_owned(),
-        }
     }
 }
 
@@ -1147,9 +1135,7 @@ mod tests {
         assert_eq!(scan.observations.len(), 1);
         assert_eq!(
             scan.observations[0].subject,
-            RuntimeSubject::PhpWorker {
-                php_track: "8.4".to_owned()
-            }
+            RuntimeSubject::php_worker("8.4")
         );
         assert_eq!(
             scan.observations[0].scopes,
@@ -1315,9 +1301,7 @@ mod tests {
             assert_eq!(scan.observations.len(), 1);
             assert_eq!(
                 scan.observations[0].subject,
-                RuntimeSubject::PhpWorker {
-                    php_track: "8.4".to_owned()
-                }
+                RuntimeSubject::php_worker("8.4")
             );
             assert!(!scan.observations[0].healthy);
         }
