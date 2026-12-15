@@ -36,14 +36,14 @@ fn built_in_php_extensions_match_the_committed_recipe() -> Result<()> {
 fn backing_recipe_metadata_rejects_invalid_shapes() {
     let redis = |path: &str, original: &str, replacement: &str| {
         let recipe = VALID_REDIS_TOML.replacen(original, replacement, 1);
-        BackingRecipe::from_toml(Utf8Path::new(path), BackingRecipeKind::Redis, &recipe)
+        BackingRecipe::from_toml(Utf8Path::new(path), BackingRecipeKind::REDIS, &recipe)
             .expect_err(path)
     };
     let mailpit = |path: &str, edit_track: fn(&mut Table)| {
         let mut recipe: Table = toml::from_str(VALID_MAILPIT_TOML).unwrap();
         edit_track(recipe["tracks"][0].as_table_mut().unwrap());
         let recipe = toml::to_string(&recipe).unwrap();
-        BackingRecipe::from_toml(Utf8Path::new(path), BackingRecipeKind::Mailpit, &recipe)
+        BackingRecipe::from_toml(Utf8Path::new(path), BackingRecipeKind::MAILPIT, &recipe)
             .expect_err(path)
     };
     let errors = [
@@ -214,7 +214,7 @@ fn print_backing_recipe_env_mailpit() -> Result<()> {
 
     let env = backing_recipe_env(
         &mailpit,
-        BackingRecipeKind::Mailpit,
+        BackingRecipeKind::MAILPIT,
         "mailpit",
         "1",
         "darwin-arm64",

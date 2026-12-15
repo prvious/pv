@@ -1,4 +1,4 @@
-use crate::{digest_and_size, write_archive, write_file};
+use crate::{digest_and_size, snapshot_settings, write_archive, write_file};
 use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use std::iter;
 use std::process::{Command, Output};
 
-type ErrorSummary = (String, String, String);
 const DARWIN: [&str; 2] = ["darwin-arm64", "darwin-amd64"];
 const NATIVE: [ArtifactPlatform; 2] = [
     ArtifactPlatform::Native(TargetPlatform::DarwinArm64),
@@ -198,17 +197,27 @@ fn publication_stage_allows_configured_native_platform_subset() -> Result<()> {
 }
 
 #[test]
-fn publication_stage_rejects_missing_archive_before_manifest_write() -> Result<()> {
+fn publication_stage_requires_one_source_archive_per_candidate() -> Result<()> {
     let (tempdir, request) = publication_fixture()?;
+    let name = "redis-8.2.1-pv1-darwin-arm64.tar.gz";
+    let archive = request
+        .source_archives
+        .join("downloaded-artifact")
+        .join(name);
+    let reject = || {
+        let error = prepare_publication(&request, &NATIVE).unwrap_err();
+        assert!(!request.stage.exists());
+        error
+    };
+
     write_redis(&request, &["darwin-arm64"], RedisRecord::Candidate)?;
-    fs_err::remove_file(
-        request
-            .source_archives
-            .join("downloaded-artifact/redis-8.2.1-pv1-darwin-arm64.tar.gz"),
-    )?;
-    let error = prepare_publication(&request, &NATIVE).unwrap_err();
-    assert_debug_snapshot!(publication_error_summary(error, tempdir.path()));
-    assert!(!request.stage.join("manifest.json").exists());
+    fs_err::remove_file(&archive)?;
+    let missing = reject();
+
+    write_redis(&request, &DARWIN, RedisRecord::Candidate)?;
+    fs_err::copy(&archive, request.source_archives.join(name))?;
+    let ambiguous = reject();
+    snapshot_settings(tempdir.path()).bind(|| assert_debug_snapshot!((missing, ambiguous)));
     Ok(())
 }
 
@@ -253,7 +262,7 @@ fn publication_stage_rejects_colliding_manifest_keys_before_write() -> Result<()
     let mut outcomes = Vec::new();
 
     for (case, versioned_key, stable_key) in cases {
-        let (tempdir, mut request) = publication_fixture()?;
+        let (_tempdir, mut request) = publication_fixture()?;
         write_redis(&request, &DARWIN, RedisRecord::Candidate)?;
         request.versioned_manifest_key = versioned_key.to_owned();
         request.stable_manifest_key = stable_key.to_owned();
@@ -265,7 +274,7 @@ fn publication_stage_rejects_colliding_manifest_keys_before_write() -> Result<()
                 "{case}: `{key}` was written before the keys were rejected"
             );
         }
-        outcomes.push((case, publication_error_summary(error, tempdir.path())));
+        outcomes.push((case, error));
     }
 
     assert_debug_snapshot!(outcomes);
@@ -275,10 +284,10 @@ fn publication_stage_rejects_colliding_manifest_keys_before_write() -> Result<()
 
 #[test]
 fn publication_stage_rejects_public_manifest_missing_native_platform_before_write() -> Result<()> {
-    let (tempdir, request) = publication_fixture()?;
+    let (_tempdir, request) = publication_fixture()?;
     write_redis(&request, &["darwin-arm64"], RedisRecord::Candidate)?;
     let error = prepare_publication(&request, &NATIVE).unwrap_err();
-    assert_debug_snapshot!(publication_error_summary(error, tempdir.path()));
+    assert_debug_snapshot!(error);
     assert!(!request.stage.exists());
 
     Ok(())
@@ -286,11 +295,11 @@ fn publication_stage_rejects_public_manifest_missing_native_platform_before_writ
 
 #[test]
 fn publication_stage_rejects_public_manifest_with_only_revoked_native_platform() -> Result<()> {
-    let (tempdir, request) = publication_fixture()?;
+    let (_tempdir, request) = publication_fixture()?;
     write_redis(&request, &DARWIN, RedisRecord::Published)?;
     revoke_redis(&request, "darwin-amd64", None)?;
     let error = prepare_publication(&request, &NATIVE).unwrap_err();
-    assert_debug_snapshot!(publication_error_summary(error, tempdir.path()));
+    assert_debug_snapshot!(error);
     assert!(!request.stage.join("manifest.json").exists());
 
     Ok(())
@@ -298,11 +307,11 @@ fn publication_stage_rejects_public_manifest_with_only_revoked_native_platform()
 
 #[test]
 fn publication_stage_rejects_non_default_native_track_missing_platform() -> Result<()> {
-    let (tempdir, request) = publication_fixture()?;
+    let (_tempdir, request) = publication_fixture()?;
     write_redis(&request, &DARWIN, RedisRecord::Candidate)?;
     write_redis(&request, &["darwin-arm64"], RedisRecord::OtherTrack)?;
     let error = prepare_publication(&request, &NATIVE).unwrap_err();
-    assert_debug_snapshot!(publication_error_summary(error, tempdir.path()));
+    assert_debug_snapshot!(error);
     assert!(!request.stage.join("manifest.json").exists());
 
     Ok(())
@@ -444,29 +453,4 @@ fn revoke_redis(
             .join(format!("redis-8.2.1-pv1-{platform}.json")),
         revocation.to_string(),
     )
-}
-
-fn publication_error_summary(error: ReleaseError, root: &Utf8Path) -> ErrorSummary {
-    match error {
-        ReleaseError::InvalidPublicationInput { path, reason } => (
-            "InvalidPublicationInput".to_string(),
-            relative_path(Utf8Path::new(&path), root),
-            reason,
-        ),
-        ReleaseError::ImmutablePublicationObjectExists { key } => (
-            "ImmutablePublicationObjectExists".to_string(),
-            key,
-            String::new(),
-        ),
-        ReleaseError::GeneratedManifestInvalid { reason } => (
-            "GeneratedManifestInvalid".to_string(),
-            String::new(),
-            reason,
-        ),
-        error => ("Other".to_string(), String::new(), error.to_string()),
-    }
-}
-
-fn relative_path(path: &Utf8Path, root: &Utf8Path) -> String {
-    path.strip_prefix(root).unwrap_or(path).to_string()
 }

@@ -673,7 +673,7 @@ fn common_recipe_helper_ad_hoc_signs_macho_files() -> Result<()> {
     let mut command = fixture.macho_helper(
         "pv_recipe_ad_hoc_sign_macho_tree",
         &["bin/mysql", "bin/mysqladmin", "lib/libmysqlclient.dylib"],
-        FAKE_SIGNING_OTOOL,
+        FAKE_OTOOL,
         ("codesign", FAKE_CODESIGN),
     )?;
     write_file(
@@ -750,7 +750,7 @@ fn common_recipe_helper_propagates_first_macho_tool_failure() -> Result<()> {
         (
             "pv_recipe_ad_hoc_sign_macho_tree",
             ["bin/mysql", "bin/mysqladmin"],
-            FAKE_SIGNING_OTOOL,
+            FAKE_OTOOL,
             "codesign",
         ),
         (
@@ -796,6 +796,11 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
 }
 
 impl RecipeFixture {
+    fn install_database_tools(&self) -> Result<()> {
+        write_executable(&self.bin.join("make"), FAKE_DATABASE_MAKE)?;
+        write_executable(&self.bin.join("perl"), FAKE_OPENSSL_PERL)
+    }
+
     fn install_postgres_darwin_tools(&self) -> Result<()> {
         install_macho_tools(&self.bin)?;
         for (name, script) in [
@@ -828,7 +833,6 @@ impl RecipeFixture {
             };
             command
                 .env("CC", &compiler)
-                .env("PV_TEST_COMPILER_PATH", &compiler)
                 .env("PV_TEST_UNAME_ARCH", arch)
                 .env("PATH", self.path_env());
         } else {
@@ -1592,8 +1596,7 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
     if !platform.starts_with("linux-") {
         fixture.install_postgres_darwin_tools()?;
     }
-    write_executable(&fixture.bin.join("make"), FAKE_POSTGRES_MAKE)?;
-    write_executable(&fixture.bin.join("perl"), FAKE_OPENSSL_PERL)?;
+    fixture.install_database_tools()?;
     write_executable(&fixture.bin.join("shasum"), FAKE_POSTGRES_SHASUM)?;
     write_executable(
         &fixture.bin.join("sha256sum"),
@@ -1605,7 +1608,6 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
         ("PV_BUILD_JOBS", "1"),
         ("PV_POSTGRES_SOURCE_CACHE_DIR", source_cache_dir.as_str()),
         ("PV_RECIPE_PLATFORM", platform),
-        ("PV_TEST_COMPILER_PATH", compiler.as_str()),
         (
             "PV_TEST_OPENSSL_SOURCE_ARCHIVE",
             openssl_source_archive.as_str(),
@@ -1784,9 +1786,8 @@ fn run_mysql_build(
     )?;
     install_macho_tools(&fixture.bin)?;
     write_executable(&fixture.bin.join("codesign"), FAKE_CODESIGN)?;
-    write_executable(&fixture.bin.join("make"), FAKE_MYSQL_MAKE)?;
-    write_executable(&fixture.bin.join("perl"), FAKE_OPENSSL_PERL)?;
-    write_fake_cpu_tools(&fixture.bin)?;
+    fixture.install_database_tools()?;
+    write_fake_nproc(&fixture.bin)?;
 
     Ok(fixture
         .command(&recipe_path("mysql/build.sh"), &source_archive)?
@@ -1832,13 +1833,11 @@ fn build_backing_resource(resource: &str, platform: &str, payload: Payload) -> R
     let source_archive = root.join(format!("{resource}-source"));
 
     write_backing_source_archive(&source_archive, resource, platform, payload)?;
-    write_fake_cpu_tools(&fixture.bin)?;
+    write_fake_nproc(&fixture.bin)?;
     if !platform.starts_with("linux-") {
-        write_executable(&fixture.bin.join("make"), FAKE_MAKE)?;
         write_executable(&fixture.bin.join("codesign"), FAKE_CODESIGN)?;
         install_macho_tools(&fixture.bin)?;
         write_executable(&fixture.bin.join("uname"), FAKE_UNAME)?;
-        write_executable(&fixture.bin.join("unzip"), FAKE_UNZIP)?;
     }
 
     let override_env = match payload {
@@ -1850,6 +1849,8 @@ fn build_backing_resource(resource: &str, platform: &str, payload: Payload) -> R
     let build_script = recipe_path(resource).join("build.sh");
     let output = fixture
         .command(&build_script, &source_archive)?
+        // Keep make's command echo out of the recipe's published paths.
+        .env("MAKEFLAGS", "-s")
         .env("PV_RECIPE_PLATFORM", platform)
         .env("PV_RECIPE_TRACK", track)
         .envs(override_env)
@@ -1907,7 +1908,7 @@ fn run_php_build_recipe_smoke(
             FAKE_INSTALL_NAME_TOOL,
         )?;
         install_macho_tools(&fixture.bin)?;
-        write_executable(&fixture.bin.join("pkg-config"), FAKE_PKG_CONFIG)?;
+        write_executable(&fixture.bin.join("pkg-config"), "#!/bin/sh\nexit 0\n")?;
     }
     write_single_file_archive(&spc_archive, "spc", FAKE_SPC.as_bytes())?;
     write_single_file_archive(&xcaddy_archive, "xcaddy", b"xcaddy fixture")?;
@@ -2326,39 +2327,14 @@ cp "$archive" "$output"
 const FAKE_BREW: &str = r#"#!/bin/sh
 set -eu
 
-case "${1:-}" in
-  --prefix)
-    case "${2:-}" in
-      bison)
-        printf '%s\n' "$PV_TEST_BISON_PREFIX"
-        ;;
-      openssl@3)
-        printf '%s\n' "$PV_TEST_OPENSSL_PREFIX"
-        ;;
-      *)
-        exit 78
-        ;;
-    esac
+case "$*" in
+  "--prefix bison") printf '%s\n' "$PV_TEST_BISON_PREFIX" ;;
+  "install bison")
+    mkdir -p "$PV_TEST_BISON_PREFIX/bin"
+    printf '#!/bin/sh\n' >"$PV_TEST_BISON_EXECUTABLE"
+    chmod 755 "$PV_TEST_BISON_EXECUTABLE"
     ;;
-  install)
-    case "${2:-}" in
-      bison)
-        mkdir -p "$PV_TEST_BISON_PREFIX/bin"
-        printf '#!/bin/sh\n' >"$PV_TEST_BISON_EXECUTABLE"
-        chmod 755 "$PV_TEST_BISON_EXECUTABLE"
-        ;;
-      openssl@3)
-        mkdir -p "$PV_TEST_OPENSSL_PREFIX/include/openssl"
-        printf '%s\n' 'openssl fixture' >"$PV_TEST_OPENSSL_PREFIX/include/openssl/ssl.h"
-        ;;
-      *)
-        exit 78
-        ;;
-    esac
-    ;;
-  *)
-    exit 78
-    ;;
+  *) exit 78 ;;
 esac
 "#;
 
@@ -2426,17 +2402,10 @@ const FAKE_LIPO: &str = r#"#!/bin/sh
 set -eu
 
 [ "${1:-}" = "-archs" ] || exit 78
-binary=${2:-}
-archs=$PV_TEST_LIPO_ARCHS
-case "$binary" in
-  */lib/php/extensions/*.so)
-    archs=${PV_TEST_EXTENSION_LIPO_ARCHS:-arm64}
-    ;;
-  */bin/frankenphp)
-    archs=${PV_TEST_FRANKENPHP_LIPO_ARCHS:-arm64}
-    ;;
+case "${2:-}" in
+  */lib/php/extensions/*.so | */bin/frankenphp) echo arm64 ;;
+  *) printf '%s\n' "$PV_TEST_LIPO_ARCHS" ;;
 esac
-printf '%s\n' "$archs"
 "#;
 
 const FAKE_OTOOL: &str = r#"#!/bin/sh
@@ -2448,12 +2417,12 @@ macho_minos=${PV_TEST_MACHO_MINOS:-}
 macho_rpaths=${PV_TEST_MACHO_RPATHS:-}
 case "$binary" in
   */lib/php/extensions/*.so)
-    macho_minos=${PV_TEST_EXTENSION_MACHO_MINOS:-13.0}
+    macho_minos=13.0
     macho_libraries=${PV_TEST_EXTENSION_MACHO_LIBRARIES-$macho_libraries}
     macho_rpaths=${PV_TEST_EXTENSION_MACHO_RPATHS-$macho_rpaths}
     ;;
   */bin/frankenphp)
-    macho_minos=${PV_TEST_FRANKENPHP_MACHO_MINOS:-13.0}
+    macho_minos=13.0
     macho_libraries=${PV_TEST_FRANKENPHP_MACHO_LIBRARIES-$macho_libraries}
     macho_rpaths=${PV_TEST_FRANKENPHP_MACHO_RPATHS-$macho_rpaths}
     ;;
@@ -2522,67 +2491,17 @@ case "$file_path" in
 esac
 "#;
 
-const FAKE_MAKE: &str = r#"#!/bin/sh
+const FAKE_DATABASE_MAKE: &str = r#"#!/bin/sh
 set -eu
 
-build_dir=
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -C)
-      shift
-      build_dir=${1:-}
-      ;;
-  esac
-  shift
-done
-
-[ -n "$build_dir" ] || exit 78
-mkdir -p "$build_dir/src"
-cat >"$build_dir/src/redis-server" <<'EOF'
-redis-server fixture
-EOF
-cat >"$build_dir/src/redis-cli" <<'EOF'
-redis-cli fixture
-EOF
-chmod 755 "$build_dir/src/redis-server" "$build_dir/src/redis-cli"
-"#;
-
-const FAKE_MYSQL_MAKE: &str = r#"#!/bin/sh
-set -eu
-
-printf 'make=' >>"$PV_TEST_OPENSSL_BUILD_LOG"
-for arg in "$@"; do
-  printf '[%s]' "$arg" >>"$PV_TEST_OPENSSL_BUILD_LOG"
-done
-printf '\n' >>"$PV_TEST_OPENSSL_BUILD_LOG"
-
-[ -f .pv-openssl-prefix ] || exit 78
-case "${1:-}" in
-  install_sw)
-    openssl_prefix=$(cat .pv-openssl-prefix)
-    mkdir -p "$openssl_prefix/include/openssl" "$openssl_prefix/lib"
-    printf '%s\n' 'openssl fixture' >"$openssl_prefix/include/openssl/ssl.h"
-    printf '%s\n' 'libssl fixture' >"$openssl_prefix/lib/libssl.3.dylib"
-    printf '%s\n' 'libcrypto fixture' >"$openssl_prefix/lib/libcrypto.3.dylib"
-    ;;
-  -j)
-    [ -n "${2:-}" ] || exit 78
-    ;;
-  *)
-    exit 78
-    ;;
-esac
-"#;
-
-const FAKE_POSTGRES_MAKE: &str = r#"#!/bin/sh
-set -eu
+log_make() {
+  printf 'make='
+  printf '[%s]' "$@"
+  printf '\n'
+}
 
 if [ -f .pv-openssl-prefix ]; then
-  printf 'make=' >>"$PV_TEST_OPENSSL_BUILD_LOG"
-  for argument in "$@"; do
-    printf '[%s]' "$argument" >>"$PV_TEST_OPENSSL_BUILD_LOG"
-  done
-  printf '\n' >>"$PV_TEST_OPENSSL_BUILD_LOG"
+  log_make "$@" >>"$PV_TEST_OPENSSL_BUILD_LOG"
   case "${1:-}" in
     install_sw)
       openssl_prefix=$(cat .pv-openssl-prefix)
@@ -2632,12 +2551,7 @@ if [ -f vector.control ]; then
   exit 0
 fi
 
-printf 'make=' >>"$PV_TEST_MAKE_LOG"
-for argument in "$@"; do
-  printf '[%s]' "$argument" >>"$PV_TEST_MAKE_LOG"
-done
-printf '\n' >>"$PV_TEST_MAKE_LOG"
-
+log_make "$@" >>"$PV_TEST_MAKE_LOG"
 [ -f .pv-postgres-prefix ] || exit 78
 install_prefix=$(cat .pv-postgres-prefix)
 case "${1:-}" in
@@ -2950,20 +2864,10 @@ fn install_macho_tools(fake_bin: &Utf8Path) -> Result<()> {
     write_executable(&fake_bin.join("file"), FAKE_MACHO_FILE)
 }
 
-fn write_fake_cpu_tools(directory: &Utf8Path) -> Result<()> {
+fn write_fake_nproc(directory: &Utf8Path) -> Result<()> {
     write_executable(
         &directory.join("nproc"),
         "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 78\nprintf '%s\\n' 1\n",
-    )?;
-    write_executable(
-        &directory.join("sysctl"),
-        r#"#!/bin/sh
-set -eu
-
-[ "${1:-}" = "-n" ] || exit 78
-[ "${2:-}" = "hw.ncpu" ] || exit 78
-printf '%s\n' 1
-"#,
     )
 }
 
@@ -2990,7 +2894,6 @@ set -eu
 case "$*" in
   '--sdk macosx --show-sdk-version') printf '%s\n' '15.5' ;;
   '--sdk macosx --show-sdk-path') printf '%s\n' '/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk' ;;
-  '--find clang') printf '%s\n' "$PV_TEST_COMPILER_PATH" ;;
   *) exit 78 ;;
 esac
 "#;
@@ -3001,42 +2904,6 @@ set -eu
 [ "${1:-}" = "-version" ] || exit 78
 printf '%s\n' 'Xcode 16.4'
 printf '%s\n' 'Build version 16F6'
-"#;
-
-const FAKE_UNZIP: &str = r#"#!/bin/sh
-set -eu
-
-extract_dir=
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -d)
-      shift
-      extract_dir=${1:-}
-      ;;
-  esac
-  shift
-done
-
-[ -n "$extract_dir" ] || exit 78
-mkdir -p "$extract_dir"
-cat >"$extract_dir/rustfs" <<'EOF'
-rustfs fixture
-EOF
-chmod 755 "$extract_dir/rustfs"
-"#;
-
-const FAKE_SIGNING_OTOOL: &str = r#"#!/bin/sh
-set -eu
-
-[ "${1:-}" = "-L" ] || exit 78
-case "${2##*/}" in
-  mysql | mysqladmin | libmysqlclient.dylib)
-    printf '%s:\n' "$2"
-    ;;
-  *)
-    exit 1
-    ;;
-esac
 "#;
 
 const FAKE_INSTALL_NAME_OTOOL: &str = r#"#!/bin/sh
@@ -3119,20 +2986,16 @@ printf '%s\n' "$count" >"$PV_TEST_CALL_COUNT"
 exit 0
 "#;
 
-const FAKE_PKG_CONFIG: &str = r#"#!/bin/sh
-set -eu
-
-exit 0
-"#;
-
 const FAKE_SPC: &str = r#"#!/bin/sh
 set -eu
 
 if [ "$1" = download ] && [ "$2" = go-xcaddy ]; then
   mkdir -p downloads go/bin
-  printf '%s\n' '#!/bin/sh' \
-    'printf "\tdep\tgithub.com/caddyserver/caddy/v2\tv2.10.0\th1:fixture\n"' \
-    'printf "\t=>\t%s/source/frankenphp\t(devel)\n\tbuild\tCGO_CFLAGS=-I%s/buildroot\n" "$PWD" "$PWD"' >go/bin/go
+  cat >go/bin/go <<'EOF'
+#!/bin/sh
+printf '\tdep\tgithub.com/caddyserver/caddy/v2\tv2.10.0\th1:fixture\n'
+printf '\t=>\t%s/source/frankenphp\t(devel)\n\tbuild\tCGO_CFLAGS=-I%s/buildroot\n' "$PWD" "$PWD"
+EOF
   chmod +x go/bin/go
   tar -czf downloads/go1.26.tar.gz go
   printf '%s\n' '{"go-xcaddy":{"binary":{"host":{"hash":"go-hash","version":"go1.26"}}},"zlib":{"source":{"hash":"zlib-hash","version":"1.4"},"binary":[]}}' >downloads/.cache.json
@@ -3144,85 +3007,56 @@ if [ "$PV_TEST_REPLACE_XCADDY" = true ]; then
   printf 'xcaddy@master' >"$PKG_ROOT_PATH/go-xcaddy/bin/xcaddy"
 fi
 
-printf 'pwd=%s\n' "$(pwd)" >>"$PV_TEST_SPC_LOG"
-printf 'spc-cflags=%s\n' "${CFLAGS:-}" >>"$PV_TEST_SPC_LOG"
-printf 'spc-cxxflags=%s\n' "${CXXFLAGS:-}" >>"$PV_TEST_SPC_LOG"
-printf 'spc-php-extra-ldflags=%s\n' "${SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS:-}" >>"$PV_TEST_SPC_LOG"
-printf 'spc-frankenphp-ldflags=%s\n' "${frankenphp_LDFLAGS:-}" >>"$PV_TEST_SPC_LOG"
-if [ -n "${PKG_CONFIG:-}" ]; then
-  printf 'spc-pkg-config=%s\n' "$PKG_CONFIG" >>"$PV_TEST_SPC_LOG"
-fi
-if [ -n "${PKG_CONFIG_LIBDIR:-}" ]; then
-  printf 'spc-pkg-config-libdir=%s\n' "$PKG_CONFIG_LIBDIR" >>"$PV_TEST_SPC_LOG"
-fi
+[ "$1" = build:php ] || exit 78
 {
+  printf 'pwd=%s\n' "$PWD"
+  printf 'spc-cflags=%s\n' "${CFLAGS:-}"
+  printf 'spc-cxxflags=%s\n' "${CXXFLAGS:-}"
+  printf 'spc-php-extra-ldflags=%s\n' "${SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS:-}"
+  printf 'spc-frankenphp-ldflags=%s\n' "${frankenphp_LDFLAGS:-}"
+  [ -z "${PKG_CONFIG:-}" ] || printf 'spc-pkg-config=%s\n' "$PKG_CONFIG"
+  [ -z "${PKG_CONFIG_LIBDIR:-}" ] || printf 'spc-pkg-config-libdir=%s\n' "$PKG_CONFIG_LIBDIR"
   printf 'argv='
-  if [ "$#" -gt 0 ]; then printf '[%s]' "$@"; fi
+  printf '[%s]' "$@"
   printf '\n'
 } >>"$PV_TEST_SPC_LOG"
 
-[ "${1:-}" = "build:php" ] || {
-  printf 'unexpected spc command: %s\n' "${1:-}" >&2
-  exit 78
-}
-
-rar_source_dir=
-previous_arg=
-for arg in "$@"; do
-  case "$arg" in
-    libjxl:file://*) tar -tzf "${arg#libjxl:file://}" libjxl/third_party/highway/ >/dev/null ;;
-  esac
-  if [ "$previous_arg" = "--dl-custom-local" ]; then
-    source_name=${arg%%:*}
-    source_dir=${arg#*:}
-    [ -L "source/$source_name" ] || exit 87
-    [ "$(readlink "source/$source_name")" = "$source_dir" ] || exit 88
-    if [ "$source_name" = ext-rar ]; then
-      rar_source_dir=$source_dir
-    fi
-  fi
-  previous_arg=$arg
-done
-
-case " $* " in
-  *" --build-shared="*rar*)
-    [ -n "$rar_source_dir" ] || exit 85
-    grep -F -x 'extra_cxxflags="-std=c++11 -Wall $cxxflags_null"' "$rar_source_dir/config.m4" >/dev/null || exit 86
-    ;;
-esac
-
 mkdir -p buildroot/bin
-built_target=
-case " $* " in
-  *" --build-cli "*)
-    printf '%s\n' '#!/bin/sh' >buildroot/bin/php
-    built_target=1
-    ;;
-esac
-case " $* " in
-  *" --build-frankenphp "*)
-    printf '%s\n' '#!/bin/sh' >buildroot/bin/frankenphp
-    built_target=1
-    ;;
-esac
-[ -n "$built_target" ] || {
-  printf '%s\n' 'missing StaticPHP build target flag' >&2
-  exit 78
-}
-for arg in "$@"; do
-  case "$arg" in
+rar_source_dir=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    libjxl:file://*) tar -tzf "${1#libjxl:file://}" libjxl/third_party/highway/ >/dev/null ;;
+    --dl-custom-local)
+      shift
+      source_name=${1%%:*}
+      source_dir=${1#*:}
+      [ -L "source/$source_name" ] || exit 87
+      [ "$(readlink "source/$source_name")" = "$source_dir" ] || exit 88
+      [ "$source_name" != ext-rar ] || rar_source_dir=$source_dir
+      ;;
+    --build-cli) printf '%s\n' '#!/bin/sh' >buildroot/bin/php ;;
+    --build-frankenphp) printf '%s\n' '#!/bin/sh' >buildroot/bin/frankenphp ;;
     --build-shared=*)
       mkdir -p buildroot/lib/php/extensions
       old_ifs=$IFS
       IFS=,
-      for extension in ${arg#--build-shared=}; do
+      for extension in ${1#--build-shared=}; do
         [ -n "$extension" ] || continue
         printf '%s\n' "$extension module" >"buildroot/lib/php/extensions/$extension.so"
       done
       IFS=$old_ifs
       ;;
   esac
+  shift
 done
+[ -f buildroot/bin/php ] && [ -f buildroot/bin/frankenphp ] || {
+  printf '%s\n' 'missing StaticPHP build target flag' >&2
+  exit 78
+}
+if [ -f buildroot/lib/php/extensions/rar.so ]; then
+  [ -n "$rar_source_dir" ] || exit 85
+  grep -Fx "extra_cxxflags=\"-std=c++11 -Wall \$cxxflags_null\"" "$rar_source_dir/config.m4" >/dev/null || exit 86
+fi
 
 case "$PV_RECIPE_PLATFORM" in
   linux-*)
@@ -3235,7 +3069,7 @@ case "$PV_RECIPE_PLATFORM" in
     mkdir -p buildroot/include/webp
     printf '%s\n' '/* libwebp has no FrankenPHP helper declarations. */' >buildroot/include/webp/types.h
     printf '%s\n' '#include "types.h"' 'void *helper = (void *)__hash_update_string__;' | \
-      cc ${frankenphp_CFLAGS:-} -I"$PWD/buildroot/include/webp" -Werror -x c -fsyntax-only -
+      cc "${frankenphp_CFLAGS:?}" -I"$PWD/buildroot/include/webp" -Werror -x c -fsyntax-only -
     cat >sapi.c <<'C'
 #include <dlfcn.h>
 #include <stdio.h>
@@ -3250,14 +3084,8 @@ int main(int argc, char **argv) {
     return result;
 }
 C
-    for binary in php frankenphp; do
-      [ -f "buildroot/bin/$binary" ] || continue
-      case "$binary" in
-        php) linker_flags=$SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS ;;
-        frankenphp) linker_flags=$frankenphp_LDFLAGS ;;
-      esac
-      cc sapi.c $linker_flags -ldl -o "buildroot/bin/$binary"
-    done
+    cc sapi.c "$SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS" -ldl -o buildroot/bin/php
+    cc sapi.c "$frankenphp_LDFLAGS" -ldl -o buildroot/bin/frankenphp
     printf '%s\n' 'extern int pv_fixture_api(void);' \
       'int module_entry(void) { return pv_fixture_api(); }' >module.c
     for module in buildroot/lib/php/extensions/*.so; do
@@ -3393,9 +3221,9 @@ fn write_backing_source_archive(
             invalid_elf_rpath,
         );
     }
+    let binary = path.with_file_name(resource);
     if platform.starts_with("linux-") {
         let source = path.with_extension("c");
-        let binary = path.with_extension("elf");
         fs_err::write(&source, "int main(void) { return 0; }\n")?;
         let mut command = Command::new("cc");
         command.arg(&source).arg("-o").arg(&binary);
@@ -3404,25 +3232,19 @@ fn write_backing_source_archive(
         }
         let output = command.output()?;
         assert_command_success(&output, "ELF compilation")?;
-        if resource == "rustfs" {
-            let output = Command::new("python3")
-                .args([
-                    "-c",
-                    "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as archive:\n    archive.write(sys.argv[2], sys.argv[3])",
-                ])
-                .arg(path)
-                .arg(&binary)
-                .arg(resource)
-                .output()?;
-            assert_command_success(&output, "ZIP creation")?;
-            return Ok(());
-        }
-        return write_single_file_archive(path, resource, &fs_err::read(&binary)?);
-    }
-    if resource == "rustfs" {
-        Ok(fs_err::write(path, "zip fixture\n")?)
     } else {
-        write_single_file_archive(path, resource, b"binary fixture")
+        fs_err::write(&binary, "binary fixture")?;
+    }
+
+    if resource == "rustfs" {
+        let output = Command::new("python3")
+            .args(["-m", "zipfile", "-c"])
+            .arg(path)
+            .arg(&binary)
+            .output()?;
+        assert_command_success(&output, "ZIP creation")
+    } else {
+        write_single_file_archive(path, resource, &fs_err::read(binary)?)
     }
 }
 
@@ -3456,8 +3278,6 @@ fn write_redis_source_archive_with_options(
                 b"int main(void) { return 0; }\n",
             ),
             ("redis-source/Makefile", makefile.as_bytes()),
-            ("redis-source/src/redis-server", b"redis-server\n"),
-            ("redis-source/src/redis-cli", b"redis-cli\n"),
             ("redis-source/deps/hiredis/COPYING", b"hiredis license\n"),
             ("redis-source/deps/lua/COPYRIGHT", b"lua license\n"),
             (

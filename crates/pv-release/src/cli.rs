@@ -9,7 +9,9 @@ use crate::app_publication::AppPublicationRequest;
 use crate::files::digest_and_size;
 use crate::publication::PublicationRequest;
 use crate::recipe::BackingRecipeKind;
-use crate::record::{PhpExtensionRecord, Provenance, ReleaseRecordJson, SourceInput};
+use crate::record::{
+    BuildProvenance, PhpExtensionRecord, Provenance, ReleaseRecordJson, SourceInput,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "pv-release")]
@@ -204,16 +206,8 @@ struct WriteReleaseRecord {
     platform: String,
     #[arg(long)]
     object_key: String,
-    #[arg(long)]
-    source_url: String,
-    #[arg(long)]
-    source_sha256: String,
-    #[arg(long)]
-    recipe: String,
-    #[arg(long)]
-    pv_commit: String,
-    #[arg(long)]
-    build_run_id: String,
+    #[command(flatten)]
+    provenance: BuildProvenance,
     #[arg(long)]
     minimum_pv_version: String,
     #[arg(long)]
@@ -255,12 +249,12 @@ struct BackingRecipes {
 impl BackingRecipes {
     fn into_paths(self) -> impl Iterator<Item = (BackingRecipeKind, Utf8PathBuf)> {
         [
-            (BackingRecipeKind::Redis, self.redis),
-            (BackingRecipeKind::Mysql, self.mysql),
-            (BackingRecipeKind::Postgres, self.postgres),
-            (BackingRecipeKind::Mailpit, self.mailpit),
-            (BackingRecipeKind::Caddy, self.caddy),
-            (BackingRecipeKind::Rustfs, self.rustfs),
+            (BackingRecipeKind::REDIS, self.redis),
+            (BackingRecipeKind::MYSQL, self.mysql),
+            (BackingRecipeKind::POSTGRES, self.postgres),
+            (BackingRecipeKind::MAILPIT, self.mailpit),
+            (BackingRecipeKind::CADDY, self.caddy),
+            (BackingRecipeKind::RUSTFS, self.rustfs),
         ]
         .into_iter()
         .filter_map(|(kind, path)| path.map(|path| (kind, path)))
@@ -293,8 +287,8 @@ impl WriteReleaseRecord {
                 })
                 .collect(),
             provenance: Provenance {
-                source_url: self.source_url,
-                source_sha256: self.source_sha256,
+                source_url: self.provenance.source_url,
+                source_sha256: self.provenance.source_sha256,
                 source_inputs: triples(&self.source_inputs)
                     .map(|[name, source_url, source_sha256]| SourceInput {
                         name,
@@ -302,9 +296,9 @@ impl WriteReleaseRecord {
                         source_sha256,
                     })
                     .collect(),
-                recipe: self.recipe,
-                pv_commit: self.pv_commit,
-                build_run_id: self.build_run_id,
+                recipe: self.provenance.recipe,
+                pv_commit: self.provenance.pv_commit,
+                build_run_id: self.provenance.build_run_id,
             },
         };
         metadata.write(&self.record).context(context)
@@ -340,7 +334,7 @@ fn print_recipe_env(
         }
         (None, None, Some((kind, path)), None) => {
             let env = crate::recipe::backing_recipe_env(&path, kind, resource, track, platform);
-            (kind.recipe_kind(), path, env)
+            (kind.label, path, env)
         }
         _ => anyhow::bail!("print-recipe-env requires exactly one recipe metadata path"),
     };

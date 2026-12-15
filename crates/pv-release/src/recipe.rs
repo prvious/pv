@@ -14,18 +14,27 @@ const NATIVE_PLATFORMS: &[&str] = &["darwin-arm64", "darwin-amd64", "linux-amd64
 const PHP_DEPLOYMENT_TARGET: &str = "13.0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BackingRecipeKind {
-    Redis,
-    Mysql,
-    Postgres,
-    Mailpit,
-    Rustfs,
-    Caddy,
+pub struct BackingRecipeKind {
+    resource: &'static str,
+    pub(crate) label: &'static str,
+}
+
+impl BackingRecipeKind {
+    pub const REDIS: Self = Self::new("redis", "Redis recipe");
+    pub const MYSQL: Self = Self::new("mysql", "MySQL recipe");
+    pub const POSTGRES: Self = Self::new("postgres", "Postgres recipe");
+    pub const MAILPIT: Self = Self::new("mailpit", "Mailpit recipe");
+    pub const RUSTFS: Self = Self::new("rustfs", "RustFS recipe");
+    pub const CADDY: Self = Self::new("caddy", "Caddy recipe");
+
+    const fn new(resource: &'static str, label: &'static str) -> Self {
+        Self { resource, label }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct BackingRecipe {
-    kind: BackingRecipeKind,
+    resource: &'static str,
     pub(crate) header: RecipeHeader,
     pub(crate) payload_paths: Vec<String>,
     pub(crate) tracks: Vec<BackingTrack>,
@@ -207,30 +216,6 @@ struct RawBackingSource {
     source_sha256: String,
 }
 
-impl BackingRecipeKind {
-    pub fn resource_name(self) -> &'static str {
-        match self {
-            Self::Redis => "redis",
-            Self::Mysql => "mysql",
-            Self::Postgres => "postgres",
-            Self::Mailpit => "mailpit",
-            Self::Rustfs => "rustfs",
-            Self::Caddy => "caddy",
-        }
-    }
-
-    pub(crate) fn recipe_kind(self) -> &'static str {
-        match self {
-            Self::Redis => "Redis recipe",
-            Self::Mysql => "MySQL recipe",
-            Self::Postgres => "Postgres recipe",
-            Self::Mailpit => "Mailpit recipe",
-            Self::Rustfs => "RustFS recipe",
-            Self::Caddy => "Caddy recipe",
-        }
-    }
-}
-
 impl BackingRecipe {
     pub fn load(path: &Utf8Path, kind: BackingRecipeKind) -> crate::Result<Self> {
         Self::from_toml(path, kind, &read_to_string(path)?)
@@ -246,9 +231,9 @@ impl BackingRecipe {
         let header = RecipeHeader::from_raw(
             path,
             raw.recipe,
-            kind.recipe_kind(),
+            kind.label,
             LegalFilePolicy::StandardPlusAdditional,
-            &[kind.resource_name()],
+            &[kind.resource],
             NATIVE_PLATFORMS,
         )?;
 
@@ -264,7 +249,7 @@ impl BackingRecipe {
         )?;
 
         Ok(Self {
-            kind,
+            resource: kind.resource,
             header,
             payload_paths: raw.artifact.payload_paths,
             tracks,
@@ -668,7 +653,7 @@ impl BackingRecipe {
             .expect("validated recipes cover every declared platform");
         RecipeArtifact {
             header: &self.header,
-            resource: self.kind.resource_name(),
+            resource: self.resource,
             track: track.name.as_str(),
             platform,
             upstream_version: track.upstream_version.clone(),
@@ -733,7 +718,7 @@ pub fn backing_recipe_env(
     let platform = recipe.header.platform(platform)?;
     recipe
         .header
-        .require_value("resource", resource, kind.resource_name())?;
+        .require_value("resource", resource, recipe.resource)?;
     recipe.artifact(track, platform).env(None)
 }
 

@@ -1,0 +1,14 @@
+---
+source: crates/pv-release/tests/it/publication.rs
+expression: "(missing, ambiguous)"
+---
+(
+    InvalidPublicationInput {
+        path: "<tempdir>/source-archives",
+        reason: "missing source archive `redis-8.2.1-pv1-darwin-arm64.tar.gz`",
+    },
+    InvalidPublicationInput {
+        path: "<tempdir>/source-archives",
+        reason: "found 2 source archives named `redis-8.2.1-pv1-darwin-arm64.tar.gz`",
+    },
+)

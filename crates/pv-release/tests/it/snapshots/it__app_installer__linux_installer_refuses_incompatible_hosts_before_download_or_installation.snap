@@ -42,3 +42,9 @@ unsupported OS:
 code=Some(1)
 stdout=
 stderr=pv installer: macOS or Linux is required; found FreeBSD
+
+
+unpublished platform:
+code=Some(1)
+stdout=
+stderr=pv installer: PV installer asset is unavailable for darwin-arm64

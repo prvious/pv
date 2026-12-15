@@ -1,4 +1,5 @@
 use crate::files::{digest_and_size, json_files, read_to_string, write};
+use crate::record::BuildProvenance;
 use crate::validation::{
     artifact_url, validate_https_url, validate_object_key, validate_provenance,
 };
@@ -16,33 +17,7 @@ const STABLE_CHANNEL: &str = "stable";
 const APP_INSTALLER_TEMPLATE: &str = r##"#!/usr/bin/env bash
 set -euo pipefail
 
-PV_VERSION=@@PV_VERSION@@
-HELPER_VERSION=@@HELPER_VERSION@@
-HELPER_PROTOCOL_VERSION=@@HELPER_PROTOCOL_VERSION@@
-ARM64_URL=@@ARM64_URL@@
-ARM64_SHA256=@@ARM64_SHA256@@
-ARM64_SIZE=@@ARM64_SIZE@@
-ARM64_HELPER_URL=@@ARM64_HELPER_URL@@
-ARM64_HELPER_SHA256=@@ARM64_HELPER_SHA256@@
-ARM64_HELPER_SIZE=@@ARM64_HELPER_SIZE@@
-AMD64_URL=@@AMD64_URL@@
-AMD64_SHA256=@@AMD64_SHA256@@
-AMD64_SIZE=@@AMD64_SIZE@@
-AMD64_HELPER_URL=@@AMD64_HELPER_URL@@
-AMD64_HELPER_SHA256=@@AMD64_HELPER_SHA256@@
-AMD64_HELPER_SIZE=@@AMD64_HELPER_SIZE@@
-LINUX_ARM64_URL=@@LINUX_ARM64_URL@@
-LINUX_ARM64_SHA256=@@LINUX_ARM64_SHA256@@
-LINUX_ARM64_SIZE=@@LINUX_ARM64_SIZE@@
-LINUX_ARM64_HELPER_URL=@@LINUX_ARM64_HELPER_URL@@
-LINUX_ARM64_HELPER_SHA256=@@LINUX_ARM64_HELPER_SHA256@@
-LINUX_ARM64_HELPER_SIZE=@@LINUX_ARM64_HELPER_SIZE@@
-LINUX_AMD64_URL=@@LINUX_AMD64_URL@@
-LINUX_AMD64_SHA256=@@LINUX_AMD64_SHA256@@
-LINUX_AMD64_SIZE=@@LINUX_AMD64_SIZE@@
-LINUX_AMD64_HELPER_URL=@@LINUX_AMD64_HELPER_URL@@
-LINUX_AMD64_HELPER_SHA256=@@LINUX_AMD64_HELPER_SHA256@@
-LINUX_AMD64_HELPER_SIZE=@@LINUX_AMD64_HELPER_SIZE@@
+@@VERSIONS@@
 
 YES=0
 NON_INTERACTIVE=0
@@ -163,47 +138,9 @@ select_asset() {
   esac
 
   case "${platform}" in
-    darwin-arm64)
-      ASSET_URL="${ARM64_URL}"
-      EXPECTED_SHA256="${ARM64_SHA256}"
-      EXPECTED_SIZE="${ARM64_SIZE}"
-      HELPER_URL="${ARM64_HELPER_URL}"
-      HELPER_SHA256="${ARM64_HELPER_SHA256}"
-      HELPER_SIZE="${ARM64_HELPER_SIZE}"
-      ;;
-    darwin-amd64)
-      ASSET_URL="${AMD64_URL}"
-      EXPECTED_SHA256="${AMD64_SHA256}"
-      EXPECTED_SIZE="${AMD64_SIZE}"
-      HELPER_URL="${AMD64_HELPER_URL}"
-      HELPER_SHA256="${AMD64_HELPER_SHA256}"
-      HELPER_SIZE="${AMD64_HELPER_SIZE}"
-      ;;
-    linux-arm64)
-      ASSET_URL="${LINUX_ARM64_URL}"
-      EXPECTED_SHA256="${LINUX_ARM64_SHA256}"
-      EXPECTED_SIZE="${LINUX_ARM64_SIZE}"
-      HELPER_URL="${LINUX_ARM64_HELPER_URL}"
-      HELPER_SHA256="${LINUX_ARM64_HELPER_SHA256}"
-      HELPER_SIZE="${LINUX_ARM64_HELPER_SIZE}"
-      ;;
-    linux-amd64)
-      ASSET_URL="${LINUX_AMD64_URL}"
-      EXPECTED_SHA256="${LINUX_AMD64_SHA256}"
-      EXPECTED_SIZE="${LINUX_AMD64_SIZE}"
-      HELPER_URL="${LINUX_AMD64_HELPER_URL}"
-      HELPER_SHA256="${LINUX_AMD64_HELPER_SHA256}"
-      HELPER_SIZE="${LINUX_AMD64_HELPER_SIZE}"
-      ;;
-    *)
-      die "unsupported PV installer platform: ${platform}"
-      ;;
+@@PLATFORM_ASSETS@@
+    *) die "PV installer asset is unavailable for ${platform}" ;;
   esac
-
-  if [ -z "${ASSET_URL}" ] || [ -z "${EXPECTED_SHA256}" ] || [ -z "${EXPECTED_SIZE}" ] || \
-     [ -z "${HELPER_URL}" ] || [ -z "${HELPER_SHA256}" ] || [ -z "${HELPER_SIZE}" ]; then
-    die "PV installer asset is unavailable for ${platform}"
-  fi
 }
 
 sha256_file() {
@@ -222,12 +159,21 @@ sha256_file() {
   fi
 }
 
-verify_download() {
-  local path expected_size expected_sha256 actual_size actual_sha256
+download() {
+  local path="$1" url="$2" expected_size="$3" expected_sha256="$4"
+  local actual_size actual_sha256
 
-  path="$1"
-  expected_size="$2"
-  expected_sha256="$3"
+  curl --fail --location --silent --show-error \
+    --connect-timeout 15 \
+    --max-time 300 \
+    --retry 3 \
+    --retry-delay 2 \
+    --retry-connrefused \
+    --output "${path}" "${url}" || {
+    rm -f "${path}"
+    die "failed to download ${url}"
+  }
+
   actual_size="$(wc -c < "${path}" | tr -d '[:space:]')"
   if [ "${actual_size}" != "${expected_size}" ]; then
     rm -f "${path}"
@@ -249,31 +195,8 @@ download_assets() {
   app_download="${TMP_DIR}/pv"
   helper_download="${TMP_DIR}/pv-helper"
 
-  curl --fail --location --silent --show-error \
-    --connect-timeout 15 \
-    --max-time 300 \
-    --retry 3 \
-    --retry-delay 2 \
-    --retry-connrefused \
-    --output "${app_download}" "${ASSET_URL}" || {
-    rm -f "${app_download}"
-    die "failed to download ${ASSET_URL}"
-  }
-
-  verify_download "${app_download}" "${EXPECTED_SIZE}" "${EXPECTED_SHA256}"
-
-  curl --fail --location --silent --show-error \
-    --connect-timeout 15 \
-    --max-time 300 \
-    --retry 3 \
-    --retry-delay 2 \
-    --retry-connrefused \
-    --output "${helper_download}" "${HELPER_URL}" || {
-    rm -f "${helper_download}"
-    die "failed to download ${HELPER_URL}"
-  }
-
-  verify_download "${helper_download}" "${HELPER_SIZE}" "${HELPER_SHA256}"
+  download "$app_download" "$ASSET_URL" "$EXPECTED_SIZE" "$EXPECTED_SHA256"
+  download "$helper_download" "$HELPER_URL" "$HELPER_SIZE" "$HELPER_SHA256"
   install_binaries "${app_download}" "${helper_download}"
 }
 
@@ -381,16 +304,8 @@ pub struct WriteAppReleaseRecordRequest {
     pub helper_protocol_version: u32,
     #[arg(long)]
     pub helper_object_key: String,
-    #[arg(long)]
-    pub source_url: String,
-    #[arg(long)]
-    pub source_sha256: String,
-    #[arg(long)]
-    pub recipe: String,
-    #[arg(long)]
-    pub pv_commit: String,
-    #[arg(long)]
-    pub build_run_id: String,
+    #[command(flatten)]
+    pub provenance: BuildProvenance,
 }
 
 #[derive(Clone, Debug)]
@@ -424,16 +339,6 @@ struct AppReleaseHelper {
     size: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct AppReleaseProvenance {
-    source_url: String,
-    source_sha256: String,
-    recipe: String,
-    pv_commit: String,
-    build_run_id: String,
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AppReleaseRecordJson {
@@ -447,7 +352,7 @@ struct AppReleaseRecordJson {
     sha256: String,
     size: u64,
     helper: AppReleaseHelper,
-    provenance: AppReleaseProvenance,
+    provenance: BuildProvenance,
 }
 
 impl AppReleaseRecord {
@@ -526,7 +431,7 @@ impl AppReleaseRecord {
             ),
         )
         .map_err(|reason| invalid_app(path, reason))?;
-        raw.provenance.validate(path)?;
+        raw.provenance.validate_app(path)?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -551,8 +456,8 @@ impl AppReleaseRecord {
     }
 }
 
-impl AppReleaseProvenance {
-    fn validate(&self, path: &Utf8Path) -> crate::Result<()> {
+impl BuildProvenance {
+    fn validate_app(&self, path: &Utf8Path) -> crate::Result<()> {
         validate_https_url("source_url", &self.source_url)
             .map_err(|reason| invalid_app(path, reason))?;
         app_update::parse_sha256(&self.source_sha256).map_err(|error| {
@@ -583,13 +488,7 @@ pub fn write_app_release_record(request: WriteAppReleaseRecordRequest) -> crate:
             sha256: helper_sha256,
             size: helper_size,
         },
-        provenance: AppReleaseProvenance {
-            source_url: request.source_url,
-            source_sha256: request.source_sha256,
-            recipe: request.recipe,
-            pv_commit: request.pv_commit,
-            build_run_id: request.build_run_id,
-        },
+        provenance: request.provenance,
     };
 
     let mut json = serde_json::to_string_pretty(&record)
@@ -679,44 +578,47 @@ pub(crate) fn generate_app_manifest(
 }
 
 pub(crate) fn generate_app_installer_script(manifest: &AppUpdateManifest) -> String {
+    // Release records agree on the helper identity. Only the downloads vary by platform.
     let helper = manifest
         .assets()
         .first()
-        .expect("generated app manifests have at least one asset")
+        .expect("a generated manifest has at least one platform")
         .helper();
-    let mut installer = APP_INSTALLER_TEMPLATE
-        .replace("@@PV_VERSION@@", &shell_quote(manifest.version().as_str()))
-        .replace(
-            "@@HELPER_VERSION@@",
-            &shell_quote(helper.version().as_str()),
-        )
-        .replace(
-            "@@HELPER_PROTOCOL_VERSION@@",
-            &shell_quote(&helper.protocol_version().to_string()),
-        );
-    for (prefix, platform) in [
-        ("ARM64", TargetPlatform::DarwinArm64),
-        ("AMD64", TargetPlatform::DarwinAmd64),
-        ("LINUX_ARM64", TargetPlatform::LinuxArm64),
-        ("LINUX_AMD64", TargetPlatform::LinuxAmd64),
-    ] {
-        let asset = manifest.asset(platform);
-        for (kind, download) in [
-            ("", asset.map(|asset| &asset.download)),
-            ("HELPER_", asset.map(|asset| &asset.helper().download)),
-        ] {
-            let size = download.map_or(0, |file| file.size).to_string();
-            for (field, value) in [
-                ("URL", download.map_or("", |file| file.url.as_str())),
-                ("SHA256", download.map_or("", |file| file.sha256.as_str())),
-                ("SIZE", size.as_str()),
-            ] {
-                installer =
-                    installer.replace(&format!("@@{prefix}_{kind}{field}@@"), &shell_quote(value));
-            }
-        }
-    }
-    installer
+    let versions = format!(
+        "PV_VERSION={}\nHELPER_VERSION={}\nHELPER_PROTOCOL_VERSION='{}'",
+        shell_quote(manifest.version().as_str()),
+        shell_quote(helper.version().as_str()),
+        helper.protocol_version(),
+    );
+    let assets = manifest
+        .assets()
+        .iter()
+        .map(|asset| {
+            let app = &asset.download;
+            let helper = asset.helper();
+            format!(
+                r#"    {platform})
+      ASSET_URL={url}
+      EXPECTED_SHA256={sha256}
+      EXPECTED_SIZE={size}
+      HELPER_URL={helper_url}
+      HELPER_SHA256={helper_sha256}
+      HELPER_SIZE={helper_size}
+      ;;"#,
+                platform = asset.platform(),
+                url = shell_quote(&app.url),
+                sha256 = app.sha256.as_str(),
+                size = app.size,
+                helper_url = shell_quote(&helper.download.url),
+                helper_sha256 = helper.download.sha256.as_str(),
+                helper_size = helper.download.size,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    APP_INSTALLER_TEMPLATE
+        .replace("@@VERSIONS@@", &versions)
+        .replace("@@PLATFORM_ASSETS@@", &assets)
 }
 
 pub(crate) fn load_app_release_records(root: &Utf8Path) -> crate::Result<Vec<AppReleaseRecord>> {
@@ -730,42 +632,38 @@ pub(crate) fn load_app_release_records(root: &Utf8Path) -> crate::Result<Vec<App
 }
 
 fn validate_app_record_group(
-    first_record: &AppReleaseRecord,
-    remaining_records: &[AppReleaseRecord],
+    first: &AppReleaseRecord,
+    remaining: &[AppReleaseRecord],
 ) -> crate::Result<()> {
-    let mut seen_platforms = BTreeSet::from([first_record.platform]);
-    for record in remaining_records {
+    let mut seen_platforms = BTreeSet::from([first.platform]);
+    for record in remaining {
         for (field, expected, actual) in [
-            (
-                "version",
-                first_record.version.as_str(),
-                record.version.as_str(),
-            ),
+            ("version", first.version.as_str(), record.version.as_str()),
             (
                 "minimum_pv_version",
-                first_record.minimum_pv_version.as_str(),
+                first.minimum_pv_version.as_str(),
                 record.minimum_pv_version.as_str(),
             ),
-            (
-                "published_at",
-                first_record.published_at.as_str(),
-                record.published_at.as_str(),
-            ),
+            ("published_at", &first.published_at, &record.published_at),
             (
                 "helper.version",
-                first_record.helper_version.as_str(),
+                first.helper_version.as_str(),
                 record.helper_version.as_str(),
             ),
+            (
+                "helper.protocol_version",
+                &first.helper_protocol_version.to_string(),
+                &record.helper_protocol_version.to_string(),
+            ),
         ] {
-            require_same_metadata(field, expected, actual, &record.path)?;
-        }
-        if first_record.helper_protocol_version != record.helper_protocol_version {
-            return Err(crate::ReleaseError::AppReleaseMetadataMismatch {
-                field: "helper.protocol_version",
-                expected: first_record.helper_protocol_version.to_string(),
-                actual: record.helper_protocol_version.to_string(),
-                path: record.path.to_string(),
-            });
+            if expected != actual {
+                return Err(crate::ReleaseError::AppReleaseMetadataMismatch {
+                    field,
+                    expected: expected.to_owned(),
+                    actual: actual.to_owned(),
+                    path: record.path.to_string(),
+                });
+            }
         }
         if !seen_platforms.insert(record.platform) {
             return Err(crate::ReleaseError::DuplicateAppReleasePlatform {
@@ -775,24 +673,6 @@ fn validate_app_record_group(
     }
 
     Ok(())
-}
-
-fn require_same_metadata(
-    field: &'static str,
-    expected: &str,
-    actual: &str,
-    path: &Utf8Path,
-) -> crate::Result<()> {
-    if expected == actual {
-        Ok(())
-    } else {
-        Err(crate::ReleaseError::AppReleaseMetadataMismatch {
-            field,
-            expected: expected.to_string(),
-            actual: actual.to_string(),
-            path: path.to_string(),
-        })
-    }
 }
 
 fn shell_quote(value: &str) -> String {

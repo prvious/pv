@@ -74,6 +74,22 @@ pub(crate) struct ReleaseRecordJson {
     pub(crate) provenance: Provenance,
 }
 
+/// Common release inputs. Resource records can also name additional source archives.
+#[derive(Clone, Debug, clap::Args, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename = "AppReleaseProvenance")]
+pub struct BuildProvenance {
+    #[arg(long)]
+    pub source_url: String,
+    #[arg(long)]
+    pub source_sha256: String,
+    #[arg(long)]
+    pub recipe: String,
+    #[arg(long)]
+    pub pv_commit: String,
+    #[arg(long)]
+    pub build_run_id: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
@@ -88,7 +104,7 @@ pub struct Provenance {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SourceInput {
+pub(crate) struct SourceInput {
     pub(crate) name: String,
     pub(crate) source_url: String,
     pub(crate) source_sha256: String,
@@ -326,14 +342,6 @@ impl Provenance {
         }
         validate_provenance(&self.recipe, &self.pv_commit, &self.build_run_id)
             .map_err(|reason| invalid_release(path, reason))
-    }
-
-    pub fn source_inputs(&self) -> &[SourceInput] {
-        &self.source_inputs
-    }
-
-    pub fn build_run_id(&self) -> &str {
-        &self.build_run_id
     }
 }
 

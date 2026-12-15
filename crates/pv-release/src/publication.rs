@@ -30,13 +30,6 @@ pub struct PublicationRequest {
     pub stable_manifest_key: String,
 }
 
-#[derive(Debug)]
-struct ReleaseRecordFile {
-    path: Utf8PathBuf,
-    record: ReleaseRecord,
-    json: String,
-}
-
 #[derive(Serialize)]
 struct PublicationPlan<'a> {
     immutable_uploads: Vec<PublicationPlanObject<'a>>,
@@ -91,35 +84,36 @@ pub fn prepare_publication(
 
     let candidate_records = load_release_record_files(&request.candidate_records)?;
     let published_records = load_release_record_files(&request.published_records)?;
-    let published_by_path = published_records
-        .iter()
-        .map(|record_file| (record_file.path.as_path(), record_file.json.as_str()))
-        .collect::<BTreeMap<_, _>>();
-
     let defaults = ManifestDefaults::load(&request.defaults)?;
     let mut uploads = Vec::new();
     let mut record_paths = Vec::new();
-    for candidate in &candidate_records {
-        let record_relative_path = record_relative_path(candidate.record.object_key())?;
+    let mut archives = BTreeMap::new();
+    for (path, (record, json)) in &candidate_records {
+        let archive_key = record.object_key();
+        let prefix = archive_key
+            .strip_suffix(".tar.gz")
+            .expect("validated archive key");
+        let record_relative_path = format!("{prefix}.json");
         let record_object_key = format!("records/{record_relative_path}");
         let published_path = request.published_records.join(&record_relative_path);
-        let published_json = published_by_path.get(published_path.as_path()).copied();
-        if let Some(published_json) = published_json
-            && published_json != candidate.json
+        let published = published_records.get(&published_path);
+        if let Some((_, previous_json)) = published
+            && previous_json != json
         {
             return Err(crate::ReleaseError::ImmutablePublicationObjectExists {
                 key: record_object_key,
             });
         }
 
-        let archive_name = archive_name(candidate.record.object_key())?;
-        let source_archive = find_source_archive(&request.source_archives, archive_name)?;
-        candidate.record.verify_archive(&source_archive)?;
+        let name = Utf8Path::new(archive_key)
+            .file_name()
+            .expect("validated archive key");
+        let source_archive = find_source_archive(&request.source_archives, name, &mut archives)?;
+        record.verify_archive(&source_archive)?;
 
-        if published_json.is_none() {
+        if published.is_none() {
             record_paths.push(request.stage.join(&record_object_key));
         }
-        let archive_key = candidate.record.object_key();
         uploads.push(CandidateUpload {
             source: source_archive,
             local_path: Utf8PathBuf::from("archives").join(archive_key),
@@ -127,7 +121,7 @@ pub fn prepare_publication(
             purpose: "candidate archive",
         });
         uploads.push(CandidateUpload {
-            source: candidate.path.clone(),
+            source: path.clone(),
             local_path: Utf8PathBuf::from(&record_object_key),
             object_key: record_object_key,
             purpose: "candidate release record",
@@ -135,8 +129,7 @@ pub fn prepare_publication(
     }
     validate_publication_paths(request, &uploads)?;
     let mut platforms = BTreeMap::new();
-    for file in published_records.iter().chain(&candidate_records) {
-        let record = &file.record;
+    for (record, _) in published_records.values().chain(candidate_records.values()) {
         platforms
             .entry((&record.resource, &record.track))
             .or_insert_with(BTreeSet::new)
@@ -167,7 +160,7 @@ pub fn prepare_publication(
     // The manifest lists new records in staged path order, then published records.
     // Read the staged copies, excluding retries, and check identities across both sets.
     record_paths.sort();
-    record_paths.extend(published_records.into_iter().map(|file| file.path));
+    record_paths.extend(published_records.into_keys());
     let records = map_release_records(record_paths, |_, record, _| record)?;
     let revocations = load_revocation_records(&request.published_revocations)?;
     let (manifest_json, manifest) =
@@ -327,40 +320,34 @@ fn validate_unique<'a>(
     Ok(())
 }
 
-fn load_release_record_files(root: &Utf8Path) -> crate::Result<Vec<ReleaseRecordFile>> {
-    map_release_records(json_files(root)?, |path, record, json| ReleaseRecordFile {
-        path,
-        record,
-        json,
-    })
+fn load_release_record_files(
+    root: &Utf8Path,
+) -> crate::Result<BTreeMap<Utf8PathBuf, (ReleaseRecord, String)>> {
+    // Path order determines manifest order. Retries also need the original bytes.
+    let records = map_release_records(json_files(root)?, |path, record, json| {
+        (path, (record, json))
+    })?;
+    Ok(records.into_iter().collect())
 }
 
-fn find_source_archive(source_root: &Utf8Path, archive_name: &str) -> crate::Result<Utf8PathBuf> {
-    let matches = matching_files(source_root, |path| path.file_name() == Some(archive_name))?;
-    let reason = match matches.as_slice() {
-        [] => format!("missing source archive `{archive_name}`"),
+fn find_source_archive(
+    root: &Utf8Path,
+    name: &str,
+    archives: &mut BTreeMap<String, Vec<Utf8PathBuf>>,
+) -> crate::Result<Utf8PathBuf> {
+    // Only look at the archive tree once a candidate needs it. Multiple tracks can
+    // refer to the same basename, but two source files with that name are ambiguous.
+    if archives.is_empty() {
+        for path in matching_files(root, |path| path.as_str().ends_with(".tar.gz"))? {
+            if let Some(file) = path.file_name() {
+                archives.entry(file.to_owned()).or_default().push(path);
+            }
+        }
+    }
+    let reason = match archives.get(name).map(Vec::as_slice).unwrap_or_default() {
+        [] => format!("missing source archive `{name}`"),
         [path] => return Ok(path.clone()),
-        paths => format!(
-            "found {} source archives named `{archive_name}`",
-            paths.len()
-        ),
+        paths => format!("found {} source archives named `{name}`", paths.len()),
     };
-    Err(invalid_publication(source_root, reason))
-}
-
-fn archive_name(object_key: &str) -> crate::Result<&str> {
-    Utf8Path::new(object_key).file_name().ok_or_else(|| {
-        invalid_publication(object_key, "object key must end with an archive file name")
-    })
-}
-
-fn record_relative_path(archive_object_key: &str) -> crate::Result<String> {
-    let Some(prefix) = archive_object_key.strip_suffix(".tar.gz") else {
-        return Err(invalid_publication(
-            archive_object_key,
-            "archive object key must end with `.tar.gz`",
-        ));
-    };
-
-    Ok(format!("{prefix}.json"))
+    Err(invalid_publication(root, reason))
 }

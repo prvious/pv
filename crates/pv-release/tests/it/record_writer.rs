@@ -3,6 +3,7 @@ use anyhow::Result;
 use camino_tempfile::tempdir;
 use insta::assert_snapshot;
 use pv_release::record::ReleaseRecord;
+use serde_json::Value;
 
 #[test]
 fn release_record_writer_serializes_record_metadata() -> Result<()> {
@@ -69,9 +70,15 @@ fn release_record_writer_serializes_record_metadata() -> Result<()> {
     let json = fs_err::read_to_string(&record)?;
     let parsed = ReleaseRecord::from_json(&record, &json)?;
 
-    assert_eq!(parsed.provenance().build_run_id(), "run\"with\\escaping");
-    assert_eq!(parsed.provenance().source_inputs().len(), 1);
-    assert_eq!(parsed.php_extensions().len(), 2);
+    let written: Value = serde_json::from_str(&json)?;
+    assert_eq!(
+        serde_json::to_value(parsed.provenance())?,
+        written["provenance"]
+    );
+    assert_eq!(
+        serde_json::to_value(parsed.php_extensions())?,
+        written["php_extensions"]
+    );
     assert_snapshot!(json);
     Ok(())
 }

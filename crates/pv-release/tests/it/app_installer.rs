@@ -56,6 +56,7 @@ fn linux_installer_refuses_incompatible_hosts_before_download_or_installation() 
         ("no systemd", "Linux", "aarch64", "glibc 2.35", false),
         ("unsupported CPU", "Linux", "riscv64", "glibc 2.35", true),
         ("unsupported OS", "FreeBSD", "x86_64", "glibc 2.35", true),
+        ("unpublished platform", "Darwin", "arm64", "", true),
     ] {
         let mut fixture = InstallerFixture::for_host(os, machine, libc, systemd)?;
         let output = fixture.command.output()?;
@@ -217,10 +218,8 @@ impl InstallerFixture {
     }
 
     fn for_host(os: &str, machine: &str, libc: &str, systemd: bool) -> Result<Self> {
-        let mut fixture = Self::prepare(
-            Command::new("/bin/bash"),
-            &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"],
-        )?;
+        let mut fixture =
+            Self::prepare(Command::new("/bin/bash"), &["linux-amd64", "linux-arm64"])?;
         if systemd {
             fs_err::create_dir_all(fixture.tempdir.path().join("systemd"))?;
         }
