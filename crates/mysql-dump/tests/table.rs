@@ -70,6 +70,7 @@ fn table_forms_dumps_write_are_supported() -> Result<(), Box<dyn std::error::Err
         // Sakila and mysqldump put version-gated column options in comments.
         "CREATE TABLE `admin`.`address` (id INT, /*!50705 location GEOMETRY NOT NULL,*/ phone VARCHAR(20));",
         "CREATE TABLE `admin`.`t` (`id` bigint unsigned NOT NULL AUTO_INCREMENT /*!80023 INVISIBLE */, PRIMARY KEY (`id`));",
+        "CREATE TABLE `admin`.`t` (`id` bigint(20) unsigned zerofill NOT NULL, password VARCHAR(40) BINARY DEFAULT NULL, KEY `k` (`id`) /*!80000 INVISIBLE */);",
     ] {
         let references = table_database_references(source)?;
         assert_eq!(references.len(), 1, "{source}");

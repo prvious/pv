@@ -6,7 +6,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
-use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
+use squonk::dialect::{BuiltinDialect, tokenize_with_builtin, tokenize_with_builtin_trivia};
 use squonk::tokenizer::TriviaKind;
 use thiserror::Error;
 
@@ -122,7 +122,44 @@ fn executable_comments_opened(source: &str) -> Result<String, TableError> {
             *byte = b' ';
         }
     }
-    String::from_utf8(opened).map_err(|_| TableError::InvalidSpan)
+    let opened = String::from_utf8(opened).map_err(|_| TableError::InvalidSpan)?;
+    attributes_blanked(opened)
+}
+
+/// Blank column and key attributes SQLParser cannot read and that cannot
+/// change what a table refers to: `ZEROFILL`, the legacy `VARCHAR(n) BINARY`
+/// collation flag, and `VISIBLE`/`INVISIBLE` after a key's columns.
+fn attributes_blanked(source: String) -> Result<String, TableError> {
+    let tokens = tokenize_with_builtin(&source, BuiltinDialect::MySql).map_err(|error| {
+        TableError::UnsupportedSyntax {
+            message: error.to_string(),
+        }
+    })?;
+    let text = |index: usize| {
+        tokens
+            .get(index)
+            .and_then(|token| source.get(token.span.start() as usize..token.span.end() as usize))
+            .unwrap_or_default()
+    };
+    let mut blank = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let word = text(index);
+        let after_parenthesis = index > 0 && text(index - 1) == ")";
+        if word.eq_ignore_ascii_case("ZEROFILL")
+            || (word.eq_ignore_ascii_case("BINARY") && after_parenthesis && text(index + 1) != "(")
+            || ((word.eq_ignore_ascii_case("VISIBLE") || word.eq_ignore_ascii_case("INVISIBLE"))
+                && after_parenthesis)
+        {
+            blank.push(token.span.start() as usize..token.span.end() as usize);
+        }
+    }
+    let mut bytes = source.into_bytes();
+    for range in blank {
+        for byte in &mut bytes[range] {
+            *byte = b' ';
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| TableError::InvalidSpan)
 }
 
 /// Find database qualifiers in an `ALTER TABLE` that Squonk does not parse,
