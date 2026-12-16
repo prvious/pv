@@ -64,6 +64,18 @@ expression: outputs
         },
     ),
     (
+        "server-scoped SQL after a byte order mark",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 2: unsupported SQL: session setup changes server state or uses an unsafe expression\n",
+        },
+    ),
+    (
         "compressed dump",
         RunOutput {
             exit_code: ExitCode(

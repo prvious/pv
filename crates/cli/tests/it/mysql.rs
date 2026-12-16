@@ -176,6 +176,11 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
             &["--map", "shpo=store", "--yes"],
         ),
         (
+            "server-scoped SQL after a byte order mark",
+            b"\xef\xbb\xbf-- Database: app\nSET GLOBAL general_log = ON;\n",
+            &["--yes"],
+        ),
+        (
             "compressed dump",
             b"\x1f\x8b\x08\x00gzip bytes",
             &["--yes"],
