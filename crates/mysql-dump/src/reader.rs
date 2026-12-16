@@ -168,6 +168,30 @@ where
                 index += run;
                 offset += run as u64;
             }
+            // Inside a statement, outside strings, only a quote, a comment
+            // start or a one-byte delimiter changes state.
+            if !candidate_active
+                && scanner.state == State::Normal
+                && scanner.has_code
+                && let [delimiter] = scanner.delimiter[..]
+            {
+                let rest = &chunk[index..];
+                let run = rest
+                    .iter()
+                    .position(|byte| {
+                        matches!(byte, b'\'' | b'"' | b'`' | b'-' | b'/' | b'#')
+                            || *byte == delimiter
+                    })
+                    .unwrap_or(rest.len());
+                if let Some(last) = rest[..run].last() {
+                    scanner.line_start = *last == b'\n';
+                    if rest[..run].contains(&b'\n') {
+                        skip_candidate_until_newline = false;
+                    }
+                }
+                index += run;
+                offset += run as u64;
+            }
         }
         reader.consume(chunk_length);
     }
