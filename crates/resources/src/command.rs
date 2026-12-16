@@ -395,6 +395,18 @@ impl ManagedResourceCommands {
         self.commit_php_pair(pair, None)
     }
 
+    pub fn use_php_pair(
+        &self,
+        selector: TrackSelector,
+        client: &dyn ResourceHttpClient,
+        progress: &impl DownloadProgress,
+    ) -> ManagedResourceCommandResult<PhpPairInstall> {
+        let manifest = self.manifest_snapshot(ManifestPolicy::AllowCached, client, progress)?;
+        let track = manifest.resolve_track(&ResourceName::new("php")?, selector)?;
+        let pair = self.prepare_php_dependency(&manifest, track, client, progress)?;
+        self.commit_php_pair(pair, None)
+    }
+
     fn install_track(
         &self,
         adapter: &ResourceAdapter,
@@ -483,6 +495,47 @@ impl ManagedResourceCommands {
                 .map(update_revocation_from_artifact),
             download_path,
             artifact_install: result?,
+        })
+    }
+
+    // Selecting a track or installing Composer can use a working pair ahead of
+    // this channel. An explicit install still refuses to activate older builds.
+    fn prepare_php_dependency(
+        &self,
+        manifest: &ArtifactManifest,
+        track: &TrackName,
+        client: &dyn ResourceHttpClient,
+        progress: &impl DownloadProgress,
+    ) -> ManagedResourceCommandResult<PhpPairInstall> {
+        let tracks = self.list(None)?;
+        let installed = installed_php_pairs(&tracks)
+            .get(track)
+            .copied()
+            .unwrap_or_default();
+        if let Some(pair) = select_php_update(manifest, track, self.target_platform, installed)? {
+            return self.prepare_php_pair(pair, [DownloadSource::Direct(client); 2], progress);
+        }
+        let [Some(php), Some(frankenphp)] = installed else {
+            return Err(ResourcesError::NoInstallablePhpPair {
+                track: track.to_string(),
+                platform: self.target_platform.to_string(),
+            }
+            .into());
+        };
+        let reuse = |member: &ManagedResourceTrack,
+                     adapter: ResourceAdapter|
+         -> ManagedResourceCommandResult<_> {
+            let artifact_install = self.validate_installed_track(member)?;
+            adapter.validate_installation(artifact_install.release_path())?;
+            Ok(ManagedResourceInstall {
+                revoked_latest: None,
+                download_path: None,
+                artifact_install,
+            })
+        };
+        Ok(PhpPairInstall {
+            php: reuse(php, php_adapter()?)?,
+            frankenphp: reuse(frankenphp, frankenphp_adapter()?)?,
         })
     }
 
@@ -599,19 +652,17 @@ impl ManagedResourceCommands {
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        let mut tracks = BTreeMap::new();
-        for (index, name) in ["php", "frankenphp"].into_iter().enumerate() {
-            for record in self.list(Some(&ResourceName::new(name)?))? {
-                self.validate_installed_track(&record)?;
-                let pair = manifest.select_php_pair(&record.track, self.target_platform)?;
-                let newer = record.is_newer_than(pair[index].artifact)?;
-                let entry = tracks.entry(record.track).or_insert((pair, false));
-                entry.1 |= newer;
+        let installed = self.list(None)?;
+        let mut selections = Vec::new();
+        for (track, pair) in installed_php_pairs(&installed) {
+            for member in pair.into_iter().flatten() {
+                self.validate_installed_track(member)?;
+            }
+            if let Some(selected) = select_php_update(manifest, track, self.target_platform, pair)?
+            {
+                selections.push(selected);
             }
         }
-        let selections = tracks
-            .into_values()
-            .filter_map(|(pair, newer)| (!newer).then_some(pair));
 
         let mut update = ManagedResourceUpdate::default();
         for selections in selections {
@@ -637,18 +688,13 @@ impl ManagedResourceCommands {
         let manifest = self.manifest_snapshot(ManifestPolicy::AllowCached, client, progress)?;
         let php_track = manifest.resolve_track(&ResourceName::new("php")?, php_selector)?;
         let composer_track = TrackName::new(COMPOSER_TRACK)?;
-        let php_selections = manifest.select_php_pair(php_track, self.target_platform)?;
         let composer_selection = manifest.select_latest(
             composer.resource_name(),
             &composer_track,
             self.target_platform,
         )?;
 
-        let php_pair = self.prepare_php_pair(
-            php_selections,
-            [DownloadSource::Direct(client); 2],
-            progress,
-        )?;
+        let php_pair = self.prepare_php_dependency(&manifest, php_track, client, progress)?;
         let mut composer = self
             .prepare_artifact(
                 &composer,
@@ -693,33 +739,27 @@ impl ManagedResourceCommands {
         let mut plan = Vec::new();
         let mut update = ManagedResourceUpdate::default();
         let mut planning_error = None;
-        let mut pairs = BTreeMap::new();
-        for installed in &installed_tracks {
-            let Some(member) = installed.resource_name.php_pair_index() else {
-                continue;
-            };
-            pairs.entry(&installed.track).or_insert([None; 2])[member] = Some(installed);
-        }
-
+        let pairs = installed_php_pairs(&installed_tracks);
         let php_updates = pairs.into_iter().map(|(track, pair)| {
             let label = format!("php/frankenphp {track}");
             let result = (|| {
                 for installed in pair.into_iter().flatten() {
                     self.validate_installed_track(installed)?;
                 }
-                let selections = manifest.select_php_pair(track, self.target_platform)?;
-                let mut needs_update = false;
-                for (selection, installed) in selections.into_iter().zip(pair) {
-                    if let Some(installed) = installed
-                        && installed.is_newer_than(selection.artifact)?
-                    {
-                        return Ok(None);
-                    }
-                    needs_update |= installed.is_none_or(|track| {
-                        track.installed_version != *selection.artifact.artifact_version()
-                    });
-                }
-                if !needs_update {
+                let Some(selections) =
+                    select_php_update(manifest, track, self.target_platform, pair)?
+                else {
+                    return Ok(None);
+                };
+                if !selections
+                    .into_iter()
+                    .zip(pair)
+                    .any(|(selection, installed)| {
+                        installed.is_none_or(|track| {
+                            track.installed_version != *selection.artifact.artifact_version()
+                        })
+                    })
+                {
                     return Ok(None);
                 }
                 self.plan_php_pair(selections).map(Some)
@@ -848,15 +888,15 @@ impl ManagedResourceCommands {
     pub fn validate_installed_track(
         &self,
         installed: &ManagedResourceTrack,
-    ) -> ManagedResourceCommandResult<()> {
-        ArtifactInstaller::new(self.paths.resources()).validate_installed_release(
-            &installed.resource_name,
-            &installed.track,
-            &installed.installed_version,
-            &installed.current_artifact_path,
-        )?;
-
-        Ok(())
+    ) -> ManagedResourceCommandResult<ArtifactInstall> {
+        Ok(
+            ArtifactInstaller::new(self.paths.resources()).validate_installed_release(
+                &installed.resource_name,
+                &installed.track,
+                &installed.installed_version,
+                &installed.current_artifact_path,
+            )?,
+        )
     }
 
     pub fn check_updates(
@@ -892,7 +932,6 @@ impl ManagedResourceCommands {
             Err(error) => return Err(error.into()),
         };
 
-        // Validate both installed members before selecting one common patch per track.
         let mut pairs = BTreeMap::new();
         for (track, check) in installed_tracks.iter().zip(&mut tracks) {
             if let Err(error) = self.validate_installed_track(track) {
@@ -907,9 +946,19 @@ impl ManagedResourceCommands {
                 }
             }
         }
+        for (track, pair) in installed_php_pairs(&installed_tracks) {
+            pairs.entry(track).or_insert_with(|| {
+                PhpPairCheck::Selection(select_php_update(
+                    &manifest,
+                    track,
+                    self.target_platform,
+                    pair,
+                ))
+            });
+        }
         for (track, check) in installed_tracks.iter().zip(&mut tracks) {
             if check.status != ManagedResourceUpdateStatus::Failed {
-                check.assess(track, &manifest, self.target_platform, &mut pairs);
+                check.assess(track, &manifest, self.target_platform, &pairs);
             }
         }
         Ok(ManagedResourceUpdateCheck {
@@ -1144,9 +1193,41 @@ fn partial_update_error(
     }
 }
 
+type InstalledPhpPair<'a> = [Option<&'a ManagedResourceTrack>; 2];
+
+fn installed_php_pairs(
+    tracks: &[ManagedResourceTrack],
+) -> BTreeMap<&TrackName, InstalledPhpPair<'_>> {
+    let mut pairs = BTreeMap::new();
+    for track in tracks {
+        if let Some(index) = track.resource_name.php_pair_index() {
+            pairs.entry(&track.track).or_insert([None; 2])[index] = Some(track);
+        }
+    }
+    pairs
+}
+
+// PHP and FrankenPHP move together, even when only one build revision changed.
+fn select_php_update<'a>(
+    manifest: &'a ArtifactManifest,
+    track: &TrackName,
+    target: TargetPlatform,
+    installed: InstalledPhpPair<'_>,
+) -> crate::Result<Option<[ManifestSelection<'a>; 2]>> {
+    let selections = manifest.select_php_pair(track, target)?;
+    for (member, selection) in installed.into_iter().zip(selections) {
+        if let Some(member) = member
+            && member.is_newer_than(selection.artifact)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(selections))
+}
+
 enum PhpPairCheck<'a> {
     Invalid(String),
-    Selection(crate::Result<[ManifestSelection<'a>; 2]>),
+    Selection(crate::Result<Option<[ManifestSelection<'a>; 2]>>),
 }
 
 impl ManagedResourceUpdateCheckTrack {
@@ -1166,12 +1247,12 @@ impl ManagedResourceUpdateCheckTrack {
         }
     }
 
-    fn assess<'a, 't>(
+    fn assess(
         &mut self,
-        track: &'t ManagedResourceTrack,
-        manifest: &'a ArtifactManifest,
+        track: &ManagedResourceTrack,
+        manifest: &ArtifactManifest,
         target: TargetPlatform,
-        pairs: &mut BTreeMap<&'t TrackName, PhpPairCheck<'a>>,
+        pairs: &BTreeMap<&TrackName, PhpPairCheck<'_>>,
     ) {
         // Selection reports missing metadata for the whole pair, even when only one
         // member is installed. A revoked member keeps that status through blockers.
@@ -1191,30 +1272,31 @@ impl ManagedResourceUpdateCheckTrack {
             }
         }
         let selection = if let Some(index) = track.resource_name.php_pair_index() {
-            match pairs.entry(&track.track).or_insert_with(|| {
-                PhpPairCheck::Selection(manifest.select_php_pair(&track.track, target))
-            }) {
+            match &pairs[&track.track] {
                 PhpPairCheck::Invalid(reason) => {
                     self.reason = Some(reason.clone());
                     return;
                 }
-                PhpPairCheck::Selection(pair) => pair.clone().map(|pair| pair[index]),
+                PhpPairCheck::Selection(pair) => pair
+                    .clone()
+                    .map(|selected| selected.map(|pair| pair[index])),
             }
         } else {
-            manifest.select_latest(&track.resource_name, &track.track, target)
+            manifest
+                .select_latest(&track.resource_name, &track.track, target)
+                .and_then(|selection| {
+                    Ok((!track.is_newer_than(selection.artifact)?).then_some(selection))
+                })
         };
 
         match selection {
-            Ok(selection) => {
+            Ok(Some(selection)) => {
                 let latest = selection.artifact.artifact_version();
                 if self.current_revocation.is_none() {
-                    self.status = match track.needs_update(selection.artifact) {
-                        Ok(true) => ManagedResourceUpdateStatus::UpdateAvailable,
-                        Ok(false) => ManagedResourceUpdateStatus::Current,
-                        Err(error) => {
-                            self.reason = Some(error.to_string());
-                            ManagedResourceUpdateStatus::Unavailable
-                        }
+                    self.status = if latest == &track.installed_version {
+                        ManagedResourceUpdateStatus::Current
+                    } else {
+                        ManagedResourceUpdateStatus::UpdateAvailable
                     };
                 }
                 self.latest_artifact_version = Some(latest.to_string());
@@ -1222,6 +1304,10 @@ impl ManagedResourceUpdateCheckTrack {
                     .revoked_latest
                     .map(update_revocation_from_artifact);
             }
+            Ok(None) if self.current_revocation.is_some() => {
+                self.reason = Some("no newer replacement is available".to_owned());
+            }
+            Ok(None) => self.status = ManagedResourceUpdateStatus::Current,
             Err(ResourcesError::ArtifactRequiresNewerPv {
                 minimum_pv_version,
                 current_pv_version,
