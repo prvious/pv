@@ -51,11 +51,13 @@ pub enum PreflightError {
     Reader(#[from] ReaderError),
     #[error("could not inspect dump: {0}")]
     Io(#[from] io::Error),
-    #[error("SQL statement at byte {offset} is not UTF-8")]
+    #[error("SQL statement is not UTF-8")]
     InvalidUtf8 { offset: u64 },
-    #[error("could not tokenize SQL at byte {offset}: {message}")]
+    #[error("could not tokenize SQL: {message}")]
     Tokenize { offset: u64, message: String },
-    #[error("statement at byte {offset} has no mapped source database")]
+    #[error(
+        "statement has no source database; the dump needs a USE statement or a database header before it"
+    )]
     MissingDatabase { offset: u64 },
     #[error("source database {database} has no target mapping")]
     UnmappedDatabase { database: String },
@@ -65,16 +67,36 @@ pub enum PreflightError {
     TargetCollision { database: String },
     #[error("user SQL references system database {database}")]
     SystemDatabaseReference { database: String },
-    #[error(
-        "statement at byte {offset} references user database {database} inside a skipped system section"
-    )]
+    #[error("statement references user database {database} inside a skipped system section")]
     MixedSystemSection { offset: u64, database: String },
-    #[error("source identifier at byte {offset} has no verified span")]
+    #[error("source identifier has no verified span")]
     InvalidSpan { offset: u64 },
-    #[error("unsupported SQL at byte {offset}: {message}")]
+    #[error("unsupported SQL: {message}")]
     Unsupported { offset: u64, message: String },
+    #[error("routine {}.{} is unsupported: {message}", routine.database, routine.name)]
+    UnsupportedRoutine {
+        offset: u64,
+        routine: RoutineName,
+        message: String,
+    },
     #[error(transparent)]
     RoutineSkip(#[from] RoutineSkipError),
+}
+
+impl PreflightError {
+    /// Byte offset of the statement that failed, if one did.
+    pub fn offset(&self) -> Option<u64> {
+        match self {
+            Self::InvalidUtf8 { offset }
+            | Self::Tokenize { offset, .. }
+            | Self::MissingDatabase { offset }
+            | Self::MixedSystemSection { offset, .. }
+            | Self::InvalidSpan { offset }
+            | Self::Unsupported { offset, .. }
+            | Self::UnsupportedRoutine { offset, .. } => Some(*offset),
+            _ => None,
+        }
+    }
 }
 
 /// Callers must provide two readers over the same immutable SQL snapshot. The
@@ -319,8 +341,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         let mut patches = if let Some(routine) = routine
             && routine.action == RoutineAction::Create
         {
-            let analysis = analyze_stored_routine(source, &delimiter)
-                .map_err(|error| unsupported(range.start, error))?;
             let routine_database =
                 routine
                     .database
@@ -329,20 +349,29 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     .ok_or(PreflightError::MissingDatabase {
                         offset: range.start,
                     })?;
+            let name = RoutineName {
+                database: routine_database.to_owned(),
+                name: routine.name,
+            };
+            let unsupported_routine =
+                |error: &dyn std::fmt::Display| PreflightError::UnsupportedRoutine {
+                    offset: range.start,
+                    routine: name.clone(),
+                    message: error.to_string(),
+                };
+            let analysis = analyze_stored_routine(source, &delimiter)
+                .map_err(|error| unsupported_routine(&error))?;
             let truncates = validate_stored_routine_effects_for_targets(
                 &analysis.sql,
                 Some(routine_database),
                 &mapped_databases,
             )
-            .map_err(|error| unsupported(range.start, error))?;
+            .map_err(|error| unsupported_routine(&error))?;
+            let references =
+                statement_references(&analysis.sql).map_err(|error| unsupported_routine(&error))?;
             if truncates {
-                plan.truncating_routines.push(RoutineName {
-                    database: routine_database.to_owned(),
-                    name: routine.name,
-                });
+                plan.truncating_routines.push(name);
             }
-            let references = statement_references(&analysis.sql)
-                .map_err(|error| unsupported(range.start, error))?;
             reference_patches(
                 source,
                 range.start,

@@ -12,7 +12,7 @@ expression: outputs
                 ),
             ),
             stdout: "",
-            stderr: "error: MySQL import: unsupported SQL at byte 0: executable comment for a MySQL version newer than 8.4\n",
+            stderr: "error: MySQL import: line 2: unsupported SQL: executable comment for a MySQL version newer than 8.4\n",
         },
     ),
     (
@@ -24,7 +24,7 @@ expression: outputs
                 ),
             ),
             stdout: "",
-            stderr: "error: MySQL import: unsupported SQL at byte 0: session setup changes server state or uses an unsafe expression\n",
+            stderr: "error: MySQL import: line 2: unsupported SQL: session setup changes server state or uses an unsafe expression\n",
         },
     ),
     (

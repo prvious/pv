@@ -7,8 +7,8 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectConfigFile;
 use mysql_dump::{
-    RoutineName, discover_source_databases, is_system_database, preflight_dump, routine_reference,
-    source_database_header, write_transformed,
+    PreflightError, RoutineName, discover_source_databases, is_system_database, preflight_dump,
+    routine_reference, source_database_header, write_transformed,
 };
 use platform::clock::{self, Limit};
 use resources::TrackSelector;
@@ -167,7 +167,11 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     let mut targets = BTreeMap::new();
     for source in sources.iter().filter(|source| !is_system_database(source)) {
         let allocation = mappings.get(source).map(String::as_str).unwrap_or(source);
-        config::validate_allocation_name(allocation)?;
+        if config::validate_allocation_name(allocation).is_err() {
+            return Err(fail(format!(
+                "source database `{source}` is not a valid allocation name; pass --map '{source}=<allocation>'"
+            )));
+        }
         let managed = mysql_config.allocations.contains_key(allocation);
         let physical = if managed {
             declared
@@ -213,7 +217,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         initial.as_deref(),
         skip_routines,
     )
-    .map_err(fail)?;
+    .map_err(|error| preflight_failure(error, &snapshot))?;
     check_cancelled(&cancel)?;
     if plan.used_source_databases.is_empty() {
         return Err(fail("dump has no user database statements to import"));
@@ -371,6 +375,53 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             ))?;
             Err(error)
         }
+    }
+}
+
+/// Name the failing statement by line and say how to get past a routine
+/// preflight cannot check.
+fn preflight_failure(error: PreflightError, snapshot: &Utf8Path) -> ExecuteError {
+    let hint = match &error {
+        PreflightError::UnsupportedRoutine { routine, .. } => format!(
+            "; pass --skip-routine {}.{} to import without it",
+            routine.database, routine.name
+        ),
+        _ => String::new(),
+    };
+    match error
+        .offset()
+        .and_then(|offset| statement_line(snapshot, offset))
+    {
+        Some(line) => fail(format!("line {line}: {error}{hint}")),
+        None => fail(format!("{error}{hint}")),
+    }
+}
+
+/// The 1-based line where the statement at `offset` starts, past the blank
+/// lines and line comments a statement's frame begins with.
+fn statement_line(snapshot: &Utf8Path, offset: u64) -> Option<u64> {
+    let mut reader = BufReader::new(open_required(snapshot).ok()?);
+    let mut line = 1;
+    let mut prefix = Read::by_ref(&mut reader).take(offset);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let read = prefix.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        line += buffer[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
+    }
+    let mut text = Vec::new();
+    loop {
+        text.clear();
+        if reader.read_until(b'\n', &mut text).ok()? == 0 {
+            return Some(line);
+        }
+        let trimmed = text.trim_ascii();
+        if !(trimmed.is_empty() || trimmed.starts_with(b"--") || trimmed.starts_with(b"#")) {
+            return Some(line);
+        }
+        line += 1;
     }
 }
 
