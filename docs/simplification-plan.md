@@ -123,10 +123,10 @@ Three rule changes go with it:
 | Every crate must compile on Windows, though Windows is not supported | 103 platform branches in 32 files; five fix commits just to keep it compiling; the slowest job on every pull request | **Drop it.** The stubs return "unsupported" for every hard part, so they bring a real Windows version no closer. When Windows is real, design it from Windows' own building blocks |
 | Intel Macs | No PHP build exists for Intel, so an Intel Mac cannot run a project today; an 11-minute test job; one of the four platforms every recipe has to list | **Decided: finish Intel support.** I recommended Apple Silicon only, because macOS 26 is the last release for Intel Macs. The missing PHP build was parked because the pre-release StaticPHP failed to link FrankenPHP on Intel; one trial build with stable 3.0.0 shows whether that is fixed |
 | Linux in version 1, with a 14-combination test matrix | About 4,800 lines; several jobs per change; every change at the system boundary has to be made twice | **Decided: Linux stays, with today's full testing on every change.** I recommended lighter testing on pull requests; you chose to keep the full set |
-| MySQL 8.0, 8.4 and 9.7 | Each track is an hour-long build on four platforms; 8.0 reached end of life upstream in April 2026 | **Stop publishing 8.0.** Removing a track after users have data on it is painful, so decide before production. Move your own 8.0 data first |
+| MySQL 8.0, 8.4 and 9.7 | Each track is an hour-long build on four platforms; 8.0 reached end of life upstream in April 2026 | **Decided: keep 8.0 as a compatibility track.** I recommended stopping it. You develop against a production database that still runs 8.0, and hosted 8.0 outlives Oracle's end of life: Aurora MySQL 3 until 30 April 2028, paid RDS extended support until 31 July 2029. Developing on 8.4 instead can fail to load that schema, because 8.4 rejects foreign keys to non-unique keys by default and reserves four new words. The cost is smaller than it looked: 8.0.46 is the final upstream release, so only PV's own build changes trigger a rebuild, and no runtime code depends on the track. Remove it when that database leaves 8.0 or on 30 April 2028, whichever comes first |
 | Seven third-party Postgres extensions (pgvector, PostGIS, TimescaleDB and others) | None is built (Checked). A "preload" feature has a database table, a migration and tests, but no production code ever writes to it | **Keep every built-in extension and build pgvector now.** The 43 or 44 extensions that ship with Postgres itself, including `pg_trgm`, `pgcrypto`, `citext` and `unaccent`, are built and tested today and are not affected. pgvector is the one third-party extension you have asked for (issue 353) and it needs no preloading. The other six become a roadmap note. Delete the unused preload code with a new migration that drops its table. The only shipped extension that loses anything is `pg_stat_statements`, whose statistics need preloading and so already do not work |
 
-**Where this leaves the scope.** Windows and MySQL 8.0 go. Intel Macs and Linux stay as real, tested platforms, and Intel gains the PHP build it is missing. The cost you are accepting is that changes at the system boundary are made and tested on each platform, which is the price of actually supporting them.
+**Where this leaves the scope.** Windows goes. MySQL 8.0 stays as a compatibility track until its removal date. Intel Macs and Linux stay as real, tested platforms, and Intel gains the PHP build it is missing. The cost you are accepting is that changes at the system boundary are made and tested on each platform, which is the price of actually supporting them.
 
 ### 3.3 The always-running root helper
 
@@ -478,7 +478,7 @@ You are the only user today, so none of this is urgent in calendar terms. It is 
 | 2.5 | Approval before stable's channel files change; bucket locks on published files; PV refuses to install an older version | Cheap protection that does not depend on signing | Only the approved job writes stable's channel files; overwriting a published file is refused. Until 2.13, the beta job's token could still write stable's channel files (section 3.12) | S |
 | 2.6 | Cache headers on every upload (long-lived for permanent files, short for channel files); the install script also served at `/install` | Without headers Cloudflare may serve a stale channel file. The public address should be final from day one | The headers appear in a request; `/install` returns the script | S |
 | 2.7 | The withdrawal list in the repository; the two unread fields removed | Installed copies will read the withdrawal field for as long as they exist, so its meaning should be settled | Withdraw an artifact on beta and reverse it | M |
-| 2.8 | Scope cuts: Windows stubs and job, MySQL 8.0 | Each is far cheaper to remove before anyone depends on it | The Windows check is gone; the MySQL builds drop by a third | M |
+| 2.8 | Scope cut: Windows stubs and job | It is far cheaper to remove before anyone depends on it | The Windows check is gone | M |
 | 2.9 | The helper ships inside each app release under one version; helper-only releases are removed. The helper protocol follows the state database's rule: requests are added first and removed a release later, and a release that removes one raises the app manifest's minimum version so no install can update past it in one jump. An app rolled back after any allowed update can therefore still use the newer helper | It simplifies every later release | An ordinary update needs no password; a helper change prompts once; a rolled-back app can still ask the newer helper to repair DNS | M |
 | 2.10 | Removed worktree data is kept for a configurable period, 12 hours by default (section 3.8) | Deleting data on a weak signal should not reach other users | Remove a worktree: `pv status` shows it waiting with a deletion time; `pv cleanup:run` deletes it now | M |
 | 2.11 | Build pgvector into the Postgres artifacts; delete the unused preload code | It is the one third-party extension you have asked for yourself (issue 353) | `CREATE EXTENSION vector` works in the built artifact | M |
@@ -625,7 +625,7 @@ One existing rule gets an exception. "Do not preserve backward compatibility" st
 
 ## 6. Decisions
 
-All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Two went against my recommendation (8 and 9), and on one you replaced a detail of mine with a better idea (14). They are marked in bold, and the plan follows your choice.
+All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Three went against my recommendation (8, 9 and 10, which was reversed on 2026-12-16), and on one you replaced a detail of mine with a better idea (14). They are marked in bold, and the plan follows your choice.
 
 | # | Question | Decision |
 |---|---|---|
@@ -638,7 +638,7 @@ All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Two went a
 | 7 | Windows compile promise | Dropped |
 | 8 | Intel Macs | **Finish Intel support.** I recommended Apple Silicon only. Depends on a trial build (see below) |
 | 9 | Linux | **Stays, with full testing on every change.** I recommended lighter testing |
-| 10 | MySQL 8.0 | No longer published |
+| 10 | MySQL 8.0 | **Kept as a compatibility track, never a default.** Reversed on 2026-12-16 from "no longer published", which I recommended: you develop against a production 8.0 database. Removed when that database leaves 8.0 or on 30 April 2028, whichever comes first |
 | 11 | Output wording | One wording; a terminal only adds colour, symbols and tables |
 | 12 | `pv link` while the daemon is setting up the same project | Attach to that run, under the rule in section 3.7 that `pv link` fails only when setup itself fails |
 | 13 | Restart command | One `pv restart`; `daemon:restart` is removed |
