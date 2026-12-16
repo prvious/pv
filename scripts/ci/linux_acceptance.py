@@ -136,6 +136,13 @@ def prepare_artifacts():
 
 
 def install():
+    # Docker starts a container's network namespace at 0; a distribution starts at 1024.
+    run("unprivileged-ports-default", "sudo", "-n", "sh", "-c",
+        f"echo 1024 > {UNPRIVILEGED_PORT_START}")
+    if (INPUTS / "install").is_file():
+        run("published-release", "python3", str(ROOT / "scripts/ci/published_release.py"),
+            str(INPUTS), timeout=1500)
+        return
     installer = EVIDENCE / "install.sh"
     base = "https://artifacts.pv-linux.invalid"
     run("generate-installer", str(RELEASE), "generate-app-installer", "--records",
@@ -148,9 +155,6 @@ def install():
     # Seed downloads after --prune, which removes the first installation's cache.
     prepare_artifacts()
     run("reinstall", "bash", str(installer), "--yes", "--no-setup", timeout=180)
-    # Docker starts a container's network namespace at 0; a distribution starts at 1024.
-    run("unprivileged-ports-default", "sudo", "-n", "sh", "-c",
-        f"echo 1024 > {UNPRIVILEGED_PORT_START}")
     run("setup", str(PV), "setup", "--yes", timeout=600)
 
 

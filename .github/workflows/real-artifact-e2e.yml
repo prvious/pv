@@ -19,21 +19,6 @@ on:
           - darwin-amd64
           - linux-amd64
           - linux-arm64
-      app_update_manifest_url:
-        description: Candidate PV app update manifest URL for privileged RC
-        required: false
-        default: ""
-        type: string
-      installer_url:
-        description: Candidate PV installer URL for privileged RC
-        required: false
-        default: ""
-        type: string
-      privileged_rc:
-        description: Run the privileged macOS RC workflow
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -43,7 +28,7 @@ jobs:
     runs-on: ${{ fromJSON('{"darwin-arm64":"macos-15","darwin-amd64":"macos-15-intel","linux-amd64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm"}')[inputs.platform || 'darwin-arm64'] }}
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      PV_E2E_ARTIFACT_MANIFEST_URL: ${{ inputs.manifest_url || format('{0}/manifest.json', vars.R2_PUBLIC_BASE_URL) }}
+      PV_E2E_ARTIFACT_MANIFEST_URL: ${{ inputs.manifest_url || 'https://blob.pv.prvious.dev/channels/stable/resources.json' }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -62,12 +47,3 @@ jobs:
           cargo nextest run -p daemon -p pv --locked --run-ignored only --no-fail-fast --test-threads 6
           -E 'test(/^(real_artifact_gateway_e2e|real_artifact_resource_matrix|gateway_runtime_contracts)::/)
           or (binary(=daemon) and test(/runtime_contracts::/))'
-
-  privileged-rc:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.privileged_rc }}
-    needs: real-artifact-e2e
-    uses: ./.github/workflows/privileged-macos-rc.yml
-    with:
-      artifact_manifest_url: ${{ inputs.manifest_url }}
-      app_update_manifest_url: ${{ inputs.app_update_manifest_url }}
-      installer_url: ${{ inputs.installer_url }}
