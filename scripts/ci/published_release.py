@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 
 HOME = Path.home() / ".pv"
@@ -43,6 +44,15 @@ def verify_beta(inputs, manifest):
     )
 
 
+def verify_project():
+    body = subprocess.check_output([
+        "curl", "--noproxy", "*", "--fail", "--silent", "--show-error",
+        "--retry", "30", "--retry-delay", "1", "--retry-all-errors", "--max-time", "5",
+        "https://pv-upgrade.test/",
+    ])
+    assert body == b"upgrade-ok", "the linked project did not serve its PHP response"
+
+
 def main(inputs):
     if HOME.exists():
         raise SystemExit("Published RC checks require a fresh disposable user")
@@ -54,9 +64,17 @@ def main(inputs):
         if any(asset["platform"] == TARGET for asset in stable["assets"]):
             run(*installer)
             verify_install(stable)
-            run(PV, "update", "--channel", "beta")
-            verify_beta(inputs, beta)
-            run(PV, "uninstall", "--prune", "--force")
+            with TemporaryDirectory(dir=Path.home()) as project:
+                public = Path(project) / "public"
+                public.mkdir()
+                (Path(project) / "pv.yml").write_text("root: public\n")
+                (public / "index.php").write_text("<?php echo 'upgrade-ok';")
+                run(PV, "link", project, "--hostname", "pv-upgrade.test")
+                verify_project()
+                run(PV, "update", "--channel", "beta")
+                verify_beta(inputs, beta)
+                verify_project()
+                run(PV, "uninstall", "--prune", "--force")
             assert not HOME.exists(), "upgraded install left state behind"
 
     run(*installer, "--channel", "beta")
