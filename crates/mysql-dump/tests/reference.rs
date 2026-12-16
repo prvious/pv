@@ -18,6 +18,11 @@ fn object_qualifiers_are_found_without_column_aliases_or_strings()
             "CREATE TRIGGER admin.t AFTER INSERT ON admin.users FOR EACH ROW INSERT INTO analytics.audit(message) VALUES (NEW.name);",
             vec!["admin", "admin", "analytics"],
         ),
+        // A trigger's `SET NEW.column` names a row, never a database (Sakila).
+        (
+            "CREATE TRIGGER customer_create_date BEFORE INSERT ON customer FOR EACH ROW SET NEW.create_date = admin.stamp();",
+            vec!["admin"],
+        ),
     ] {
         let references = database_references(source)?;
         let names: Vec<&str> = references
