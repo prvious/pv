@@ -720,7 +720,7 @@ Each channel names a single PV app release, including the matching privileged he
 
 The manifest must contain at least one asset and must not contain duplicate assets for the same platform. Selecting the current platform returns the matching asset for the current target platform. If the current target platform is missing, selection fails clearly instead of falling back to another platform.
 
-PV reads `https://blob.pv.prvious.dev/channels/<channel>/app.json` and `resources.json` from the same channel. Each file identifies its channel. A channel change never installs an older app or Managed Resource. When the selected channel is behind, keep the installed release until a newer one is available.
+PV reads `https://blob.pv.prvious.dev/channels/<channel>/app.json` and `resources.json` from the same channel. Each file identifies its channel. A channel change never installs an older app or Managed Resource. When the selected channel is behind, keep the installed release until a newer one is available. Update checks only offer replacements that PV can apply without downgrading either member of a PHP pair. Selecting PHP or installing Composer can reuse a working installed pair ahead of the channel.
 
 Owner installations rely on HTTPS for the PV app update manifest. The app update manifest format should allow signatures to be added later without breaking compatibility.
 

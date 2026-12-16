@@ -163,7 +163,7 @@ impl ArtifactInstaller {
         track: &TrackName,
         installed_version: &ArtifactVersion,
         current_artifact_path: &Utf8Path,
-    ) -> Result<()> {
+    ) -> Result<ArtifactInstall> {
         let track_dir = self
             .resources_dir
             .join(resource_name.as_str())
@@ -175,7 +175,15 @@ impl ArtifactInstaller {
             && current_artifact_path == expected_artifact_path
             && current_release.as_ref() == Some(installed_version)
         {
-            return Ok(());
+            return Ok(ArtifactInstall {
+                resource_name: resource_name.clone(),
+                track: track.clone(),
+                artifact_version: installed_version.clone(),
+                release_path: expected_artifact_path,
+                track_dir,
+                previous_release: current_release,
+                release_existed_before: true,
+            });
         }
 
         Err(ResourcesError::InvalidArtifactLayout {

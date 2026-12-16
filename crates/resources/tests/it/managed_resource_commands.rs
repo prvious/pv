@@ -589,6 +589,8 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
     )?;
     incompatible_manifest["minimum_pv_version"] = "999.0.0".into();
     let revoked = fixture_artifact("7.2.5-pv1", "installed")?.revoked("bad package");
+    let mut older = fixture_artifact("7.2.4-pv1", "older")?;
+    older.entry["published_at"] = json!("2026-05-22T14:30:00Z");
     for (case, manifest) in [
         (
             "managed_resource_commands_check_updates_marks_installed_tracks_blocked_by_newer_pv",
@@ -597,6 +599,10 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
         (
             "managed_resource_commands_check_updates_reports_revoked_redis_without_replacement",
             manifest_with_artifacts(&[&revoked]),
+        ),
+        (
+            "revoked_install_with_only_an_older_fallback",
+            manifest_with_artifacts(&[&older, &revoked]),
         ),
     ] {
         let client = ScriptedClient::default().with_text(&manifest);
@@ -1248,6 +1254,61 @@ fn switching_to_stable_waits_for_a_newer_build_and_never_uses_betas_cache() -> R
         next.version
     );
     assert_eq!(client.byte_request_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn php_dependencies_keep_a_newer_pair_when_the_other_channel_has_mixed_revisions() -> Result<()> {
+    let (_tempdir, _paths, commands) = test_commands()?;
+    let [php, frankenphp] = php_pair()?;
+    let mut rebuilt_php = runtime_artifact("php", "8.4.8-pv2", "new php")?;
+    let mut rebuilt_frankenphp = runtime_artifact("frankenphp", "8.4.8-pv2", "new frankenphp")?;
+    for artifact in [&mut rebuilt_php, &mut rebuilt_frankenphp] {
+        artifact.entry["upstream_version"] = json!("8.4.8");
+        artifact.entry["pv_build_revision"] = json!("2");
+    }
+    let installed = commands.install_php_pair(
+        TrackSelector::Latest,
+        &php_client(&[php, rebuilt_frankenphp], None),
+        &NoDownloadProgress,
+    )?;
+    let composer = composer_fixture_artifact("2.8.1-pv1", "composer")?;
+    let manifest = manifest_with_resources(&[
+        single_track("php", "8.4", &[&rebuilt_php]),
+        single_track("frankenphp", "8.4", &[&frankenphp]),
+        single_track("composer", "2", &[&composer]),
+    ]);
+    let client = ScriptedClient::default()
+        .with_text(&manifest)
+        .with_text(&manifest)
+        .with_text(&manifest)
+        .with_bytes(&composer.bytes);
+    let checked = commands.check_updates(&client)?;
+    assert!(
+        checked
+            .tracks
+            .iter()
+            .all(|track| track.status == ManagedResourceUpdateStatus::Current)
+    );
+    let selected = commands.use_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
+    assert_eq!(
+        selected.php.artifact_version(),
+        installed.php.artifact_version()
+    );
+    let result = commands.install_composer_with_php_pair(
+        TrackSelector::Latest,
+        &client,
+        &NoDownloadProgress,
+    )?;
+    assert_eq!(
+        result.php_pair.php.artifact_version(),
+        installed.php.artifact_version()
+    );
+    assert_eq!(
+        result.php_pair.frankenphp.artifact_version(),
+        installed.frankenphp.artifact_version()
+    );
+    assert_eq!(client.byte_request_count(), 1);
     Ok(())
 }
 
