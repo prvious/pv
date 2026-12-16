@@ -20,7 +20,7 @@ use resources::{
 };
 use serde_json::json;
 use state::testing::{execute, execute_batch, test_home};
-use state::{Database, PvPaths, fs};
+use state::{Database, ManagedResourceDesiredState, PvPaths, fs};
 
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
@@ -1011,6 +1011,46 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
                 php_current_target,
                 byte_downloads_during_update,
             )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn php_pair_rollback_preserves_a_pending_uninstall() -> Result<()> {
+    let (_tempdir, paths, commands) = test_commands()?;
+    let previous = commands.install_php_pair(
+        TrackSelector::Latest,
+        &php_client(&php_pair()?, None),
+        &NoDownloadProgress,
+    )?;
+    let client = php_client(&php_artifacts("8.4.9-pv1", "8.4 update")?, None);
+    let manifest = commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress)?;
+    let mut update = commands.update_php_pairs(&manifest, &client, &NoDownloadProgress)?;
+
+    // An uninstall can record intent while the daemon is validating the new worker.
+    commands.uninstall(
+        previous.php.resource_name(),
+        previous.php.track(),
+        ManagedResourceUninstallOptions {
+            prune: true,
+            force: true,
+        },
+    )?;
+    assert!(update.rollback_php_pair(&paths, "8.4", &manifest, TARGET)?);
+
+    let database = Database::open(&paths)?;
+    for install in [previous.php, previous.frankenphp] {
+        let record = database.managed_resource_track(install.resource_name().as_str(), "8.4")?;
+        assert_eq!(record.desired_state, ManagedResourceDesiredState::Removed);
+        assert!(record.removal_prune && record.removal_force);
+        assert_eq!(
+            record.installed_version.as_deref(),
+            Some(install.artifact_version().as_str())
+        );
+        assert_eq!(
+            record.current_artifact_path.as_deref(),
+            Some(install.current_artifact_path())
         );
     }
     Ok(())

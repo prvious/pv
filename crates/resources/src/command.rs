@@ -1104,16 +1104,7 @@ impl ManagedResourceUpdate {
                     current_artifact_path: path,
                 });
             }
-            if let [record] = records.as_slice() {
-                database.record_managed_resource_track_installed(
-                    record.resource_name,
-                    record.track,
-                    record.installed_version,
-                    record.current_artifact_path,
-                )?;
-            } else {
-                database.record_managed_resource_tracks_desired_and_installed(&records)?;
-            }
+            database.record_managed_resource_tracks_installed(&records)?;
             Ok(())
         };
 
