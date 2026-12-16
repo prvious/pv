@@ -1,0 +1,66 @@
+---
+source: crates/cli/tests/it/mysql.rs
+expression: outputs
+---
+[
+    (
+        "SQL only a newer server would run",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: unsupported SQL at byte 0: executable comment for a MySQL version newer than 8.4\n",
+        },
+    ),
+    (
+        "server-scoped SQL",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: unsupported SQL at byte 0: session setup changes server state or uses an unsafe expression\n",
+        },
+    ),
+    (
+        "mapping the dump does not use",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: --map shpo=store names a database the dump does not use\n",
+        },
+    ),
+    (
+        "database PV records for an allocation",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: target acme_orders belongs to a PV allocation; pass --map orders=<allocation> to import it under another name\n",
+        },
+    ),
+    (
+        "no terminal to confirm",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: confirmation requires a terminal; pass --yes to accept the plan\n",
+        },
+    ),
+]
