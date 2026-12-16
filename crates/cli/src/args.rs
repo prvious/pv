@@ -370,13 +370,6 @@ pub(crate) struct MysqlImportArgs {
     )]
     pub(crate) mappings: Vec<String>,
 
-    #[arg(
-        long = "skip-routine",
-        value_name = "database.routine",
-        help = "Omit an explicitly named stored procedure or function"
-    )]
-    pub(crate) skip_routines: Vec<String>,
-
     #[arg(long, help = "Accept the import plan without an interactive prompt")]
     pub(crate) yes: bool,
 

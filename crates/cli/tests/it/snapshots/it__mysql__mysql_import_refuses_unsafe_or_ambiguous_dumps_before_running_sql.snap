@@ -28,6 +28,30 @@ expression: outputs
         },
     ),
     (
+        "databases without a created allocation",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Add them to pv.yml; PV creates them when the file changes. Then run the import again:\n  \n  mysql:\n    allocations:\n      orders: {}\n  \n  `Mixed-Name` cannot be an allocation name; pass --map 'Mixed-Name=<allocation>' and declare that allocation.\n  `reports` is declared, but PV has not created it yet; check `pv status` and run the import again once it is ready.\n",
+        },
+    ),
+    (
+        "statement before any database",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 1: statement runs before any USE statement, and the dump has no database header; for a dump of one database, pass --map <database>=<allocation>\n",
+        },
+    ),
+    (
         "mapping the dump does not use",
         RunOutput {
             exit_code: ExitCode(
@@ -37,18 +61,6 @@ expression: outputs
             ),
             stdout: "",
             stderr: "error: MySQL import: --map shpo=store names a database the dump does not use\n",
-        },
-    ),
-    (
-        "database PV records for an allocation",
-        RunOutput {
-            exit_code: ExitCode(
-                unix_exit_status(
-                    1,
-                ),
-            ),
-            stdout: "",
-            stderr: "error: MySQL import: target acme_orders belongs to a PV allocation; pass --map orders=<allocation> to import it under another name\n",
         },
     ),
     (

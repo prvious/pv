@@ -2401,32 +2401,6 @@ impl Database {
     ) -> Result<ManagedResourceTrackRecord> {
         read_track(&self.connection, (resource_name, track))
     }
-
-    /// Whether PV has recorded `generated_name` on the track as an allocation,
-    /// a retired allocation, or an object waiting for cleanup. Names compare
-    /// without regard to ASCII case, as MySQL does on macOS.
-    pub fn generated_name_recorded(
-        &self,
-        resource_name: &str,
-        track: &str,
-        generated_name: &str,
-    ) -> Result<bool> {
-        Ok(self
-            .connection
-            .prepare_cached(
-                "SELECT EXISTS(
-                    SELECT 1 FROM (
-                        SELECT resource_name, track, generated_name FROM resource_allocations
-                        UNION ALL
-                        SELECT resource_name, track, generated_name FROM retired_resource_allocations
-                        UNION ALL
-                        SELECT resource_name, track, generated_name FROM pending_cleanups
-                    ) WHERE resource_name = ?1 AND track = ?2
-                        AND lower(generated_name) = lower(?3)
-                )",
-            )?
-            .query_row([resource_name, track, generated_name], |row| row.get(0))?)
-    }
 }
 
 fn read_track(connection: &Connection, key: (&str, &str)) -> Result<ManagedResourceTrackRecord> {

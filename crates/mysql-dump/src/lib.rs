@@ -1,6 +1,6 @@
 //! Bounded-memory framing for MySQL client SQL dumps.
 
-mod discover;
+mod calls;
 mod header;
 mod insert;
 mod key_toggle;
@@ -17,7 +17,6 @@ mod stored_routine;
 mod table;
 mod view;
 
-pub use discover::{DiscoverError, discover_source_databases};
 pub use header::{HeaderError, source_database_header};
 pub use key_toggle::{KeyToggleError, dump_key_toggle};
 pub use policy::{
@@ -25,7 +24,10 @@ pub use policy::{
     validate_stored_object_effects, validate_stored_routine_effects,
     validate_stored_routine_effects_for_targets,
 };
-pub use preflight::{DEFINER_USER, ImportPlan, PreflightError, is_system_database, preflight_dump};
+pub use preflight::{
+    BrokenCaller, DEFINER_USER, ImportPlan, PreflightError, SkippedRoutine, is_system_database,
+    preflight_dump,
+};
 pub use reader::{Frame, ReaderError, scan, scan_with};
 pub use reference::{
     DatabaseReference, ReferenceError, StatementReferences, database_references,
@@ -33,8 +35,7 @@ pub use reference::{
 };
 pub use rewrite::{Edit, Patch, RewriteError, write_patched, write_transformed};
 pub use routine::{
-    RoutineAction, RoutineError, RoutineKind, RoutineName, RoutineReference, RoutineSkipError,
-    RoutineSkips, routine_reference,
+    RoutineAction, RoutineError, RoutineKind, RoutineName, RoutineReference, routine_reference,
 };
 pub use routing::{RoutingAction, RoutingError, RoutingReference, routing_reference};
 pub use session::{SessionError, SessionSetup, SessionState};

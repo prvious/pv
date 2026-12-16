@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::ops::Range;
 
 use squonk::ast::Resolver;
@@ -40,89 +39,6 @@ pub struct RoutineReference {
 pub struct RoutineName {
     pub database: String,
     pub name: String,
-}
-
-/// Requested routines to omit from a dump before any SQL is executed.
-#[derive(Debug, Default)]
-pub struct RoutineSkips {
-    requested: BTreeSet<RoutineName>,
-    seen: BTreeSet<RoutineName>,
-}
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum RoutineSkipError {
-    #[error("routine skip was requested more than once: {database}.{name}")]
-    Duplicate { database: String, name: String },
-    #[error("a routine has no source database context")]
-    MissingDatabase,
-    #[error("requested routine skips are absent from the dump: {names:?}")]
-    Absent { names: Vec<RoutineName> },
-}
-
-impl RoutineSkips {
-    pub fn new(requested: impl IntoIterator<Item = RoutineName>) -> Result<Self, RoutineSkipError> {
-        let mut skips = Self::default();
-        for name in requested {
-            if skips
-                .requested
-                .iter()
-                .any(|requested| same_routine(requested, &name))
-                || !skips.requested.insert(name.clone())
-            {
-                return Err(RoutineSkipError::Duplicate {
-                    database: name.database,
-                    name: name.name,
-                });
-            }
-        }
-        Ok(skips)
-    }
-
-    /// Return true only when the whole DROP or CREATE frame must be omitted.
-    /// An unqualified name uses the source database currently selected by `USE`
-    /// or the plain dump header. No source bytes are rewritten here.
-    pub fn observe(
-        &mut self,
-        reference: &RoutineReference,
-        active_database: Option<&str>,
-    ) -> Result<bool, RoutineSkipError> {
-        if self.requested.is_empty() {
-            return Ok(false);
-        }
-        let database = reference
-            .database
-            .as_deref()
-            .or(active_database)
-            .ok_or(RoutineSkipError::MissingDatabase)?;
-        let name = RoutineName {
-            database: database.to_owned(),
-            name: reference.name.clone(),
-        };
-        let Some(requested) = self
-            .requested
-            .iter()
-            .find(|requested| same_routine(requested, &name))
-        else {
-            return Ok(false);
-        };
-        if reference.action == RoutineAction::Create {
-            self.seen.insert(requested.clone());
-        }
-        Ok(true)
-    }
-
-    /// Validate every requested name and return the names for the import plan.
-    pub fn finish(self) -> Result<Vec<RoutineName>, RoutineSkipError> {
-        let absent: Vec<RoutineName> = self.requested.difference(&self.seen).cloned().collect();
-        if !absent.is_empty() {
-            return Err(RoutineSkipError::Absent { names: absent });
-        }
-        Ok(self.requested.into_iter().collect())
-    }
-}
-
-fn same_routine(left: &RoutineName, right: &RoutineName) -> bool {
-    left.database == right.database && left.name.to_lowercase() == right.name.to_lowercase()
 }
 
 #[derive(Debug, Error)]
