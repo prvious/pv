@@ -1,12 +1,14 @@
 use crate::files::{copy_file, ensure_immutable_target_absent, json_files, matching_files, write};
 use camino::{Utf8Path, Utf8PathBuf};
-use resources::identity::valid_artifact_path;
-use resources::{ArtifactPlatform, ResourceName, ResourcesError, TargetPlatform, TrackName};
+use resources::{
+    ArtifactManifest, ArtifactPlatform, ReleaseChannel, TargetPlatform, TrackSelector,
+};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::defaults::load_defaults;
-use crate::record::{ReleaseRecord, load_revocation_records, map_release_records};
+use crate::manifest::load_withdrawals;
+use crate::record::{ReleaseRecord, map_release_records};
 
 #[derive(Debug, clap::Args)]
 pub struct PublicationRequest {
@@ -17,7 +19,7 @@ pub struct PublicationRequest {
     #[arg(long)]
     pub published_records: Utf8PathBuf,
     #[arg(long)]
-    pub published_revocations: Utf8PathBuf,
+    pub withdrawals: Utf8PathBuf,
     #[arg(long)]
     pub defaults: Utf8PathBuf,
     #[arg(long)]
@@ -25,16 +27,13 @@ pub struct PublicationRequest {
     #[arg(long)]
     pub base_url: String,
     #[arg(long)]
-    pub versioned_manifest_key: String,
-    #[arg(long)]
-    pub stable_manifest_key: String,
+    pub run_id: u64,
 }
 
 #[derive(Serialize)]
 struct PublicationPlan<'a> {
     immutable_uploads: Vec<PublicationPlanObject<'a>>,
     versioned_manifest: PublicationPlanObject<'a>,
-    stable_manifest: PublicationPlanObject<'a>,
 }
 
 #[derive(Serialize)]
@@ -52,36 +51,8 @@ impl<'a> PublicationPlanObject<'a> {
     }
 }
 
-struct CandidateUpload {
-    source: Utf8PathBuf,
-    local_path: Utf8PathBuf,
-    object_key: String,
-    purpose: &'static str,
-}
-
-pub fn prepare_publication(
-    request: &PublicationRequest,
-    required_native_platforms: &[ArtifactPlatform],
-) -> crate::Result<()> {
-    for key in [
-        &request.versioned_manifest_key,
-        &request.stable_manifest_key,
-    ] {
-        if !valid_artifact_path(key) {
-            return Err(invalid_publication(
-                key,
-                "object key must be a safe relative path",
-            ));
-        }
-    }
-    if request.stable_manifest_key != "manifest.json" {
-        return Err(invalid_publication(
-            &request.stable_manifest_key,
-            "stable manifest key must be `manifest.json`",
-        ));
-    }
-    let required_native_platforms = validate_required_native_platforms(required_native_platforms)?;
-
+pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
+    let versioned_manifest_key = format!("candidates/resources/{}.json", request.run_id);
     let candidate_records = load_release_record_files(&request.candidate_records)?;
     let published_records = load_release_record_files(&request.published_records)?;
     let defaults = load_defaults(&request.defaults)?;
@@ -114,86 +85,45 @@ pub fn prepare_publication(
         if published.is_none() {
             record_paths.push(request.stage.join(&record_object_key));
         }
-        uploads.push(CandidateUpload {
-            source: source_archive,
-            local_path: Utf8PathBuf::from("archives").join(archive_key),
-            object_key: archive_key.to_owned(),
-            purpose: "candidate archive",
-        });
-        uploads.push(CandidateUpload {
-            source: path.clone(),
-            local_path: Utf8PathBuf::from(&record_object_key),
-            object_key: record_object_key,
-            purpose: "candidate release record",
-        });
+        uploads.push((
+            source_archive,
+            format!("archives/{archive_key}"),
+            archive_key.to_owned(),
+        ));
+        uploads.push((path.clone(), record_object_key.clone(), record_object_key));
     }
-    validate_publication_paths(request, &uploads)?;
-    let mut platforms = BTreeMap::new();
-    for (record, _) in published_records.values().chain(candidate_records.values()) {
-        platforms
-            .entry((&record.resource, &record.track))
-            .or_insert_with(BTreeSet::new)
-            .insert(record.platform);
-    }
-    validate_platforms(
-        defaults.iter(),
-        &required_native_platforms,
-        "default resource",
-        |name, track, expected| {
-            Ok(platforms
-                .get(&(name, track))
-                .is_some_and(|found| found.contains(&expected)))
-        },
-    )?;
+
     let mut immutable_uploads = Vec::with_capacity(uploads.len());
-    for upload in &uploads {
-        let path = request.stage.join(&upload.local_path);
-        ensure_immutable_target_absent(&upload.object_key, &path)?;
-        copy_file(&upload.source, &path)?;
+    for (source, local_path, object_key) in &uploads {
+        let path = request.stage.join(local_path);
+        ensure_immutable_target_absent(object_key, &path)?;
+        copy_file(source, &path)?;
         immutable_uploads.push(PublicationPlanObject {
-            local_path: upload.local_path.as_str(),
-            object_key: &upload.object_key,
+            local_path,
+            object_key,
         });
     }
-    let versioned_manifest_path = request.stage.join(&request.versioned_manifest_key);
-    ensure_immutable_target_absent(&request.versioned_manifest_key, &versioned_manifest_path)?;
-    // The manifest lists new records in staged path order, then published records.
-    // Read the staged copies, excluding retries, and check identities across both sets.
-    record_paths.sort();
+    let versioned_manifest_path = request.stage.join(&versioned_manifest_key);
+    ensure_immutable_target_absent(&versioned_manifest_key, &versioned_manifest_path)?;
+
     record_paths.extend(published_records.into_keys());
-    let records = map_release_records(record_paths, |_, record, _| record)?;
-    let revocations = load_revocation_records(&request.published_revocations)?;
-    let (manifest_json, manifest) =
-        crate::manifest::generate_manifest(&records, &revocations, &defaults, &request.base_url)?;
-    write(&versioned_manifest_path, &manifest_json)?;
-    validate_platforms(
-        manifest.resource_tracks(),
-        &required_native_platforms,
-        "resource",
-        |name, track, expected| {
-            let target = match expected {
-                ArtifactPlatform::Native(target) => target,
-                ArtifactPlatform::Any => TargetPlatform::DarwinArm64,
-            };
-            match manifest.select_latest(name, track, target) {
-                Ok(selection) => Ok(selection.artifact.platform() == expected),
-                Err(ResourcesError::NoInstallableArtifact { .. }) => Ok(false),
-                Err(error) => Err(crate::ReleaseError::GeneratedManifestInvalid {
-                    reason: error.to_string(),
-                }),
-            }
-        },
+    let mut records = map_release_records(record_paths, |_, record, _| record)?;
+    // A retry may find some of the candidate records already uploaded.
+    records.sort_by(|a, b| a.object_key().cmp(b.object_key()));
+    let withdrawals = load_withdrawals(&request.withdrawals)?;
+    let manifest_json = crate::manifest::generate_manifest(
+        &records,
+        &withdrawals,
+        &defaults,
+        &request.base_url,
+        ReleaseChannel::Beta,
     )?;
-
-    let stable_manifest_path = request.stage.join(&request.stable_manifest_key);
-    write(&stable_manifest_path, &manifest_json)?;
-
+    write(&versioned_manifest_path, &manifest_json)?;
     write_publication_plan(
         &request.stage,
         &PublicationPlan {
             immutable_uploads,
-            versioned_manifest: PublicationPlanObject::at(&request.versioned_manifest_key),
-            stable_manifest: PublicationPlanObject::at(&request.stable_manifest_key),
+            versioned_manifest: PublicationPlanObject::at(&versioned_manifest_key),
         },
     )
 }
@@ -217,104 +147,41 @@ pub(crate) fn write_publication_plan(stage: &Utf8Path, plan: &impl Serialize) ->
     )
 }
 
-// Before staging, check declared defaults against release records. After building
-// the manifest, require an installable selection for every published track.
-fn validate_platforms<'a>(
-    tracks: impl Iterator<Item = (&'a ResourceName, &'a TrackName)>,
-    required_native: &[ArtifactPlatform],
-    subject: &str,
-    mut available: impl FnMut(&ResourceName, &TrackName, ArtifactPlatform) -> crate::Result<bool>,
+/// Check the defaults saved in the candidate, even if main now picks different tracks.
+pub fn validate_resource_candidate(
+    json: &str,
+    defaults: &Utf8Path,
+    targets: &[TargetPlatform],
 ) -> crate::Result<()> {
-    for (resource, track) in tracks {
-        let (required, label) = if resource.as_str() == "composer" {
-            (&[ArtifactPlatform::Any][..], "portable platform")
-        } else {
-            (required_native, "platform(s)")
+    let invalid =
+        |error: resources::ResourcesError| crate::ReleaseError::GeneratedManifestInvalid {
+            reason: error.to_string(),
         };
-        let mut missing = Vec::new();
-        for &platform in required {
-            if !available(resource, track, platform)? {
-                missing.push(platform.as_str());
+    let manifest =
+        ArtifactManifest::parse_strict_for_channel(json, ReleaseChannel::Beta).map_err(invalid)?;
+    if targets.is_empty() {
+        return Err(invalid_publication("targets", "no release targets"));
+    }
+    for name in load_defaults(defaults)?.keys() {
+        let track = manifest
+            .resolve_track(name, TrackSelector::Latest)
+            .map_err(invalid)?;
+        for &target in targets {
+            let expected = if name.as_str() == "composer" {
+                ArtifactPlatform::Any
+            } else {
+                ArtifactPlatform::Native(target)
+            };
+            if !manifest
+                .select_latest(name, track, target)
+                .is_ok_and(|selection| selection.artifact.platform() == expected)
+            {
+                return Err(crate::ReleaseError::GeneratedManifestInvalid {
+                    reason: format!(
+                        "default `{name} {track}` has no installable artifact for {expected}"
+                    ),
+                });
             }
-        }
-        if !missing.is_empty() {
-            return Err(crate::ReleaseError::GeneratedManifestInvalid {
-                reason: format!(
-                    "public stable manifest {subject} `{resource}` track `{track}` is missing required {label}: {}",
-                    missing.join(", ")
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_required_native_platforms(
-    required_native_platforms: &[ArtifactPlatform],
-) -> crate::Result<Vec<ArtifactPlatform>> {
-    let platforms = required_native_platforms
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    if platforms.is_empty() {
-        return Err(invalid_publication(
-            "required-native-platform",
-            "at least one required native platform must be configured",
-        ));
-    }
-    if platforms.contains(&ArtifactPlatform::Any) {
-        return Err(invalid_publication(
-            "required-native-platform",
-            "`any` is portable metadata, not a native publication platform",
-        ));
-    }
-
-    Ok(platforms.into_iter().collect())
-}
-
-fn validate_publication_paths(
-    request: &PublicationRequest,
-    uploads: &[CandidateUpload],
-) -> crate::Result<()> {
-    let manifests = [
-        (
-            request.versioned_manifest_key.as_str(),
-            "versioned manifest",
-        ),
-        (request.stable_manifest_key.as_str(), "stable manifest"),
-    ];
-    validate_unique(
-        "object key",
-        manifests.into_iter().chain(
-            uploads
-                .iter()
-                .map(|upload| (upload.object_key.as_str(), upload.purpose)),
-        ),
-    )?;
-    validate_unique(
-        "local path",
-        manifests
-            .into_iter()
-            .chain([("publication-plan.json", "publication plan")])
-            .chain(
-                uploads
-                    .iter()
-                    .map(|upload| (upload.local_path.as_str(), upload.purpose)),
-            ),
-    )
-}
-
-fn validate_unique<'a>(
-    kind: &str,
-    entries: impl Iterator<Item = (&'a str, &'static str)>,
-) -> crate::Result<()> {
-    let mut seen = BTreeMap::new();
-    for (path, purpose) in entries {
-        if let Some(existing) = seen.insert(path, purpose) {
-            return Err(invalid_publication(
-                path,
-                format!("publication {kind} collides between `{existing}` and `{purpose}`"),
-            ));
         }
     }
     Ok(())
@@ -323,7 +190,7 @@ fn validate_unique<'a>(
 fn load_release_record_files(
     root: &Utf8Path,
 ) -> crate::Result<BTreeMap<Utf8PathBuf, (ReleaseRecord, String)>> {
-    // Path order determines manifest order. Retries also need the original bytes.
+    // Retries need the original bytes, including the exact provenance.
     let records = map_release_records(json_files(root)?, |path, record, json| {
         (path, (record, json))
     })?;

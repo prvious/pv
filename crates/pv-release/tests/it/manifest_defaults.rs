@@ -12,7 +12,7 @@ fn manifest_generator_uses_default_track_metadata_for_multi_track_resources() ->
     let manifest_json = generate_manifest(
         tempdir()?.path(),
         PHP_TRACKS,
-        &[],
+        "",
         Some("[[resource]]\nname = 'php'\ndefault_track = '8.4'\n"),
     )?;
     let manifest = ArtifactManifest::parse(&manifest_json)?;
@@ -26,7 +26,7 @@ fn manifest_generator_uses_default_track_metadata_for_multi_track_resources() ->
 #[test]
 fn manifest_generator_rejects_default_track_metadata_that_does_not_match_the_records() {
     let reject = |records: &[&str], defaults| {
-        generate_manifest(tempdir().unwrap().path(), records, &[], defaults).unwrap_err()
+        generate_manifest(tempdir().unwrap().path(), records, "", defaults).unwrap_err()
     };
     let missing_default = reject(PHP_TRACKS, None);
     let missing_track = reject(

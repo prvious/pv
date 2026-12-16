@@ -5,7 +5,6 @@ use crate::validation::{
     validate_relative_path,
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use indexmap::IndexMap;
 use resources::php_extensions::{PhpExtensionLoadKind, valid_extension_name};
 use resources::{
     ArtifactPlatform, ArtifactVersion, PHP_EXTENSION_METADATA_PATH, PublishedAt, PvVersion,
@@ -39,21 +38,6 @@ pub struct PhpExtensionRecord {
     pub(crate) name: String,
     pub(crate) load_kind: String,
     pub(crate) path: String,
-}
-
-/// File order determines the first invalid target or replacement reported to the publisher.
-pub type Revocations = IndexMap<String, RevocationRecord>;
-
-#[derive(Debug)]
-pub struct RevocationRecord {
-    resource: ResourceName,
-    track: TrackName,
-    artifact_version: ArtifactVersion,
-    platform: ArtifactPlatform,
-    pub(crate) reason: String,
-    pub(crate) revoked_at_raw: String,
-    revoked_at: PublishedAt,
-    pub(crate) replacement_artifact_version: Option<ArtifactVersion>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -112,18 +96,6 @@ pub(crate) struct SourceInput {
     pub(crate) name: String,
     pub(crate) source_url: String,
     pub(crate) source_sha256: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRevocationRecord {
-    resource: String,
-    track: String,
-    artifact_version: String,
-    platform: String,
-    reason: String,
-    revoked_at: String,
-    replacement_artifact_version: Option<String>,
 }
 
 impl ReleaseRecordJson {
@@ -278,45 +250,6 @@ impl ReleaseRecord {
     }
 }
 
-impl RevocationRecord {
-    pub fn from_json(path: &Utf8Path, json: &str) -> crate::Result<Self> {
-        let raw: RawRevocationRecord = serde_json::from_str(json)
-            .map_err(|error| invalid_revocation(path, error.to_string()))?;
-        if raw.reason.trim().is_empty() {
-            return Err(invalid_revocation(path, "reason must not be empty"));
-        }
-
-        Ok(Self {
-            resource: ResourceName::new(raw.resource)
-                .map_err(|error| invalid_revocation_identity(path, "resource", error))?,
-            track: TrackName::new(raw.track)
-                .map_err(|error| invalid_revocation_identity(path, "track", error))?,
-            artifact_version: ArtifactVersion::new(raw.artifact_version)
-                .map_err(|error| invalid_revocation_identity(path, "artifact_version", error))?,
-            platform: ArtifactPlatform::new(&raw.platform)
-                .map_err(|error| invalid_revocation_identity(path, "platform", error))?,
-            reason: raw.reason,
-            revoked_at: PublishedAt::parse(&raw.revoked_at)
-                .map_err(|error| invalid_revocation_identity(path, "revoked_at", error))?,
-            revoked_at_raw: raw.revoked_at,
-            replacement_artifact_version: raw
-                .replacement_artifact_version
-                .map(ArtifactVersion::new)
-                .transpose()
-                .map_err(|error| {
-                    invalid_revocation_identity(path, "replacement_artifact_version", error)
-                })?,
-        })
-    }
-
-    pub(crate) fn key(&self, version: &ArtifactVersion) -> String {
-        format!(
-            "{}:{}:{version}:{}",
-            self.resource, self.track, self.platform
-        )
-    }
-}
-
 impl Provenance {
     fn validate(&self, path: &Utf8Path) -> crate::Result<()> {
         validate_https_url("source_url", &self.source_url)
@@ -370,31 +303,6 @@ pub(crate) fn map_release_records<T>(
             return Err(crate::ReleaseError::DuplicateArtifactIdentity { identity });
         }
         records.push(map(path, record, json));
-    }
-
-    Ok(records)
-}
-
-pub fn load_revocation_records(root: &Utf8Path) -> crate::Result<Revocations> {
-    let mut records = Revocations::new();
-
-    for path in json_files(root)? {
-        let record = RevocationRecord::from_json(&path, &read_to_string(&path)?)?;
-        let identity = record.key(&record.artifact_version);
-        if let Some(previous) = records.get(&identity) {
-            // Compare instants, but preserve the original offset in the manifest.
-            return Err(
-                if previous.reason == record.reason
-                    && previous.revoked_at == record.revoked_at
-                    && previous.replacement_artifact_version == record.replacement_artifact_version
-                {
-                    crate::ReleaseError::DuplicateRevocation { identity }
-                } else {
-                    crate::ReleaseError::ConflictingRevocation { identity }
-                },
-            );
-        }
-        records.insert(identity, record);
     }
 
     Ok(records)
@@ -486,25 +394,10 @@ fn invalid_release(path: &Utf8Path, reason: impl Into<String>) -> crate::Release
     }
 }
 
-fn invalid_revocation(path: &Utf8Path, reason: impl Into<String>) -> crate::ReleaseError {
-    crate::ReleaseError::InvalidRevocationRecord {
-        path: path.to_string(),
-        reason: reason.into(),
-    }
-}
-
 fn invalid_release_identity(
     path: &Utf8Path,
     field: &str,
     error: ResourcesError,
 ) -> crate::ReleaseError {
     invalid_release(path, format!("invalid {field}: {error}"))
-}
-
-fn invalid_revocation_identity(
-    path: &Utf8Path,
-    field: &str,
-    error: ResourcesError,
-) -> crate::ReleaseError {
-    invalid_revocation(path, format!("invalid {field}: {error}"))
 }

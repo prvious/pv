@@ -1,15 +1,23 @@
-use crate::files::write;
+use crate::files::{read_to_string, write};
 use crate::validation::artifact_url;
-use camino::Utf8PathBuf;
-use resources::{ArtifactManifest, ArtifactVersion, PvVersion, ResourceName, TrackName};
+use camino::{Utf8Path, Utf8PathBuf};
+use resources::{ArtifactManifest, PvVersion, ReleaseChannel, ResourceName, TrackName};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::defaults::{ManifestDefaults, load_defaults};
-use crate::record::{
-    PhpExtensionRecord, Provenance, ReleaseRecord, RevocationRecord, Revocations,
-    load_release_records, load_revocation_records,
-};
+use crate::record::{PhpExtensionRecord, Provenance, ReleaseRecord, load_release_records};
+
+pub(crate) type Withdrawals = BTreeMap<String, String>;
+
+pub(crate) fn load_withdrawals(path: &Utf8Path) -> crate::Result<Withdrawals> {
+    toml::from_str(&read_to_string(path)?).map_err(|error| {
+        crate::ReleaseError::InvalidWithdrawals {
+            path: path.to_string(),
+            reason: error.to_string(),
+        }
+    })
+}
 
 const FIRST_VERSION_WITH_PER_ARTIFACT_MINIMUMS: &str = "0.3.2";
 
@@ -20,7 +28,7 @@ pub struct ManifestRequest {
     #[arg(long)]
     pub records: Utf8PathBuf,
     #[arg(long)]
-    pub revocations: Utf8PathBuf,
+    pub withdrawals: Option<Utf8PathBuf>,
     #[arg(long)]
     pub defaults: Option<Utf8PathBuf>,
     #[arg(long)]
@@ -32,22 +40,34 @@ pub struct ManifestRequest {
 impl ManifestRequest {
     pub fn generate(&self) -> crate::Result<()> {
         let records = load_release_records(&self.records)?;
-        let revocations = load_revocation_records(&self.revocations)?;
+        let withdrawals = self
+            .withdrawals
+            .as_deref()
+            .map(load_withdrawals)
+            .transpose()?
+            .unwrap_or_default();
         let defaults = match &self.defaults {
             Some(path) => load_defaults(path)?,
             None => ManifestDefaults::new(),
         };
-        let (manifest, _) = generate_manifest(&records, &revocations, &defaults, &self.base_url)?;
+        let manifest = generate_manifest(
+            &records,
+            &withdrawals,
+            &defaults,
+            &self.base_url,
+            ReleaseChannel::Stable,
+        )?;
         write(&self.output, &manifest)
     }
 }
 
 pub(crate) fn generate_manifest(
     records: &[ReleaseRecord],
-    revocations: &Revocations,
+    withdrawals: &Withdrawals,
     defaults: &ManifestDefaults,
     base_url: &str,
-) -> crate::Result<(String, ArtifactManifest)> {
+    channel: ReleaseChannel,
+) -> crate::Result<String> {
     let Some(highest_minimum) = records
         .iter()
         .map(|record| &record.minimum_pv_version)
@@ -62,48 +82,23 @@ pub(crate) fn generate_manifest(
     let mut release_keys = BTreeSet::new();
     let mut grouped = BTreeMap::<&ResourceName, Tracks>::new();
     for record in records {
-        let revocation = if revocations.is_empty() {
-            None
-        } else {
-            let key = release_key(record);
-            let revoked = revocations.get(&key);
-            release_keys.insert(key);
-            revoked
-        };
+        let key = release_key(record);
+        let reason = withdrawals.get(&key).map(String::as_str);
+        release_keys.insert(key);
         grouped
             .entry(&record.resource)
             .or_default()
             .entry(&record.track)
             .or_default()
-            .push(ManifestArtifactJson::from_record(
-                record, revocation, base_url,
-            ));
+            .push(ManifestArtifactJson::from_record(record, reason, base_url));
     }
 
-    for (target, revocation) in revocations {
+    for target in withdrawals.keys() {
         if !release_keys.contains(target) {
-            return Err(crate::ReleaseError::RevocationTargetMissing {
+            return Err(crate::ReleaseError::WithdrawalTargetMissing {
                 identity: target.clone(),
             });
         }
-        let Some(version) = &revocation.replacement_artifact_version else {
-            continue;
-        };
-        let replacement = revocation.key(version);
-        let reason = if &replacement == target {
-            "replacement must not point at the revoked artifact itself"
-        } else if !release_keys.contains(&replacement) {
-            "replacement release must exist for the same resource, track, and platform"
-        } else if revocations.contains_key(&replacement) {
-            "replacement release must not also be revoked"
-        } else {
-            continue;
-        };
-        return Err(crate::ReleaseError::RevocationReplacementInvalid {
-            revocation: target.clone(),
-            replacement,
-            reason: reason.to_string(),
-        });
     }
 
     validate_manifest_defaults(defaults, &grouped)?;
@@ -114,13 +109,13 @@ pub(crate) fn generate_manifest(
         .collect::<crate::Result<Vec<_>>>()?;
     let manifest = ManifestJson {
         schema_version: 1,
-        channel: "stable",
+        channel: channel.as_str(),
         minimum_pv_version: manifest_minimum.as_str(),
         resources,
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(invalid_manifest)?;
-    let parsed = ArtifactManifest::parse_strict(&json).map_err(invalid_manifest)?;
-    Ok((json, parsed))
+    ArtifactManifest::parse_strict_for_channel(&json, channel).map_err(invalid_manifest)?;
+    Ok(json)
 }
 
 #[derive(Serialize)]
@@ -162,10 +157,6 @@ struct ManifestArtifactJson<'a> {
     revoked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     revocation_reason: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revoked_at: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    replacement_artifact_version: Option<&'a str>,
 }
 
 impl<'a> ManifestResourceJson<'a> {
@@ -203,7 +194,7 @@ impl<'a> ManifestResourceJson<'a> {
 impl<'a> ManifestArtifactJson<'a> {
     fn from_record(
         record: &'a ReleaseRecord,
-        revocation: Option<&'a RevocationRecord>,
+        revocation_reason: Option<&'a str>,
         base_url: &str,
     ) -> Self {
         Self {
@@ -218,12 +209,8 @@ impl<'a> ManifestArtifactJson<'a> {
             published_at: &record.published_at_raw,
             php_extensions: record.php_extensions(),
             provenance: record.provenance(),
-            revoked: revocation.is_some(),
-            revocation_reason: revocation.map(|revocation| revocation.reason.as_str()),
-            revoked_at: revocation.map(|revocation| revocation.revoked_at_raw.as_str()),
-            replacement_artifact_version: revocation
-                .and_then(|revocation| revocation.replacement_artifact_version.as_ref())
-                .map(ArtifactVersion::as_str),
+            revoked: revocation_reason.is_some(),
+            revocation_reason,
         }
     }
 }

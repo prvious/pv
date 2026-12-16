@@ -1,7 +1,7 @@
 use anyhow::Context;
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
-use resources::ArtifactPlatform;
+use resources::{TargetPlatform, app_update};
 use std::io::{self, Write};
 
 use crate::app::{AppOutput, WriteAppReleaseRecordRequest};
@@ -28,11 +28,14 @@ enum Command {
     GenerateManifest(ManifestRequest),
     GenerateAppManifest(AppOutput),
     GenerateAppInstaller(AppOutput),
-    StagePublication {
-        #[command(flatten)]
-        request: PublicationRequest,
-        #[arg(long = "required-native-platform", default_values = ["darwin-arm64", "darwin-amd64"], hide_default_value = true)]
-        required_native_platforms: Vec<String>,
+    StagePublication(PublicationRequest),
+    ValidateResourceCandidate {
+        #[arg(long)]
+        manifest: Utf8PathBuf,
+        #[arg(long)]
+        defaults: Utf8PathBuf,
+        #[arg(long, value_parser = app_update::parse_platform, value_delimiter = ',', required = true)]
+        targets: Vec<TargetPlatform>,
     },
     StageAppPublication(AppPublicationRequest),
     GenerateRecipeFixtures(Fixtures),
@@ -70,19 +73,16 @@ pub fn run() -> anyhow::Result<()> {
             .with_context(|| format!("failed to generate manifest at `{}`", request.output)),
         Command::GenerateAppManifest(output) => output.write_manifest().map_err(Into::into),
         Command::GenerateAppInstaller(output) => output.write_installer().map_err(Into::into),
-        Command::StagePublication {
-            request,
-            required_native_platforms,
+        Command::StagePublication(request) => crate::publication::prepare_publication(&request)
+            .context("failed to stage resource publication"),
+        Command::ValidateResourceCandidate {
+            manifest,
+            defaults,
+            targets,
         } => {
-            let platforms = required_native_platforms
-                .into_iter()
-                .map(|value| {
-                    ArtifactPlatform::new(&value)
-                        .with_context(|| format!("invalid required native platform `{value}`"))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            crate::publication::prepare_publication(&request, &platforms)
-                .context("failed to stage publication")
+            let json = crate::files::read_to_string(&manifest)?;
+            crate::publication::validate_resource_candidate(&json, &defaults, &targets)
+                .context("cannot promote resource candidate")
         }
         Command::StageAppPublication(request) => {
             crate::app_publication::stage_app_publication(&request)

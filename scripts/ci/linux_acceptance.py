@@ -131,7 +131,6 @@ def prepare_artifacts():
             "--smoke-hook", str(ROOT / f"release/artifacts/recipes/{hook_resource}/smoke.sh"),
             environment=environment, timeout=180)
     run("generate-manifest", str(RELEASE), "generate-manifest", "--records", str(records_dir),
-        "--revocations", str(ROOT / "release/artifacts/revocations"),
         "--defaults", str(ROOT / "release/artifacts/default-tracks.toml"),
         "--base-url", "https://artifacts.pv-linux.invalid", "--output", str(downloads / "manifest.json"))
 

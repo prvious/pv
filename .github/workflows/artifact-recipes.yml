@@ -3,6 +3,11 @@ name: Artifact Recipes
 on:
   workflow_dispatch:
     inputs:
+      operation:
+        description: "Build only, publish these builds to beta, or refresh beta from published records"
+        type: choice
+        default: build
+        options: [build, publish, refresh]
       acceptance_run_id:
         description: "Run Linux acceptance only, using an earlier full or all-linux build"
         required: false
@@ -48,7 +53,7 @@ jobs:
   linux-acceptance:
     needs: build
     if: >-
-      ${{ !cancelled() && (inputs.acceptance_run_id != '' || (needs.build.result == 'success'
+      ${{ !cancelled() && ((inputs.operation == 'build' && inputs.acceptance_run_id != '') || (needs.build.result == 'success'
       && (inputs.platform == 'all-linux' || inputs.platform == 'all')
       && inputs.resource == 'all' && inputs.track == 'all')) }}
     permissions:
@@ -60,7 +65,7 @@ jobs:
 
   validate:
     name: validate
-    if: ${{ inputs.acceptance_run_id == '' }}
+    if: inputs.acceptance_run_id == '' && inputs.operation != 'refresh'
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.recipes.outputs.matrix }}
@@ -82,7 +87,6 @@ jobs:
         run: |
           set -eu
           fixtures_dir=/tmp/pv-recipe-fixtures
-          rm -rf "$fixtures_dir"
           cargo run --locked -p pv-release -- generate-recipe-fixtures \
             --php release/artifacts/recipes/php/tracks.toml \
             --composer release/artifacts/recipes/composer/composer.toml \
@@ -98,7 +102,6 @@ jobs:
             --build-run-id "${{ github.run_id }}"
           cargo run --locked -p pv-release -- generate-manifest \
             --records "$fixtures_dir/records" \
-            --revocations release/artifacts/revocations \
             --defaults release/artifacts/default-tracks.toml \
             --output "$fixtures_dir/manifest.json" \
             --base-url https://artifacts.example.test
@@ -202,3 +205,49 @@ jobs:
             ${{ runner.temp }}/pv-artifacts/manifest.json
             ${{ runner.temp }}/pv-records/**/*.json
           if-no-files-found: error
+
+  publish:
+    name: Publish beta resources
+    needs: [build, linux-acceptance]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.acceptance_run_id == ''
+      && (inputs.operation == 'refresh' || (inputs.operation == 'publish'
+      && needs.build.result == 'success' && needs.linux-acceptance.result != 'failure')) }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: beta-resources
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          # A retry always uses current withdrawals and default tracks.
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.operation == 'publish'
+        with:
+          pattern: pv-artifact-recipes-*-${{ github.run_id }}
+          path: ${{ runner.temp }}/builds
+          merge-multiple: true
+      - name: Merge records and publish the saved candidate
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.PV_MAIN_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PV_MAIN_SECRET_ACCESS_KEY }}
+          OPERATION: ${{ inputs.operation }}
+        shell: bash
+        run: |
+          source scripts/release/storage.sh
+          builds="$RUNNER_TEMP/builds"
+          stage="$RUNNER_TEMP/stage"
+          if [ "$OPERATION" = publish ]; then
+            test -n "$(find "$builds/pv-records" -name '*.json' -print -quit)"
+          fi
+          mkdir -p "$builds/pv-records" "$RUNNER_TEMP/records"
+          aws s3 sync "s3://$R2_BUCKET/records/" "$RUNNER_TEMP/records" --endpoint-url "$R2_ENDPOINT"
+          cargo run --locked -p pv-release -- stage-publication \
+            --source-archives "$builds/pv-artifacts" --candidate-records "$builds/pv-records" \
+            --published-records "$RUNNER_TEMP/records" --withdrawals release/artifacts/withdrawn.toml \
+            --defaults release/artifacts/default-tracks.toml --stage "$stage" \
+            --base-url "$R2_PUBLIC_BASE_URL" --run-id "$GITHUB_RUN_ID"
+          publish_candidate resources "$stage"

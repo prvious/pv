@@ -2,15 +2,13 @@
 
 This tree is the local-first input and output area for PV Managed Resource artifact release tooling.
 
-Release records, revocation records, local archive validation, manifest generation, recipe builds, and publication staging all flow through this tree before public artifact manifests are published.
+The release jobs build and validate archives, then combine their records with the published catalog and the withdrawal list.
 
 ## Directories
 
 - `records/` stores immutable artifact release records.
-- `revocations/` stores append-only revocation records.
+- `withdrawn.toml` lists withdrawn builds and the reasons PV shows.
 - `manifests/` stores generated local manifests.
-
-Release records describe artifacts that already exist locally or will be uploaded later. Revocation records never mutate release records; the manifest generator merges both record streams into the client-facing Managed Resource artifact manifest.
 
 ## Local Commands
 
@@ -19,7 +17,6 @@ Generate a local manifest:
 ```shell
 cargo run -p pv-release -- generate-manifest \
   --records release/artifacts/records \
-  --revocations release/artifacts/revocations \
   --output release/artifacts/manifests/manifest.json \
   --base-url https://artifacts.example.test
 ```
@@ -69,7 +66,6 @@ cargo run -p pv-release -- generate-recipe-fixtures \
   --build-run-id local
 cargo run -p pv-release -- generate-manifest \
   --records /tmp/pv-recipe-fixtures/records \
-  --revocations release/artifacts/revocations \
   --defaults release/artifacts/default-tracks.toml \
   --output /tmp/pv-recipe-fixtures/manifest.json \
   --base-url https://artifacts.example.test
@@ -79,20 +75,10 @@ These local checks validate recipe shell syntax, recipe metadata, generated fixt
 
 The manual `Artifact Recipes` workflow treats `resource=php` as a PHP-family build: each selected PHP track/platform produces both `php` and `frankenphp` artifacts. A full build reads the recipe tracks and platforms with Python 3.11+ and uses the runners in `release/targets.json`. It builds Composer once and runs Linux acceptance on both CPUs. Choose `all-linux` to skip native Mac builds or a specific resource, track and platform for a targeted build.
 
-## Cloudflare R2 Publication
+## Publishing resources
 
-`Artifact Publication` is a manual workflow. It publishes outputs from a prior `Artifact Recipes` workflow run by run ID.
+Run **Artifact Recipes** from `main`. The default `build` only produces GitHub artifacts. Choose `publish` to build the selection, run its checks, and publish to beta in the same run. Use a full first build. For later releases choose only the new builds and bump the recipe revision if the same upstream version needs rebuilding. An existing archive or record must match byte for byte.
 
-Required configuration:
+The publisher merges the new records with `pv-main/records/`, reading the defaults and `withdrawn.toml` from current `main`. It uploads the archives, records and `candidates/resources/<run-id>.json` before updating `channels/beta/resources.json`. The run summary gives the candidate ID and digest. Retry a failed publish job with the same build outputs.
 
-- Secret `CLOUDFLARE_ACCOUNT_ID`
-- Secret `R2_ACCESS_KEY_ID`
-- Secret `R2_SECRET_ACCESS_KEY`
-- Variable `R2_BUCKET`
-- Variable `R2_PUBLIC_BASE_URL`
-
-Publication downloads the selected workflow run artifacts, downloads existing release records and revocations from R2 when present, validates archives and release records again, and stages immutable archive and record uploads. It writes a versioned manifest under `manifests/runs/$SOURCE_RUN_ID/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/manifest.json` and updates stable `manifest.json` last. Retrying with the same recipe run can reuse byte-identical objects. Failed validation or different content at an immutable object key stops before the stable manifest update.
-
-Publication reads the default tracks from `main` when it stages the manifest. The selected recipe run still supplies the archives and records.
-
-`required_native_platforms` controls which native platforms must be present in the public manifest before publication. It defaults to `darwin-arm64` for the current preview/default Apple Silicon/staging RC validation while Intel FrankenPHP builds remain deferred. Set it to `darwin-arm64,darwin-amd64` when the future/full public v1 native platform matrix is ready to publish.
+To withdraw or restore a build, edit `withdrawn.toml` and run `refresh` on `main` after merging. This recomputes the catalog without any builds. A withdrawn build remains identifiable, even when it was the last build on a track. Stable promotion requires a usable default on every supported target.

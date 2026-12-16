@@ -1,7 +1,0 @@
----
-source: crates/pv-release/tests/it/publication.rs
-expression: error
----
-GeneratedManifestInvalid {
-    reason: "public stable manifest default resource `redis` track `8.2` is missing required platform(s): darwin-amd64",
-}
