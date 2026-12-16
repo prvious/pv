@@ -202,6 +202,13 @@ pub fn analyze_stored_routine(
     })
 }
 
+/// A trigger or event with its `SELECT … INTO` local variable lists masked as
+/// in a routine, or `None` for any other statement or an unmaskable target.
+pub(crate) fn stored_object_analysis(statement: &str) -> Option<String> {
+    // A longer delimiter leaves padding after the `;`.
+    mask_select_into(statement.trim_end(), b";").ok()
+}
+
 fn mask_select_into(source: &str, delimiter: &[u8]) -> Result<String, StoredRoutineError> {
     if source.len() > MAX_ROUTINE_BYTES {
         return Err(StoredRoutineError::TooLarge);
@@ -238,7 +245,9 @@ fn mask_select_into(source: &str, delimiter: &[u8]) -> Result<String, StoredRout
                 !matches!(token.kind, TokenKind::Punctuation(Punctuation::Semicolon))
             })
             .any(|token| {
-                token_is(source, *token, "FUNCTION") || token_is(source, *token, "PROCEDURE")
+                ["FUNCTION", "PROCEDURE", "TRIGGER", "EVENT"]
+                    .iter()
+                    .any(|kind| token_is(source, *token, kind))
             })
     {
         return Err(StoredRoutineError::WrongStatement);
@@ -336,7 +345,8 @@ fn token_text(source: &str, token: Token) -> Option<&str> {
 fn token_identifier(source: &str, token: Token) -> Option<String> {
     let raw = token_text(source, token)?;
     match token.kind {
-        TokenKind::Word => Some(raw.to_ascii_lowercase()),
+        // Keywords such as `count` or `name` are valid variable names.
+        TokenKind::Word | TokenKind::Keyword(_) => Some(raw.to_ascii_lowercase()),
         TokenKind::QuotedIdent => raw
             .strip_prefix('`')
             .and_then(|name| name.strip_suffix('`'))

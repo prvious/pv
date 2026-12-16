@@ -92,9 +92,10 @@ fn procedure_parameter_is_a_valid_select_into_target() -> Result<(), Box<dyn std
 
 #[test]
 fn multiple_declared_variables_can_receive_select_into() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "CREATE PROCEDURE p() BEGIN DECLARE first_count, next_count int; SELECT COUNT(*), MAX(id) INTO first_count, next_count FROM admin.users; END$$";
+    // `count` and `name` are keywords, and valid variable names.
+    let source = "CREATE PROCEDURE p() BEGIN DECLARE first_count, count, name int; SELECT COUNT(*), MAX(id), MIN(id) INTO first_count, count, name FROM admin.users; END$$";
     let normalized = normalize_stored_routine_for_analysis(source, b"$$")?;
-    assert!(!normalized.contains("INTO first_count, next_count"));
+    assert!(!normalized.contains("INTO first_count, count, name"));
     assert!(squonk::parse_with(&normalized, squonk::ParseConfig::new(MySql)).is_ok());
     Ok(())
 }

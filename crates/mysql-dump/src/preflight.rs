@@ -21,7 +21,7 @@ use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, routing_reference};
 use crate::session::{SessionSetup, SessionState, replication_position};
-use crate::stored_routine::analyze_stored_routine;
+use crate::stored_routine::{analyze_stored_routine, stored_object_analysis};
 use crate::table::{alter_table_database_references, table_database_references};
 use crate::view::view_statement_references;
 
@@ -565,6 +565,10 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 Some,
             )?
         } else {
+            // Trigger and event bodies assign `SELECT … INTO` locals just as
+            // routines do, which Squonk cannot read. The mask keeps offsets.
+            let masked = stored_object_analysis(statement);
+            let statement = masked.as_deref().unwrap_or(statement);
             if validate_stored_object_effects(statement).is_ok() {
                 if let Some(database) = active {
                     callers.extend(caller(statement).map(|caller| (database.to_owned(), caller)));
