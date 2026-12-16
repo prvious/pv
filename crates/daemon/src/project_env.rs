@@ -469,7 +469,7 @@ fn maybe_resolve_project_php_track(
 
     if php.is_none()
         && project.php_runtime.track.is_none()
-        && !paths.downloads().join("manifest.json").exists()
+        && !ArtifactManifestCache::for_machine(paths)?.path().exists()
         && global.is_none()
     {
         return Ok(None);
@@ -582,7 +582,8 @@ fn selected_project_php_track(
 ) -> Result<String> {
     let selector = php.and_then(config::PhpConfig::version_selector);
     let fallback = if selector.is_some()
-        || (!paths.downloads().join("manifest.json").exists() && global_version_selector.is_none())
+        || (!ArtifactManifestCache::for_machine(paths)?.path().exists()
+            && global_version_selector.is_none())
     {
         project.php_runtime.track.as_deref()
     } else {
@@ -786,7 +787,7 @@ fn resolved_project_resource_track(
 }
 
 fn load_cached_artifact_manifest(paths: &PvPaths) -> Result<ArtifactManifest> {
-    let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
+    let manifest = ArtifactManifestCache::for_machine(paths)?.load_cached()?;
     for warning in manifest.warnings() {
         structured_log::artifact_manifest_warning(paths, warning);
     }

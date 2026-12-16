@@ -361,6 +361,7 @@ pub fn manifest_with_resources(resources: &[Value]) -> String {
 pub fn manifest_document(resources: &[Value]) -> Value {
     json!({
         "schema_version": 1,
+        "channel": "stable",
         "minimum_pv_version": "0.1.0",
         "resources": resources,
     })
@@ -382,7 +383,12 @@ pub fn manifest_track(name: &str, artifacts: &[&FixtureArtifact]) -> Value {
     json!({"name": name, "artifacts": entries})
 }
 
-fn published_at_for(version: &str) -> &'static str {
+pub fn seed_publication_time(path: &Utf8Path, published_at: &str) -> anyhow::Result<()> {
+    pv_fs::write_creating_parents(&path.join(crate::install::PUBLICATION_TIME), published_at)?;
+    Ok(())
+}
+
+pub fn published_at_for(version: &str) -> &'static str {
     match version {
         "1.0.0-pv1" => "2026-05-25T16:30:00Z",
         "1.0.1-pv1" => "2026-05-26T16:00:00Z",

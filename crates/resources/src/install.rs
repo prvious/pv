@@ -6,12 +6,20 @@ use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 
 use crate::{
-    ArtifactVersion, ManifestArtifact, ResourceAdapter, ResourceName, ResourcesError, Result,
-    TrackName,
+    ArtifactVersion, ManifestArtifact, PublishedAt, ResourceAdapter, ResourceName, ResourcesError,
+    Result, TrackName,
 };
 use pv_fs as fs;
 
 static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) const PUBLICATION_TIME: &str = ".pv-published-at";
+
+// The other channel may never have listed the installed build. Keep its ordering
+// key with the release so switching the current pointer also restores the key.
+pub(crate) fn is_older(artifact: &ManifestArtifact, current: &Utf8Path) -> Result<bool> {
+    let published_at = fs::read_to_string(&current.join(PUBLICATION_TIME))?;
+    Ok(artifact.published_at() < &PublishedAt::parse(published_at)?)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtifactInstaller {
@@ -67,11 +75,22 @@ impl ArtifactInstaller {
         let releases_dir = track_dir.join("releases");
         let release_path = releases_dir.join(version.as_str());
         let exists = release_path.exists();
+        let mut previous_release = current_release_name(resource, &track_dir)?;
+        if let Some(previous) = &previous_release
+            && previous != version
+            && is_older(artifact, &releases_dir.join(previous.as_str()))?
+        {
+            return Err(ResourcesError::Downgrade {
+                resource: resource.to_string(),
+                track: track.to_string(),
+                installed: previous.to_string(),
+                candidate: version.to_string(),
+            });
+        }
         if !exists && archive.is_none() {
             return Ok(None);
         }
 
-        let mut previous_release = current_release_name(resource, &track_dir)?;
         let release_existed_before = exists && adapter.validate_installation(&release_path).is_ok();
         if !release_existed_before {
             if exists {
@@ -90,8 +109,13 @@ impl ArtifactInstaller {
             }
             fs::create_dir_all(&releases_dir)?;
             let staging_dir = staging_dir(&track_dir, version);
-            let result =
-                unpack_validate_and_promote(archive, &staging_dir, &release_path, adapter, version);
+            let result = unpack_validate_and_promote(
+                archive,
+                &staging_dir,
+                &release_path,
+                adapter,
+                artifact,
+            );
             let cleanup = fs::remove_dir_all_if_exists(&staging_dir);
             result?;
             cleanup?;
@@ -137,7 +161,7 @@ impl ArtifactInstaller {
         track: &TrackName,
         installed_version: &ArtifactVersion,
         current_artifact_path: &Utf8Path,
-    ) -> Result<()> {
+    ) -> Result<ArtifactInstall> {
         let track_dir = self
             .resources_dir
             .join(resource_name.as_str())
@@ -149,7 +173,15 @@ impl ArtifactInstaller {
             && current_artifact_path == expected_artifact_path
             && current_release.as_ref() == Some(installed_version)
         {
-            return Ok(());
+            return Ok(ArtifactInstall {
+                resource_name: resource_name.clone(),
+                track: track.clone(),
+                artifact_version: installed_version.clone(),
+                release_path: expected_artifact_path,
+                track_dir,
+                previous_release: current_release,
+                release_existed_before: true,
+            });
         }
 
         Err(ResourcesError::InvalidArtifactLayout {
@@ -240,12 +272,18 @@ fn unpack_validate_and_promote(
     staging_dir: &Utf8Path,
     release_path: &Utf8Path,
     adapter: &ResourceAdapter,
-    artifact_version: &ArtifactVersion,
+    artifact: &ManifestArtifact,
 ) -> Result<()> {
+    let artifact_version = artifact.artifact_version();
     fs::remove_dir_all_if_exists(staging_dir)?;
     fs::create_dir_all(staging_dir)?;
     let root = unpack_single_root_archive(archive_path, staging_dir)?;
     adapter.validate_installation(&root)?;
+    fs::write_with_mode(
+        &root.join(PUBLICATION_TIME),
+        &artifact.published_at().rfc3339(),
+        0o600,
+    )?;
     fs::rename(&root, release_path)?;
 
     if let Some(parent) = release_path.parent() {

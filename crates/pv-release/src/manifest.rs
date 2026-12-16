@@ -114,6 +114,7 @@ pub(crate) fn generate_manifest(
         .collect::<crate::Result<Vec<_>>>()?;
     let manifest = ManifestJson {
         schema_version: 1,
+        channel: "stable",
         minimum_pv_version: manifest_minimum.as_str(),
         resources,
     };
@@ -125,6 +126,7 @@ pub(crate) fn generate_manifest(
 #[derive(Serialize)]
 struct ManifestJson<'a> {
     schema_version: u64,
+    channel: &'a str,
     minimum_pv_version: &'a str,
     resources: Vec<ManifestResourceJson<'a>>,
 }

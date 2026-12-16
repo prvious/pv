@@ -4,6 +4,7 @@ expression: stable_manifest
 ---
 {
   "schema_version": 1,
+  "channel": "stable",
   "minimum_pv_version": "0.1.0",
   "resources": [
     {

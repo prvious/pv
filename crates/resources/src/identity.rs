@@ -121,6 +121,12 @@ impl Sha256Digest {
 }
 
 impl PublishedAt {
+    pub(crate) fn rfc3339(&self) -> String {
+        self.0
+            .format(&Rfc3339)
+            .expect("the publication time was parsed as RFC 3339")
+    }
+
     pub fn parse(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         let parsed = OffsetDateTime::parse(&value, &Rfc3339)

@@ -8,7 +8,7 @@ use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ManifestPolicy, ResourceName,
     TargetPlatform, TrackName, TrackSelector,
 };
-use state::{Database, PortOwner, PvPaths, app_release};
+use state::{Database, PortOwner, PvPaths, ReleaseChannel, app_release};
 
 use super::{ca, daemon as daemon_command, dns};
 use super::{pv_paths, with_resource_http_client};
@@ -58,7 +58,11 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
         Line::field("Ensured PV state layout: ", paths.root()),
     )?;
     install_command_shims(environment, &paths)?;
-    let plan = refresh_setup_artifact_manifest(&paths, context)?;
+    let channel = args.channel.unwrap_or(ReleaseChannel::load(&paths)?);
+    let plan = refresh_setup_artifact_manifest(&paths, channel, context)?;
+    if args.channel.is_some() {
+        channel.save(&paths)?;
+    }
 
     let helper_installation_required = helper_to_install(environment, &paths)?.is_some();
     if args.non_interactive && helper_installation_required {
@@ -137,10 +141,11 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
 
 fn refresh_setup_artifact_manifest(
     paths: &PvPaths,
+    channel: ReleaseChannel,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<SetupPlan> {
-    let cache = ArtifactManifestCache::new(paths.downloads());
-    let manifest_url = resources::default_artifact_manifest_url();
+    let cache = ArtifactManifestCache::for_channel(paths.downloads(), channel);
+    let manifest_url = resources::endpoint::artifact_manifest_url(channel);
 
     let refresh = with_resource_http_client(context.environment, |client| {
         cache.refresh(ManifestPolicy::AllowCached, manifest_url, client)

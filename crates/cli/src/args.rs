@@ -202,6 +202,9 @@ pub(crate) struct CompletionsArgs {
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct SetupArgs {
+    #[arg(long, help = "Select the stable or beta release channel")]
+    pub(crate) channel: Option<state::ReleaseChannel>,
+
     #[arg(long, help = "Accept PV-owned setup confirmations")]
     pub(crate) yes: bool,
 
@@ -223,6 +226,13 @@ pub(crate) struct UninstallArgs {
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct UpdateArgs {
+    #[arg(
+        long,
+        conflicts_with = "check",
+        help = "Switch this machine to stable or beta"
+    )]
+    pub(crate) channel: Option<state::ReleaseChannel>,
+
     #[arg(long, help = "Check for updates without applying them")]
     pub(crate) check: bool,
 

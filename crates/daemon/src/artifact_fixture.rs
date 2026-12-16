@@ -7,7 +7,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use resources::testing::{FixtureArtifact, fixture_executable, single_track};
+use resources::testing::{
+    FixtureArtifact, fixture_executable, published_at_for, seed_publication_time, single_track,
+};
 use rustix::fs::{Mode, fchmod};
 use serde_json::Value;
 use state::{Database, PvPaths, fs};
@@ -85,6 +87,7 @@ pub(crate) fn seed_release<T>(
         .join("releases")
         .join(version);
     let installed = install(&release)?;
+    seed_publication_time(&release, published_at_for(version))?;
     Database::open(paths)?
         .record_managed_resource_track_installed(resource, track, version, &release)?;
     Ok(installed)
