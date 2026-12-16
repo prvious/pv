@@ -37,7 +37,7 @@ pub use routine::{
     RoutineSkips, routine_reference,
 };
 pub use routing::{RoutingAction, RoutingError, RoutingReference, routing_reference};
-pub use session::{SessionError, SessionSetup, session_setup};
+pub use session::{SessionError, SessionSetup, SessionState};
 pub use stored_routine::{
     StoredRoutineAnalysis, StoredRoutineError, analyze_stored_routine,
     normalize_stored_routine_for_analysis,

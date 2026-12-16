@@ -196,9 +196,11 @@ fn temporary_table_drop_is_analyzed_without_changing_output()
 }
 
 #[test]
-fn keyword_token_table_aliases_are_supported() -> Result<(), Box<dyn std::error::Error>> {
+fn static_routine_statements_are_analyzed() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
         "CREATE PROCEDURE p() BEGIN DELETE t FROM admin.t t; END$$",
+        // The INSERT after a subquery condition is not a SELECT ... INTO target.
+        "CREATE PROCEDURE p() BEGIN IF EXISTS (SELECT 1 FROM t) THEN INSERT INTO audit VALUES (1); END IF; END$$",
         "CREATE PROCEDURE p() BEGIN INSERT t VALUES (1); END$$",
         "CREATE PROCEDURE p() BEGIN INSERT IGNORE t VALUES (1); END$$",
         "CREATE PROCEDURE p() BEGIN INSERT LOW_PRIORITY t VALUES (1); END$$",

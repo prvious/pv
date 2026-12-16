@@ -15,7 +15,8 @@ pub enum HeaderError {
 }
 
 /// Read the optional database name from the leading `mysqldump` or phpMyAdmin
-/// comments. Reads at most 64 KiB, stopping at the first non-comment line.
+/// comments. Reads at most 64 KiB, stopping at the first line that is neither a
+/// comment nor connection setup.
 pub fn source_database_header(input: impl Read) -> Result<Option<String>, HeaderError> {
     let mut reader = BufReader::new(input.take(MAX_HEADER_BYTES));
     let mut database: Option<String> = None;
@@ -37,6 +38,10 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
             continue;
         }
         let Some(comment) = trimmed.strip_prefix(b"--") else {
+            // phpMyAdmin writes its connection setup before the database comment.
+            if connection_setup(trimmed) {
+                continue;
+            }
             break;
         };
         if !comment.is_empty() && !comment[0].is_ascii_whitespace() {
@@ -66,4 +71,11 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
         database = Some(candidate);
     }
     Ok(database)
+}
+
+fn connection_setup(line: &[u8]) -> bool {
+    let line = line.to_ascii_uppercase();
+    line.starts_with(b"SET ")
+        || line.starts_with(b"START TRANSACTION")
+        || (line.starts_with(b"/*!") && line.windows(5).any(|word| word == b" SET "))
 }

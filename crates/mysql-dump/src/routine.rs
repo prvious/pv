@@ -34,7 +34,8 @@ pub struct RoutineReference {
     pub name_span: Range<usize>,
 }
 
-/// Decoded source database and routine name, compared case-sensitively.
+/// Decoded source database and routine name. Routine names match without
+/// regard to case, as in MySQL; database names match exactly.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RoutineName {
     pub database: String,
@@ -62,7 +63,12 @@ impl RoutineSkips {
     pub fn new(requested: impl IntoIterator<Item = RoutineName>) -> Result<Self, RoutineSkipError> {
         let mut skips = Self::default();
         for name in requested {
-            if !skips.requested.insert(name.clone()) {
+            if skips
+                .requested
+                .iter()
+                .any(|requested| same_routine(requested, &name))
+                || !skips.requested.insert(name.clone())
+            {
                 return Err(RoutineSkipError::Duplicate {
                     database: name.database,
                     name: name.name,
@@ -92,14 +98,17 @@ impl RoutineSkips {
             database: database.to_owned(),
             name: reference.name.clone(),
         };
-        if self.requested.contains(&name) {
-            if reference.action == RoutineAction::Create {
-                self.seen.insert(name);
-            }
-            Ok(true)
-        } else {
-            Ok(false)
+        let Some(requested) = self
+            .requested
+            .iter()
+            .find(|requested| same_routine(requested, &name))
+        else {
+            return Ok(false);
+        };
+        if reference.action == RoutineAction::Create {
+            self.seen.insert(requested.clone());
         }
+        Ok(true)
     }
 
     /// Validate every requested name and return the names for the import plan.
@@ -110,6 +119,10 @@ impl RoutineSkips {
         }
         Ok(self.requested.into_iter().collect())
     }
+}
+
+fn same_routine(left: &RoutineName, right: &RoutineName) -> bool {
+    left.database == right.database && left.name.to_lowercase() == right.name.to_lowercase()
 }
 
 #[derive(Debug, Error)]

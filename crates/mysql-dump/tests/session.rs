@@ -1,4 +1,8 @@
-use mysql_dump::{Frame, SessionError, SessionSetup, scan, session_setup};
+use mysql_dump::{Frame, SessionError, SessionSetup, SessionState, scan};
+
+fn session_setup(source: &str) -> Result<Option<SessionSetup>, SessionError> {
+    SessionState::default().setup(source)
+}
 
 #[test]
 fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
@@ -51,6 +55,11 @@ fn server_scope_and_unsafe_expressions_fail_preflight() {
         "SET character_set_client = gbk;",
         "SET collation_connection = gbk_chinese_ci;",
         "SET sql_mode=@OLD_SQL_MODE, foreign_key_checks=0;",
+        "SET NAMES gbk;",
+        "SET NAMES utf8mb4 COLLATE gbk_chinese_ci;",
+        "SET CHARACTER SET gbk;",
+        "SET character_set_client='gbk';",
+        "SET @old_mode=@@time_zone, sql_mode=@old_mode;",
     ] {
         assert!(
             matches!(session_setup(source), Err(SessionError::UnsafeSetup)),
@@ -62,20 +71,13 @@ fn server_scope_and_unsafe_expressions_fail_preflight() {
 #[test]
 fn generated_plain_dump_session_setup_is_covered() -> Result<(), Box<dyn std::error::Error>> {
     let source = include_str!("../../../it/fixtures/mysql-import/8.4.9/plain.sql");
+    // Every restore, including SQL mode between routines and the final reset,
+    // brings back a value the dump saved earlier in the same session.
+    let mut session = SessionState::default();
     let mut checked = 0;
     for line in source.lines() {
         if line.starts_with("/*!") && line.contains(" SET ") && line.trim_end().ends_with(';') {
-            let expected = if line.contains("SET SQL_MODE=@OLD_SQL_MODE")
-                || line.contains("SET sql_mode              = @saved_sql_mode")
-            {
-                SessionSetup::Skip
-            } else {
-                SessionSetup::Keep
-            };
-            assert!(
-                matches!(session_setup(line), Ok(Some(actual)) if actual == expected),
-                "{line}"
-            );
+            assert_eq!(session.setup(line), Ok(Some(SessionSetup::Keep)), "{line}");
             checked += 1;
         }
     }

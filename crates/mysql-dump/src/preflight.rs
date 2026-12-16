@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
-use squonk::dialect::{BuiltinDialect, tokenize_with_builtin};
-use squonk::tokenizer::Token;
+use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
+use squonk::tokenizer::{Token, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
 use crate::insert::large_insert_references;
@@ -18,10 +18,10 @@ use crate::reference::{
 };
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{
-    RoutineAction, RoutineName, RoutineSkipError, RoutineSkips, routine_reference,
+    RoutineAction, RoutineKind, RoutineName, RoutineSkipError, RoutineSkips, routine_reference,
 };
 use crate::routing::{RoutingAction, routing_reference};
-use crate::session::{SessionSetup, session_setup};
+use crate::session::{SessionSetup, SessionState};
 use crate::stored_routine::analyze_stored_routine;
 use crate::table::table_database_references;
 use crate::view::view_statement_references;
@@ -108,6 +108,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     let mut active_database = header_database.map(str::to_owned);
     let mapped_databases = targets.keys().cloned().collect::<BTreeSet<_>>();
     let mut skips = RoutineSkips::new(requested_skips)?;
+    let mut session = SessionState::default();
     let mut plan = ImportPlan {
         edits: Vec::new(),
         used_source_databases: BTreeSet::new(),
@@ -124,6 +125,17 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             let (prefix, references) =
                 large_insert_references(inspect_source, range.clone(), &delimiter)
                     .map_err(|error| unsupported(range.start, error))?;
+            let (_, trivia) = tokenize_with_builtin_trivia(&prefix, BuiltinDialect::MySql)
+                .map_err(|error| PreflightError::Tokenize {
+                    offset: range.start,
+                    message: error.to_string(),
+                })?;
+            if unchecked_executable_comment(&block_comments(&prefix, &trivia)) {
+                return Err(unsupported(
+                    range.start,
+                    "executable comment for a MySQL version newer than 8.4",
+                ));
+            }
             if active_database.as_deref().is_some_and(is_system_database) {
                 if let Some(reference) = references
                     .databases
@@ -162,14 +174,16 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         let source = std::str::from_utf8(&source).map_err(|_| PreflightError::InvalidUtf8 {
             offset: range.start,
         })?;
-        let tokens = tokenize_with_builtin(source, BuiltinDialect::MySql).map_err(|error| {
-            PreflightError::Tokenize {
+        let (tokens, trivia) = tokenize_with_builtin_trivia(source, BuiltinDialect::MySql)
+            .map_err(|error| PreflightError::Tokenize {
                 offset: range.start,
                 message: error.to_string(),
-            }
-        })?;
+            })?;
         let text =
             |token: &Token| source.get(token.span.start() as usize..token.span.end() as usize);
+        let comments = block_comments(source, &trivia);
+        let unchecked_body = unchecked_executable_comment(&comments);
+        let version_gated = comments.iter().any(|comment| comment.starts_with("/*!"));
         let word = |index: usize, expected: &str| {
             tokens
                 .get(index)
@@ -183,6 +197,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             let routing = routing_reference(source)
                 .map_err(|error| unsupported(range.start, error))?
                 .ok_or_else(|| unsupported(range.start, "unrecognized database routing"))?;
+            // Whether a version-gated `USE` runs depends on the server, so the
+            // database later statements belong to would be a guess.
+            if unchecked_body || (routing.action == RoutingAction::Use && version_gated) {
+                return Err(unsupported(range.start, "version-gated database routing"));
+            }
             if routing.action == RoutingAction::Use {
                 active_database = Some(routing.name.clone());
             }
@@ -234,8 +253,17 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.edits.push(Edit::Skip(range));
             return Ok(());
         }
+        if unchecked_body {
+            return Err(unsupported(
+                range.start,
+                "executable comment for a MySQL version newer than 8.4",
+            ));
+        }
         if word(0, "SET") {
-            match session_setup(source).map_err(|error| unsupported(range.start, error))? {
+            match session
+                .setup(source)
+                .map_err(|error| unsupported(range.start, error))?
+            {
                 Some(SessionSetup::Skip) => plan.edits.push(Edit::Skip(range)),
                 Some(SessionSetup::Keep) => {}
                 None => return Err(unsupported(range.start, "unsupported SET statement")),
@@ -247,6 +275,42 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             return Ok(());
         }
         let active = active_database.as_deref();
+        let transaction = (word(0, "START") && word(1, "TRANSACTION"))
+            || word(0, "COMMIT")
+            || word(0, "ROLLBACK")
+            || (word(0, "UNLOCK") && word(1, "TABLES"));
+        if transaction && tokens.len() <= 3 {
+            // These name no objects, so they need no database.
+            validate_statement_effects(source).map_err(|error| unsupported(range.start, error))?;
+            return Ok(());
+        }
+        // MySQL resolves an unqualified `DROP FUNCTION` to a server-wide loadable
+        // function before a stored one, so qualify it with the mapped database.
+        let function_drop = match &routine {
+            Some(routine)
+                if routine.action == RoutineAction::Drop
+                    && routine.kind == RoutineKind::Function
+                    && routine.database.is_none() =>
+            {
+                let database = active.ok_or(PreflightError::MissingDatabase {
+                    offset: range.start,
+                })?;
+                let target = target_for(database, targets)?;
+                let expected =
+                    source
+                        .get(routine.name_span.clone())
+                        .ok_or(PreflightError::InvalidSpan {
+                            offset: range.start,
+                        })?;
+                Some(Edit::Patch(Patch {
+                    range: range.start + routine.name_span.start as u64
+                        ..range.start + routine.name_span.end as u64,
+                    expected: expected.as_bytes().to_vec(),
+                    replacement: format!("`{target}`.{expected}").into_bytes(),
+                }))
+            }
+            _ => None,
+        };
         let mut patches = if let Some(routine) = routine
             && routine.action == RoutineAction::Create
         {
@@ -347,6 +411,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 Some,
             )?
         };
+        patches.extend(function_drop);
         patches.sort_by_key(|edit| match edit {
             Edit::Patch(patch) => patch.range.start,
             Edit::Skip(range) => range.start,
@@ -356,6 +421,24 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     })?;
     plan.skipped_routines = skips.finish()?;
     Ok(plan)
+}
+
+fn block_comments<'a>(source: &'a str, trivia: &TriviaIndex) -> Vec<&'a str> {
+    trivia
+        .all()
+        .iter()
+        .filter(|run| run.kind() == TriviaKind::BlockComment)
+        .filter_map(|run| source.get(run.span().start() as usize..run.span().end() as usize))
+        .collect()
+}
+
+/// MySQL runs a `/*!NNNNN ... */` body on servers at least that new. The parser
+/// drops bodies above MySQL 8.4 as one whole comment, so a MySQL 9 server would
+/// run SQL this check never saw.
+fn unchecked_executable_comment(comments: &[&str]) -> bool {
+    comments
+        .iter()
+        .any(|comment| comment.starts_with("/*!") && comment.ends_with("*/"))
 }
 
 fn require_source(
