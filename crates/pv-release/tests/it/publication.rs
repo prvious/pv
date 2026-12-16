@@ -1,21 +1,19 @@
-use crate::{digest_and_size, snapshot_settings, write_archive, write_file};
+use crate::{digest_and_size, sha256, snapshot_settings, write_archive, write_file};
 use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_release::ReleaseError;
-use pv_release::publication::{PublicationRequest, prepare_publication};
-use resources::{ArtifactManifest, ArtifactPlatform, TargetPlatform};
-use serde_json::{Value, json};
+use pv_release::publication::{
+    PublicationRequest, prepare_publication, validate_resource_candidate,
+};
+use resources::{ArtifactManifest, ReleaseChannel, TargetPlatform};
+use serde_json::Value;
 use std::iter;
 use std::process::{Command, Output};
 
 const DARWIN: [&str; 2] = ["darwin-arm64", "darwin-amd64"];
-const NATIVE: [ArtifactPlatform; 2] = [
-    ArtifactPlatform::Native(TargetPlatform::DarwinArm64),
-    ArtifactPlatform::Native(TargetPlatform::DarwinAmd64),
-];
-const VERSIONED_KEY: &str = "manifests/runs/123456789/manifest.json";
+const NATIVE: [TargetPlatform; 2] = [TargetPlatform::DarwinArm64, TargetPlatform::DarwinAmd64];
 
 #[test]
 fn publication_stage_rekeys_flat_archives_and_writes_upload_plan() -> Result<()> {
@@ -32,14 +30,11 @@ fn publication_stage_rekeys_flat_archives_and_writes_upload_plan() -> Result<()>
         originals.push((platform, fs_err::read(archive)?, fs_err::read(record)?));
     }
 
-    stage_and_read_manifest(&request, &NATIVE)?;
+    stage_and_read_manifest(&request)?;
     let stage = &request.stage;
     for (platform, archive, record) in originals {
         let key = format!("resources/redis/8.2/8.2.1-pv1/{platform}/redis-8.2.1-pv1-{platform}");
-        assert_eq!(
-            fs_err::read(stage.join(format!("archives/{key}.tar.gz")))?,
-            archive
-        );
+        assert_eq!(fs_err::read(stage.join(format!("{key}.tar.gz")))?, archive);
         assert_eq!(
             fs_err::read(stage.join(format!("records/{key}.json")))?,
             record
@@ -55,9 +50,9 @@ fn publication_stage_merges_published_records_revocations_and_candidates() -> Re
     let (_tempdir, request) = publication_fixture()?;
     write_redis(&request, &DARWIN, RedisRecord::Replacement)?;
     write_redis(&request, &["darwin-arm64"], RedisRecord::Published)?;
-    revoke_redis(&request, "darwin-arm64", Some("8.2.2-pv1"))?;
-    let stable_manifest = stage_and_read_manifest(&request, &NATIVE)?;
-    assert_snapshot!(stable_manifest);
+    revoke_redis(&request, "darwin-arm64")?;
+    let candidate = stage_and_read_manifest(&request)?;
+    assert_snapshot!(candidate);
 
     Ok(())
 }
@@ -72,10 +67,8 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
 
     let mut manifests = Vec::new();
     for attempt in [1, 2] {
-        request.versioned_manifest_key =
-            format!("manifests/runs/123456789/987654321/{attempt}/manifest.json");
         request.stage = tempdir.path().join(format!("stage-{attempt}"));
-        prepare_publication(&request, &NATIVE)?;
+        prepare_publication(&request)?;
 
         let plan: Value = serde_json::from_str(&fs_err::read_to_string(
             request.stage.join("publication-plan.json"),
@@ -88,13 +81,8 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
             .iter()
             .chain(iter::once(&plan["versioned_manifest"]))
         {
-            let path = object["local_path"]
-                .as_str()
-                .context("missing local path")?;
-            let key = object["object_key"]
-                .as_str()
-                .context("missing object key")?;
-            let output = upload_to_test_bucket(&bucket, &request.stage.join(path), key)?;
+            let key = object.as_str().context("missing object key")?;
+            let output = upload_to_test_bucket(&bucket, &request.stage.join(key), key)?;
             assert!(
                 output.status.success(),
                 "{key}: {}",
@@ -103,7 +91,7 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
         }
 
         manifests.push(fs_err::read_to_string(
-            bucket.join(&request.versioned_manifest_key),
+            bucket.join(plan["versioned_manifest"].as_str().unwrap()),
         )?);
     }
     assert_eq!(manifests[0], manifests[1]);
@@ -117,10 +105,8 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
     assert_ne!(different_bytes, original_bytes);
     write_file(&record, &different_bytes)?;
 
-    request.versioned_manifest_key =
-        "manifests/runs/123456789/987654321/3/manifest.json".to_owned();
     request.stage = tempdir.path().join("stage");
-    let error = prepare_publication(&request, &NATIVE).unwrap_err();
+    let error = prepare_publication(&request).unwrap_err();
     assert_eq!(
         error,
         ReleaseError::ImmutablePublicationObjectExists {
@@ -158,7 +144,10 @@ aws() {
     case "$operation" in
         put-object)
             if [ "${condition:-}" = '*' ] && [ -e "$object" ]; then
-                printf '%s\n' 'PreconditionFailed' >&2
+                case "$key" in
+                    records/*) echo 'An error occurred (ObjectLockedByBucketPolicy) 409' >&2 ;;
+                    *) echo 'PreconditionFailed' >&2 ;;
+                esac
                 return 1
             fi
             mkdir -p "$(dirname "$object")"
@@ -191,8 +180,8 @@ source "$@"
 fn publication_stage_allows_configured_native_platform_subset() -> Result<()> {
     let (_tempdir, request) = publication_fixture()?;
     write_redis(&request, &["darwin-arm64"], RedisRecord::Candidate)?;
-    let stable_manifest = stage_and_read_manifest(&request, &NATIVE[..1])?;
-    assert_snapshot!(stable_manifest);
+    let candidate = stage_and_read_manifest(&request)?;
+    assert_snapshot!(candidate);
     Ok(())
 }
 
@@ -205,7 +194,7 @@ fn publication_stage_requires_one_source_archive_per_candidate() -> Result<()> {
         .join("downloaded-artifact")
         .join(name);
     let reject = || {
-        let error = prepare_publication(&request, &NATIVE).unwrap_err();
+        let error = prepare_publication(&request).unwrap_err();
         assert!(!request.stage.exists());
         error
     };
@@ -222,98 +211,36 @@ fn publication_stage_requires_one_source_archive_per_candidate() -> Result<()> {
 }
 
 #[test]
-fn publication_stage_rejects_colliding_manifest_keys_before_write() -> Result<()> {
-    let archive_key =
-        "resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.tar.gz";
-    let record_key =
-        "records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json";
-    let cases = [
-        (
-            "reserved stable key",
-            VERSIONED_KEY,
-            "records/manifest.json",
-        ),
-        (
-            "versioned key is a candidate record",
-            record_key,
-            "manifest.json",
-        ),
-        (
-            "versioned key is the publication plan",
-            "publication-plan.json",
-            "manifest.json",
-        ),
-        (
-            "stable and versioned keys match",
-            "manifest.json",
-            "manifest.json",
-        ),
-        (
-            "versioned key is a candidate archive",
-            archive_key,
-            "manifest.json",
-        ),
-        (
-            "stable key outside the manifest entrypoint",
-            VERSIONED_KEY,
-            archive_key,
-        ),
-    ];
-    let mut outcomes = Vec::new();
-
-    for (case, versioned_key, stable_key) in cases {
-        let (_tempdir, mut request) = publication_fixture()?;
-        write_redis(&request, &DARWIN, RedisRecord::Candidate)?;
-        request.versioned_manifest_key = versioned_key.to_owned();
-        request.stable_manifest_key = stable_key.to_owned();
-        let error = prepare_publication(&request, &NATIVE).unwrap_err();
-
-        for key in [versioned_key, stable_key, "publication-plan.json"] {
-            assert!(
-                !request.stage.join(key).exists(),
-                "{case}: `{key}` was written before the keys were rejected"
-            );
+fn promotion_requires_defaults_on_each_target_and_honors_withdrawals() -> Result<()> {
+    let mut errors = Vec::new();
+    for withdrawn in [false, true] {
+        let (_tempdir, request) = publication_fixture()?;
+        if withdrawn {
+            write_redis(&request, &DARWIN, RedisRecord::Published)?;
+            revoke_redis(&request, "darwin-amd64")?;
+        } else {
+            write_redis(&request, &["darwin-arm64"], RedisRecord::Candidate)?;
         }
-        outcomes.push((case, error));
+        let candidate = stage_and_read_manifest(&request)?;
+        validate_resource_candidate(&candidate, &request.defaults, &NATIVE[..1])?;
+        errors
+            .push(validate_resource_candidate(&candidate, &request.defaults, &NATIVE).unwrap_err());
     }
-
-    assert_debug_snapshot!(outcomes);
-
+    assert_debug_snapshot!(errors);
     Ok(())
 }
 
 #[test]
-fn publication_stage_rejects_public_manifest_missing_native_platform_before_write() -> Result<()> {
-    let (_tempdir, request) = publication_fixture()?;
-    write_redis(&request, &["darwin-arm64"], RedisRecord::Candidate)?;
-    let error = prepare_publication(&request, &NATIVE).unwrap_err();
-    assert_debug_snapshot!(error);
-    assert!(!request.stage.exists());
-
-    Ok(())
-}
-
-#[test]
-fn publication_stage_rejects_public_manifest_with_only_revoked_native_platform() -> Result<()> {
-    let (_tempdir, request) = publication_fixture()?;
-    write_redis(&request, &DARWIN, RedisRecord::Published)?;
-    revoke_redis(&request, "darwin-amd64", None)?;
-    let error = prepare_publication(&request, &NATIVE).unwrap_err();
-    assert_debug_snapshot!(error);
-    assert!(!request.stage.join("manifest.json").exists());
-
-    Ok(())
-}
-
-#[test]
-fn publication_stage_rejects_non_default_native_track_missing_platform() -> Result<()> {
+fn promotion_uses_saved_defaults_and_allows_an_incomplete_optional_track() -> Result<()> {
     let (_tempdir, request) = publication_fixture()?;
     write_redis(&request, &DARWIN, RedisRecord::Candidate)?;
     write_redis(&request, &["darwin-arm64"], RedisRecord::OtherTrack)?;
-    let error = prepare_publication(&request, &NATIVE).unwrap_err();
-    assert_debug_snapshot!(error);
-    assert!(!request.stage.join("manifest.json").exists());
-
+    let candidate = stage_and_read_manifest(&request)?;
+    write_file(
+        &request.defaults,
+        "[[resource]]\nname = \"redis\"\ndefault_track = \"7.2\"\n",
+    )?;
+    validate_resource_candidate(&candidate, &request.defaults, &NATIVE)?;
     Ok(())
 }
 
@@ -324,21 +251,19 @@ fn publication_fixture() -> Result<(Utf8TempDir, PublicationRequest)> {
         source_archives: root.join("source-archives"),
         candidate_records: root.join("candidate-records"),
         published_records: root.join("published-records"),
-        published_revocations: root.join("published-revocations"),
+        withdrawals: root.join("withdrawn.toml"),
         defaults: root.join("default-tracks.toml"),
         stage: root.join("stage"),
         base_url: "https://artifacts.example.test".to_owned(),
-        versioned_manifest_key: VERSIONED_KEY.to_owned(),
-        stable_manifest_key: "manifest.json".to_owned(),
     };
     for path in [
         &request.source_archives.join("downloaded-artifact"),
         &request.candidate_records,
         &request.published_records,
-        &request.published_revocations,
     ] {
         fs_err::create_dir_all(path)?;
     }
+    write_file(&request.withdrawals, "")?;
     write_file(
         &request.defaults,
         "[[resource]]\nname = \"redis\"\ndefault_track = \"8.2\"\n",
@@ -346,16 +271,21 @@ fn publication_fixture() -> Result<(Utf8TempDir, PublicationRequest)> {
     Ok((tempdir, request))
 }
 
-fn stage_and_read_manifest(
-    request: &PublicationRequest,
-    platforms: &[ArtifactPlatform],
-) -> Result<String> {
-    prepare_publication(request, platforms)?;
-    let versioned = fs_err::read_to_string(request.stage.join(VERSIONED_KEY))?;
-    let stable = fs_err::read_to_string(request.stage.join("manifest.json"))?;
-    assert_eq!(versioned, stable);
-    ArtifactManifest::parse(&stable)?;
-    Ok(stable)
+fn stage_and_read_manifest(request: &PublicationRequest) -> Result<String> {
+    prepare_publication(request)?;
+    let plan: Value = serde_json::from_str(&fs_err::read_to_string(
+        request.stage.join("publication-plan.json"),
+    )?)?;
+    let key = plan["versioned_manifest"]
+        .as_str()
+        .context("missing candidate key")?;
+    let candidate = fs_err::read_to_string(request.stage.join(key))?;
+    assert_eq!(
+        key,
+        format!("candidates/resources/{}.json", sha256(candidate.as_bytes()))
+    );
+    ArtifactManifest::parse_for_channel(&candidate, ReleaseChannel::Beta)?;
+    Ok(candidate)
 }
 
 enum RedisRecord {
@@ -431,26 +361,9 @@ fn write_redis(
     Ok(())
 }
 
-fn revoke_redis(
-    request: &PublicationRequest,
-    platform: &str,
-    replacement: Option<&str>,
-) -> Result<()> {
-    let mut revocation = json!({
-        "resource": "redis",
-        "track": "8.2",
-        "artifact_version": "8.2.1-pv1",
-        "platform": platform,
-        "reason": "bad package",
-        "revoked_at": "2026-06-08T14:00:00Z",
-    });
-    if let Some(replacement) = replacement {
-        revocation["replacement_artifact_version"] = json!(replacement);
-    }
+fn revoke_redis(request: &PublicationRequest, platform: &str) -> Result<()> {
     write_file(
-        &request
-            .published_revocations
-            .join(format!("redis-8.2.1-pv1-{platform}.json")),
-        revocation.to_string(),
+        &request.withdrawals,
+        format!(r#""redis:8.2:8.2.1-pv1:{platform}" = "bad package""#),
     )
 }

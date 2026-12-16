@@ -20,7 +20,7 @@ mkdir -p "$HOME" "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
 "release/artifacts/recipes/$PV_RECIPE_RESOURCE/build.sh"
 
 cargo run --locked -p pv-release -- generate-manifest \
-  --records "$PV_ARTIFACT_RECORD_DIR" --revocations release/artifacts/revocations \
+  --records "$PV_ARTIFACT_RECORD_DIR" \
   --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
   --base-url https://artifacts.example.test
 

@@ -146,10 +146,6 @@ struct RawArtifact {
     _revoked: bool,
     #[serde(rename = "revocation_reason")]
     _revocation_reason: Option<String>,
-    #[serde(default, rename = "revoked_at")]
-    _revoked_at: Option<String>,
-    #[serde(default, rename = "replacement_artifact_version")]
-    _replacement_artifact_version: Option<String>,
     #[serde(default, rename = "provenance")]
     _provenance: Option<RawProvenance>,
 }
@@ -323,15 +319,6 @@ impl ArtifactManifest {
             TrackSelector::Latest => Ok(&resource.default_track),
             TrackSelector::Track(track) => resource.track(track.as_str()).map(|track| &track.name),
         }
-    }
-
-    pub fn resource_tracks(&self) -> impl Iterator<Item = (&ResourceName, &TrackName)> + '_ {
-        self.resources.iter().flat_map(|resource| {
-            resource
-                .tracks
-                .iter()
-                .map(|track| (&resource.name, &track.name))
-        })
     }
 
     fn parse_metadata(
