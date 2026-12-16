@@ -210,13 +210,14 @@ fn requested_dynamic_routine_omits_drop_and_create_frames() -> Result<(), Box<dy
 }
 
 #[test]
-fn routine_skips_match_decoded_source_names_exactly() -> Result<(), Box<dyn std::error::Error>> {
+fn routine_skips_match_databases_exactly_and_names_without_case()
+-> Result<(), Box<dyn std::error::Error>> {
     let statement = "CREATE FUNCTION `f`() RETURNS INT RETURN 1;";
     let reference = routine_reference(statement, b";")?.ok_or("missing function")?;
     for (database, name, expected) in [
         ("admin", "f", true),
         ("Admin", "f", false),
-        ("admin", "F", false),
+        ("admin", "F", true),
         ("other", "f", false),
         ("admin", "ff", false),
     ] {

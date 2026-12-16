@@ -135,6 +135,9 @@ fn each_server_scoped_statement_fails_before_rewrite() {
         "CREATE TABLE users (id INT) DATA DIRECTORY='/tmp';",
         "CREATE TEMPORARY TABLE users (id INT) ENGINE=FEDERATED CONNECTION='mysql://remote/db/t';",
         "INSERT INTO users VALUES (1) /*!50000 ON DUPLICATE KEY UPDATE id=LOAD_FILE('/tmp/x') */;",
+        "UPDATE users SET id = 1 /*!90700 , name = LOAD_FILE('/tmp/x') */ WHERE id = 2;",
+        "/*!80400 USE admin */;",
+        "SET NAMES gbk;",
     ] {
         assert!(
             matches!(
@@ -154,8 +157,7 @@ fn each_server_scoped_statement_fails_before_rewrite() {
 
 #[test]
 fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error::Error>> {
-    let source =
-        b"CREATE DATABASE admin;\nUSE admin;\nCREATE TABLE users (id INT);\nDROP DATABASE admin;\n";
+    let source = b"START TRANSACTION;\nCREATE DATABASE admin;\nUSE admin;\nCREATE TABLE users (id INT);\nDROP DATABASE admin;\nCOMMIT;\n";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     let plan = preflight_dump(
         Cursor::new(source),
@@ -167,6 +169,7 @@ fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let output = String::from_utf8(output)?;
+    assert!(output.starts_with("START TRANSACTION;"));
     assert!(output.contains("CREATE TABLE users"));
     assert!(!output.contains("CREATE DATABASE"));
     assert!(!output.contains("DROP DATABASE"));
@@ -174,19 +177,30 @@ fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error
 }
 
 #[test]
-fn trigger_drop_is_rewritten_to_its_mapped_database() -> Result<(), Box<dyn std::error::Error>> {
-    let source = b"USE admin; DROP TRIGGER IF EXISTS `admin`.`audit_trigger`;";
+fn object_drops_are_rewritten_to_their_mapped_database() -> Result<(), Box<dyn std::error::Error>> {
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(
-        Cursor::new(source),
-        &mut Cursor::new(source),
-        &targets,
-        None,
-        [],
-    )?;
-    let mut output = Vec::new();
-    write_transformed(Cursor::new(source), &mut output, plan.edits)?;
-    assert!(String::from_utf8(output)?.contains("DROP TRIGGER IF EXISTS `project_admin`"));
+    for (source, expected) in [
+        (
+            "USE admin; DROP TRIGGER IF EXISTS `admin`.`audit_trigger`;",
+            "DROP TRIGGER IF EXISTS `project_admin`.`audit_trigger`",
+        ),
+        // An unqualified name could drop a server-wide loadable function.
+        (
+            "USE admin; /*!50003 DROP FUNCTION IF EXISTS `total` */;",
+            "DROP FUNCTION IF EXISTS `project_admin`.`total`",
+        ),
+    ] {
+        let plan = preflight_dump(
+            Cursor::new(source),
+            &mut Cursor::new(source),
+            &targets,
+            None,
+            [],
+        )?;
+        let mut output = Vec::new();
+        write_transformed(Cursor::new(source), &mut output, plan.edits)?;
+        assert!(String::from_utf8(output)?.contains(expected), "{source}");
+    }
     Ok(())
 }
 

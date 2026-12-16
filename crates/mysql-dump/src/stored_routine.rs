@@ -265,13 +265,23 @@ fn mask_select_into(source: &str, delimiter: &[u8]) -> Result<String, StoredRout
         }
     }
 
-    let mut in_select = false;
+    // Parenthesis depth of the SELECT whose INTO list may follow. A SELECT ends
+    // at its statement's semicolon or at the parenthesis closing its subquery.
+    let mut select_depth = None;
+    let mut depth = 0usize;
     for (index, token) in tokens.iter().enumerate() {
         if matches!(token.kind, TokenKind::Punctuation(Punctuation::Semicolon)) {
-            in_select = false;
+            select_depth = None;
+        } else if matches!(token.kind, TokenKind::Punctuation(Punctuation::LParen)) {
+            depth += 1;
+        } else if matches!(token.kind, TokenKind::Punctuation(Punctuation::RParen)) {
+            depth = depth.saturating_sub(1);
+            if select_depth.is_some_and(|select| depth < select) {
+                select_depth = None;
+            }
         } else if token_is(source, *token, "SELECT") {
-            in_select = true;
-        } else if in_select && token_is(source, *token, "INTO") {
+            select_depth.get_or_insert(depth);
+        } else if select_depth.is_some() && token_is(source, *token, "INTO") {
             let start = token.span.start() as usize;
             let mut target_index = index + 1;
             let end = loop {
