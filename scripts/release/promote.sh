@@ -11,7 +11,20 @@ saved="$RUNNER_TEMP/candidate.json"
 stable="$RUNNER_TEMP/stable.json"
 aws s3api get-object --bucket "$R2_BUCKET" --endpoint-url "$R2_ENDPOINT" \
   --key "candidates/$KIND/$CANDIDATE.json" "$saved" >/dev/null
-target/debug/pv-release promote-candidate --kind "$KIND" --manifest "$saved" \
+# Check the two files a fresh stable install will actually use, including on rollback.
+if [ "$KIND" = app ]; then
+  catalog="$RUNNER_TEMP/resources.json"
+  aws s3api get-object --bucket "$R2_BUCKET" --endpoint-url "$R2_ENDPOINT" \
+    --key channels/stable/resources.json "$catalog" >/dev/null
+  set -- --stable-resources "$catalog"
+else
+  app="$RUNNER_TEMP/app.json"
+  read_app_channel stable "$app"
+  # Bootstrap resources before the first app promotion, using the tested beta app.
+  if [ ! -f "$app" ]; then read_app_channel beta "$app"; fi
+  set -- --app-version "$(jq -er '.version' "$app")"
+fi
+target/debug/pv-release promote-candidate --kind "$KIND" --manifest "$saved" "$@" \
   --targets "$(jq -r 'map(.platform) | join(",")' release/targets.json)" --output "$stable"
 
 if [ "$KIND" = app ]; then

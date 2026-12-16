@@ -1,7 +1,7 @@
 use anyhow::Context;
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
-use resources::{ReleaseChannel, TargetPlatform, app_update};
+use resources::{PvVersion, ReleaseChannel, TargetPlatform, app_update};
 use std::io::{self, Write};
 
 use crate::app::{AppOutput, WriteAppReleaseRecordRequest};
@@ -48,6 +48,10 @@ enum Command {
         kind: CandidateKind,
         #[arg(long)]
         manifest: Utf8PathBuf,
+        #[arg(long)]
+        stable_resources: Option<Utf8PathBuf>,
+        #[arg(long, value_parser = app_update::parse_version)]
+        app_version: Option<PvVersion>,
         #[arg(long)]
         output: Utf8PathBuf,
         #[arg(long, default_value = "release/artifacts/default-tracks.toml")]
@@ -104,6 +108,8 @@ pub fn run() -> anyhow::Result<()> {
         Command::PromoteCandidate {
             kind,
             manifest,
+            stable_resources,
+            app_version,
             output,
             defaults,
             withdrawals,
@@ -117,9 +123,24 @@ pub fn run() -> anyhow::Result<()> {
                         ReleaseChannel::Beta,
                     )?;
                     crate::app_publication::validate_app_targets(&candidate, &targets)?;
+                    let catalog =
+                        stable_resources.context("Promote stable resources before the app")?;
+                    crate::publication::validate_resource_candidate(
+                        &crate::files::read_to_string(&catalog)?,
+                        ReleaseChannel::Stable,
+                        candidate.version(),
+                        &defaults,
+                        &withdrawals,
+                        &targets,
+                    )
+                    .with_context(|| {
+                        format!("Stable resources must work with PV {}", candidate.version())
+                    })?;
                 }
                 CandidateKind::Resources => crate::publication::validate_resource_candidate(
                     &json,
+                    ReleaseChannel::Beta,
+                    &app_version.context("Missing app version for the resource catalog")?,
                     &defaults,
                     &withdrawals,
                     &targets,

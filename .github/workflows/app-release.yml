@@ -99,7 +99,7 @@ jobs:
     needs: [prepare, build]
     runs-on: ubuntu-24.04
     concurrency:
-      group: pv-app
+      group: pv-release
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10

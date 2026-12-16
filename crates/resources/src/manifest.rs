@@ -37,6 +37,7 @@ struct ManifestTrack {
 struct BlockedArtifact {
     metadata: ManifestArtifactMetadata,
     minimum_pv_version: PvVersion,
+    current_pv_version: PvVersion,
 }
 
 #[derive(Debug, Clone)]
@@ -229,7 +230,16 @@ impl ArtifactManifest {
     }
 
     pub fn parse_for_channel(json: &str, channel: ReleaseChannel) -> Result<Self> {
-        Self::parse_metadata(json, Some(&PvVersion::current()?), channel)
+        Self::parse_for_version(json, channel, &PvVersion::current()?)
+    }
+
+    /// Select resources as the app that will use the catalog after promotion.
+    pub fn parse_for_version(
+        json: &str,
+        channel: ReleaseChannel,
+        version: &PvVersion,
+    ) -> Result<Self> {
+        Self::parse_metadata(json, Some(version), channel)
     }
 
     /// Validates a manifest for publication independently of the publishing tool's version.
@@ -535,6 +545,7 @@ impl ManifestTrack {
                 blocked_artifacts.push(BlockedArtifact {
                     metadata,
                     minimum_pv_version,
+                    current_pv_version: current.clone(),
                 });
                 continue;
             }
@@ -569,19 +580,18 @@ impl ManifestTrack {
             .installable(target)
             .max_by_key(|artifact| artifact.published_at());
         let Some(installable) = installable else {
-            if let Some(minimum) = self
+            if let Some(blocked) = self
                 .blocked_artifacts
                 .iter()
                 .filter(|artifact| {
                     artifact.metadata.platform.matches(target)
                         && !artifact.metadata.revocation_state.is_revoked()
                 })
-                .map(|artifact| &artifact.minimum_pv_version)
-                .min()
+                .min_by_key(|artifact| &artifact.minimum_pv_version)
             {
                 return Err(ResourcesError::ArtifactRequiresNewerPv {
-                    minimum_pv_version: minimum.to_string(),
-                    current_pv_version: PvVersion::current()?.to_string(),
+                    minimum_pv_version: blocked.minimum_pv_version.to_string(),
+                    current_pv_version: blocked.current_pv_version.to_string(),
                 });
             }
             return Err(ResourcesError::NoInstallableArtifact {

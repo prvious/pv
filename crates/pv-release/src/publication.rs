@@ -2,7 +2,7 @@ use crate::files::{copy_file, ensure_immutable_target_absent, json_files, matchi
 use camino::{Utf8Path, Utf8PathBuf};
 use data_encoding::HEXLOWER;
 use resources::{
-    ArtifactManifest, ArtifactPlatform, ReleaseChannel, TargetPlatform, TrackSelector,
+    ArtifactManifest, ArtifactPlatform, PvVersion, ReleaseChannel, TargetPlatform, TrackSelector,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -130,6 +130,8 @@ pub(crate) fn invalid_publication(
 /// Check the defaults saved in the candidate, even if main now picks different tracks.
 pub fn validate_resource_candidate(
     json: &str,
+    channel: ReleaseChannel,
+    app_version: &PvVersion,
     defaults: &Utf8Path,
     withdrawals: &Utf8Path,
     targets: &[TargetPlatform],
@@ -138,8 +140,7 @@ pub fn validate_resource_candidate(
         |error: resources::ResourcesError| crate::ReleaseError::GeneratedManifestInvalid {
             reason: error.to_string(),
         };
-    let complete =
-        ArtifactManifest::parse_strict_for_channel(json, ReleaseChannel::Beta).map_err(invalid)?;
+    let complete = ArtifactManifest::parse_strict_for_channel(json, channel).map_err(invalid)?;
     let withdrawn = load_withdrawals(withdrawals)?;
     for artifact in complete
         .artifacts()
@@ -164,7 +165,7 @@ pub fn validate_resource_candidate(
     // Strict validation includes builds for future PV versions. Check availability
     // using the same compatibility and PHP pairing rules as an actual installation.
     let manifest =
-        ArtifactManifest::parse_for_channel(json, ReleaseChannel::Beta).map_err(invalid)?;
+        ArtifactManifest::parse_for_version(json, channel, app_version).map_err(invalid)?;
     if targets.is_empty() {
         return Err(invalid_publication("targets", "no release targets"));
     }
