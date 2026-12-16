@@ -20,7 +20,7 @@ use crate::reference::{
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, routing_reference};
-use crate::session::{SessionSetup, SessionState};
+use crate::session::{SessionSetup, SessionState, replication_position};
 use crate::stored_routine::analyze_stored_routine;
 use crate::table::{alter_table_database_references, table_database_references};
 use crate::view::view_statement_references;
@@ -301,6 +301,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 .and_then(text)
                 .is_some_and(|word| word.eq_ignore_ascii_case(expected))
         };
+        if replication_position(statement) {
+            plan.skipped_replication = true;
+            plan.edits.push(Edit::Skip(range));
+            return Ok(());
+        }
         let is_routing = word(0, "USE")
             || (["CREATE", "ALTER", "DROP"].iter().any(|verb| word(0, verb))
                 && (word(1, "DATABASE") || word(1, "SCHEMA")));

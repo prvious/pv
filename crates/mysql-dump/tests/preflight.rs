@@ -144,6 +144,7 @@ fn each_server_scoped_statement_fails_before_rewrite() {
         "UPDATE users SET id = 1 /*!90700 , name = LOAD_FILE('/tmp/x') */ WHERE id = 2;",
         "/*!80400 USE admin */;",
         "SET NAMES gbk;",
+        "CHANGE MASTER TO MASTER_HOST='replica.example', MASTER_LOG_FILE='binlog.000002';",
     ] {
         assert!(
             matches!(
@@ -188,6 +189,8 @@ fn exporter_quirks_are_preflighted() -> Result<(), Box<dyn std::error::Error>> {
     let source = b"/*M!999999\\- enable the sandbox mode */ \n\
 /*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */;\n\
 SET AUTOCOMMIT = 0;\n\
+SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ 'b062f2fa-2ad6-11ef-b5d1-0242ac110002:1-61';\n\
+CHANGE MASTER TO MASTER_LOG_FILE='binlog.000002', MASTER_LOG_POS=3044;\n\
 CREATE DATABASE admin CHAR SET utf8mb4;\n\
 USE admin;\n\
 CREATE TABLE t (id INT, b BLOB);\n\
@@ -204,6 +207,7 @@ DELIMITER ;\n";
         &targets,
         None,
     )?;
+    assert!(plan.skipped_replication);
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let contains = |needle: &[u8]| output.windows(needle.len()).any(|window| window == needle);
@@ -211,6 +215,7 @@ DELIMITER ;\n";
     assert!(contains(b"_binary '\xff\xfe\\''"));
     assert!(contains(b"_binary '\xc3'"));
     assert!(!contains(b"NOTE_VERBOSITY"));
+    assert!(!contains(b"GTID_PURGED") && !contains(b"CHANGE MASTER"));
     // Outside a string or comment, a raw byte could be SQL.
     let source = b"USE admin;\nUPDATE t SET b\xff = 1;\n";
     assert!(matches!(
