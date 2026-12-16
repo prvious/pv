@@ -1156,6 +1156,17 @@ impl Reconciliation<'_> {
         let reconciliation = self
             .reconcile_update(gateway_listeners, &mut update, failure_subject)
             .await;
+        // Recovery removes restored pairs. Warn about every fallback that remains installed.
+        if scope == UpdateScope::Php
+            && let Some(sender) = &self.progress.sender
+        {
+            let progress = ForegroundJobProgress(sender.clone());
+            for install in &update.installs {
+                if let Some(warning) = install.revoked_latest_warning() {
+                    progress.log(format!("warning: {warning}")).await;
+                }
+            }
+        }
         if let Some(source) = failure {
             *failure_subject = None;
             let mut error = if update.installs.is_empty() {
@@ -1182,13 +1193,6 @@ impl Reconciliation<'_> {
         if scope == UpdateScope::Php {
             completed.summary = format!("Updated {updated_count} PHP runtime artifact(s)");
             for install in &update.installs {
-                if let Some(warning) = install.revoked_latest_warning()
-                    && let Some(sender) = &self.progress.sender
-                {
-                    ForegroundJobProgress(sender.clone())
-                        .log(format!("warning: {warning}"))
-                        .await;
-                }
                 completed.summary.push_str(&format!(
                     "\n  {} {}  {}",
                     install.resource_name(),

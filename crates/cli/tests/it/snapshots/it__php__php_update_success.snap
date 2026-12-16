@@ -3,8 +3,9 @@ source: crates/cli/tests/it/php.rs
 expression: "(output.stdout, warnings)"
 ---
 (
-    "Updated 4 PHP runtime artifact(s)\n  php 8.3  8.3.8-pv1\n  frankenphp 8.3  8.3.8-pv1\n  php 8.4  8.4.8-pv1\n  frankenphp 8.4  8.4.8-pv1\n",
+    "Updated 4 PHP runtime artifact(s)\n  php 8.3  8.3.23-pv1\n  frankenphp 8.3  8.3.23-pv1\n  php 8.4  8.4.8-pv1\n  frankenphp 8.4  8.4.8-pv1\n",
     [
+        "warning: newest php artifact 8.3.24-pv1 for track 8.3 was revoked (withdrawn); installed fallback 8.3.23-pv1",
         "warning: newest php artifact 8.4.9-pv1 for track 8.4 was revoked (failed smoke test); installed fallback 8.4.8-pv1",
         "warning: newest frankenphp artifact 8.4.9-pv1 for track 8.4 was revoked (failed smoke test); installed fallback 8.4.8-pv1",
     ],

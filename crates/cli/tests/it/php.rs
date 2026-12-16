@@ -783,8 +783,8 @@ async fn exercise_php_update(command: &'static str, outcome: WorkerUpdate) -> an
     let candidate = pv_fake::install_with_settings(&worker(&new), Persona::FrankenPhp, settings)?;
 
     // An unrelated PHP track should advance through either command, and Caddy only through pv update.
-    let other = PhpPair::for_target("8.3", "8.3.8-pv1", target);
-    PhpPair::for_target("8.3", "8.3.7-pv1", target).record(home)?;
+    let other = PhpPair::for_target("8.3", "8.3.23-pv1", target);
+    PhpPair::for_target("8.3", "8.3.22-pv1", target).record(home)?;
     other.prepare(home)?;
     let caddy = FixtureArtifact::new("caddy", "2.11.4-pv1", target.as_str());
     let next_caddy = FixtureArtifact::new("caddy", "2.11.5-pv1", target.as_str());
@@ -813,12 +813,14 @@ async fn exercise_php_update(command: &'static str, outcome: WorkerUpdate) -> an
     };
     let revoked_php = revoked.php.revoked("failed smoke test");
     let revoked_worker = revoked.frankenphp.revoked("failed smoke test");
+    let revoked_other =
+        FixtureArtifact::new("php", "8.3.24-pv1", target.as_str()).revoked("withdrawn");
     let manifest = manifest_with_resources(&[
         manifest_resource(
             "php",
             "8.4",
             vec![
-                manifest_track("8.3", &[&other.php]),
+                manifest_track("8.3", &[&other.php, &revoked_other]),
                 manifest_track("8.4", &[&new.php, &revoked_php]),
                 manifest_track("8.5", &[&missing.php]),
             ],
@@ -910,6 +912,11 @@ async fn exercise_php_update(command: &'static str, outcome: WorkerUpdate) -> an
             gateway_pid()? == gateway_before,
             expected_caddy.version == caddy.version
         );
+        let warnings = output
+            .stderr
+            .lines()
+            .filter(|line| line.starts_with("warning: "))
+            .collect::<Vec<_>>();
         if outcome == WorkerUpdate::Ready {
             ensure!(
                 output.exit_code == ExitCode::SUCCESS && job.status == JobStatus::Succeeded,
@@ -918,13 +925,11 @@ async fn exercise_php_update(command: &'static str, outcome: WorkerUpdate) -> an
             ensure!(worker_pid()? != before);
             check_current_release(home, "8.4", &new.php)?;
             check_current_release(home, "8.4", &new.frankenphp)?;
-            let warnings = output
-                .stderr
-                .lines()
-                .filter(|line| line.starts_with("warning: "))
-                .collect::<Vec<_>>();
             assert_debug_snapshot!("php_update_success", (output.stdout, warnings));
             return Ok(());
+        }
+        if command == "php:update" && matches!(outcome, WorkerUpdate::Rejected | WorkerUpdate::Partial) {
+            assert_snapshot!(warnings.join("\n"), @"warning: newest php artifact 8.3.24-pv1 for track 8.3 was revoked (withdrawn); installed fallback 8.3.23-pv1");
         }
         ensure!(
             output.exit_code == ExitCode::FAILURE && job.status == JobStatus::Failed,
