@@ -62,3 +62,11 @@ fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn helper_version_matches_the_package() {
+    assert_eq!(
+        platform::PRIVILEGED_HELPER_VERSION,
+        env!("CARGO_PKG_VERSION")
+    );
+}

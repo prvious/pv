@@ -8,27 +8,21 @@ use resources::app_update::{
     self, AppUpdateManifest, AppUpdateManifestError, RawAsset, RawManifest,
     RawPrivilegedHelperAsset,
 };
-use resources::{PvVersion, Sha256Digest, TargetPlatform};
+use resources::{PvVersion, ReleaseChannel, Sha256Digest, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 const SUPPORTED_SCHEMA_VERSION: u64 = 2;
-const STABLE_CHANNEL: &str = "stable";
 const APP_INSTALLER_TEMPLATE: &str = r##"#!/usr/bin/env bash
 set -euo pipefail
 
-@@VERSIONS@@
-
+CHANNEL=stable
 YES=0
 NON_INTERACTIVE=0
 NO_SETUP=0
 NO_PATH=0
 PV_HOME="${HOME}/.pv"
 PV_BIN_DIR="${PV_HOME}/bin"
-PV_RELEASE_DIR="${HOME}/.pv/bin/releases/${PV_VERSION}"
-PV_RELEASE_BIN="${PV_RELEASE_DIR}/pv"
-PV_RELEASE_HELPER="${PV_RELEASE_DIR}/pv-helper"
-PV_RELEASE_HELPER_METADATA="${PV_RELEASE_DIR}/pv-helper.json"
 PV_ACTIVE_BIN="${PV_BIN_DIR}/pv"
 TMP_DIR=
 
@@ -39,6 +33,7 @@ PV installer
 Usage: install.sh [OPTIONS]
 
 Options:
+  --channel CHANNEL  Choose stable (default) or beta
   --yes              Accept PV installer confirmations
   --non-interactive  Disable prompts and fail when interactive input is required
   --no-setup         Install pv and pv-helper without running pv setup
@@ -70,6 +65,13 @@ trap cleanup EXIT
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --channel)
+      shift
+      case "${1:-}" in
+        stable|beta) CHANNEL=$1 ;;
+        *) die "--channel expects stable or beta" ;;
+      esac
+      ;;
     --yes)
       YES=1
       ;;
@@ -137,9 +139,9 @@ select_asset() {
       ;;
   esac
 
-  case "${platform}" in
+  case "$CHANNEL:$platform" in
 @@PLATFORM_ASSETS@@
-    *) die "PV installer asset is unavailable for ${platform}" ;;
+    *) die "PV installer asset is unavailable for ${platform} on ${CHANNEL}" ;;
   esac
 }
 
@@ -260,7 +262,7 @@ run_setup() {
     return 0
   fi
 
-  set -- setup --yes
+  set -- setup --yes --channel "$CHANNEL"
   if [ "${NON_INTERACTIVE}" -eq 1 ]; then
     set -- "$@" --non-interactive
   fi
@@ -270,12 +272,32 @@ run_setup() {
 
   if ! "${PV_ACTIVE_BIN}" "$@"; then
     warn "pv setup failed after installing ${PV_ACTIVE_BIN}"
-    warn "rerun \"${PV_ACTIVE_BIN}\" setup after fixing the issue"
+    warn "rerun \"${PV_ACTIVE_BIN}\" setup --channel $CHANNEL after fixing the issue"
     return 1
   fi
 }
 
 select_asset
+if [ -L "$PV_ACTIVE_BIN" ]; then
+  active="$(readlink "$PV_ACTIVE_BIN")"
+  if [[ "$active" =~ (^|/)releases/([0-9]+\.[0-9]+\.[0-9]+)/pv$ ]]; then
+    current=${BASH_REMATCH[2]}
+    if awk -v current="$current" -v version="$PV_VERSION" 'BEGIN {
+      split(current, a, /[.]/)
+      split(version, b, /[.]/)
+      for (i = 1; i <= 3; i++) {
+        if (a[i] + 0 != b[i] + 0) exit (a[i] + 0 > b[i] + 0 ? 0 : 1)
+      }
+      exit 1
+    }'; then
+      die "PV $current is newer than $CHANNEL ($PV_VERSION). Use pv update --channel $CHANNEL to switch without downgrading."
+    fi
+  fi
+fi
+PV_RELEASE_DIR="${HOME}/.pv/bin/releases/${PV_VERSION}"
+PV_RELEASE_BIN="${PV_RELEASE_DIR}/pv"
+PV_RELEASE_HELPER="${PV_RELEASE_DIR}/pv-helper"
+PV_RELEASE_HELPER_METADATA="${PV_RELEASE_DIR}/pv-helper.json"
 confirm_installation
 download_assets
 run_setup
@@ -345,7 +367,6 @@ struct AppReleaseHelper {
 #[serde(deny_unknown_fields)]
 struct AppReleaseRecordJson {
     schema_version: u64,
-    channel: String,
     version: String,
     minimum_pv_version: String,
     published_at: String,
@@ -375,15 +396,6 @@ impl AppReleaseRecord {
                 ),
             ));
         }
-        if raw.channel != STABLE_CHANNEL {
-            return Err(invalid_app(
-                path,
-                AppUpdateManifestError::UnsupportedChannel {
-                    channel: raw.channel,
-                },
-            ));
-        }
-
         let version = app_update::parse_version(&raw.version)
             .map_err(|error| invalid_app(path, format!("invalid version: {error}")))?;
         let minimum_pv_version = app_update::parse_version(&raw.minimum_pv_version)
@@ -475,7 +487,6 @@ pub fn write_app_release_record(request: WriteAppReleaseRecordRequest) -> crate:
     let (helper_sha256, helper_size) = digest_and_size(&request.helper_binary)?;
     let record = AppReleaseRecordJson {
         schema_version: SUPPORTED_SCHEMA_VERSION,
-        channel: STABLE_CHANNEL.to_string(),
         version: request.version,
         minimum_pv_version: request.minimum_pv_version,
         published_at: request.published_at,
@@ -514,7 +525,8 @@ pub(crate) struct AppOutput {
 impl AppOutput {
     pub(crate) fn write_manifest(&self) -> crate::Result<()> {
         let records = load_app_release_records(&self.records)?;
-        let (manifest, _) = generate_app_manifest(&records, &self.base_url)?;
+        let (manifest, _) =
+            generate_app_manifest(&records, &self.base_url, ReleaseChannel::Stable)?;
         write(&self.output, &manifest)
     }
 
@@ -525,14 +537,19 @@ impl AppOutput {
                 reason: "app release records must not be empty".to_string(),
             });
         }
-        let (_, manifest) = generate_app_manifest(&records, &self.base_url)?;
-        write(&self.output, &generate_app_installer_script(&manifest))
+        let (_, manifest) =
+            generate_app_manifest(&records, &self.base_url, ReleaseChannel::Stable)?;
+        write(
+            &self.output,
+            &generate_app_installer_script(&[(ReleaseChannel::Stable, &manifest)]),
+        )
     }
 }
 
 pub(crate) fn generate_app_manifest(
     records: &[AppReleaseRecord],
     base_url: &str,
+    channel: ReleaseChannel,
 ) -> crate::Result<(String, AppUpdateManifest)> {
     let Some((first_record, remaining_records)) = records.split_first() else {
         return Err(crate::ReleaseError::GeneratedAppManifestInvalid {
@@ -544,7 +561,7 @@ pub(crate) fn generate_app_manifest(
 
     let manifest = RawManifest {
         schema_version: SUPPORTED_SCHEMA_VERSION,
-        channel: STABLE_CHANNEL.to_string(),
+        channel: channel.as_str().to_owned(),
         version: first_record.version.to_string(),
         minimum_pv_version: first_record.minimum_pv_version.to_string(),
         published_at: first_record.published_at.clone(),
@@ -571,36 +588,51 @@ pub(crate) fn generate_app_manifest(
             reason: error.to_string(),
         }
     })?;
-    let manifest = AppUpdateManifest::parse_strict(&json).map_err(|error| {
-        crate::ReleaseError::GeneratedAppManifestInvalid {
-            reason: error.to_string(),
-        }
-    })?;
+    let manifest =
+        AppUpdateManifest::parse_strict_for_channel(&json, channel).map_err(|error| {
+            crate::ReleaseError::GeneratedAppManifestInvalid {
+                reason: error.to_string(),
+            }
+        })?;
 
     Ok((json, manifest))
 }
 
-pub(crate) fn generate_app_installer_script(manifest: &AppUpdateManifest) -> String {
-    // Release records agree on the helper identity. Only the downloads vary by platform.
-    let helper = manifest
-        .assets()
-        .first()
-        .expect("a generated manifest has at least one platform")
-        .helper();
-    let versions = format!(
-        "PV_VERSION={}\nHELPER_VERSION={}\nHELPER_PROTOCOL_VERSION='{}'",
-        shell_quote(manifest.version().as_str()),
-        shell_quote(helper.version().as_str()),
-        helper.protocol_version(),
-    );
-    let assets = manifest
-        .assets()
-        .iter()
-        .map(|asset| {
+pub(crate) fn read_app_manifest(
+    path: &Utf8Path,
+    channel: ReleaseChannel,
+) -> crate::Result<AppUpdateManifest> {
+    AppUpdateManifest::parse_strict_for_channel(&read_to_string(path)?, channel)
+        .map_err(|error| invalid_app(path, error))
+}
+
+pub(crate) fn write_channel_installer(
+    beta: &Utf8Path,
+    stable: Option<&Utf8Path>,
+    output: &Utf8Path,
+) -> crate::Result<()> {
+    let beta = read_app_manifest(beta, ReleaseChannel::Beta)?;
+    let stable = stable
+        .map(|path| read_app_manifest(path, ReleaseChannel::Stable))
+        .transpose()?;
+    let mut channels = vec![(ReleaseChannel::Beta, &beta)];
+    if let Some(stable) = &stable {
+        channels.push((ReleaseChannel::Stable, stable));
+    }
+    write(output, &generate_app_installer_script(&channels))
+}
+
+fn generate_app_installer_script(channels: &[(ReleaseChannel, &AppUpdateManifest)]) -> String {
+    let mut assets = Vec::new();
+    for (channel, manifest) in channels {
+        for asset in manifest.assets() {
             let app = &asset.download;
             let helper = asset.helper();
-            format!(
-                r#"    {platform})
+            assets.push(format!(
+                r#"    {channel}:{platform})
+      PV_VERSION={version}
+      HELPER_VERSION={helper_version}
+      HELPER_PROTOCOL_VERSION={protocol}
       ASSET_URL={url}
       EXPECTED_SHA256={sha256}
       EXPECTED_SIZE={size}
@@ -608,20 +640,21 @@ pub(crate) fn generate_app_installer_script(manifest: &AppUpdateManifest) -> Str
       HELPER_SHA256={helper_sha256}
       HELPER_SIZE={helper_size}
       ;;"#,
+                channel = channel.as_str(),
                 platform = asset.platform(),
+                version = shell_quote(manifest.version().as_str()),
+                helper_version = shell_quote(helper.version().as_str()),
+                protocol = helper.protocol_version(),
                 url = shell_quote(&app.url),
                 sha256 = app.sha256.as_str(),
                 size = app.size,
                 helper_url = shell_quote(&helper.download.url),
                 helper_sha256 = helper.download.sha256.as_str(),
                 helper_size = helper.download.size,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    APP_INSTALLER_TEMPLATE
-        .replace("@@VERSIONS@@", &versions)
-        .replace("@@PLATFORM_ASSETS@@", &assets)
+            ));
+        }
+    }
+    APP_INSTALLER_TEMPLATE.replace("@@PLATFORM_ASSETS@@", &assets.join("\n"))
 }
 
 pub(crate) fn load_app_release_records(root: &Utf8Path) -> crate::Result<Vec<AppReleaseRecord>> {
