@@ -134,6 +134,7 @@ fn each_server_scoped_statement_fails_before_rewrite() {
         "SET GLOBAL general_log=ON;",
         "INSTALL PLUGIN audit SONAME 'audit.so';",
         "SELECT id INTO OUTFILE '/tmp/export' FROM users;",
+        "CREATE TRIGGER t BEFORE INSERT ON users FOR EACH ROW BEGIN DECLARE n INT; SELECT id INTO OUTFILE '/tmp/export' FROM users; END;",
         "LOAD DATA INFILE '/tmp/import' INTO TABLE users;",
         "ALTER TABLE users DISCARD TABLESPACE;",
         "ALTER TABLE users IMPORT TABLESPACE;",
@@ -184,8 +185,8 @@ fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error
 #[test]
 fn exporter_quirks_are_preflighted() -> Result<(), Box<dyn std::error::Error>> {
     // MariaDB's sandbox and `/*M!` lines, phpMyAdmin's autocommit and index
-    // section, a one-character delimiter, and BLOB bytes as mysqldump writes
-    // them without --hex-blob.
+    // section, a one-character delimiter, BLOB bytes as mysqldump writes them
+    // without --hex-blob, and a trigger that selects into a local variable.
     let source = b"/*M!999999\\- enable the sandbox mode */ \n\
 /*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */;\n\
 SET AUTOCOMMIT = 0;\n\
@@ -199,6 +200,11 @@ UPDATE t SET b = _binary '\xc3' WHERE id = 1;\n\
 ALTER TABLE t ADD PRIMARY KEY (id), ADD KEY k (b(10));\n\
 DELIMITER $\n\
 /*!50003 SET @saved_sql_mode = @@sql_mode */ $\n\
+DELIMITER ;\n\
+DELIMITER ;;\n\
+/*!50003 CREATE*/ /*!50017 DEFINER=`app`@`localhost`*/ /*!50003 TRIGGER `t_bi` BEFORE INSERT ON `t` FOR EACH ROW \
+guard: BEGIN DECLARE count INT; SELECT COUNT(*) INTO count FROM admin.t WHERE id = NEW.id FOR UPDATE; \
+IF count > 0 THEN LEAVE guard; END IF; END */;;\n\
 DELIMITER ;\n";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     let plan = preflight_dump(
@@ -214,6 +220,7 @@ DELIMITER ;\n";
     assert!(contains(b"USE project_admin;"));
     assert!(contains(b"_binary '\xff\xfe\\''"));
     assert!(contains(b"_binary '\xc3'"));
+    assert!(contains(b"INTO count FROM project_admin.t"));
     assert!(!contains(b"NOTE_VERBOSITY"));
     assert!(!contains(b"GTID_PURGED") && !contains(b"CHANGE MASTER"));
     // Outside a string or comment, a raw byte could be SQL.
