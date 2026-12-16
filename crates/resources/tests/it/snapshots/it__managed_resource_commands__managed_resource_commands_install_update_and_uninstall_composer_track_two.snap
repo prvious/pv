@@ -35,6 +35,7 @@ expression: "(installed, updated, listed_after_update, byte_downloads_during_upd
             },
         ],
         blocked_tracks: [],
+        php_blocked: false,
     },
     [
         ManagedResourceTrack {

@@ -106,6 +106,7 @@ pub struct ManagedResourceInstall {
 pub struct ManagedResourceUpdate {
     pub installs: Vec<ManagedResourceInstall>,
     pub blocked_tracks: Vec<String>,
+    php_blocked: bool,
 }
 
 /// A single selection or an inseparable PHP pair from one manifest and target.
@@ -699,7 +700,7 @@ impl ManagedResourceCommands {
                 }
                 self.plan_php_pair(selections).map(Some)
             })();
-            (label, result)
+            (label, result, true)
         });
 
         let composer = composer_adapter()?;
@@ -732,10 +733,10 @@ impl ManagedResourceCommands {
                     self.plan_artifact(adapter, selection).map(Some)
                 })();
 
-                (label, result)
+                (label, result, false)
             });
 
-        for (label, result) in php_updates.chain(artifact_updates) {
+        for (label, result, php_pair) in php_updates.chain(artifact_updates) {
             match result {
                 Ok(Some(planned)) => plan.push(planned),
                 Ok(None) => {}
@@ -743,6 +744,7 @@ impl ManagedResourceCommands {
                     if let Some(reason) =
                         self.blocked_update_reason(&error, manifest, &installed_tracks)
                     {
+                        update.php_blocked |= php_pair;
                         update
                             .blocked_tracks
                             .push(format!("{label}: blocked ({reason})"));
@@ -1026,6 +1028,14 @@ impl ManagedResourceInstall {
 }
 
 impl ManagedResourceUpdate {
+    pub fn updated_php_without_blockers(&self) -> bool {
+        !self.php_blocked
+            && self
+                .installs
+                .iter()
+                .any(|install| install.resource_name().is_php_pair_member())
+    }
+
     pub fn rollback_caddy(&mut self, paths: &PvPaths) -> ManagedResourceCommandResult<bool> {
         self.rollback_group(
             paths,

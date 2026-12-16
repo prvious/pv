@@ -37,6 +37,7 @@ expression: "(updated, listed_after_update, manifest_request_count,)"
             },
         ],
         blocked_tracks: [],
+        php_blocked: false,
     },
     [
         ManagedResourceTrack {

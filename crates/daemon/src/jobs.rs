@@ -1201,12 +1201,7 @@ impl Reconciliation<'_> {
                 ));
             }
         } else {
-            if blocked_tracks.is_empty()
-                && update
-                    .installs
-                    .iter()
-                    .any(|install| install.resource_name().as_str() == "php")
-            {
+            if update.updated_php_without_blockers() {
                 completed
                     .coverage
                     .push(JobDiagnosticSubject::from_job_identity("update", "php"));
@@ -3473,6 +3468,7 @@ pub(crate) mod tests {
             EmptyManifest,
             MissingPointer,
             UpgradeRequired,
+            OnlyCaddyBlocked,
         }
 
         for case in [
@@ -3481,6 +3477,7 @@ pub(crate) mod tests {
             Case::EmptyManifest,
             Case::MissingPointer,
             Case::UpgradeRequired,
+            Case::OnlyCaddyBlocked,
         ] {
             let (_tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
             seed_installed_caddy(&paths)?;
@@ -3519,10 +3516,22 @@ pub(crate) mod tests {
                         artifact.entry["minimum_pv_version"] = json!("999.0.0");
                     }
                 }
+                Case::OnlyCaddyBlocked => caddy.entry["minimum_pv_version"] = json!("999.0.0"),
                 Case::Unmatched | Case::EmptyManifest => {}
             }
+            let mut downloads = vec![(composer.url, composer.archive)];
             let resources = if case == Case::EmptyManifest {
                 vec![]
+            } else if case == Case::OnlyCaddyBlocked {
+                let php = TestArtifact::stub("php", PHP_TEST_TRACK, next)?;
+                let worker = TestArtifact::stub("frankenphp", PHP_TEST_TRACK, next)?;
+                downloads.extend([(php.url, php.archive), (worker.url, worker.archive)]);
+                vec![
+                    composer.resource,
+                    single_track("caddy", CADDY_TEST_TRACK, &[&caddy]),
+                    php.resource,
+                    worker.resource,
+                ]
             } else {
                 vec![
                     composer.resource,
@@ -3531,8 +3540,7 @@ pub(crate) mod tests {
                     single_track("frankenphp", PHP_TEST_TRACK, &[&frankenphp]),
                 ]
             };
-            let client =
-                ScriptedClient::serving(manifest(&resources), [(composer.url, composer.archive)]);
+            let client = ScriptedClient::serving(manifest(&resources), downloads);
             let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client.clone())?;
             let check = crate::managed_resources::update_check(paths.clone(), &catalog)?;
             let mut database = Database::open(&paths)?;
@@ -3554,11 +3562,13 @@ pub(crate) mod tests {
                         .all(|event| event["type"] != "download_progress")
                 );
             }
-            assert!(
+            assert_eq!(
                 database
                     .unresolved_job_failures()?
                     .iter()
-                    .any(|failure| failure.job.id == prior.id)
+                    .any(|failure| failure.job.id == prior.id),
+                case != Case::OnlyCaddyBlocked,
+                "{case:?} {job:?}"
             );
             let mut report = vec![format!(
                 "{:?} summary={:?} error={:?}",

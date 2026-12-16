@@ -48,6 +48,7 @@ expression: "(&source, &update, download_client.byte_request_count(), commands.l
         blocked_tracks: [
             "rustfs 1.0: blocked (artifact manifest does not include Managed Resource `rustfs`)",
         ],
+        php_blocked: false,
     },
     2,
     [

@@ -6,6 +6,7 @@ expression: "(updated, client.text_request_count())"
     ManagedResourceUpdate {
         installs: [],
         blocked_tracks: [],
+        php_blocked: false,
     },
     0,
 )
