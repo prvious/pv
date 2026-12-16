@@ -23,20 +23,23 @@ indicatif = { workspace = true }
 notify = { workspace = true }
 platform = { path = "../platform" }
 protocol = { path = "../protocol" }
+pv-fs = { path = "../pv-fs" }
 resources = { path = "../resources" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-self-update = { path = "../self-update" }
 state = { path = "../state" }
 textwrap = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-yaml_serde = { workspace = true }
+tokio-util = { workspace = true }
 
 [dev-dependencies]
 camino-tempfile = { workspace = true }
+fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }
 pv-fake = { path = "../pv-fake" }
+resources = { path = "../resources", features = ["test-support"] }
+state = { path = "../state", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

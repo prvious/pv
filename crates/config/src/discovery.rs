@@ -2,83 +2,70 @@ use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::filesystem::{canonicalize_utf8, is_directory, path_present, read_to_string};
-use crate::{ConfigError, ProjectConfig, ProjectConfigFile};
-
-const PREFERRED_CONFIG_FILE: &str = "pv.yml";
-const ALTERNATE_CONFIG_FILE: &str = "pv.yaml";
+use crate::{ConfigError, ProjectConfig, ProjectConfigFile, Result};
+use pv_fs::{metadata, path_entry_exists, read_to_string};
 
 impl ProjectConfigFile {
-    pub fn read_from_root(project_root: &Utf8Path) -> Result<Self, ConfigError> {
+    /// The default filename first, followed by the accepted alternative.
+    pub const NAMES: [&'static str; 2] = ["pv.yml", "pv.yaml"];
+
+    /// Canonical directory containing the selected config path, even for a new project.
+    pub fn project_root(&self) -> Result<&Utf8Path> {
+        self.path
+            .parent()
+            .ok_or_else(|| ConfigError::ProjectRootNotDirectory {
+                path: self.path.clone(),
+            })
+    }
+
+    pub fn read_from_root(project_root: &Utf8Path) -> Result<Self> {
         let canonical_root = canonicalize_utf8(project_root)?;
-        if !is_directory(&canonical_root)? {
+        if !metadata(&canonical_root)?.is_dir() {
             return Err(ConfigError::ProjectRootNotDirectory {
                 path: canonical_root,
             });
         }
 
-        let preferred = canonical_root.join(PREFERRED_CONFIG_FILE);
-        let alternate = canonical_root.join(ALTERNATE_CONFIG_FILE);
-        let preferred_exists = path_present(&preferred)?;
-        let alternate_exists = path_present(&alternate)?;
-
-        if preferred_exists && alternate_exists {
-            return Err(ConfigError::ConfigFileConflict {
-                preferred,
-                alternate,
-            });
+        let [preferred, alternate] = Self::NAMES.map(|name| canonical_root.join(name));
+        let path = match (
+            path_entry_exists(&preferred)?,
+            path_entry_exists(&alternate)?,
+        ) {
+            (true, true) => {
+                return Err(ConfigError::ConfigFileConflict {
+                    preferred,
+                    alternate,
+                });
+            }
+            (false, false) => {
+                return Ok(Self {
+                    path: preferred,
+                    exists: false,
+                    config: ProjectConfig::default(),
+                });
+            }
+            (true, false) => preferred,
+            (false, true) => alternate,
+        };
+        if !canonicalize_utf8(&path)?.starts_with(&canonical_root) {
+            return Err(ConfigError::ConfigPathEscapesRoot { path });
         }
-
-        if preferred_exists || alternate_exists {
-            let path = if preferred_exists {
-                preferred
-            } else {
-                alternate
-            };
-            validate_config_path(&canonical_root, &path)?;
-            let source = read_to_string(&path)?;
-            let config = ProjectConfig::parse(&source)?;
-            let config = validate_project_paths(&canonical_root, config)?;
-
-            return Ok(Self {
-                path,
-                exists: true,
-                config,
-            });
-        }
-
+        let config = parse_for_root(&canonical_root, &read_to_string(&path)?)?;
         Ok(Self {
-            path: preferred,
-            exists: false,
-            config: ProjectConfig::default(),
+            path,
+            exists: true,
+            config,
         })
     }
 }
 
-pub(crate) fn validate_config_for_root(
-    project_root: &Utf8Path,
-    config: ProjectConfig,
-) -> Result<ProjectConfig, ConfigError> {
-    validate_project_paths(project_root, config)
-}
-
-fn validate_project_paths(
-    project_root: &Utf8Path,
-    config: ProjectConfig,
-) -> Result<ProjectConfig, ConfigError> {
+pub(crate) fn parse_for_root(project_root: &Utf8Path, content: &str) -> Result<ProjectConfig> {
+    let config = ProjectConfig::parse(content)?;
     resolve_project_env_file_path(project_root, &config)?;
 
-    if let Some(root) = &config.root {
-        validate_root_shape(root)?;
-    }
-    if !config.serve {
-        return Ok(config);
-    }
-
-    let Some(root) = &config.root else {
+    let Some(root) = config.root.as_ref().filter(|_| config.serve) else {
         return Ok(config);
     };
-
     let absolute_root = project_root.join(root);
     let canonical_root = match canonicalize_utf8(&absolute_root) {
         Ok(path) => path,
@@ -92,58 +79,29 @@ fn validate_project_paths(
         return Err(ConfigError::RootEscapesProject { root: root.clone() });
     }
 
-    if !is_directory(&canonical_root)? {
+    if !metadata(&canonical_root)?.is_dir() {
         return Err(ConfigError::RootNotDirectory { root: root.clone() });
     }
 
     Ok(config)
 }
 
-pub(crate) fn validate_root_shape(root: &Utf8Path) -> Result<(), ConfigError> {
-    if root.is_absolute() {
-        return Err(ConfigError::AbsoluteRoot {
-            root: root.to_path_buf(),
-        });
-    }
-
-    let mut depth = 0_u32;
-    for component in root.components() {
-        match component {
-            camino::Utf8Component::Normal(_) => depth += 1,
-            camino::Utf8Component::ParentDir if depth == 0 => {
-                return Err(ConfigError::RootEscapesProject {
-                    root: root.to_path_buf(),
-                });
-            }
-            camino::Utf8Component::ParentDir => depth -= 1,
-            camino::Utf8Component::CurDir => {}
-            camino::Utf8Component::RootDir | camino::Utf8Component::Prefix(_) => {
-                return Err(ConfigError::AbsoluteRoot {
-                    root: root.to_path_buf(),
-                });
-            }
-        }
-    }
-
-    Ok(())
-}
-
 pub fn resolve_project_env_file_path(
     project_root: &Utf8Path,
     config: &ProjectConfig,
-) -> Result<Utf8PathBuf, ConfigError> {
+) -> Result<Utf8PathBuf> {
     let canonical_root = canonicalize_utf8(project_root)?;
     let env_file = &config.env_file;
     let target = canonical_root.join(env_file);
 
-    if path_present(&target)? {
+    if path_entry_exists(&target)? {
         let canonical_target = canonicalize_utf8(&target)?;
         if !canonical_target.starts_with(&canonical_root) {
             return Err(ConfigError::EnvFileEscapesProject {
                 env_file: env_file.clone(),
             });
         }
-        if is_directory(&canonical_target)? {
+        if metadata(&canonical_target)?.is_dir() {
             return Err(ConfigError::EnvFileNotFile {
                 env_file: env_file.clone(),
             });
@@ -176,7 +134,7 @@ pub fn resolve_project_env_file_path(
             env_file: env_file.clone(),
         });
     }
-    if !is_directory(&canonical_parent)? {
+    if !metadata(&canonical_parent)?.is_dir() {
         return Err(ConfigError::EnvFileParentNotDirectory {
             env_file: env_file.clone(),
         });
@@ -191,16 +149,15 @@ pub fn resolve_project_env_file_path(
     Ok(canonical_parent.join(file_name))
 }
 
-fn validate_config_path(
-    project_root: &Utf8Path,
-    config_path: &Utf8Path,
-) -> Result<(), ConfigError> {
-    let canonical_config_path = canonicalize_utf8(config_path)?;
-    if canonical_config_path.starts_with(project_root) {
-        Ok(())
-    } else {
-        Err(ConfigError::ConfigPathEscapesRoot {
-            path: config_path.to_path_buf(),
-        })
-    }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Project config parser owns canonical path validation"
+)]
+pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf> {
+    let path = std::fs::canonicalize(path).map_err(|source| ConfigError::Filesystem {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    Utf8PathBuf::from_path_buf(path).map_err(|path| ConfigError::NonUtf8Path { path })
 }

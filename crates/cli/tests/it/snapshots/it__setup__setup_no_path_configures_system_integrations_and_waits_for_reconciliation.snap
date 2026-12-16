@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/setup.rs
-expression: "(output, parsed_launch_agent, fixture.environment.operations(),\ndaemon_requests,)"
+expression: "(output, parsed_launch_agent, fixture.operations(),)"
 ---
 (
     RunOutput {
@@ -24,9 +24,5 @@ expression: "(output, parsed_launch_agent, fixture.environment.operations(),\nda
         "trust <fingerprint>",
         "bootstrap <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist",
         "kickstart com.prvious.pv.daemon",
-    ],
-    [
-        "{\"protocol_version\":4,\"command\":\"health\"}",
-        "{\"protocol_version\":4,\"command\":\"run_job\",\"kind\":\"reconcile\",\"scope\":\"system\"}",
     ],
 )

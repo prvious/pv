@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use platform::clock::{self, real};
+use std::assert_matches;
 use std::io::{self, Write as _};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -8,13 +9,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use cli::{Environment, ProcessEnvironment, run_with_environment};
+use daemon::{ProtocolCheck, block_on, wait_until_healthy};
 use platform::{DaemonRegistrationConfig, PlatformError};
 use pv_fake::{FakeSettings, Persona, Scenario};
 use serde_json::Value;
-use state::{
-    AppReleaseLayout, Database, JobStatus, LinkProjectInput, MonitorReservation, PortRequest,
-    ProjectMode, PvPaths, fs,
-};
+use state::testing::resource_only_input;
+use state::{Database, JobStatus, MonitorReservation, PortRequest, PvPaths, app_release, fs};
 
 const REDIS_SUBJECT: &str = "resources/redis/7.2";
 const GATEWAY_WITHOUT_PORTS: &str = "Ports 80 and 443 are not available to PV";
@@ -28,7 +28,7 @@ fn systemd_user_registration_preserves_monitors_and_refuses_foreign_units() -> R
     }
     let binary = environment
         .var_os("PV_LINUX_SYSTEM_PV")
-        .ok_or_else(|| anyhow!("PV_LINUX_SYSTEM_PV must name the built pv executable"))?;
+        .context("PV_LINUX_SYSTEM_PV must name the built pv executable")?;
     let binary = Utf8PathBuf::from_path_buf(binary.into())
         .map_err(|path| anyhow!("non-UTF-8 PV executable: {path:?}"))?;
     ensure!(binary.is_absolute(), "PV_LINUX_SYSTEM_PV must be absolute");
@@ -51,38 +51,26 @@ fn systemd_user_registration_preserves_monitors_and_refuses_foreign_units() -> R
         monitor_record: None,
     };
     let result = exercise_registration(&mut fixture, &binary);
-    let cleanup = fixture.cleanup();
-    match (result, cleanup) {
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("cleanup also failed: {cleanup:#}")))
-        }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    pv_fake::propagate_after_cleanup(result, fixture.cleanup())
 }
 
 fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -> Result<()> {
     let environment = ProcessEnvironment;
     fs::ensure_layout(&fixture.paths)?;
     seed_resources(&fixture.paths)?;
-    let layout = AppReleaseLayout::new(fixture.paths.clone());
-    layout.install_release_binary(env!("CARGO_PKG_VERSION"), binary)?;
-    layout.activate_release(env!("CARGO_PKG_VERSION"))?;
+    app_release::install_binary(&fixture.paths, env!("CARGO_PKG_VERSION"), binary)?;
+    app_release::activate(&fixture.paths, env!("CARGO_PKG_VERSION"))?;
     pv_fake::seed_dns_port(&fixture.paths)?;
     let config = DaemonRegistrationConfig::for_paths(&fixture.paths);
     // This file has never been loaded: lifecycle ownership must resolve it first.
     let foreign = "[Service]\nExecStart=/bin/true\n";
     fs::write_sensitive_file(&fixture.unit, foreign)?;
-    let result = environment.enable_daemon_registration(&fixture.unit);
-    assert!(
-        matches!(
-            result,
-            Err(PlatformError::DaemonRegistrationConflict { .. })
-        ),
-        "{result:?}"
+    assert_matches!(
+        environment.enable_daemon_registration(&fixture.unit),
+        Err(PlatformError::DaemonRegistrationConflict { .. })
     );
     assert_eq!(fs::read_to_string(&fixture.unit)?, foreign);
-    fs::delete_file(&fixture.unit)?;
+    fs::remove_file(&fixture.unit)?;
     platform::write_daemon_registration_file(&fixture.unit, &config)?;
 
     environment.enable_daemon_registration(&fixture.unit)?;
@@ -94,11 +82,11 @@ fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -
     assert_eq!(fs::read_link(&enabled_link)?, fixture.unit);
 
     // A current file must restore persistent enablement after an external disable.
-    fs::delete_file(&enabled_link)?;
+    fs::remove_file(&enabled_link)?;
     environment.enable_daemon_registration(&fixture.unit)?;
     assert_eq!(fs::read_link(&enabled_link)?, fixture.unit);
     environment.restart_daemon_registration()?;
-    daemon::wait_until_healthy_blocking(fixture.paths.clone())?;
+    block_on(wait_until_healthy(&fixture.paths, ProtocolCheck::Current))?;
     let (first_job, monitor) = wait_for_redis_monitor(&fixture.paths, None)?;
     fixture.monitor_record = Some(monitor.clone());
 
@@ -112,7 +100,7 @@ fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -
     let (_, preserved_monitor) = wait_for_redis_monitor(&fixture.paths, None)?;
     assert_eq!(preserved_monitor, monitor);
     environment.restart_daemon_registration()?;
-    daemon::wait_until_healthy_blocking(fixture.paths.clone())?;
+    block_on(wait_until_healthy(&fixture.paths, ProtocolCheck::Current))?;
     let (_, preserved_monitor) = wait_for_redis_monitor(&fixture.paths, Some(&first_job))?;
     assert_eq!(preserved_monitor, monitor);
 
@@ -177,21 +165,11 @@ fn seed_resources(paths: &PvPaths) -> Result<()> {
     let project = paths.root().join("system-test-project");
     let config = project.join("pv.yml");
     fs::write_sensitive_file(&config, "serve: false\nredis:\n  version: \"7.2\"\n")?;
-    database.link_project_with_mode(
-        LinkProjectInput {
-            path: project.clone(),
-            original_path: project,
-            primary_hostname: "system-test.test".to_owned(),
-            config_path: config,
-            desired_php_track: None,
-        },
-        ProjectMode::ResourceOnly,
-    )?;
+    database.link_project(resource_only_input(&project, None))?;
     let port = pv_fake::port()?;
-    database.assign_port(
-        PortRequest::resource_port("redis", "7.2", "redis", port, port, port),
-        |_| true,
-    )?;
+    database.assign_port(PortRequest::resource("redis", "7.2", "redis", port), |_| {
+        true
+    })?;
     Ok(())
 }
 
@@ -272,10 +250,7 @@ impl RegistrationFixture {
         fs::write_sensitive_file(&self.unit, &config.render()?)?;
         environment.enable_daemon_registration(&self.unit)?;
         environment.stop_daemon_registration()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(daemon::stop_recorded_runtimes(self.paths.clone()))?;
+        block_on(daemon::stop_recorded_runtimes(&self.paths))?;
         if let Some(record) = &self.monitor_record {
             require_recorded_processes_exited(record)?;
         }

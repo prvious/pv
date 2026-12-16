@@ -1,6 +1,6 @@
 use crate::{
-    DaemonEvent, DaemonResponse, ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack,
-    ManagedResourceUpdateStatus,
+    DaemonEvent, DaemonResponse, JobDownloadProgress, ManagedResourceUpdateCheck,
+    ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus,
 };
 
 #[test]
@@ -26,11 +26,13 @@ fn protocol_messages_keep_their_wire_format() -> anyhow::Result<()> {
     );
     let download_progress = DaemonEvent::DownloadProgress {
         job_id: "job-1",
-        resource: "redis",
-        track: "8.8",
-        artifact_version: "8.8.1-pv1",
-        downloaded_bytes: 42,
-        total_bytes: 100,
+        progress: &JobDownloadProgress {
+            resource: "redis".to_owned(),
+            track: "8.8".to_owned(),
+            artifact_version: "8.8.1-pv1".to_owned(),
+            downloaded_bytes: 42,
+            total_bytes: 100,
+        },
     };
 
     for response in [&accepted, &update_check] {

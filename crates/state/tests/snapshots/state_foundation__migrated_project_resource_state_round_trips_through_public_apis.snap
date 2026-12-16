@@ -14,24 +14,40 @@ expression: "(before, after)"
                 "003:project_primary_hostname_updates",
                 "004:project_original_path",
                 "005:project_resource_requirements",
+                "006:global_php_default",
+                "007:resource_port_roles",
+                "008:project_php_runtime_extensions",
                 "009:project_mode_and_slug",
+                "010:job_diagnostic_outcomes",
+                "011:remove_admin_ports",
+                "012:postgres_track_preload_libraries",
                 "013:retired_resource_allocations",
+                "014:discovered_worktrees",
+                "015:project_first_reconciled_at",
                 "016:pending_cleanups",
+                "017:hook_approvals",
+                "018:remove_gateway_ports",
                 "019:project_proxy_port",
             ],
             tables: [
+                "global_php_default_track",
+                "hook_approvals",
+                "job_diagnostic_outcomes",
                 "jobs",
                 "managed_resource_tracks",
                 "observed_states",
                 "pending_cleanups",
                 "ports",
+                "postgres_track_preload_libraries",
                 "project_env_observed_warnings",
                 "project_hostnames",
                 "project_managed_resources",
                 "projects",
                 "pv_migrations",
                 "resource_allocations",
+                "resource_ports",
                 "retired_resource_allocations",
+                "worktree_opt_outs",
             ],
         },
         [
@@ -46,9 +62,6 @@ expression: "(before, after)"
                     "acme.test",
                 ),
                 config_path: "<tempdir>/acme/pv.yml",
-                desired_php_track: Some(
-                    "8.4",
-                ),
                 php_runtime: ProjectPhpRuntimeRecord {
                     track: Some(
                         "8.4",
@@ -57,6 +70,7 @@ expression: "(before, after)"
                     loaded_extensions: [],
                     ignored_extensions: [],
                 },
+                worktree: None,
                 created_at: "<timestamp>",
                 updated_at: "<timestamp>",
             },
@@ -93,9 +107,6 @@ expression: "(before, after)"
                     "acme.test",
                 ),
                 config_path: "<tempdir>/acme/pv.yml",
-                desired_php_track: Some(
-                    "8.4",
-                ),
                 php_runtime: ProjectPhpRuntimeRecord {
                     track: Some(
                         "8.4",
@@ -104,6 +115,7 @@ expression: "(before, after)"
                     loaded_extensions: [],
                     ignored_extensions: [],
                 },
+                worktree: None,
                 created_at: "<timestamp>",
                 updated_at: "<timestamp>",
             },
@@ -120,9 +132,6 @@ expression: "(before, after)"
                     "acme.test",
                 ),
                 config_path: "<tempdir>/acme/pv.yml",
-                desired_php_track: Some(
-                    "8.4",
-                ),
                 php_runtime: ProjectPhpRuntimeRecord {
                     track: Some(
                         "8.4",
@@ -131,24 +140,19 @@ expression: "(before, after)"
                     loaded_extensions: [],
                     ignored_extensions: [],
                 },
+                worktree: None,
                 created_at: "<timestamp>",
                 updated_at: "<timestamp>",
             },
         ),
         [
-            ProjectManagedResourceRecord {
-                project_id: "project_1",
+            ResourceTrack {
                 resource_name: "mysql",
                 track: "8.0",
-                created_at: "<timestamp>",
-                updated_at: "<timestamp>",
             },
-            ProjectManagedResourceRecord {
-                project_id: "project_1",
+            ResourceTrack {
                 resource_name: "redis",
                 track: "7.2",
-                created_at: "<timestamp>",
-                updated_at: "<timestamp>",
             },
         ],
         [
@@ -240,7 +244,6 @@ expression: "(before, after)"
             ),
             resources: {
                 "mysql": ProjectEnvResourceContext {
-                    track: "8.0",
                     values: {
                         "host": "127.0.0.1",
                         "password": "secret",
@@ -257,7 +260,6 @@ expression: "(before, after)"
                     },
                 },
                 "redis": ProjectEnvResourceContext {
-                    track: "7.2",
                     values: {
                         "host": "127.0.0.1",
                         "port": "6379",
@@ -274,21 +276,11 @@ expression: "(before, after)"
             ),
             observed_at: "<timestamp>",
             warnings: [
-                ProjectEnvObservedWarningRecord {
-                    project_id: "project_1",
+                ProjectEnvWarning {
                     kind: "duplicate_key",
                     message: "APP_URL already exists outside the PV block",
-                    observed_at: "<timestamp>",
                 },
             ],
         },
-        [
-            ProjectEnvObservedWarningRecord {
-                project_id: "project_1",
-                kind: "duplicate_key",
-                message: "APP_URL already exists outside the PV block",
-                observed_at: "<timestamp>",
-            },
-        ],
     ),
 )

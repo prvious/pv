@@ -1,59 +1,17 @@
-#[cfg(target_os = "macos")]
-use std::io::{BufRead, BufReader, Write, copy, sink};
-#[cfg(target_os = "macos")]
-use std::net::Shutdown;
-#[cfg(target_os = "macos")]
-use std::os::unix::net::UnixListener;
-#[cfg(target_os = "macos")]
-use std::thread;
-#[cfg(target_os = "macos")]
-use std::time::{Duration, Instant};
-
-#[cfg(target_os = "macos")]
-use camino::Utf8Path;
-use camino_tempfile::tempdir;
-#[cfg(target_os = "macos")]
+use crate::support::daemon_fixture;
+use crate::support::resource_cli::{
+    ClosedStderr, cli_artifact, prepare_existing_release, resource_environment, resource_records,
+};
+use crate::support::{TestEnvironment, run_pv, tempdir_settings};
+use camino_tempfile::Utf8TempDir;
 use cli::run_with_environment;
-#[cfg(target_os = "macos")]
-use insta::Settings;
 use insta::assert_debug_snapshot;
-use state::{Database, JobsLock};
-#[cfg(target_os = "macos")]
-use support::resource_cli::{
-    ResourceCliSpec, fixture_artifact, managed_resource_records, prepare_existing_release,
-    resource_manifest, resource_record_snapshots,
-};
-use support::resource_cli::{ScriptedClient, TestEnvironment, create_dir, pv_paths};
+use protocol::DaemonResponse;
+use state::testing::test_home;
+use state::{Database, JobsLock, PvPaths};
 
-use crate::support;
-#[cfg(target_os = "macos")]
-use crate::support::daemon_fixture::run_with_daemon_fixture;
-use crate::support::run_pv;
-
-#[cfg(target_os = "macos")]
-const RESOURCE: ResourceCliSpec = ResourceCliSpec {
-    resource_name: "mysql",
-    executable_path: "bin/mysqld",
-    support_files: &[],
-};
-#[cfg(target_os = "macos")]
 const DEFAULT_TRACK: &str = "8.0";
-#[cfg(target_os = "macos")]
 const NEW_VERSION: &str = "8.0.36-pv1";
-
-#[cfg(target_os = "macos")]
-struct ClosedStderr;
-
-#[cfg(target_os = "macos")]
-impl Write for ClosedStderr {
-    fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::ErrorKind::BrokenPipe.into())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 const DIRECT_ARTIFACT_MUTATIONS: &[&[&str]] = &[
     &["mysql:install"],
@@ -67,25 +25,18 @@ const DIRECT_ARTIFACT_MUTATIONS: &[&[&str]] = &[
 
 #[test]
 fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<()> {
+    let (tempdir, paths) = test_home()?;
+    let _jobs_lock = JobsLock::acquire(&paths)?;
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
     let mut outputs = Vec::new();
-
     for command in DIRECT_ARTIFACT_MUTATIONS {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
-        let current_dir = tempdir.path().join("outside");
-        create_dir(&current_dir)?;
-        let paths = pv_paths(&home);
-        let _jobs_lock = JobsLock::acquire(&paths)?;
-        let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
-
         let output = run_pv(command, &environment)?;
 
         outputs.push((
             command.join(" "),
             format!("{output:?}").replace(tempdir.path().as_str(), "<tempdir>"),
         ));
-        assert_eq!(environment.text_request_count(), 0, "{command:?}");
-        assert_eq!(environment.byte_request_count(), 0, "{command:?}");
+        environment.assert_offline();
         let database = Database::open(&paths)?;
         assert!(
             database.managed_resource_tracks()?.is_empty(),
@@ -99,174 +50,71 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+fn mysql_fixture() -> anyhow::Result<(Utf8TempDir, PvPaths, TestEnvironment)> {
+    let (tempdir, paths) = test_home()?;
+    let artifact = cli_artifact("mysql", NEW_VERSION);
+    prepare_existing_release(paths.home(), DEFAULT_TRACK, &artifact)?;
+    state::fs::ensure_layout(&paths)?;
+    let environment =
+        resource_environment(paths.home(), tempdir.path(), DEFAULT_TRACK, &[&artifact]);
+    Ok((tempdir, paths, environment))
+}
+
 #[test]
 fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let paths = pv_paths(&home);
-    let artifact = fixture_artifact(NEW_VERSION);
-    prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
-    state::fs::ensure_layout(&paths)?;
-    let listener = UnixListener::bind(paths.daemon_socket())?;
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE)),
-    );
-
-    let (output, requests) = run_with_daemon_fixture(
-        listener,
+    let (tempdir, paths, environment) = mysql_fixture()?;
+    let output = daemon_fixture::serve(
+        &paths,
         1,
         || run_pv(&["mysql:install"], &environment),
-        |request| {
+        |_| {
             let _jobs_lock = JobsLock::acquire(&paths)?;
-            let response = format!(
-                r#"{{"type":"response","protocol_version":{},"status":"accepted","message":"job accepted","job_id":"job_lock_1"}}"#,
-                daemon::PROTOCOL_VERSION
-            );
-
-            Ok((
-                serde_json::from_str::<serde_json::Value>(request)?,
-                response,
-            ))
+            let accepted = DaemonResponse::accepted("job accepted", "job_lock_1");
+            Ok(daemon_fixture::reconcile(serde_json::to_string(&accepted)?))
         },
     )?;
-    let [request] = requests.as_slice() else {
-        anyhow::bail!("expected one MySQL daemon request, got {requests:?}");
-    };
-    let records = managed_resource_records(&Database::open(&paths)?, RESOURCE)?;
+    let records = resource_records(&Database::open(&paths)?, tempdir.path())?;
 
-    assert_resource_snapshot(
-        "artifact_mutation_releases_jobs_lock_before_daemon_submission",
-        tempdir.path(),
-        &(
-            output,
-            request,
-            resource_record_snapshots(&records, tempdir.path())?,
-        ),
-    );
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((output, records));
 
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI test runs a bounded fake Unix socket daemon"
-)]
 fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let paths = pv_paths(&home);
-    let artifact = fixture_artifact(NEW_VERSION);
-    prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
-    state::fs::ensure_layout(&paths)?;
-    let listener = UnixListener::bind(paths.daemon_socket().as_std_path())?;
-    listener.set_nonblocking(true)?;
-    let daemon_paths = paths.clone();
-    let daemon_thread = thread::spawn(move || -> anyhow::Result<Vec<serde_json::Value>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let accept = || -> anyhow::Result<std::os::unix::net::UnixStream> {
-            loop {
-                match listener.accept() {
-                    Ok((stream, _address)) => return Ok(stream),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        };
-        let mut requests = Vec::new();
-
-        let mut stream = accept()?;
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut request = String::new();
-        BufReader::new(stream.try_clone()?).read_line(&mut request)?;
-        requests.push(serde_json::from_str(request.trim_end())?);
-        let jobs_lock = JobsLock::acquire(&daemon_paths)?;
-        let mut response = format!(
-            r#"{{"type":"response","protocol_version":{},"status":"error","message":"state error: PV self-update/daemon mutation coordination is active; the OS lock is held on {}"}}"#,
-            daemon::PROTOCOL_VERSION,
-            daemon_paths.jobs_lock()
-        );
-        response.push('\n');
-        stream.write_all(response.as_bytes())?;
-        stream.shutdown(Shutdown::Write)?;
-        copy(&mut stream, &mut sink())?;
-        drop(jobs_lock);
-
-        let mut stream = accept()?;
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut request = String::new();
-        BufReader::new(stream.try_clone()?).read_line(&mut request)?;
-        requests.push(serde_json::from_str(request.trim_end())?);
-        let mut response = format!(
-            r#"{{"type":"response","protocol_version":{},"status":"accepted","message":"job accepted","job_id":"job_lock_2"}}"#,
-            daemon::PROTOCOL_VERSION
-        );
-        response.push('\n');
-        stream.write_all(response.as_bytes())?;
-        stream.shutdown(Shutdown::Write)?;
-        copy(&mut stream, &mut sink())?;
-
-        Ok(requests)
-    });
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE)),
-    );
-
-    let mut stdout = Vec::new();
-    let exit_code = run_with_environment(
-        ["pv", "mysql:install"],
-        &environment,
-        &mut stdout,
-        &mut ClosedStderr,
+    let (tempdir, paths, environment) = mysql_fixture()?;
+    let mut competing_lock = None;
+    let (exit_code, stdout) = daemon_fixture::serve(
+        &paths,
+        2,
+        || {
+            let mut stdout = Vec::new();
+            let exit_code = run_with_environment(
+                ["pv", "mysql:install"],
+                &environment,
+                &mut stdout,
+                &mut ClosedStderr,
+            )?;
+            Ok((exit_code, stdout))
+        },
+        |number| {
+            let response = if number == 1 {
+                // Keep the competing mutation live through the rejection.
+                competing_lock = Some(JobsLock::acquire(&paths)?);
+                let error = JobsLock::acquire(&paths).unwrap_err();
+                DaemonResponse::error(daemon::DaemonError::from(error).to_string())
+            } else {
+                drop(competing_lock.take());
+                DaemonResponse::accepted("job accepted", "job_lock_2")
+            };
+            Ok(daemon_fixture::reconcile(serde_json::to_string(&response)?))
+        },
     )?;
-    let requests = daemon_thread
-        .join()
-        .map_err(|_error| anyhow::anyhow!("fake daemon thread panicked"))??;
-    let records = managed_resource_records(&Database::open(&paths)?, RESOURCE)?;
+    let records = resource_records(&Database::open(&paths)?, tempdir.path())?;
 
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
-    assert_resource_snapshot(
-        "artifact_mutation_retries_reconciliation_after_jobs_lock_handoff",
-        tempdir.path(),
-        &(
-            exit_code,
-            String::from_utf8(stdout)?,
-            requests,
-            resource_record_snapshots(&records, tempdir.path())?,
-        ),
-    );
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((exit_code, String::from_utf8(stdout)?, records));
 
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn assert_resource_snapshot(
-    name: &'static str,
-    tempdir: &Utf8Path,
-    snapshot: &impl std::fmt::Debug,
-) {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-    });
 }

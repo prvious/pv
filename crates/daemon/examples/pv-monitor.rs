@@ -11,7 +11,6 @@ use camino::Utf8PathBuf;
 use daemon::{DaemonError, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, MonitorHooks};
 use platform::clock::{self, FakeClock, Limit};
 use state::PvPaths;
-use tokio::runtime::Builder;
 
 const HOOKS_FILE: &str = "pv-monitor-hooks.json";
 
@@ -45,14 +44,14 @@ fn main() -> ExitCode {
 }
 
 /// The clock is process-local. Let the test advance the monitor's clock after observing a signal.
-fn start_clock_driver(paths: &PvPaths) -> Result<(), DaemonError> {
+fn start_clock_driver(paths: &PvPaths) -> daemon::Result<()> {
     let directory = paths.home().join("pv-monitor-clock");
     if !state::fs::path_is_directory(&directory)? {
         return Ok(());
     }
 
     let clock = clock::install_fake_for_test();
-    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let runtime = platform::current_thread_runtime()?;
     thread::Builder::new()
         .name("pv-monitor-clock".to_owned())
         .spawn(move || {
@@ -64,13 +63,13 @@ fn start_clock_driver(paths: &PvPaths) -> Result<(), DaemonError> {
     Ok(())
 }
 
-async fn advance_clock(clock: FakeClock, directory: Utf8PathBuf) -> anyhow::Result<()> {
+async fn advance_clock(clock: &'static FakeClock, directory: Utf8PathBuf) -> anyhow::Result<()> {
     for (file, name) in [
         ("stop-grace", "stop grace"),
         ("immediate-shutdown", "PostgreSQL immediate shutdown"),
     ] {
         let request = directory.join(file);
-        while !state::fs::path_exists(&request) {
+        while !request.exists() {
             clock::poll(Duration::from_millis(10)).await;
         }
         let before = clock::now();

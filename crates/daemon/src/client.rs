@@ -6,7 +6,7 @@ use serde_json::Value;
 use state::PvPaths;
 use tokio::io::AsyncRead;
 
-use crate::{DaemonError, ipc};
+use crate::{DaemonError, Result, ipc};
 use protocol::{
     DaemonCommand, DaemonRequest, DaemonResponse, ManagedResourceUpdateCheck, PROTOCOL_VERSION,
     ResponseStatus, write_line,
@@ -23,24 +23,12 @@ pub const DAEMON_HEALTH_TIMEOUT: Limit = Limit::new("daemon health", Duration::f
 const DAEMON_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SubmittedJob {
-    pub id: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompletedJob {
     pub id: String,
     pub summary: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JobDownloadProgress {
-    pub resource: String,
-    pub track: String,
-    pub artifact_version: String,
-    pub downloaded_bytes: u64,
-    pub total_bytes: u64,
-}
+pub use protocol::JobDownloadProgress;
 
 pub trait JobEventHandler {
     fn job_accepted(&mut self, _job_id: &str) {}
@@ -54,126 +42,65 @@ pub trait JobEventHandler {
     fn download_progress(&mut self, _progress: JobDownloadProgress) {}
 }
 
-#[derive(Debug, Default)]
-struct NoJobEvents;
+impl JobEventHandler for () {}
 
-impl JobEventHandler for NoJobEvents {}
-
-pub fn submit_job_blocking(
-    paths: PvPaths,
-    kind: &str,
-    scope: &str,
-) -> Result<SubmittedJob, DaemonError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-
-    runtime.block_on(submit_job(paths, kind, scope))
-}
-
-pub fn run_job_blocking(
-    paths: PvPaths,
-    kind: &str,
-    scope: &str,
-) -> Result<CompletedJob, DaemonError> {
-    let mut events = NoJobEvents;
-
-    run_job_with_events_blocking(paths, kind, scope, &mut events)
-}
-
-pub fn run_job_with_events_blocking(
-    paths: PvPaths,
+pub async fn run_job(
+    paths: &PvPaths,
     kind: &str,
     scope: &str,
     events: &mut impl JobEventHandler,
-) -> Result<CompletedJob, DaemonError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-
-    runtime.block_on(run_job(paths, kind, scope, events))
-}
-
-pub fn wait_until_healthy_blocking(paths: PvPaths) -> Result<(), DaemonError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-
-    runtime.block_on(wait_until_healthy(paths))
-}
-
-pub fn wait_until_healthy_allowing_protocol_mismatch_blocking(
-    paths: PvPaths,
-) -> Result<(), DaemonError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-
-    runtime.block_on(wait_until_healthy_allowing_protocol_mismatch(paths))
-}
-
-pub fn health_blocking(paths: PvPaths) -> Result<(), DaemonError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-
-    runtime.block_on(health(paths))
-}
-
-pub fn managed_resource_update_check_blocking(
-    paths: PvPaths,
-) -> Result<ManagedResourceUpdateCheck, DaemonError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-
-    runtime.block_on(managed_resource_update_check(paths))
-}
-
-pub async fn submit_job(
-    paths: PvPaths,
-    kind: &str,
-    scope: &str,
-) -> Result<SubmittedJob, DaemonError> {
-    let mut transport = connect_transport(&paths).await?;
-
-    write_job_request(&mut transport, kind, scope).await?;
-    let response = read_response(&mut transport).await?;
-    validate_response_contract(&response)?;
-
-    accepted_job_id(&response).map(|id| SubmittedJob { id })
-}
-
-async fn run_job(
-    paths: PvPaths,
-    kind: &str,
-    scope: &str,
-    events: &mut impl JobEventHandler,
-) -> Result<CompletedJob, DaemonError> {
-    let mut transport = connect_transport(&paths).await?;
-
-    write_job_request(&mut transport, kind, scope).await?;
-    let response = read_response(&mut transport).await?;
-    validate_response_contract(&response)?;
-    let id = accepted_job_id(&response)?;
+) -> Result<CompletedJob> {
+    let (id, mut transport) = start_job(paths, kind, scope).await?;
     events.job_accepted(&id);
     let summary = read_job_completion(&mut transport, &id, events).await?;
-
     Ok(CompletedJob { id, summary })
 }
 
-async fn wait_until_healthy(paths: PvPaths) -> Result<(), DaemonError> {
+pub async fn managed_resource_update_check(paths: &PvPaths) -> Result<ManagedResourceUpdateCheck> {
+    let (response, _) = request(
+        paths,
+        DaemonCommand::ManagedResourceUpdateCheck,
+        ProtocolCheck::Current,
+    )
+    .await?;
+    response.update_check.ok_or_else(|| {
+        DaemonError::unexpected("daemon accepted update check without an update_check payload")
+    })
+}
+
+/// Return the accepted job ID without waiting for completion.
+pub async fn submit_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String> {
+    let (id, _) = start_job(paths, kind, scope).await?;
+    Ok(id)
+}
+
+type Transport = protocol::DaemonTransport<ipc::LocalStream>;
+
+async fn start_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<(String, Transport)> {
+    let command = DaemonCommand::RunJob {
+        kind: kind.to_owned(),
+        scope: scope.to_owned(),
+    };
+    let (response, transport) = request(paths, command, ProtocolCheck::Current).await?;
+    let id = response
+        .job_id
+        .ok_or(DaemonError::unexpected(response.message))?;
+    Ok((id, transport))
+}
+
+#[derive(Clone, Copy)]
+pub enum ProtocolCheck {
+    Current,
+    // During an update the old CLI must be able to probe the new daemon.
+    AllowMismatch,
+}
+
+pub async fn wait_until_healthy(paths: &PvPaths, protocol: ProtocolCheck) -> Result<()> {
     let deadline = Deadline::after(&DAEMON_HEALTH_TIMEOUT);
 
     loop {
-        match health(paths.clone()).await {
-            Ok(()) => return Ok(()),
+        match request(paths, DaemonCommand::Health, protocol).await {
+            Ok(_) => return Ok(()),
             Err(error) if health_error_is_retryable(&error, &deadline) => {
                 clock::poll(DAEMON_HEALTH_POLL_INTERVAL).await;
             }
@@ -182,128 +109,63 @@ async fn wait_until_healthy(paths: PvPaths) -> Result<(), DaemonError> {
     }
 }
 
-async fn wait_until_healthy_allowing_protocol_mismatch(paths: PvPaths) -> Result<(), DaemonError> {
-    let deadline = Deadline::after(&DAEMON_HEALTH_TIMEOUT);
-
-    loop {
-        match health_allowing_protocol_mismatch(paths.clone()).await {
-            Ok(()) => return Ok(()),
-            Err(error) if health_error_is_retryable(&error, &deadline) => {
-                clock::poll(DAEMON_HEALTH_POLL_INTERVAL).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+pub async fn health(paths: &PvPaths) -> Result<()> {
+    request(paths, DaemonCommand::Health, ProtocolCheck::Current)
+        .await
+        .map(drop)
 }
 
-async fn health(paths: PvPaths) -> Result<(), DaemonError> {
-    let mut transport = connect_transport(&paths).await?;
-
-    write_health_request(&mut transport).await?;
-    let response = read_response(&mut transport).await?;
-    validate_response_contract(&response)?;
-
-    match response.status() {
-        ResponseStatus::Ok => Ok(()),
-        ResponseStatus::Accepted | ResponseStatus::Error => Err(DaemonError::DaemonRejected {
-            message: response.message().to_string(),
-        }),
-    }
-}
-
-async fn health_allowing_protocol_mismatch(paths: PvPaths) -> Result<(), DaemonError> {
-    let mut transport = connect_transport(&paths).await?;
-
-    write_health_request(&mut transport).await?;
-    let response = read_response(&mut transport).await?;
-    validate_response_line_type(&response)?;
-
-    match response.status() {
-        ResponseStatus::Ok => Ok(()),
-        ResponseStatus::Accepted | ResponseStatus::Error => Err(DaemonError::DaemonRejected {
-            message: response.message().to_string(),
-        }),
-    }
-}
-
-async fn managed_resource_update_check(
-    paths: PvPaths,
-) -> Result<ManagedResourceUpdateCheck, DaemonError> {
-    let mut transport = connect_transport(&paths).await?;
-
-    write_managed_resource_update_check_request(&mut transport).await?;
-    let response = read_response(&mut transport).await?;
-    validate_response_contract(&response)?;
-
-    match response.status() {
-        ResponseStatus::Ok => response.update_check().cloned().ok_or_else(|| {
-            DaemonError::UnexpectedProtocolResponse {
-                reason: "daemon accepted update check without an update_check payload".to_string(),
-            }
-        }),
-        ResponseStatus::Accepted | ResponseStatus::Error => Err(DaemonError::DaemonRejected {
-            message: response.message().to_string(),
-        }),
-    }
-}
-
-async fn connect_transport(
+async fn request(
     paths: &PvPaths,
-) -> Result<protocol::DaemonTransport<ipc::LocalStream>, DaemonError> {
+    command: DaemonCommand,
+    protocol: ProtocolCheck,
+) -> Result<(DaemonResponse, Transport)> {
+    let expected = match command {
+        DaemonCommand::RunJob { .. } => ResponseStatus::Accepted,
+        _ => ResponseStatus::Ok,
+    };
     let stream = clock::timeout(&DAEMON_CONNECT_TIMEOUT, ipc::connect(paths))
         .await
         .map_err(|_| DaemonError::ProtocolTimedOut {
             phase: "connection",
         })??;
 
-    Ok(protocol::transport(stream))
-}
-
-async fn write_health_request(
-    transport: &mut protocol::DaemonTransport<ipc::LocalStream>,
-) -> Result<(), DaemonError> {
+    let mut transport = protocol::transport(stream);
     let request = DaemonRequest {
         protocol_version: PROTOCOL_VERSION,
-        command: DaemonCommand::Health,
+        command,
+    };
+    clock::timeout(&DAEMON_WRITE_TIMEOUT, write_line(&mut transport, &request))
+        .await
+        .map_err(|_| DaemonError::ProtocolTimedOut { phase: "write" })??;
+    let Some(line) = clock::timeout(&DAEMON_RESPONSE_TIMEOUT, transport.next())
+        .await
+        .map_err(|_| DaemonError::ProtocolTimedOut { phase: "response" })?
+    else {
+        return Err(DaemonError::unexpected(
+            "daemon closed before sending a response",
+        ));
     };
 
-    clock::timeout(&DAEMON_WRITE_TIMEOUT, write_line(transport, &request))
-        .await
-        .map_err(|_| DaemonError::ProtocolTimedOut { phase: "write" })?
-        .map_err(DaemonError::from)
-}
-
-async fn write_job_request(
-    transport: &mut protocol::DaemonTransport<ipc::LocalStream>,
-    kind: &str,
-    scope: &str,
-) -> Result<(), DaemonError> {
-    let request = DaemonRequest {
-        protocol_version: PROTOCOL_VERSION,
-        command: DaemonCommand::RunJob {
-            kind: kind.to_string(),
-            scope: scope.to_string(),
-        },
-    };
-
-    clock::timeout(&DAEMON_WRITE_TIMEOUT, write_line(transport, &request))
-        .await
-        .map_err(|_| DaemonError::ProtocolTimedOut { phase: "write" })?
-        .map_err(DaemonError::from)
-}
-
-async fn write_managed_resource_update_check_request(
-    transport: &mut protocol::DaemonTransport<ipc::LocalStream>,
-) -> Result<(), DaemonError> {
-    let request = DaemonRequest {
-        protocol_version: PROTOCOL_VERSION,
-        command: DaemonCommand::ManagedResourceUpdateCheck,
-    };
-
-    clock::timeout(&DAEMON_WRITE_TIMEOUT, write_line(transport, &request))
-        .await
-        .map_err(|_| DaemonError::ProtocolTimedOut { phase: "write" })?
-        .map_err(DaemonError::from)
+    let response: DaemonResponse = serde_json::from_str(&line?)?;
+    if response.line_type != "response" {
+        return Err(DaemonError::unexpected(format!(
+            "daemon sent unexpected `{}` line",
+            response.line_type
+        )));
+    }
+    if matches!(protocol, ProtocolCheck::Current) && response.protocol_version != PROTOCOL_VERSION {
+        return Err(DaemonError::ProtocolMismatch {
+            expected: PROTOCOL_VERSION,
+            actual: response.protocol_version,
+        });
+    }
+    if response.status != expected {
+        return Err(DaemonError::DaemonRejected {
+            message: response.message,
+        });
+    }
+    Ok((response, transport))
 }
 
 fn health_error_is_retryable(error: &DaemonError, deadline: &Deadline) -> bool {
@@ -326,26 +188,11 @@ fn health_error_is_retryable(error: &DaemonError, deadline: &Deadline) -> bool {
     )
 }
 
-async fn read_response(
-    transport: &mut protocol::DaemonTransport<ipc::LocalStream>,
-) -> Result<DaemonResponse, DaemonError> {
-    let Some(line) = clock::timeout(&DAEMON_RESPONSE_TIMEOUT, transport.next())
-        .await
-        .map_err(|_| DaemonError::ProtocolTimedOut { phase: "response" })?
-    else {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: "daemon closed before sending a response".to_string(),
-        });
-    };
-
-    serde_json::from_str::<DaemonResponse>(&line?).map_err(DaemonError::from)
-}
-
 async fn read_job_completion<Stream>(
     transport: &mut protocol::DaemonTransport<Stream>,
     expected_job_id: &str,
     events: &mut impl JobEventHandler,
-) -> Result<String, DaemonError>
+) -> Result<String>
 where
     Stream: AsyncRead + Unpin,
 {
@@ -354,9 +201,9 @@ where
             .await
             .map_err(|_| DaemonError::ProtocolTimedOut { phase: "job event" })?
         else {
-            return Err(DaemonError::UnexpectedProtocolResponse {
-                reason: "daemon closed before completing the job".to_string(),
-            });
+            return Err(DaemonError::unexpected(
+                "daemon closed before completing the job",
+            ));
         };
 
         if let Some(summary) = parse_job_event(&line?, expected_job_id, events)? {
@@ -365,178 +212,83 @@ where
     }
 }
 
-fn accepted_job_id(response: &DaemonResponse) -> Result<String, DaemonError> {
-    match response.status() {
-        ResponseStatus::Accepted => response.job_id().map(ToString::to_string).ok_or_else(|| {
-            DaemonError::UnexpectedProtocolResponse {
-                reason: response.message().to_string(),
-            }
-        }),
-        ResponseStatus::Ok | ResponseStatus::Error => Err(DaemonError::DaemonRejected {
-            message: response.message().to_string(),
-        }),
-    }
-}
-
-fn validate_response_contract(response: &DaemonResponse) -> Result<(), DaemonError> {
-    validate_response_line_type(response)?;
-    validate_response_protocol(response)
-}
-
-fn validate_response_line_type(response: &DaemonResponse) -> Result<(), DaemonError> {
-    if response.line_type() != "response" {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: format!("daemon sent unexpected `{}` line", response.line_type()),
-        });
-    }
-
-    Ok(())
-}
-
-fn validate_response_protocol(response: &DaemonResponse) -> Result<(), DaemonError> {
-    if response.protocol_version() != PROTOCOL_VERSION {
-        return Err(DaemonError::ProtocolMismatch {
-            expected: PROTOCOL_VERSION,
-            actual: response.protocol_version(),
-        });
-    }
-
-    Ok(())
-}
-
 fn parse_job_event(
     line: &str,
     expected_job_id: &str,
     events: &mut impl JobEventHandler,
-) -> Result<Option<String>, DaemonError> {
-    let value = serde_json::from_str::<Value>(line)?;
-    let line_type = value.get("type").and_then(Value::as_str).ok_or_else(|| {
-        DaemonError::UnexpectedProtocolResponse {
-            reason: "daemon sent event without a type".to_string(),
+) -> Result<Option<String>> {
+    let value: Value = serde_json::from_str(line)?;
+    let line_type = value["type"]
+        .as_str()
+        .ok_or_else(|| DaemonError::unexpected("daemon sent event without a type"))?;
+    let validate_job = || {
+        let id = value["job_id"]
+            .as_str()
+            .ok_or_else(|| DaemonError::unexpected("daemon sent job event without a job_id"))?;
+        if id != expected_job_id {
+            return Err(DaemonError::unexpected(format!(
+                "daemon sent event for job `{id}` while waiting for `{expected_job_id}`"
+            )));
         }
-    })?;
+        Ok(())
+    };
+    let missing = |field: &str| {
+        let article = if field == "error" { "an" } else { "a" };
+        DaemonError::unexpected(format!("daemon sent {line_type} without {article} {field}"))
+    };
+    let text = |field: &str| value[field].as_str().ok_or_else(|| missing(field));
+    let count = |field: &str| value[field].as_u64().ok_or_else(|| missing(field));
 
     match line_type {
         "job_started" => {
-            validate_job_event_id(&value, expected_job_id)?;
-            events.job_started(
-                job_event_string_field(&value, "job_started", "kind")?,
-                job_event_string_field(&value, "job_started", "scope")?,
-            );
-            Ok(None)
+            validate_job()?;
+            events.job_started(text("kind")?, text("scope")?);
         }
         "progress" => {
-            validate_job_event_id(&value, expected_job_id)?;
-            events.progress(job_event_string_field(&value, "progress", "message")?);
-
-            Ok(None)
+            validate_job()?;
+            events.progress(text("message")?);
         }
         "log" => {
-            validate_job_event_id(&value, expected_job_id)?;
-            events.log(job_event_string_field(&value, "log", "message")?);
-
-            Ok(None)
+            validate_job()?;
+            events.log(text("message")?);
         }
         "download_progress" => {
-            validate_job_event_id(&value, expected_job_id)?;
-            events.download_progress(parse_download_progress_event(&value)?);
-
-            Ok(None)
+            validate_job()?;
+            events.download_progress(JobDownloadProgress {
+                resource: text("resource")?.to_owned(),
+                track: text("track")?.to_owned(),
+                artifact_version: text("artifact_version")?.to_owned(),
+                downloaded_bytes: count("downloaded_bytes")?,
+                total_bytes: count("total_bytes")?,
+            });
         }
         "job_completed" => {
-            validate_job_event_id(&value, expected_job_id)?;
-            let summary = value
-                .get("summary")
-                .and_then(Value::as_str)
-                .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-                    reason: "daemon sent job_completed without a summary".to_string(),
-                })?;
-
-            Ok(Some(summary.to_string()))
+            validate_job()?;
+            return Ok(Some(text("summary")?.to_owned()));
         }
         "job_failed" => {
-            validate_job_event_id(&value, expected_job_id)?;
-            let error = value.get("error").and_then(Value::as_str).ok_or_else(|| {
-                DaemonError::UnexpectedProtocolResponse {
-                    reason: "daemon sent job_failed without an error".to_string(),
-                }
-            })?;
-
-            Err(DaemonError::DaemonRejected {
-                message: error.to_string(),
-            })
+            validate_job()?;
+            return Err(DaemonError::DaemonRejected {
+                message: text("error")?.to_owned(),
+            });
         }
-        _ => Err(DaemonError::UnexpectedProtocolResponse {
-            reason: format!("daemon sent unexpected `{line_type}` line"),
-        }),
+        _ => {
+            return Err(DaemonError::unexpected(format!(
+                "daemon sent unexpected `{line_type}` line"
+            )));
+        }
     }
-}
-
-fn job_event_string_field<'value>(
-    value: &'value Value,
-    event: &str,
-    field: &str,
-) -> Result<&'value str, DaemonError> {
-    value.get(field).and_then(Value::as_str).ok_or_else(|| {
-        DaemonError::UnexpectedProtocolResponse {
-            reason: format!("daemon sent {event} without a {field}"),
-        }
-    })
-}
-
-fn parse_download_progress_event(value: &Value) -> Result<JobDownloadProgress, DaemonError> {
-    let string_field = |field: &str| {
-        value
-            .get(field)
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-                reason: format!("daemon sent download_progress without a {field}"),
-            })
-    };
-    let u64_field = |field: &str| {
-        value.get(field).and_then(Value::as_u64).ok_or_else(|| {
-            DaemonError::UnexpectedProtocolResponse {
-                reason: format!("daemon sent download_progress without a {field}"),
-            }
-        })
-    };
-
-    Ok(JobDownloadProgress {
-        resource: string_field("resource")?,
-        track: string_field("track")?,
-        artifact_version: string_field("artifact_version")?,
-        downloaded_bytes: u64_field("downloaded_bytes")?,
-        total_bytes: u64_field("total_bytes")?,
-    })
-}
-
-fn validate_job_event_id(value: &Value, expected_job_id: &str) -> Result<(), DaemonError> {
-    let actual_job_id = value.get("job_id").and_then(Value::as_str).ok_or_else(|| {
-        DaemonError::UnexpectedProtocolResponse {
-            reason: "daemon sent job event without a job_id".to_string(),
-        }
-    })?;
-
-    if actual_job_id == expected_job_id {
-        return Ok(());
-    }
-
-    Err(DaemonError::UnexpectedProtocolResponse {
-        reason: format!(
-            "daemon sent event for job `{actual_job_id}` while waiting for `{expected_job_id}`"
-        ),
-    })
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use insta::assert_debug_snapshot;
+    use futures_util::poll;
+    use insta::assert_snapshot;
     use platform::clock::{self, Deadline, Limit};
+    use protocol::{DaemonEvent, write_line};
     use tokio::io::duplex;
 
     use super::{
@@ -547,14 +299,18 @@ mod tests {
     /// Less than the event limit, so two steps outlast it only if each event restarts the wait.
     const STEP: Limit = Limit::new("step", Duration::from_secs(20));
 
-    #[derive(Default)]
+    const STARTED: DaemonEvent<'static> = DaemonEvent::JobStarted {
+        job_id: "job-1",
+        kind: "reconcile",
+        scope: "system",
+    };
+
+    #[derive(Debug, Default, PartialEq)]
     struct RecordingEvents {
         downloads: Vec<JobDownloadProgress>,
         started: Vec<(String, String)>,
         progress: Vec<String>,
         logs: Vec<String>,
-        /// How many log events the reader has handled, for a test running beside it.
-        logs_handled: Arc<AtomicUsize>,
     }
 
     impl JobEventHandler for RecordingEvents {
@@ -568,7 +324,6 @@ mod tests {
 
         fn log(&mut self, message: &str) {
             self.logs.push(message.to_string());
-            self.logs_handled.fetch_add(1, Ordering::SeqCst);
         }
 
         fn download_progress(&mut self, progress: JobDownloadProgress) {
@@ -577,92 +332,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_job_event_reports_started_progress_and_log_events() -> anyhow::Result<()> {
-        let mut events = RecordingEvents::default();
-
-        for line in [
-            r#"{"type":"job_started","job_id":"job-1","kind":"reconcile","scope":"system"}"#,
-            r#"{"type":"progress","job_id":"job-1","message":"demand_discovery"}"#,
-            r#"{"type":"log","job_id":"job-1","message":"Reconciliation still running"}"#,
-        ] {
-            assert_eq!(parse_job_event(line, "job-1", &mut events)?, None);
-        }
-
-        assert_eq!(
-            events.started,
-            vec![("reconcile".to_string(), "system".to_string())]
-        );
-        assert_eq!(events.progress, vec!["demand_discovery"]);
-        assert_eq!(events.logs, vec!["Reconciliation still running"]);
-
-        Ok(())
-    }
-
-    #[test]
-    fn parse_job_event_reports_download_progress_events() -> anyhow::Result<()> {
-        let mut events = RecordingEvents::default();
-        let completed = parse_job_event(
-            r#"{"type":"download_progress","job_id":"job-1","resource":"redis","track":"8.8","artifact_version":"8.8.1-pv1","downloaded_bytes":42,"total_bytes":100}"#,
-            "job-1",
-            &mut events,
-        )?;
-
-        assert_eq!(completed, None);
-        assert_eq!(
-            events.downloads,
-            vec![JobDownloadProgress {
-                resource: "redis".to_string(),
-                track: "8.8".to_string(),
-                artifact_version: "8.8.1-pv1".to_string(),
-                downloaded_bytes: 42,
-                total_bytes: 100,
-            }]
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn parse_job_event_rejects_invalid_callback_events() {
-        let lines = [
+        let mut events = RecordingEvents::default();
+        let errors = [
             r#"{"type":"job_started","job_id":"job-1","scope":"system"}"#,
             r#"{"type":"job_started","job_id":"job-1","kind":"reconcile","scope":1}"#,
             r#"{"type":"progress","job_id":"job-1"}"#,
             r#"{"type":"log","job_id":"job-1","message":false}"#,
+            r#"{"type":"download_progress","job_id":"job-1","resource":"redis","track":"8.8","artifact_version":"8.8.1-pv1","downloaded_bytes":42}"#,
             r#"{"type":"progress","job_id":"job-2","message":"resources"}"#,
-        ];
-        let mut errors = Vec::new();
-
-        for line in lines {
-            let mut events = RecordingEvents::default();
-            errors.push(
-                parse_job_event(line, "job-1", &mut events).map_err(|error| error.to_string()),
-            );
-            assert!(events.started.is_empty());
-            assert!(events.progress.is_empty());
-            assert!(events.logs.is_empty());
-            assert!(events.downloads.is_empty());
-        }
-
-        assert_debug_snapshot!(errors, @r#"
-        [
-            Err(
-                "daemon protocol error: daemon sent job_started without a kind",
-            ),
-            Err(
-                "daemon protocol error: daemon sent job_started without a scope",
-            ),
-            Err(
-                "daemon protocol error: daemon sent progress without a message",
-            ),
-            Err(
-                "daemon protocol error: daemon sent log without a message",
-            ),
-            Err(
-                "daemon protocol error: daemon sent event for job `job-2` while waiting for `job-1`",
-            ),
-        ]
-        "#);
+        ].map(|line| parse_job_event(line, "job-1", &mut events).unwrap_err().to_string());
+        assert_eq!(events, RecordingEvents::default());
+        assert_snapshot!(errors.join("\n"), @r"
+        daemon protocol error: daemon sent job_started without a kind
+        daemon protocol error: daemon sent job_started without a scope
+        daemon protocol error: daemon sent progress without a message
+        daemon protocol error: daemon sent log without a message
+        daemon protocol error: daemon sent download_progress without a total_bytes
+        daemon protocol error: daemon sent event for job `job-2` while waiting for `job-1`
+        ");
     }
 
     #[tokio::test]
@@ -670,69 +358,65 @@ mod tests {
         let clock = clock::install_fake_for_test();
         let (client, server) = duplex(1024);
         let mut reader = protocol::transport(client);
+        let mut writer = protocol::transport(server);
         let mut events = RecordingEvents::default();
-        let logs_handled = Arc::clone(&events.logs_handled);
-        let writer = tokio::spawn(async move {
-            let mut writer = protocol::transport(server);
-            for heartbeat in 1..=2 {
-                while !clock.is_waiting(&DAEMON_EVENT_TIMEOUT) {
-                    tokio::task::yield_now().await;
-                }
+        let waiting = "Waiting for the reconciliation slot";
+        let download = JobDownloadProgress {
+            resource: "redis".to_owned(),
+            track: "8.8".to_owned(),
+            artifact_version: "8.8.1-pv1".to_owned(),
+            downloaded_bytes: 42,
+            total_bytes: 100,
+        };
+        let job_id = "job-1";
+
+        let summary = {
+            let completion = read_job_completion(&mut reader, job_id, &mut events);
+            tokio::pin!(completion);
+            for _ in 0..2 {
+                // Poll through any previous heartbeat to the next read. A single 30-second
+                // deadline for the whole job would expire during the second 20-second step.
+                assert!(poll!(&mut completion).is_pending());
                 let _step = Deadline::after(&STEP);
                 clock.advance_when_waiting(&STEP).await?;
-                // 20 s after the last event, the wait the reader renewed is still running. One
-                // wait for the whole job would have ended at 30 s, before the second step.
-                anyhow::ensure!(
-                    clock.is_waiting(&DAEMON_EVENT_TIMEOUT),
-                    "the event wait ended {heartbeat} steps in"
-                );
-                protocol::write_line(
+                assert!(clock.is_waiting(&DAEMON_EVENT_TIMEOUT));
+                write_line(
                     &mut writer,
-                    &protocol::DaemonEvent::Log {
-                        job_id: "job-1",
-                        message: "Waiting for the reconciliation slot",
+                    &DaemonEvent::Log {
+                        job_id,
+                        message: waiting,
                     },
                 )
                 .await?;
-                // Step again only once the reader has handled this heartbeat and renewed its wait.
-                while logs_handled.load(Ordering::SeqCst) < heartbeat {
-                    tokio::task::yield_now().await;
-                }
             }
-            protocol::write_line(
-                &mut writer,
-                &protocol::DaemonEvent::JobStarted {
-                    job_id: "job-1",
-                    kind: "reconcile",
-                    scope: "system",
+            for event in [
+                STARTED,
+                DaemonEvent::Progress {
+                    job_id,
+                    message: "demand_discovery",
                 },
-            )
-            .await?;
-            protocol::write_line(
-                &mut writer,
-                &protocol::DaemonEvent::JobCompleted {
-                    job_id: "job-1",
+                DaemonEvent::DownloadProgress {
+                    job_id,
+                    progress: &download,
+                },
+                DaemonEvent::JobCompleted {
+                    job_id,
                     summary: "done",
                 },
-            )
-            .await?;
+            ] {
+                write_line(&mut writer, &event).await?;
+            }
+            completion.await?
+        };
 
-            Ok::<(), anyhow::Error>(())
-        });
-
-        let summary = read_job_completion(&mut reader, "job-1", &mut events).await?;
-
-        writer.await??;
         assert_eq!(summary, "done");
         assert_eq!(
             events.started,
-            vec![("reconcile".to_string(), "system".to_string())]
+            [("reconcile".to_owned(), "system".to_owned())]
         );
-        assert_eq!(
-            events.logs,
-            vec!["Waiting for the reconciliation slot".to_string(); 2]
-        );
-
+        assert_eq!(events.logs, [waiting; 2]);
+        assert_eq!(events.progress, ["demand_discovery"]);
+        assert_eq!(events.downloads, [download]);
         Ok(())
     }
 
@@ -742,32 +426,16 @@ mod tests {
         let (client, server) = duplex(1024);
         let mut reader = protocol::transport(client);
         let mut writer = protocol::transport(server);
-        // Written before the read starts, so the only event wait the advance can see is the one
-        // after `job_started`.
-        protocol::write_line(
-            &mut writer,
-            &protocol::DaemonEvent::JobStarted {
-                job_id: "job-1",
-                kind: "reconcile",
-                scope: "system",
-            },
-        )
-        .await?;
+        write_line(&mut writer, &STARTED).await?;
         let mut events = RecordingEvents::default();
-
-        let (result, ()) = tokio::try_join!(
-            async {
-                Ok::<_, anyhow::Error>(read_job_completion(&mut reader, "job-1", &mut events).await)
-            },
-            async { Ok(clock.advance_when_waiting(&DAEMON_EVENT_TIMEOUT).await?) },
-        )?;
-
-        drop(writer);
+        let completion = read_job_completion(&mut reader, "job-1", &mut events);
+        tokio::pin!(completion);
+        assert!(poll!(&mut completion).is_pending());
+        clock.advance_when_waiting(&DAEMON_EVENT_TIMEOUT).await?;
         assert!(matches!(
-            result,
+            completion.await,
             Err(super::DaemonError::ProtocolTimedOut { phase: "job event" })
         ));
-
         Ok(())
     }
 }

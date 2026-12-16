@@ -1,272 +1,130 @@
-use std::ffi::OsString;
-use std::io::{self};
 use std::iter::repeat_n;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use cli::{Answer, Environment, Prompt, run_with_environment};
+use cli::Answer;
 use config::ProjectConfig;
 use insta::{assert_debug_snapshot, assert_snapshot};
+use pv_fake::laravel_project;
 
-use crate::support::prompts;
-
-use prompts::{ScriptedPrompts, Step};
+use crate::support::{TestEnvironment, prompts::Step, run_pv, tempdir_settings};
 
 /// Chooses Edit at "Use these selections?".
 const EDIT: Step = Step::Answer(Answer::Selected(2));
 
-/// Prompts on a terminal while stdout stays plain.
-#[derive(Debug)]
-struct TestEnvironment {
-    current_dir: PathBuf,
-    prompts: ScriptedPrompts,
+#[test]
+fn init_preserves_proxy_settings_and_skips_php_prompts() -> anyhow::Result<()> {
+    for (name, original, command, steps) in [
+        (
+            "init_yes_dormant_proxy",
+            "serve: false\nproxy: 3000\n",
+            &["init", "--yes"][..],
+            vec![],
+        ),
+        (
+            "init_interactive_edits_proxy_without_php_prompts_and_preserves_tls",
+            "proxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: custom.crt\n  VITE_DEV_SERVER_KEY: ${tls.key}\n",
+            &["init"],
+            vec![EDIT, Step::Accept, Step::Accept],
+        ),
+    ] {
+        let tempdir = tempdir()?;
+        let project = vite_project(tempdir.path())?;
+        let config = project.join("pv.yml");
+        fs_err::write(&config, original)?;
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_session(name, command, &project, steps, ExitCode::SUCCESS)?;
+
+        let content = fs_err::read_to_string(config)?;
+        assert_eq!(
+            ProjectConfig::parse(&content)?,
+            ProjectConfig::parse(original)?
+        );
+        let active = ProjectConfig::parse(&content.replace("serve: false\n", ""))?;
+        assert_eq!(active.active_proxy_port(), Some(3000));
+    }
+    Ok(())
 }
 
-impl TestEnvironment {
-    fn interactive(current_dir: &Utf8Path, steps: impl IntoIterator<Item = Step>) -> Self {
-        Self {
-            current_dir: current_dir.as_std_path().to_path_buf(),
-            prompts: ScriptedPrompts::new(steps),
+#[test]
+fn init_cancellation_keeps_existing_or_missing_config() -> anyhow::Result<()> {
+    for (name, original, steps) in [
+        (
+            "init_interactive_initial_cancel_leaves_new_project_unchanged",
+            None,
+            vec![Step::Answer(Answer::Selected(1))],
+        ),
+        (
+            "init_interactive_final_cancel_leaves_existing_config_unchanged",
+            Some("php: 8.3\nroot: public\nenv:\n  USER_VALUE: preserved\n"),
+            vec![Step::Accept, Step::Answer(Answer::Confirmed(false))],
+        ),
+    ] {
+        let tempdir = tempdir()?;
+        let project = laravel_project(tempdir.path(), "acme")?;
+        let config = project.join("pv.yml");
+        if let Some(content) = original {
+            fs_err::write(&config, content)?;
+        }
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_session(name, &["init"], &project, steps, ExitCode::FAILURE)?;
+        if let Some(content) = original {
+            assert_eq!(fs_err::read_to_string(config)?, content);
+        } else {
+            assert!(!state::fs::path_entry_exists(&config)?);
         }
     }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.current_dir.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        true
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        true
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        Some(80)
-    }
-
-    fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
-        self.prompts.ask(prompt)
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only fields are read through derived Debug"
-)]
-struct Session {
-    exit_code: ExitCode,
-    stdout: String,
-    stderr: String,
-    prompts: Vec<String>,
-}
-
-#[test]
-fn init_yes_preserves_proxy_config_without_suggesting_vite_https() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let project = vite_project(tempdir.path())?;
-    let config_path = project.join("pv.yml");
-    let original = "serve: false\nproxy: 3000\n";
-    write_file(&config_path, original)?;
-    let environment = TestEnvironment::interactive(&project, []);
-
-    let session = run_init(&["--yes"], &environment)?;
-
-    assert_eq!(session.exit_code, ExitCode::SUCCESS);
-    let content = read_file(&config_path)?;
-    assert_eq!(
-        ProjectConfig::parse(&content)?,
-        ProjectConfig::parse(original)?
-    );
-    let activated = ProjectConfig::parse(&content.replace("serve: false\n", ""))?;
-    assert_eq!(activated.active_proxy_port(), Some(3000));
-    assert_session_snapshot("init_yes_dormant_proxy", tempdir.path(), &session);
-
     Ok(())
 }
 
 #[test]
-fn init_interactive_accepts_defaults_and_writes_config() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
-    let environment = TestEnvironment::interactive(&project, [Step::Accept, Step::Accept]);
-
-    let session = run_init(&[], &environment)?;
-
-    assert_eq!(session.exit_code, ExitCode::SUCCESS);
-    assert_session_snapshot(
-        "init_interactive_accepts_defaults_and_writes_config",
-        tempdir.path(),
-        &session,
-    );
-    assert_snapshot!(
-        "init_interactive_accepts_defaults_and_writes_config_config",
-        read_file(&project.join("pv.yml"))?
-    );
-
-    Ok(())
-}
-
-#[test]
-fn init_interactive_initial_cancel_leaves_new_project_unchanged() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
-    let environment = TestEnvironment::interactive(&project, [Step::Answer(Answer::Selected(1))]);
-
-    let session = run_init(&[], &environment)?;
-
-    assert_eq!(session.exit_code, ExitCode::FAILURE);
-    assert!(!path_exists(&project.join("pv.yml"))?);
-    assert_session_snapshot(
-        "init_interactive_initial_cancel_leaves_new_project_unchanged",
-        tempdir.path(),
-        &session,
-    );
-
-    Ok(())
-}
-
-#[test]
-fn init_interactive_final_cancel_leaves_existing_config_unchanged() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
-    let original = "php: 8.3\nroot: public\nenv:\n  USER_VALUE: preserved\n";
-    write_file(&project.join("pv.yml"), original)?;
-    let environment = TestEnvironment::interactive(
-        &project,
-        [Step::Accept, Step::Answer(Answer::Confirmed(false))],
-    );
-
-    let session = run_init(&[], &environment)?;
-
-    assert_eq!(session.exit_code, ExitCode::FAILURE);
-    assert_eq!(read_file(&project.join("pv.yml"))?, original);
-    assert_session_snapshot(
-        "init_interactive_final_cancel_leaves_existing_config_unchanged",
-        tempdir.path(),
-        &session,
-    );
-
-    Ok(())
-}
-
-#[test]
-fn init_interactive_edits_php_resources_and_allocations() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
-    let environment = TestEnvironment::interactive(
-        &project,
-        [
-            EDIT,
-            text("8.5"),
-            text("public"),
-            Step::Answer(Answer::SelectedMany(vec![0, 2, 3, 4])),
-            text("latest"),
-            text("app,analytics"),
-            text("latest"),
-            text("cache"),
-            text("latest"),
-            text("latest"),
-            text("uploads"),
-            Step::Accept,
-        ],
-    );
-
-    let session = run_init(&[], &environment)?;
-
-    assert_eq!(session.exit_code, ExitCode::SUCCESS);
-    assert_session_snapshot(
-        "init_interactive_edits_php_resources_and_allocations",
-        tempdir.path(),
-        &session,
-    );
-    assert_snapshot!(
-        "init_interactive_edits_php_resources_and_allocations_config",
-        read_file(&project.join("pv.yml"))?
-    );
-
-    Ok(())
-}
-
-#[test]
-fn init_interactive_edits_proxy_without_php_prompts_and_preserves_tls() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let project = vite_project(tempdir.path())?;
-    let config_path = project.join("pv.yml");
-    let original = "proxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: custom.crt\n  VITE_DEV_SERVER_KEY: ${tls.key}\n";
-    write_file(&config_path, original)?;
-    let environment = TestEnvironment::interactive(&project, [EDIT, Step::Accept, Step::Accept]);
-
-    let session = run_init(&[], &environment)?;
-
-    assert_eq!(session.exit_code, ExitCode::SUCCESS);
-    assert_session_snapshot(
-        "init_interactive_edits_proxy_without_php_prompts_and_preserves_tls",
-        tempdir.path(),
-        &session,
-    );
-    assert_eq!(
-        ProjectConfig::parse(&read_file(&config_path)?)?,
-        ProjectConfig::parse(original)?
-    );
-
-    Ok(())
-}
-
-#[test]
-fn init_interactive_blank_edits_preserve_existing_defaults() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
-    write_file(
-        &project.join("pv.yml"),
-        "php: 8.3\nroot: public\nmysql:\n  version: 8.4\n  allocations:\n    primary: {}\nredis:\n  version: 7.2\n  allocations:\n    sessions: {}\nmailpit:\n  version: 1.0\nrustfs:\n  version: 1.1\n  allocations:\n    media: {}\n",
-    )?;
-    let steps = [EDIT].into_iter().chain(repeat_n(Step::Accept, 11));
-    let environment = TestEnvironment::interactive(&project, steps);
-
-    let session = run_init(&[], &environment)?;
-
-    assert_eq!(session.exit_code, ExitCode::SUCCESS);
-    assert_session_snapshot(
-        "init_interactive_blank_edits_preserve_existing_defaults",
-        tempdir.path(),
-        &session,
-    );
-    assert_snapshot!(
-        "init_interactive_blank_edits_preserve_existing_defaults_config",
-        read_file(&project.join("pv.yml"))?
-    );
-
+fn init_writes_defaults_and_resource_edits() -> anyhow::Result<()> {
+    for (name, original, steps) in [
+        (
+            "init_interactive_accepts_defaults_and_writes_config",
+            None,
+            vec![Step::Accept, Step::Accept],
+        ),
+        (
+            "init_interactive_edits_php_resources_and_allocations",
+            None,
+            vec![
+                EDIT,
+                text("8.5"),
+                text("public"),
+                Step::Answer(Answer::SelectedMany(vec![0, 2, 3, 4])),
+                text("latest"),
+                text("app,analytics"),
+                text("latest"),
+                text("cache"),
+                text("latest"),
+                text("latest"),
+                text("uploads"),
+                Step::Accept,
+            ],
+        ),
+        (
+            "init_interactive_blank_edits_preserve_existing_defaults",
+            Some(
+                "php: 8.3\nroot: public\nmysql:\n  version: 8.4\n  allocations:\n    primary: {}\nredis:\n  version: 7.2\n  allocations:\n    sessions: {}\nmailpit:\n  version: 1.0\nrustfs:\n  version: 1.1\n  allocations:\n    media: {}\n",
+            ),
+            [EDIT]
+                .into_iter()
+                .chain(repeat_n(Step::Accept, 11))
+                .collect(),
+        ),
+    ] {
+        let tempdir = tempdir()?;
+        let project = laravel_project(tempdir.path(), "acme")?;
+        let config = project.join("pv.yml");
+        if let Some(content) = original {
+            fs_err::write(&config, content)?;
+        }
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_session(name, &["init"], &project, steps, ExitCode::SUCCESS)?;
+        assert_snapshot!(format!("{name}_config"), fs_err::read_to_string(config)?);
+    }
     Ok(())
 }
 
@@ -287,15 +145,15 @@ fn init_interactive_explicit_allocation_edits_rewrite_allocations() -> anyhow::R
 
     for (name, existing_config, allocations) in cases {
         let tempdir = tempdir()?;
-        let project = laravel_project(tempdir.path())?;
-        write_file(&project.join("pv.yml"), existing_config)?;
+        let project = laravel_project(tempdir.path(), "acme")?;
+        fs_err::write(project.join("pv.yml"), existing_config)?;
         let environment =
-            TestEnvironment::interactive(&project, edit_mysql_allocations(&[allocations]));
+            TestEnvironment::at(&project).interactive(edit_mysql_allocations(&[allocations]));
 
-        let session = run_init(&[], &environment)?;
+        let output = run_pv(&["init"], &environment)?;
 
-        assert_eq!(session.exit_code, ExitCode::SUCCESS, "{name}");
-        assert_snapshot!(name, read_file(&project.join("pv.yml"))?);
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
+        assert_snapshot!(name, fs_err::read_to_string(project.join("pv.yml"))?);
     }
 
     Ok(())
@@ -304,16 +162,14 @@ fn init_interactive_explicit_allocation_edits_rewrite_allocations() -> anyhow::R
 #[test]
 fn init_interactive_rejects_invalid_allocation_names_and_asks_again() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
-    let environment = TestEnvironment::interactive(
-        &project,
-        edit_mysql_allocations(&["App Db", "app,analytics"]),
-    );
+    let project = laravel_project(tempdir.path(), "acme")?;
+    let environment = TestEnvironment::at(&project)
+        .interactive(edit_mysql_allocations(&["App Db", "app,analytics"]));
 
-    let session = run_init(&[], &environment)?;
+    let output = run_pv(&["init"], &environment)?;
 
-    assert_eq!(session.exit_code, ExitCode::SUCCESS);
-    assert_debug_snapshot!(session.prompts);
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert_debug_snapshot!(environment.prompts.transcript());
 
     Ok(())
 }
@@ -321,8 +177,8 @@ fn init_interactive_rejects_invalid_allocation_names_and_asks_again() -> anyhow:
 #[test]
 fn init_interactive_retries_invalid_tracks_and_document_roots() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
-    create_dir(&project.join("web"))?;
+    let project = laravel_project(tempdir.path(), "acme")?;
+    fs_err::create_dir_all(project.join("web"))?;
     let steps = [
         EDIT,
         text("bad track"),
@@ -335,19 +191,19 @@ fn init_interactive_retries_invalid_tracks_and_document_roots() -> anyhow::Resul
         text("bad track"),
         text("8.4"),
         Step::Accept,
+        text("  "),
     ]
     .into_iter()
-    .chain([text("  ")])
     .chain(repeat_n(Step::Accept, 5));
-    let environment = TestEnvironment::interactive(&project, steps);
+    let environment = TestEnvironment::at(&project).interactive(steps);
 
-    let session = run_init(&[], &environment)?;
+    let output = run_pv(&["init"], &environment)?;
 
-    assert_eq!(session.exit_code, ExitCode::SUCCESS);
-    assert_debug_snapshot!(session.prompts);
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert_debug_snapshot!(environment.prompts.transcript());
     assert_snapshot!(
         "init_interactive_retries_invalid_tracks_and_document_roots_config",
-        read_file(&project.join("pv.yml"))?
+        fs_err::read_to_string(project.join("pv.yml"))?
     );
 
     Ok(())
@@ -368,99 +224,27 @@ fn edit_mysql_allocations(answers: &[&str]) -> Vec<Step> {
         .collect()
 }
 
-fn run_init(args: &[&str], environment: &TestEnvironment) -> anyhow::Result<Session> {
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let args = ["pv", "init"].into_iter().chain(args.iter().copied());
-    let exit_code = run_with_environment(args, environment, &mut stdout, &mut stderr)?;
-
-    Ok(Session {
-        exit_code,
-        stdout: String::from_utf8(stdout)?,
-        stderr: String::from_utf8(stderr)?,
-        prompts: environment.prompts.transcript(),
-    })
-}
-
-fn assert_session_snapshot(name: &str, tempdir: &Utf8Path, session: &Session) {
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_debug_snapshot!(name, session));
+fn assert_session(
+    name: &str,
+    command: &[&str],
+    project: &Utf8Path,
+    steps: Vec<Step>,
+    expected: ExitCode,
+) -> anyhow::Result<()> {
+    let environment = TestEnvironment::at(project).interactive(steps);
+    let output = run_pv(command, &environment)?;
+    assert_eq!(output.exit_code, expected, "{name}");
+    assert_debug_snapshot!(name, (output, environment.prompts.transcript()));
+    Ok(())
 }
 
 fn vite_project(tempdir: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
     let project = tempdir.join("acme");
-    create_dir(&project.join("public"))?;
-    write_file(
-        &project.join("package.json"),
+    fs_err::create_dir_all(project.join("public"))?;
+    fs_err::write(
+        project.join("package.json"),
         r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
     )?;
 
     Ok(project)
-}
-
-fn laravel_project(tempdir: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
-    let project = tempdir.join("acme");
-    create_dir(&project.join("bootstrap"))?;
-    create_dir(&project.join("config"))?;
-    create_dir(&project.join("public"))?;
-    write_file(&project.join("artisan"), "")?;
-    write_file(&project.join("bootstrap/app.php"), "<?php\n")?;
-    write_file(&project.join("config/app.php"), "<?php\n")?;
-    write_file(&project.join("public/index.php"), "<?php\n")?;
-    write_file(
-        &project.join("composer.json"),
-        r#"{"require":{"php":"^8.4","laravel/framework":"^12.0"}}"#,
-    )?;
-    write_file(
-        &project.join("package.json"),
-        r#"{"devDependencies":{"vite":"^7.0.0","laravel-vite-plugin":"^2.0.0"}}"#,
-    )?;
-    write_file(
-        &project.join(".env.example"),
-        "APP_URL=http://localhost\nDB_CONNECTION=mysql\nREDIS_HOST=127.0.0.1\nCACHE_STORE=redis\nMAIL_MAILER=smtp\nAWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\n",
-    )?;
-
-    Ok(project)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI init tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI init tests write fixture files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI init tests read fixture files"
-)]
-fn read_file(path: &Utf8Path) -> anyhow::Result<String> {
-    Ok(std::fs::read_to_string(path)?)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI init tests check fixture file presence"
-)]
-fn path_exists(path: &Utf8Path) -> anyhow::Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_metadata) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }

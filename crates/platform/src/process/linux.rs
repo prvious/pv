@@ -9,11 +9,11 @@ use procfs::{ProcError, ProcResult};
 use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, getuid, pidfd_open, waitid};
 
 use super::{BootSessionId, ProcessEvents, ProcessIdentity, ProcessStartIdentity};
-use crate::PlatformError;
+use crate::{PlatformError, Result};
 
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
 
-pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> {
+pub fn current_boot_session_id() -> Result<BootSessionId> {
     let value = procfs::sys::kernel::random::boot_id()
         .map_err(|source| PlatformError::BootSessionInspection(io::Error::other(source)))?;
     value
@@ -23,7 +23,8 @@ pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> 
         .map_err(PlatformError::BootSessionInspection)
 }
 
-pub(super) fn current_boot_time_secs() -> Result<u64, PlatformError> {
+/// Wall-clock boot time in Unix seconds, for checking records that lack a kernel boot ID.
+pub fn current_boot_time_secs() -> Result<u64> {
     procfs::boot_time_secs()
         .map_err(|source| PlatformError::BootSessionInspection(io::Error::other(source)))
 }
@@ -36,21 +37,21 @@ pub struct ProcessExitWatch {
 }
 
 impl ProcessExitWatch {
-    pub fn new(pid: u32) -> Result<Self, PlatformError> {
+    pub fn new(pid: u32) -> Result<Self> {
         let pid = native_pid(pid).map_err(inspection_error)?;
         let descriptor = pidfd_open(pid, PidfdFlags::empty()).map_err(inspection_error)?;
         Ok(Self { descriptor })
     }
 
     /// Reads the held status without consuming it. Only the child's parent can read it.
-    pub fn try_exit_status(&mut self) -> Result<Option<ExitStatus>, PlatformError> {
+    pub fn try_events(&mut self) -> Result<ProcessEvents> {
         let Some(status) = waitid(
             WaitId::PidFd(self.descriptor.as_fd()),
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
         )
         .map_err(inspection_error)?
         else {
-            return Ok(None);
+            return Ok(ProcessEvents::default());
         };
         let raw = if let Some(code) = status.exit_status() {
             code << 8
@@ -62,13 +63,9 @@ impl ProcessExitWatch {
                 "exit notification omitted process status",
             )));
         };
-        Ok(Some(ExitStatus::from_raw(raw)))
-    }
-
-    pub fn try_events(&mut self) -> Result<ProcessEvents, PlatformError> {
         Ok(ProcessEvents {
             exec: false,
-            exit: self.try_exit_status()?,
+            exit: Some(ExitStatus::from_raw(raw)),
         })
     }
 }
@@ -85,9 +82,7 @@ impl AsRawFd for ProcessExitWatch {
     }
 }
 
-pub(super) fn inspect_process_start_identity(
-    pid: u32,
-) -> Result<Option<ProcessStartIdentity>, PlatformError> {
+pub fn inspect_process_start_identity(pid: u32) -> Result<Option<ProcessStartIdentity>> {
     let Some(process) = open_process(pid).map_err(inspection_error)? else {
         return Ok(None);
     };
@@ -96,7 +91,9 @@ pub(super) fn inspect_process_start_identity(
         .map(|stat| start_identity(&stat)))
 }
 
-pub(super) fn process_is_zombie(pid: u32) -> Result<bool, PlatformError> {
+/// Whether the whole process exited and is waiting to be reaped, or is in Linux's dead state.
+/// Returns `false` for a live or absent process.
+pub fn process_is_zombie(pid: u32) -> Result<bool> {
     let Some(process) = open_process(pid).map_err(inspection_error)? else {
         return Ok(false);
     };
@@ -111,7 +108,9 @@ fn stat_is_zombie(stat: &Stat) -> bool {
     matches!(stat.state, 'Z' | 'X') && stat.num_threads == 1
 }
 
-pub(super) fn inspect_process_comm(pid: u32) -> Result<Option<String>, PlatformError> {
+/// Linux's kernel command name, retained for an unreaped process. This is a
+/// truncated name, not an executable path or proof of process ownership.
+pub fn inspect_process_comm(pid: u32) -> Result<Option<String>> {
     let Some(process) = open_process(pid).map_err(inspection_error)? else {
         return Ok(None);
     };
@@ -120,7 +119,7 @@ pub(super) fn inspect_process_comm(pid: u32) -> Result<Option<String>, PlatformE
         .map(|stat| stat.comm))
 }
 
-pub(super) fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>, PlatformError> {
+pub fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
     inspect_identity(pid).map_err(inspection_error)
 }
 
@@ -168,7 +167,9 @@ fn inspect_identity(pid: u32) -> ProcResult<Option<ProcessIdentity>> {
     )))
 }
 
-pub(super) fn process_group_has_live_members(process_group: u32) -> Result<bool, PlatformError> {
+/// Whether a process group contains a member that can still run. Inspection failures are
+/// errors, not evidence that the group has stopped. A zombie leader can still have live threads.
+pub fn process_group_has_live_members(process_group: u32) -> Result<bool> {
     let process_group = native_pid(process_group)
         .map_err(inspection_error)?
         .as_raw_pid();

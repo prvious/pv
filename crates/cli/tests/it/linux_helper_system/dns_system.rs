@@ -47,14 +47,7 @@ fn with_dns_fixture(helper_fixture: &mut HelperFixture, helper: &Utf8Path) -> Re
         cleaned: false,
     };
     let result = fixture.exercise(helper_fixture, helper);
-    let cleanup = fixture.cleanup();
-    match (result, cleanup) {
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("cleanup also failed: {cleanup:#}")))
-        }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    pv_fake::propagate_after_cleanup(result, fixture.cleanup())
 }
 
 fn preflight() -> Result<()> {
@@ -218,12 +211,11 @@ impl DnsFixture {
     }
 
     fn start_daemon(&mut self) -> Result<()> {
-        self.daemon = Some(self.runtime.block_on(
-            RunningDaemon::start_without_managed_resource_adapters(
-                self.paths.clone(),
-                crate::support::test_host()?,
-            ),
-        )?);
+        self.daemon = Some(self.runtime.block_on(RunningDaemon::start_with_catalog(
+            self.paths.clone(),
+            crate::support::test_host()?,
+            daemon::RuntimeCatalog::without_adapters()?,
+        ))?);
         Ok(())
     }
 
@@ -238,14 +230,10 @@ impl DnsFixture {
 
     fn cleanup(&mut self) -> Result<()> {
         let daemon = self.stop_daemon();
-        let system = self.cleanup_system();
-        match (daemon, system) {
-            (Err(error), Err(cleanup)) => {
-                Err(error.context(format!("system cleanup also failed: {cleanup:#}")))
-            }
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
-        }
+        pv_fake::propagate_after_cleanup(
+            daemon,
+            self.cleanup_system().context("system cleanup failed"),
+        )
     }
 
     fn cleanup_system(&mut self) -> Result<()> {

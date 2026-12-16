@@ -1,0 +1,57 @@
+---
+source: crates/pv-release/tests/it/smoke.rs
+expression: "serde_json::to_string_pretty(&packages)?"
+---
+[
+  {
+    "files": [
+      "mysql-8.4.13.1-pv2-darwin-arm64/LICENSE",
+      "mysql-8.4.13.1-pv2-darwin-arm64/NOTICE",
+      "mysql-8.4.13.1-pv2-darwin-arm64/bin/mysql",
+      "mysql-8.4.13.1-pv2-darwin-arm64/bin/mysqladmin",
+      "mysql-8.4.13.1-pv2-darwin-arm64/bin/mysqld"
+    ],
+    "license_files": [
+      "LICENSE"
+    ],
+    "notice_files": [
+      "NOTICE"
+    ],
+    "object_key": "resources/mysql/8.4/8.4.13.1-pv2/darwin-arm64/mysql-8.4.13.1-pv2-darwin-arm64.tar.gz",
+    "source_inputs": [
+      {
+        "name": "openssl",
+        "source_sha256": "ae8fb74173066e791044f26e58c3d089b261b2170e47efe43bb2fc56fc8cc85c",
+        "source_url": "https://sources.example.test/openssl.tar.gz"
+      }
+    ]
+  },
+  {
+    "files": [
+      "mysql-8.0.46-pv2-darwin-arm64/LICENSE",
+      "mysql-8.0.46-pv2-darwin-arm64/NOTICE",
+      "mysql-8.0.46-pv2-darwin-arm64/bin/mysql",
+      "mysql-8.0.46-pv2-darwin-arm64/bin/mysqladmin",
+      "mysql-8.0.46-pv2-darwin-arm64/bin/mysqld"
+    ],
+    "license_files": [
+      "LICENSE"
+    ],
+    "notice_files": [
+      "NOTICE"
+    ],
+    "object_key": "resources/mysql/8.0/8.0.46-pv2/darwin-arm64/mysql-8.0.46-pv2-darwin-arm64.tar.gz",
+    "source_inputs": [
+      {
+        "name": "openssl",
+        "source_sha256": "ae8fb74173066e791044f26e58c3d089b261b2170e47efe43bb2fc56fc8cc85c",
+        "source_url": "https://sources.example.test/openssl.tar.gz"
+      },
+      {
+        "name": "boost",
+        "source_sha256": "d0b3a3f6fdcd2c827239ab290c3747d168e81779a4c09bcd9c8b82a45a4a8693",
+        "source_url": "https://sources.example.test/boost.tar.bz2"
+      }
+    ]
+  }
+]

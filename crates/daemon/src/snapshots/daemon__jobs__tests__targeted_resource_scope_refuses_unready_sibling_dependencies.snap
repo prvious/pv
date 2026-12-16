@@ -1,0 +1,40 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "outcomes.join(\"\\n\")"
+---
+mappings=true, status=missing
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project config error: missing Project env context for allocation `mysql.app`
+  Failed: Some("Project config error: missing Project env context for allocation `mysql.app`")
+mappings=true, status=failed
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 is failed: fixture mysql readiness diagnostic
+  Failed: Some("previous dependency failure")
+mappings=true, status=degraded
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 is degraded: fixture mysql readiness diagnostic
+  Failed: Some("previous dependency failure")
+mappings=true, status=stopped
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 is stopped: fixture mysql readiness diagnostic
+  Failed: Some("previous dependency failure")
+mappings=true, status=pending
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 is pending: fixture mysql readiness diagnostic
+  Failed: Some("previous dependency failure")
+mappings=true, status=running
+  Managed Resource mailpit track 1.0 reconciled; Project env rendered
+  Rendered: Some("rendered Project env")
+mappings=false, status=missing
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 has no observed state
+  Failed: Some("Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 has no observed state")
+mappings=false, status=failed
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 is failed: fixture mysql readiness diagnostic
+  Failed: Some("previous dependency failure")
+mappings=false, status=degraded
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 is degraded: fixture mysql readiness diagnostic
+  Failed: Some("previous dependency failure")
+mappings=false, status=stopped
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 is stopped: fixture mysql readiness diagnostic
+  Failed: Some("previous dependency failure")
+mappings=false, status=pending
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: required resource mysql track 8.0 is pending: fixture mysql readiness diagnostic
+  Failed: Some("previous dependency failure")
+mappings=false, status=running
+  Managed Resource mailpit track 1.0 reconciled; Project env block cleared; no mappings configured
+  Rendered: Some("no Project env mappings configured")

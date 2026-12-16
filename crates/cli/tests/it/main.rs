@@ -2,7 +2,6 @@
 
 #![cfg(test)]
 
-#[cfg(unix)]
 use pv_fake::file_events;
 
 mod ca;

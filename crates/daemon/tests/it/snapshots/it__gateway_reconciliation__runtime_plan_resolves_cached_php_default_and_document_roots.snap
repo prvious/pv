@@ -1,0 +1,35 @@
+---
+source: crates/daemon/tests/it/gateway_reconciliation.rs
+expression: plan
+---
+RuntimePlan {
+    gateway_storage_path: "<tempdir>/home/.pv/certificates/caddy-96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+    proxy_routes: [],
+    workers: {
+        "8.4": PhpWorkerRuntimePlan {
+            php_track: "8.4",
+            runtime_key: "8.4",
+            port: <port>,
+            projects: [
+                RuntimeProject {
+                    id: "<project_id>",
+                    render_config: true,
+                    primary_hostname: "configless.test",
+                    root: "<tempdir>/configless-project/public",
+                },
+                RuntimeProject {
+                    id: "<project_id>",
+                    render_config: true,
+                    primary_hostname: "latest.test",
+                    root: "<tempdir>/latest-project/public",
+                },
+                RuntimeProject {
+                    id: "<project_id>",
+                    render_config: true,
+                    primary_hostname: "static.test",
+                    root: "<tempdir>/configless-static-project",
+                },
+            ],
+        },
+    },
+}

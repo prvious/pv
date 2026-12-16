@@ -1,20 +1,5 @@
 use thiserror::Error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResourceHostCapability {
-    OwnerOnlyFilesystem,
-    SymbolicLinks,
-}
-
-impl std::fmt::Display for ResourceHostCapability {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OwnerOnlyFilesystem => formatter.write_str("owner-only filesystem"),
-            Self::SymbolicLinks => formatter.write_str("symbolic links"),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ResourcesError {
     #[error("unknown Managed Resource `{name}`")]
@@ -78,9 +63,6 @@ pub enum ResourcesError {
         max: usize,
     },
 
-    #[error("Managed Resource `{resource}` is missing a concrete track")]
-    MissingConcreteTrack { resource: String },
-
     #[error("invalid artifact revocation state: {reason}")]
     InvalidRevocationState { reason: &'static str },
 
@@ -89,13 +71,6 @@ pub enum ResourcesError {
 
     #[error("unknown value `{value}` for artifact field `{field}`")]
     UnknownArtifactValue { field: &'static str, value: String },
-
-    #[error("artifact selection is ambiguous for {resource} track {track} on {platform}")]
-    AmbiguousArtifactSelection {
-        resource: String,
-        track: String,
-        platform: String,
-    },
 
     #[error("no installable artifact exists for {resource} track {track} on {platform}")]
     NoInstallableArtifact {
@@ -153,12 +128,15 @@ pub enum ResourcesError {
 
     #[error("filesystem error at {path:?}: {reason}")]
     Filesystem { path: String, reason: String },
-
-    #[error("unsupported host capability `{capability}` on `{target}`")]
-    UnsupportedHostCapability {
-        capability: ResourceHostCapability,
-        target: String,
-    },
 }
 
 pub type Result<T> = std::result::Result<T, ResourcesError>;
+
+impl From<pv_fs::Error> for ResourcesError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::Filesystem {
+            path: error.path.into_string(),
+            reason: error.source.to_string(),
+        }
+    }
+}

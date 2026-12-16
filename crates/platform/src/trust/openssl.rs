@@ -13,9 +13,10 @@ use super::macos::{
     AdminTrustSettings, SystemCaTrust, admin_ca_settings, certificate_from_der,
     is_pv_ssl_server_trust, remove_ca_trust,
 };
-use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata, pem_from_der};
+use crate::ca::{certificate_der_from_pem, certificate_pem, is_pv_ca_metadata};
 use crate::command::run_system_command_output_with_timeout;
-use crate::{LocalCaMetadata, PlatformError};
+use crate::error::integration_error;
+use crate::{LocalCaMetadata, PlatformError, Result};
 
 pub const OPENSSL_CA_DIRECTORY: &str = "/etc/ssl/certs";
 
@@ -24,7 +25,7 @@ pub fn openssl_ca_is_installed(
     directory: &Utf8Path,
     certificate: &Utf8Path,
     fingerprint: &str,
-) -> Result<bool, PlatformError> {
+) -> Result<bool> {
     let hash = openssl_ca_subject_hash(certificate)?;
     openssl_ca_is_installed_with_hash(directory, &hash, fingerprint)
 }
@@ -34,7 +35,7 @@ pub fn openssl_ca_is_installed_with_hash(
     directory: &Utf8Path,
     hash: &str,
     fingerprint: &str,
-) -> Result<bool, PlatformError> {
+) -> Result<bool> {
     Ok(matches!(
         find_slot(directory, hash, fingerprint)?,
         Slot::Current
@@ -53,13 +54,13 @@ pub(crate) fn publish(
     fingerprint: &str,
     publication: Publication,
     keychain: &impl SystemCaTrust,
-) -> Result<(), PlatformError> {
-    let pem = state::fs::read_to_string(certificate).map_err(integration_error)?;
-    let metadata = LocalCaMetadata::from_certificate_pem(&pem)?;
+) -> Result<()> {
+    let pem = state::fs::read_to_string(certificate)?;
+    let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
+    let metadata = LocalCaMetadata::from_certificate_der(&der)?;
     if metadata.fingerprint != fingerprint || !is_pv_ca_metadata(&metadata) {
         return Err(PlatformError::InvalidCaShape);
     }
-    let der = certificate_der_from_pem(&pem).map_err(integration_error)?;
     let keychain_certificate = certificate_from_der(&der)?;
     let mut settings = admin_ca_settings(keychain, &keychain_certificate)?;
     if publication == Publication::Apply && !matches!(settings, AdminTrustSettings::Present(_)) {
@@ -93,7 +94,7 @@ pub(crate) fn publish(
         NamedUtf8TempFile::new_in(directory).map_err(|error| path_error(directory, error))?;
     // Publish only the public certificate, even if the source contained other PEM blocks.
     staged
-        .write_all(pem_from_der("CERTIFICATE", &der).as_bytes())
+        .write_all(certificate_pem(der).as_bytes())
         .map_err(|error| path_error(staged.path(), error))?;
     fs::fchmod(staged.as_file(), Mode::from_raw_mode(0o644))
         .map_err(|error| path_error(staged.path(), error))?;
@@ -111,7 +112,7 @@ pub(crate) fn unpublish(
     directory: &Utf8Path,
     fingerprint: &str,
     keychain: &impl SystemCaTrust,
-) -> Result<(), PlatformError> {
+) -> Result<()> {
     let openssl_result = remove_openssl_ca_files(directory);
     let keychain_result = remove_ca_trust(fingerprint, keychain);
     match (openssl_result, keychain_result) {
@@ -123,7 +124,7 @@ pub(crate) fn unpublish(
 }
 
 /// Removes regular PV CA certificates from an owner-controlled OpenSSL directory.
-pub fn remove_openssl_ca_files(directory: &Utf8Path) -> Result<(), PlatformError> {
+pub fn remove_openssl_ca_files(directory: &Utf8Path) -> Result<()> {
     let Some(descriptor) = open_ca_directory(directory)? else {
         return Ok(());
     };
@@ -139,7 +140,7 @@ pub fn remove_openssl_ca_files(directory: &Utf8Path) -> Result<(), PlatformError
 }
 
 /// Lists PV CA fingerprints in regular files, including entries after gaps in the hash chain.
-pub fn openssl_ca_fingerprints(directory: &Utf8Path) -> Result<Vec<String>, PlatformError> {
+pub fn openssl_ca_fingerprints(directory: &Utf8Path) -> Result<Vec<String>> {
     let Some(descriptor) = open_ca_directory(directory)? else {
         return Ok(Vec::new());
     };
@@ -149,7 +150,7 @@ pub fn openssl_ca_fingerprints(directory: &Utf8Path) -> Result<Vec<String>, Plat
         .collect())
 }
 
-fn open_ca_directory(directory: &Utf8Path) -> Result<Option<OwnedFd>, PlatformError> {
+fn open_ca_directory(directory: &Utf8Path) -> Result<Option<OwnedFd>> {
     match fs::open(
         directory.as_str(),
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
@@ -161,10 +162,7 @@ fn open_ca_directory(directory: &Utf8Path) -> Result<Option<OwnedFd>, PlatformEr
     }
 }
 
-fn pv_ca_entries(
-    directory: &Utf8Path,
-    descriptor: &OwnedFd,
-) -> Result<Vec<(CString, String)>, PlatformError> {
+fn pv_ca_entries(directory: &Utf8Path, descriptor: &OwnedFd) -> Result<Vec<(CString, String)>> {
     let mut matches = Vec::new();
     let entries = Dir::read_from(descriptor).map_err(|error| path_error(directory, error))?;
     for entry in entries {
@@ -184,11 +182,11 @@ enum Slot {
     Free(Utf8PathBuf),
 }
 
-fn find_slot(directory: &Utf8Path, hash: &str, fingerprint: &str) -> Result<Slot, PlatformError> {
+fn find_slot(directory: &Utf8Path, hash: &str, fingerprint: &str) -> Result<Slot> {
     // OpenSSL stops at the first gap, so an otherwise matching entry after a gap is ineffective.
     for suffix in 0..=i32::MAX {
         let path = directory.join(format!("{hash}.{suffix}"));
-        if !state::fs::path_entry_exists(&path).map_err(integration_error)? {
+        if !state::fs::path_entry_exists(&path)? {
             return Ok(Slot::Free(path));
         }
         if matches_fingerprint(&path, fingerprint)? {
@@ -198,9 +196,9 @@ fn find_slot(directory: &Utf8Path, hash: &str, fingerprint: &str) -> Result<Slot
     Err(integration_error("OpenSSL certificate suffixes exhausted"))
 }
 
-fn matches_fingerprint(path: &Utf8Path, fingerprint: &str) -> Result<bool, PlatformError> {
+fn matches_fingerprint(path: &Utf8Path, fingerprint: &str) -> Result<bool> {
     // PV publishes a regular PEM file. Symlinks and other directories' formats belong to others.
-    if !state::fs::path_is_file(path).map_err(integration_error)? {
+    if !state::fs::path_is_file(path)? {
         return Ok(false);
     }
     Ok(pv_ca_fingerprint_at(CWD, path.as_str())
@@ -241,7 +239,7 @@ fn pv_ca_fingerprint_at(
     }
 }
 
-pub fn openssl_ca_subject_hash(certificate: &Utf8Path) -> Result<String, PlatformError> {
+pub fn openssl_ca_subject_hash(certificate: &Utf8Path) -> Result<String> {
     let output = run_system_command_output_with_timeout(
         "/usr/bin/openssl",
         &[
@@ -268,7 +266,7 @@ fn valid_hash(hash: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn check_directory_owner(directory: &Utf8Path, metadata: &fs::Stat) -> Result<(), PlatformError> {
+fn check_directory_owner(directory: &Utf8Path, metadata: &fs::Stat) -> Result<()> {
     if FileType::from_raw_mode(metadata.st_mode) != FileType::Directory
         || metadata.st_uid != geteuid().as_raw()
         || metadata.st_mode & 0o022 != 0
@@ -283,10 +281,6 @@ fn check_directory_owner(directory: &Utf8Path, metadata: &fs::Stat) -> Result<()
 
 fn path_error(path: &Utf8Path, error: impl std::fmt::Display) -> PlatformError {
     integration_error(format!("{path}: {error}"))
-}
-
-fn integration_error(error: impl std::fmt::Display) -> PlatformError {
-    PlatformError::SystemIntegration(error.to_string())
 }
 
 #[cfg(test)]
@@ -335,25 +329,20 @@ mod tests {
         fn admin_settings(
             &self,
             _certificate: &SecCertificate,
-        ) -> Result<Option<CFArray<CFType>>, PlatformError> {
+        ) -> crate::Result<Option<CFArray<CFType>>> {
             Ok(self.settings.borrow().clone())
         }
 
-        fn admin_certificates(
-            &self,
-        ) -> Result<impl Iterator<Item = SecCertificate>, PlatformError> {
+        fn admin_certificates(&self) -> crate::Result<impl Iterator<Item = SecCertificate>> {
             Ok(self.certificate.borrow().clone().into_iter())
         }
 
-        fn remove_admin_settings(
-            &self,
-            _certificate: &SecCertificate,
-        ) -> Result<(), PlatformError> {
+        fn remove_admin_settings(&self, _certificate: &SecCertificate) -> crate::Result<()> {
             self.settings.take();
             Ok(())
         }
 
-        fn delete_certificate(&self, _fingerprint: &str) -> Result<(), PlatformError> {
+        fn delete_certificate(&self, _fingerprint: &str) -> crate::Result<()> {
             if self.settings.borrow().is_some() {
                 return Err(PlatformError::Keychain(
                     "admin trust settings were not cleared before deleting the certificate"
@@ -364,13 +353,13 @@ mod tests {
             Ok(())
         }
 
-        fn apply(&self, certificate: &Utf8Path) -> Result<(), PlatformError> {
+        fn apply(&self, certificate: &Utf8Path) -> crate::Result<()> {
             if self.settings.borrow().is_some() {
                 return Err(PlatformError::Keychain(
                     "admin trust settings were not cleared before applying trust".to_owned(),
                 ));
             }
-            let pem = state::fs::read_to_string(certificate).map_err(super::integration_error)?;
+            let pem = state::fs::read_to_string(certificate)?;
             let der = super::certificate_der_from_pem(&pem).map_err(super::integration_error)?;
             self.certificate.replace(Some(certificate_from_der(&der)?));
             self.settings
@@ -423,38 +412,27 @@ mod tests {
         let foreign_path = directory.join(format!("{hash}.0"));
         state::fs::write_new_file(&foreign_path, &foreign.certificate_pem)?;
         let fingerprint = &ca.metadata.fingerprint;
-        assert!(!openssl_ca_is_installed(
-            &directory,
-            &certificate,
-            fingerprint
-        )?);
+        let installed_for_ca = || openssl_ca_is_installed(&directory, &certificate, fingerprint);
         let keychain = FakeKeychain::default();
-        assert!(
+        let apply = |requested: &str| {
             publish(
                 &directory,
                 &certificate,
-                &generate_local_ca()?.metadata.fingerprint,
+                requested,
                 Publication::Apply,
                 &keychain,
             )
-            .is_err()
-        );
+        };
+        assert!(!installed_for_ca()?);
+        assert!(matches!(
+            apply(&generate_local_ca()?.metadata.fingerprint),
+            Err(PlatformError::InvalidCaShape)
+        ));
+        assert!(!keychain.applied.get());
 
-        publish(
-            &directory,
-            &certificate,
-            fingerprint,
-            Publication::Apply,
-            &keychain,
-        )?;
+        apply(fingerprint)?;
         assert!(keychain.applied.get());
-        publish(
-            &directory,
-            &certificate,
-            fingerprint,
-            Publication::Apply,
-            &keychain,
-        )?;
+        apply(fingerprint)?;
         let installed = directory.join(format!("{hash}.1"));
         assert_eq!(
             super::certificate_der_from_pem(&state::fs::read_to_string(&installed)?)?,
@@ -463,11 +441,7 @@ mod tests {
         let metadata = super::fs::stat(installed.as_str())?;
         assert_eq!(metadata.st_mode & 0o777, 0o644);
         assert_eq!(metadata.st_uid, super::geteuid().as_raw());
-        assert!(openssl_ca_is_installed(
-            &directory,
-            &certificate,
-            fingerprint
-        )?);
+        assert!(installed_for_ca()?);
         assert!(!state::fs::path_entry_exists(
             &directory.join(format!("{hash}.2"))
         )?);
@@ -480,13 +454,7 @@ mod tests {
             state::fs::read_to_string(&foreign_path)?,
             foreign.certificate_pem
         );
-        publish(
-            &directory,
-            &certificate,
-            fingerprint,
-            Publication::Apply,
-            &keychain,
-        )?;
+        apply(fingerprint)?;
         assert_eq!(keychain.admin_certificates()?.count(), 1);
         assert_eq!(
             keychain.settings.borrow().as_ref().map(CFArray::len),
@@ -516,129 +484,60 @@ mod tests {
     }
 
     #[test]
-    fn openssl_ca_apply_recovers_orphaned_admin_settings() -> anyhow::Result<()> {
-        let scratch = tempdir()?;
-        let directory = scratch.path().join("certs");
-        let certificate = scratch.path().join("pv.pem");
-        let ca = generate_local_ca()?;
-        state::fs::write_sensitive_file(&certificate, &ca.certificate_pem)?;
-        let keychain = FakeKeychain {
-            settings: RefCell::new(Some(ssl_server_settings(Some("only-this.test"), false))),
-            ..FakeKeychain::default()
-        };
-
-        assert!(matches!(
-            publish(
-                &directory,
-                &certificate,
-                &ca.metadata.fingerprint,
-                Publication::Repair,
-                &keychain,
-            ),
-            Err(PlatformError::PrivilegedHelperRejected { .. })
-        ));
-        assert!(keychain.settings.borrow().is_some());
-        publish(
-            &directory,
-            &certificate,
-            &ca.metadata.fingerprint,
-            Publication::Apply,
-            &keychain,
-        )?;
-        assert!(keychain.applied.get());
-        assert_eq!(keychain.admin_certificates()?.count(), 1);
-        assert_eq!(
-            keychain.settings.borrow().as_ref().map(CFArray::len),
-            Some(1)
-        );
-        assert!(openssl_ca_is_installed(
-            &directory,
-            &certificate,
-            &ca.metadata.fingerprint,
-        )?);
-        Ok(())
-    }
-
-    #[test]
-    fn openssl_ca_repair_requires_current_keychain_trust() -> anyhow::Result<()> {
+    fn openssl_ca_publication_requires_current_keychain_trust() -> anyhow::Result<()> {
         let scratch = tempdir()?;
         let directory = scratch.path().join("certs");
         let certificate = scratch.path().join("pv.pem");
         let ca = generate_local_ca()?;
         let fingerprint = &ca.metadata.fingerprint;
         state::fs::write_sensitive_file(&certificate, &ca.certificate_pem)?;
-        assert!(matches!(
-            publish(
-                &directory,
-                &certificate,
-                fingerprint,
-                Publication::Repair,
-                &FakeKeychain::default(),
-            ),
-            Err(PlatformError::PrivilegedHelperRejected { .. })
-        ));
-        assert!(!state::fs::path_entry_exists(&directory)?);
+        let publish_as = |operation, keychain: &FakeKeychain| {
+            publish(&directory, &certificate, fingerprint, operation, keychain)
+        };
+        let installed = || openssl_ca_is_installed(&directory, &certificate, fingerprint);
+        let restricted = || ssl_server_settings(Some("only-this.test"), false);
+        let orphan = FakeKeychain {
+            settings: RefCell::new(Some(restricted())),
+            ..FakeKeychain::default()
+        };
+        let custom = FakeKeychain::with_settings(&ca.certificate_pem, restricted())?;
+        for (operation, keychain) in [
+            (Publication::Repair, &FakeKeychain::default()),
+            (Publication::Repair, &orphan),
+            (Publication::Repair, &custom),
+            (Publication::Apply, &custom),
+        ] {
+            assert!(matches!(
+                publish_as(operation, keychain),
+                Err(PlatformError::PrivilegedHelperRejected { .. })
+            ));
+            assert!(!state::fs::path_entry_exists(&directory)?);
+            assert!(!keychain.applied.get());
+        }
+        assert!(custom.settings.borrow().is_some());
+        assert!(orphan.settings.borrow().is_some());
 
-        let installed = directory.join(format!("{}.0", openssl_ca_subject_hash(&certificate)?));
+        // Only a foreground apply can replace orphaned settings.
+        publish_as(Publication::Apply, &orphan)?;
+        assert!(orphan.applied.get());
+        assert_eq!(orphan.admin_certificates()?.count(), 1);
+        assert_eq!(orphan.settings.borrow().as_ref().map(CFArray::len), Some(1));
+        assert!(installed()?);
+        unpublish(&directory, fingerprint, &orphan)?;
+        fs_err::remove_dir(&directory)?;
+
+        let path = directory.join(format!("{}.0", openssl_ca_subject_hash(&certificate)?));
         for explicit_default in [false, true] {
             let trusted = FakeKeychain::with_settings(
                 &ca.certificate_pem,
                 ssl_server_settings(None, explicit_default),
             )?;
-            assert!(!openssl_ca_is_installed(
-                &directory,
-                &certificate,
-                fingerprint
-            )?);
-            publish(
-                &directory,
-                &certificate,
-                fingerprint,
-                Publication::Repair,
-                &trusted,
-            )?;
-            assert!(openssl_ca_is_installed(
-                &directory,
-                &certificate,
-                fingerprint
-            )?);
-            state::fs::remove_file(&installed)?;
+            assert!(!installed()?);
+            publish_as(Publication::Repair, &trusted)?;
+            assert!(!trusted.applied.get());
+            assert!(installed()?);
+            state::fs::remove_file(&path)?;
         }
-        Ok(())
-    }
-
-    #[test]
-    fn openssl_ca_apply_refuses_hostname_restricted_keychain_trust() -> anyhow::Result<()> {
-        assert_hostname_restriction_blocks(Publication::Apply)
-    }
-
-    #[test]
-    fn openssl_ca_repair_refuses_hostname_restricted_keychain_trust() -> anyhow::Result<()> {
-        assert_hostname_restriction_blocks(Publication::Repair)
-    }
-
-    fn assert_hostname_restriction_blocks(publication: Publication) -> anyhow::Result<()> {
-        let scratch = tempdir()?;
-        let directory = scratch.path().join("certs");
-        let certificate = scratch.path().join("pv.pem");
-        let ca = generate_local_ca()?;
-        state::fs::write_sensitive_file(&certificate, &ca.certificate_pem)?;
-        let keychain = FakeKeychain::with_settings(
-            &ca.certificate_pem,
-            ssl_server_settings(Some("only-this.test"), false),
-        )?;
-        assert!(matches!(
-            publish(
-                &directory,
-                &certificate,
-                &ca.metadata.fingerprint,
-                publication,
-                &keychain
-            ),
-            Err(PlatformError::PrivilegedHelperRejected { .. })
-        ));
-        assert!(!state::fs::path_entry_exists(&directory)?);
-        assert!(!keychain.applied.get());
         Ok(())
     }
 }

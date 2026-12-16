@@ -1,7 +1,6 @@
-use std::io::Write;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -10,27 +9,21 @@ use camino_tempfile::Utf8TempDir;
 use platform::clock::{self, Limit};
 use sha2::{Digest, Sha256};
 
-use crate::fs;
+use crate::fs::write_atomically_with;
 use crate::http::ResourceHttpClient;
-use crate::{
-    ArtifactVersion, ManifestArtifact, ResourceName, ResourcesError, Result, Sha256Digest,
-};
+use crate::{ManifestArtifact, ResourcesError, Result};
 
 const DOWNLOAD_ATTEMPTS: usize = 2;
 const DOWNLOAD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long a download waits after a transient failure before its second attempt.
 pub const DOWNLOAD_RETRY_BACKOFF: Limit =
     Limit::new("download retry backoff", Duration::from_millis(300));
-pub const MAX_PARALLEL_ARTIFACT_DOWNLOADS: usize = 4;
+const MAX_PARALLEL_ARTIFACT_DOWNLOADS: usize = 4;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ArtifactDownload {
     path: Utf8PathBuf,
-    from_cache: bool,
-    verified_file: Arc<VerifiedArtifactFile>,
-    resource_name: ResourceName,
-    artifact_version: ArtifactVersion,
-    sha256: Sha256Digest,
+    verified_file: VerifiedArtifactFile,
 }
 
 #[derive(Debug)]
@@ -45,18 +38,19 @@ pub struct ArtifactDownloader {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum DownloadProgressEvent<'artifact> {
-    Started {
-        artifact: &'artifact ManifestArtifact,
-    },
-    Advanced {
-        artifact: &'artifact ManifestArtifact,
-        downloaded_bytes: u64,
-    },
-    Finished {
-        artifact: &'artifact ManifestArtifact,
-        downloaded_bytes: u64,
-    },
+pub enum DownloadProgressEvent {
+    Started,
+    Advanced(u64),
+    Finished(u64),
+}
+
+impl DownloadProgressEvent {
+    pub fn downloaded_bytes(self) -> u64 {
+        match self {
+            Self::Started => 0,
+            Self::Advanced(bytes) | Self::Finished(bytes) => bytes,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,10 +69,28 @@ pub enum ResourceOperationOutcome<'reason> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct ResourceOperationEvent<'artifact, 'reason> {
-    pub operation: ResourceOperation<'artifact>,
+pub struct ResourceOperationEvent<'a> {
+    pub operation: ResourceOperation<'a>,
     pub elapsed: Duration,
-    pub outcome: ResourceOperationOutcome<'reason>,
+    pub outcome: ResourceOperationOutcome<'a>,
+}
+
+impl<'a> ResourceOperation<'a> {
+    /// Start timing after notifying the observer. The returned callback closes this operation.
+    pub(crate) fn start(
+        self,
+        progress: &'a (impl DownloadProgress + ?Sized),
+    ) -> impl FnOnce(ResourceOperationOutcome<'_>) + 'a {
+        progress.operation_started(self);
+        let start = clock::now();
+        move |outcome| {
+            progress.operation_finished(ResourceOperationEvent {
+                operation: self,
+                elapsed: clock::elapsed(start),
+                outcome,
+            });
+        }
+    }
 }
 
 pub trait DownloadProgress {
@@ -86,7 +98,7 @@ pub trait DownloadProgress {
     ///
     /// Cache hits emit no [`DownloadProgressEvent`] through this callback. Retried downloads emit a
     /// new [`DownloadProgressEvent::Started`] event for each attempt.
-    fn report(&self, event: DownloadProgressEvent<'_>);
+    fn report(&self, artifact: &ManifestArtifact, event: DownloadProgressEvent);
 
     /// Receives a synchronous event immediately before each overall manifest, download, or install
     /// operation.
@@ -94,7 +106,7 @@ pub trait DownloadProgress {
 
     /// Receives one synchronous completion event for each started operation, including cache hits,
     /// skipped existing-release attempts, and after all download retries.
-    fn operation_finished(&self, _event: ResourceOperationEvent<'_, '_>) {}
+    fn operation_finished(&self, _event: ResourceOperationEvent<'_>) {}
 
     /// Reports metadata the manifest reader could not interpret.
     fn manifest_warning(&self, _warning: &str) {}
@@ -104,7 +116,7 @@ pub trait DownloadProgress {
 pub struct NoDownloadProgress;
 
 impl DownloadProgress for NoDownloadProgress {
-    fn report(&self, _event: DownloadProgressEvent<'_>) {}
+    fn report(&self, _artifact: &ManifestArtifact, _event: DownloadProgressEvent) {}
 }
 
 impl ArtifactDownloader {
@@ -115,14 +127,6 @@ impl ArtifactDownloader {
     }
 
     pub fn download(
-        &self,
-        artifact: &ManifestArtifact,
-        client: &(impl ResourceHttpClient + ?Sized),
-    ) -> Result<ArtifactDownload> {
-        self.download_with_progress(artifact, client, &NoDownloadProgress)
-    }
-
-    pub fn download_with_progress(
         &self,
         artifact: &ManifestArtifact,
         client: &(impl ResourceHttpClient + ?Sized),
@@ -138,8 +142,7 @@ impl ArtifactDownloader {
         client: &(impl ResourceHttpClient + ?Sized),
         progress: &(impl DownloadProgress + ?Sized),
     ) -> Result<ArtifactDownload> {
-        progress.operation_started(ResourceOperation::Download(artifact));
-        let started_at = clock::now();
+        let finish = ResourceOperation::Download(artifact).start(progress);
         let result = (|| {
             let path = self.cache_path(artifact)?;
 
@@ -151,54 +154,44 @@ impl ArtifactDownloader {
             self.download_with_retry(artifact, client, &verified_file.path, progress)?;
             copy_file_atomically(&verified_file.path, &path)?;
 
-            Ok(ArtifactDownload::new(path, false, verified_file, artifact))
+            Ok(ArtifactDownload {
+                path,
+                verified_file,
+            })
         })();
-        progress.operation_finished(ResourceOperationEvent {
-            operation: ResourceOperation::Download(artifact),
-            elapsed: clock::elapsed(started_at),
-            outcome: ResourceOperationOutcome::from_succeeded(result.is_ok()),
-        });
-
+        finish(ResourceOperationOutcome::from_succeeded(result.is_ok()));
         result
     }
 
-    pub fn download_many_with_progress(
+    pub(crate) fn download_many_with_progress<'a>(
         &self,
-        artifacts: &[ManifestArtifact],
+        artifacts: impl Iterator<Item = &'a ManifestArtifact>,
         client: &(impl ResourceHttpClient + Sync + ?Sized),
         progress: &(impl DownloadProgress + Sync + ?Sized),
-    ) -> Vec<Result<ArtifactDownload>> {
-        if artifacts.is_empty() {
-            return Vec::new();
+    ) -> BTreeMap<ArtifactDownloadKey<'a>, Result<ArtifactDownload>> {
+        let mut unique = BTreeMap::new();
+        for artifact in artifacts {
+            unique.entry(artifact.download_key()).or_insert(artifact);
+        }
+        if unique.is_empty() {
+            return BTreeMap::new();
         }
         self.remove_stale_downloads();
-        let next_artifact = AtomicUsize::new(0);
-        let (result_sender, result_receiver) = mpsc::channel();
-        let worker_count = artifacts.len().min(MAX_PARALLEL_ARTIFACT_DOWNLOADS);
-
+        let artifacts: Vec<_> = unique.into_values().collect();
+        let next = AtomicUsize::new(0);
+        let mut workers = [const { Vec::new() }; MAX_PARALLEL_ARTIFACT_DOWNLOADS];
         thread::scope(|scope| {
-            for _worker in 0..worker_count {
-                let result_sender = result_sender.clone();
-                let next_artifact = &next_artifact;
-                scope.spawn(move || {
-                    loop {
-                        let index = next_artifact.fetch_add(1, Ordering::Relaxed);
-                        let Some(artifact) = artifacts.get(index) else {
-                            break;
-                        };
+            for downloads in workers.iter_mut().take(artifacts.len()) {
+                scope.spawn(|| {
+                    while let Some(&artifact) = artifacts.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
                         let result = self.download_artifact(artifact, client, progress);
-                        if result_sender.send((index, result)).is_err() {
-                            break;
-                        }
+                        downloads.push((artifact.download_key(), result));
                     }
                 });
             }
-            drop(result_sender);
-
-            let mut results = result_receiver.into_iter().collect::<Vec<_>>();
-            results.sort_by_key(|(index, _result)| *index);
-            results.into_iter().map(|(_index, result)| result).collect()
-        })
+        });
+        workers.into_iter().flatten().collect()
     }
 
     fn remove_stale_downloads(&self) {
@@ -219,7 +212,7 @@ impl ArtifactDownloader {
                     .duration_since(modified)
                     .is_ok_and(|age| age > DOWNLOAD_RETENTION)
             {
-                let _cleanup = fs::remove_file_if_exists(&path);
+                let _cleanup = pv_fs::remove_file_if_exists(&path);
             }
         }
     }
@@ -229,21 +222,19 @@ impl ArtifactDownloader {
         artifact: &ManifestArtifact,
         path: &Utf8Path,
     ) -> Result<Option<ArtifactDownload>> {
-        if !fs::path_exists(path) {
+        if !path.exists() {
             return Ok(None);
         }
 
         let (verified_file, actual) = VerifiedArtifactFile::copy_and_hash(path)?;
         if actual == artifact.sha256().as_str() {
-            return Ok(Some(ArtifactDownload::new(
-                path.to_path_buf(),
-                true,
+            return Ok(Some(ArtifactDownload {
+                path: path.to_owned(),
                 verified_file,
-                artifact,
-            )));
+            }));
         }
 
-        fs::remove_file_if_exists(path)?;
+        pv_fs::remove_file_if_exists(path)?;
         Ok(None)
     }
 
@@ -304,45 +295,19 @@ fn is_retriable_download_error(error: &ResourcesError) -> bool {
     }
 }
 
+pub(crate) type ArtifactDownloadKey<'a> = (&'a str, &'a str, &'a str);
+
+impl ManifestArtifact {
+    pub(crate) fn download_key(&self) -> ArtifactDownloadKey<'_> {
+        (
+            self.resource_name().as_str(),
+            self.artifact_version().as_str(),
+            self.sha256().as_str(),
+        )
+    }
+}
+
 impl ArtifactDownload {
-    fn new(
-        path: Utf8PathBuf,
-        from_cache: bool,
-        verified_file: Arc<VerifiedArtifactFile>,
-        artifact: &ManifestArtifact,
-    ) -> Self {
-        Self {
-            path,
-            from_cache,
-            verified_file,
-            resource_name: artifact.resource_name().clone(),
-            artifact_version: artifact.artifact_version().clone(),
-            sha256: artifact.sha256().clone(),
-        }
-    }
-
-    pub(crate) fn validate_for(&self, artifact: &ManifestArtifact) -> Result<()> {
-        if self.resource_name == *artifact.resource_name()
-            && self.artifact_version == *artifact.artifact_version()
-            && self.sha256 == *artifact.sha256()
-        {
-            return Ok(());
-        }
-
-        Err(ResourcesError::InvalidArtifactLayout {
-            resource: artifact.resource_name().as_str().to_string(),
-            reason: format!(
-                "prefetched download belongs to {} artifact {} checksum {}, not {} artifact {} checksum {}",
-                self.resource_name,
-                self.artifact_version,
-                self.sha256.as_str(),
-                artifact.resource_name(),
-                artifact.artifact_version(),
-                artifact.sha256().as_str()
-            ),
-        })
-    }
-
     pub fn path(&self) -> &Utf8Path {
         &self.path
     }
@@ -350,70 +315,52 @@ impl ArtifactDownload {
     pub(crate) fn install_path(&self) -> &Utf8Path {
         &self.verified_file.path
     }
-
-    pub fn is_from_cache(&self) -> bool {
-        self.from_cache
-    }
 }
 
 impl VerifiedArtifactFile {
-    fn new_for(cache_path: &Utf8Path) -> Result<Arc<Self>> {
+    fn new_for(cache_path: &Utf8Path) -> Result<Self> {
         let directory = Utf8TempDir::new().map_err(|error| ResourcesError::Filesystem {
             path: cache_path.to_string(),
             reason: format!("could not create verified artifact temporary directory: {error}"),
         })?;
         let path = directory.path().join("artifact.tar.gz");
 
-        Ok(Arc::new(Self {
+        Ok(Self {
             path,
             _directory: directory,
-        }))
+        })
     }
 
-    fn copy_and_hash(source_path: &Utf8Path) -> Result<(Arc<Self>, String)> {
+    fn copy_and_hash(source_path: &Utf8Path) -> Result<(Self, String)> {
         let verified_file = Self::new_for(source_path)?;
         let path = &verified_file.path;
-        let mut hasher = Sha256::new();
-        fs::write_atomically_with(path, |writer| {
-            fs::read_with(source_path, |reader| {
-                let mut buffer = [0_u8; 8192];
-                loop {
-                    let read =
-                        reader
-                            .read(&mut buffer)
-                            .map_err(|source| ResourcesError::Filesystem {
-                                path: source_path.to_string(),
-                                reason: source.to_string(),
-                            })?;
-                    if read == 0 {
-                        return Ok(());
-                    }
-                    writer.write_all(&buffer[..read]).map_err(|source| {
-                        ResourcesError::Filesystem {
-                            path: path.to_string(),
-                            reason: source.to_string(),
-                        }
-                    })?;
-                    hasher.update(&buffer[..read]);
+        let actual = write_atomically_with(path, |writer| {
+            let mut source_file = pv_fs::open_file(source_path)?;
+            let mut writer = HashingWriter::new(writer, |_| {});
+            let mut buffer = [0_u8; 8192];
+            loop {
+                let read = source_file
+                    .read(&mut buffer)
+                    .map_err(|source| pv_fs::Error::new(source_path, source))?;
+                if read == 0 {
+                    return Ok(writer.finish().sha256);
                 }
-            })
+                writer
+                    .write_all(&buffer[..read])
+                    .map_err(|source| pv_fs::Error::new(path, source))?;
+            }
         })?;
-        let actual = sha256_digest_hex(hasher.finalize());
 
         Ok((verified_file, actual))
     }
 }
 
 fn copy_file_atomically(source_path: &Utf8Path, destination_path: &Utf8Path) -> Result<()> {
-    fs::write_atomically_with(destination_path, |writer| {
-        fs::read_with(source_path, |reader| {
-            std::io::copy(reader, writer)
-                .map(|_copied| ())
-                .map_err(|source| ResourcesError::Filesystem {
-                    path: destination_path.to_string(),
-                    reason: source.to_string(),
-                })
-        })
+    write_atomically_with(destination_path, |writer| {
+        let mut reader = pv_fs::open_file(source_path)?;
+        std::io::copy(&mut reader, writer)
+            .map_err(|source| pv_fs::Error::new(destination_path, source))?;
+        Ok(())
     })
 }
 
@@ -445,24 +392,15 @@ fn write_download(
     path: &Utf8Path,
     progress: &(impl DownloadProgress + ?Sized),
 ) -> Result<()> {
-    progress.report(DownloadProgressEvent::Started { artifact });
-    let mut downloaded_bytes = 0;
-    fs::write_atomically_with(path, |writer| {
-        let mut writer = ProgressWriter::new(writer, artifact, progress);
-        let actual = {
-            let mut hashing_writer = HashingWriter::new(&mut writer);
-            client.download(artifact.url(), &mut hashing_writer)?;
-
-            hashing_writer.finish()
-        };
-        downloaded_bytes = writer.downloaded_bytes();
-
-        verify_checksum(artifact, &actual)
+    progress.report(artifact, DownloadProgressEvent::Started);
+    let downloaded_bytes = write_atomically_with(path, |writer| {
+        let stats = download_and_hash(client, artifact.url(), writer, |downloaded_bytes| {
+            progress.report(artifact, DownloadProgressEvent::Advanced(downloaded_bytes));
+        })?;
+        verify_checksum(artifact, &stats.sha256)?;
+        Ok(stats.size)
     })?;
-    progress.report(DownloadProgressEvent::Finished {
-        artifact,
-        downloaded_bytes,
-    });
+    progress.report(artifact, DownloadProgressEvent::Finished(downloaded_bytes));
 
     Ok(())
 }
@@ -479,98 +417,59 @@ fn verify_checksum(artifact: &ManifestArtifact, actual: &str) -> Result<()> {
     })
 }
 
-fn sha256_digest_hex(digest: impl IntoIterator<Item = u8>) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(64);
-
-    for byte in digest {
-        hex.push(HEX[(byte >> 4) as usize] as char);
-        hex.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-
-    hex
+pub struct DownloadStats {
+    pub sha256: String,
+    pub size: u64,
 }
 
-struct HashingWriter<'a> {
+/// Report and hash only bytes actually accepted by the destination, including partial writes.
+pub fn download_and_hash(
+    client: &(impl ResourceHttpClient + ?Sized),
+    url: &str,
+    destination: &mut dyn Write,
+    report: impl Fn(u64),
+) -> Result<DownloadStats> {
+    let mut writer = HashingWriter::new(destination, report);
+    client.download(url, &mut writer)?;
+    Ok(writer.finish())
+}
+
+struct HashingWriter<'a, F> {
     inner: &'a mut dyn Write,
     hasher: Sha256,
+    size: u64,
+    report: F,
 }
 
-impl<'a> HashingWriter<'a> {
-    fn new(inner: &'a mut dyn Write) -> Self {
+impl<'a, F: Fn(u64)> HashingWriter<'a, F> {
+    fn new(inner: &'a mut dyn Write, report: F) -> Self {
         Self {
             inner,
+            report,
+            size: 0,
             hasher: Sha256::new(),
         }
     }
 
-    fn finish(self) -> String {
-        sha256_digest_hex(self.hasher.finalize())
-    }
-}
-
-impl Write for HashingWriter<'_> {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let written = self.inner.write(buffer)?;
-        self.hasher.update(&buffer[..written]);
-
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-struct ProgressWriter<'a, Progress>
-where
-    Progress: DownloadProgress + ?Sized,
-{
-    inner: &'a mut dyn Write,
-    artifact: &'a ManifestArtifact,
-    progress: &'a Progress,
-    downloaded_bytes: u64,
-}
-
-impl<'a, Progress> ProgressWriter<'a, Progress>
-where
-    Progress: DownloadProgress + ?Sized,
-{
-    fn new(
-        inner: &'a mut dyn Write,
-        artifact: &'a ManifestArtifact,
-        progress: &'a Progress,
-    ) -> Self {
-        Self {
-            inner,
-            artifact,
-            progress,
-            downloaded_bytes: 0,
+    fn finish(self) -> DownloadStats {
+        DownloadStats {
+            sha256: format!("{:x}", self.hasher.finalize()),
+            size: self.size,
         }
     }
-
-    fn downloaded_bytes(&self) -> u64 {
-        self.downloaded_bytes
-    }
 }
 
-impl<Progress> Write for ProgressWriter<'_, Progress>
-where
-    Progress: DownloadProgress + ?Sized,
-{
+impl<F: Fn(u64)> Write for HashingWriter<'_, F> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buffer)?;
-        let written_bytes =
+        let count =
             u64::try_from(written).map_err(|_| std::io::Error::other("download size overflow"))?;
-        self.downloaded_bytes = self
-            .downloaded_bytes
-            .checked_add(written_bytes)
+        self.size = self
+            .size
+            .checked_add(count)
             .ok_or_else(|| std::io::Error::other("download size overflow"))?;
-        self.progress.report(DownloadProgressEvent::Advanced {
-            artifact: self.artifact,
-            downloaded_bytes: self.downloaded_bytes,
-        });
-
+        self.hasher.update(&buffer[..written]);
+        (self.report)(self.size);
         Ok(written)
     }
 

@@ -11,10 +11,9 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use s3s::auth::SimpleAuth;
 use s3s::crypto::{Checksum, Md5};
@@ -29,14 +28,14 @@ use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, S3, S3Request, S3Response, S3Result, s3_error};
 use tokio::net::TcpListener;
 
-use crate::{FakeSettings, accept};
+use crate::{FakeSettings, accept, fake::Started, response};
 
 /// The largest object the fake accepts; PV's probe is a few bytes.
 const MAX_OBJECT_SIZE: usize = 1 << 20;
 
 /// Handles `rustfs --address <address> --console-address <address> <data dir>`, with the keys in
-/// `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`. Returns `None` once serving.
-pub(crate) async fn start(argv: &[String], settings: &FakeSettings) -> Result<Option<u8>> {
+/// `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`.
+pub(crate) async fn start(argv: &[String], settings: &FakeSettings) -> Result<Started> {
     let (mut address, mut console_address) = (None, None);
     let mut arguments = argv.iter().skip(1);
     while let Some(argument) = arguments.next() {
@@ -71,7 +70,7 @@ pub(crate) async fn start(argv: &[String], settings: &FakeSettings) -> Result<Op
         tokio::spawn(serve(listener, service, health));
     }
 
-    Ok(None)
+    Ok(Started::Serving)
 }
 
 #[expect(
@@ -98,16 +97,21 @@ async fn serve(listener: TcpListener, service: S3Service, health: bool) {
                         && request.method() == Method::GET
                         && request.uri().path() == "/health"
                     {
-                        return Ok::<_, Infallible>(health_report());
+                        return Ok::<_, Infallible>(response(
+                            StatusCode::OK,
+                            Some("application/json"),
+                            r#"{"ready":true}"#,
+                        ));
                     }
                     Ok(service
                         .call(request.map(Body::from))
                         .await
                         .unwrap_or_else(|error| {
-                            let mut response =
-                                Response::new(Body::from(format!("pv-fake: {error}")));
-                            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                            response
+                            response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                None,
+                                format!("pv-fake: {error}"),
+                            )
                         }))
                 }
             });
@@ -116,16 +120,6 @@ async fn serve(listener: TcpListener, service: S3Service, health: bool) {
                 .await;
         });
     }
-}
-
-/// RustFS answers with a JSON readiness report; PV checks only the status.
-fn health_report() -> Response<Body> {
-    let mut response = Response::new(Body::from(r#"{"ready":true}"#.to_owned()));
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-    response
 }
 
 /// Buckets and their objects.

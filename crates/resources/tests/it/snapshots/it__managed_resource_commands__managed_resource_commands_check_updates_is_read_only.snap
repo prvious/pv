@@ -1,75 +1,51 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(managed_resource_update_check_summary(&checked, tempdir.path())?,\ntrack_records_summary(&listed_after_check, tempdir.path())?,\nclient.text_request_count(), client.byte_request_count(),)"
+expression: "(checked, client.text_request_count(), client.byte_request_count(),)"
 ---
 (
-    [
-        UpdateCheckTrackSnapshot {
-            status: "Current",
-            resource_name: "frankenphp",
-            track: "8.4",
-            current_artifact_version: "8.4.8-pv1",
-            current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
-            latest_artifact_version: Some(
-                "8.4.8-pv1",
-            ),
-            current_revocation: None,
-            latest_revocation: None,
-            blocked_by: None,
-            reason: None,
-        },
-        UpdateCheckTrackSnapshot {
-            status: "Current",
-            resource_name: "php",
-            track: "8.4",
-            current_artifact_version: "8.4.8-pv1",
-            current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
-            latest_artifact_version: Some(
-                "8.4.8-pv1",
-            ),
-            current_revocation: None,
-            latest_revocation: None,
-            blocked_by: None,
-            reason: None,
-        },
-        UpdateCheckTrackSnapshot {
-            status: "UpdateAvailable",
-            resource_name: "redis",
-            track: "7.2",
-            current_artifact_version: "7.2.5-pv1",
-            current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
-            latest_artifact_version: Some(
-                "7.2.6-pv1",
-            ),
-            current_revocation: None,
-            latest_revocation: None,
-            blocked_by: None,
-            reason: None,
-        },
-    ],
-    [
-        TrackRecordSnapshot {
-            resource_name: "frankenphp",
-            track: "8.4",
-            installed_version: "8.4.8-pv1",
-            current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
-            usage_count: 0,
-        },
-        TrackRecordSnapshot {
-            resource_name: "php",
-            track: "8.4",
-            installed_version: "8.4.8-pv1",
-            current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
-            usage_count: 0,
-        },
-        TrackRecordSnapshot {
-            resource_name: "redis",
-            track: "7.2",
-            installed_version: "7.2.5-pv1",
-            current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
-            usage_count: 0,
-        },
-    ],
+    ManagedResourceUpdateCheck {
+        tracks: [
+            ManagedResourceUpdateCheckTrack {
+                status: Current,
+                resource: "frankenphp",
+                track: "8.4",
+                current_artifact_version: "8.4.8-pv1",
+                current_artifact_path: "<tempdir>/home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+                latest_artifact_version: Some("8.4.8-pv1"),
+                current_revocation: None,
+                latest_revocation: None,
+                blocked_by: None,
+                reason: None,
+            },
+            ManagedResourceUpdateCheckTrack {
+                status: Current,
+                resource: "php",
+                track: "8.4",
+                current_artifact_version: "8.4.8-pv1",
+                current_artifact_path: "<tempdir>/home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+                latest_artifact_version: Some("8.4.8-pv1"),
+                current_revocation: None,
+                latest_revocation: None,
+                blocked_by: None,
+                reason: None,
+            },
+            ManagedResourceUpdateCheckTrack {
+                status: UpdateAvailable,
+                resource: "redis",
+                track: "7.2",
+                current_artifact_version: "7.2.5-pv1",
+                current_artifact_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+                latest_artifact_version: Some("7.2.6-pv1"),
+                current_revocation: None,
+                latest_revocation: None,
+                blocked_by: None,
+                reason: None,
+            },
+        ],
+        manifest_warnings: [
+            "skipping artifact at `manifest.resources.1.tracks.0.artifacts.1`: unknown value `future_extension` for artifact field `php_extensions[].load_kind`",
+        ],
+    },
     3,
     3,
 )

@@ -1,81 +1,62 @@
 #![cfg(target_os = "macos")]
 
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::io;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
+use camino_tempfile::Utf8TempDir;
 use cli::Environment;
-use daemon::{DAEMON_EXIT_GRACE, ProcessSupervisor, StopSignal};
+use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, block_on, supervisor};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
+use protocol::DaemonResponse;
+use pv_fake::{ChildGuard, write_fixture};
 use serde_json::json;
-use state::{PvPaths, StateError};
+use state::{PvPaths, testing::test_home};
 
-use crate::support::daemon_fixture::run_with_daemon_fixture;
-use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
-use crate::support::{RunOutput, run_pv};
+use crate::support::daemon_fixture::{self, health_response};
+use crate::support::runtime::{RuntimeFixture, gateway_spec, write_foreign_gateway_record};
+use crate::support::{RunOutput, run_pv, tempdir_settings};
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "disable tests spawn unrelated processes to prove what disable never signals"
-)]
-type TestCommand = std::process::Command;
-
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _kill_result = self.0.kill();
-        let _wait_result = self.0.wait();
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct TestEnvironment {
     home: PathBuf,
-    current_dir: RefCell<PathBuf>,
-    current_exe: PathBuf,
-    daemon_registration_path: PathBuf,
+    current_exe: Utf8PathBuf,
+    plist: Utf8PathBuf,
     operations: RefCell<Vec<String>>,
-    bootout_error: Option<BootoutError>,
+    already_unloaded: bool,
     bootout_daemon_record: Option<(Utf8PathBuf, String)>,
     bootout_signal: Option<mpsc::Sender<()>>,
     bootstrap_requires_daemon_exit: Option<u32>,
 }
 
 impl TestEnvironment {
-    fn new(
-        home: &Utf8Path,
-        current_dir: &Utf8Path,
-        current_exe: &Utf8Path,
-        daemon_registration_path: &Utf8Path,
-    ) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: RefCell::new(current_dir.as_std_path().to_path_buf()),
-            current_exe: current_exe.as_std_path().to_path_buf(),
-            daemon_registration_path: daemon_registration_path.as_std_path().to_path_buf(),
-            operations: RefCell::new(Vec::new()),
-            bootout_error: None,
-            bootout_daemon_record: None,
-            bootout_signal: None,
-            bootstrap_requires_daemon_exit: None,
-        }
+    fn launch_agent() -> anyhow::Result<(Utf8TempDir, PvPaths, Self)> {
+        let (directory, paths) = test_home()?;
+        let root = directory.path();
+        let environment = Self {
+            home: paths.home().as_std_path().to_owned(),
+            current_exe: root.join("pv"),
+            plist: root.join("Library/LaunchAgents/com.prvious.pv.daemon.plist"),
+            ..Self::default()
+        };
+        Ok((directory, paths, environment))
     }
 
-    fn with_unloaded_launch_agent(mut self) -> Self {
-        self.bootout_error = Some(BootoutError::AlreadyUnloaded);
-        self
+    fn install(&self, paths: &PvPaths, program_path: Utf8PathBuf) -> anyhow::Result<()> {
+        let config = DaemonRegistrationConfig {
+            program_path,
+            ..DaemonRegistrationConfig::for_paths(paths)
+        };
+        write_fixture(&self.plist, &config.render()?)
     }
 
     fn operations(&self) -> Vec<String> {
@@ -83,16 +64,11 @@ impl TestEnvironment {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum BootoutError {
-    AlreadyUnloaded,
-}
-
 impl Environment for TestEnvironment {
     fn daemon_process_for_stop(
         &self,
         paths: &PvPaths,
-    ) -> Result<Option<daemon::DaemonProcess>, daemon::DaemonError> {
+    ) -> daemon::Result<Option<daemon::DaemonProcess>> {
         // Protocol fixtures serve replies in this test process. Native process
         // fixtures publish a record and exercise the real ownership checks.
         if state::fs::path_entry_exists(&paths.daemon_process_record())? {
@@ -102,42 +78,23 @@ impl Environment for TestEnvironment {
         }
     }
 
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
     fn home_dir(&self) -> Option<PathBuf> {
         Some(self.home.clone())
     }
 
     fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.borrow().clone())
+        Ok(self.home.clone())
     }
 
     fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(self.current_exe.clone())
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
+        Ok(self.current_exe.clone().into_std_path_buf())
     }
 
     fn daemon_registration_path(&self) -> PathBuf {
-        self.daemon_registration_path.clone()
+        self.plist.clone().into_std_path_buf()
     }
 
-    fn enable_daemon_registration(
-        &self,
-        plist_path: &Utf8Path,
-    ) -> Result<(), platform::PlatformError> {
+    fn enable_daemon_registration(&self, plist_path: &Utf8Path) -> platform::Result<()> {
         if let Some(pid) = self.bootstrap_requires_daemon_exit
             && platform::inspect_process_start_identity(pid)?.is_some()
             && !platform::process_is_zombie(pid)?
@@ -153,7 +110,7 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
-    fn stop_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn stop_daemon_registration(&self) -> platform::Result<()> {
         if let Some((path, record)) = &self.bootout_daemon_record {
             state::fs::write_sensitive_file(path, record)
                 .map_err(|error| platform::PlatformError::LaunchAgent(error.to_string()))?;
@@ -166,19 +123,15 @@ impl Environment for TestEnvironment {
         self.operations
             .borrow_mut()
             .push(format!("bootout {DAEMON_REGISTRATION_LABEL}"));
-        match self.bootout_error {
-            Some(BootoutError::AlreadyUnloaded) => {
-                return Err(platform::PlatformError::LaunchAgent(
-                    "launch agent is not loaded".to_string(),
-                ));
-            }
-            None => {}
+        if self.already_unloaded {
+            return Err(platform::PlatformError::LaunchAgent(
+                "launch agent is not loaded".to_string(),
+            ));
         }
-
         Ok(())
     }
 
-    fn restart_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn restart_daemon_registration(&self) -> platform::Result<()> {
         self.operations
             .borrow_mut()
             .push(format!("kickstart {DAEMON_REGISTRATION_LABEL}"));
@@ -187,125 +140,8 @@ impl Environment for TestEnvironment {
     }
 }
 
-#[test]
-fn daemon_enable_installs_pv_launch_agent_and_starts_it() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let current_exe = tempdir.path().join("pv");
-    let daemon_registration_path = tempdir
-        .path()
-        .join("Library/LaunchAgents/com.prvious.pv.daemon.plist");
-    let environment =
-        TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
-    let paths = PvPaths::for_home(&home);
-    let (output, daemon_requests) = run_with_daemon(&paths, "daemon:enable", &environment, 2)?;
-    let plist = read_required_file(&daemon_registration_path)?;
-    let parsed = DaemonRegistrationConfig::parse(&plist);
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("LaunchAgent installed"));
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        daemon_requests,
-        vec![
-            format!(
-                r#"{{"protocol_version":{},"command":"health"}}"#,
-                daemon::PROTOCOL_VERSION
-            ),
-            format!(
-                r#"{{"protocol_version":{},"command":"run_job","kind":"reconcile","scope":"system"}}"#,
-                daemon::PROTOCOL_VERSION
-            ),
-        ]
-    );
-    assert_eq!(
-        parsed,
-        Some(DaemonRegistrationConfig::new(
-            paths.active_pv_binary(),
-            paths.logs().join("launchd.out.log"),
-            paths.logs().join("launchd.err.log"),
-        ))
-    );
-
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, environment.operations(), plist));
-    });
-
-    Ok(())
-}
-
-#[test]
-fn daemon_restart_replaces_stale_pv_owned_launch_agent() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let current_exe = tempdir.path().join("pv");
-    let daemon_registration_path = tempdir
-        .path()
-        .join("Library/LaunchAgents/com.prvious.pv.daemon.plist");
-    let environment =
-        TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
-    let paths = PvPaths::for_home(&home);
-    let stale = DaemonRegistrationConfig::new(
-        tempdir.path().join("old-pv"),
-        paths.logs().join("launchd.out.log"),
-        paths.logs().join("launchd.err.log"),
-    );
-    write_file(&daemon_registration_path, &stale.render()?)?;
-    let (output, _daemon_requests) = run_with_daemon(&paths, "daemon:restart", &environment, 2)?;
-    let plist_after_restart = read_required_file(&daemon_registration_path)?;
-    let parsed = DaemonRegistrationConfig::parse(&plist_after_restart);
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("Daemon restarted"));
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        parsed,
-        Some(DaemonRegistrationConfig::new(
-            paths.active_pv_binary(),
-            paths.logs().join("launchd.out.log"),
-            paths.logs().join("launchd.err.log"),
-        ))
-    );
-    assert_eq!(
-        environment.operations(),
-        vec![
-            format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-            format!("bootstrap {daemon_registration_path}"),
-            format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
-        ]
-    );
-
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, environment.operations(), plist_after_restart));
-    });
-
-    Ok(())
-}
-
-/// A running Gateway keeps launchd's sockets on ports 80 and 443, so launchd could open new ones
-/// only once it stops. The restart stops the Gateway and leaves every other runtime running.
-#[test]
-fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let daemon_registration_path = tempdir
-        .path()
-        .join("Library/LaunchAgents/com.prvious.pv.daemon.plist");
-    let environment = TestEnvironment::new(
-        &home,
-        &tempdir.path().join("work"),
-        &tempdir.path().join("pv"),
-        &daemon_registration_path,
-    );
-    let paths = PvPaths::for_home(&home);
-    platform::write_daemon_registration_file(
-        &daemon_registration_path,
-        &DaemonRegistrationConfig::for_paths(&paths),
-    )?;
-    let gateway = gateway_spec(&paths);
-    let mut worker = gateway.clone();
+fn worker_spec(paths: &PvPaths) -> ProcessSpec {
+    let mut worker = gateway_spec(paths);
     worker.name = "worker".to_owned();
     worker.resource_name = "frankenphp".to_owned();
     worker.track = "8.5-test".to_owned();
@@ -313,23 +149,67 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
         .resources()
         .join("frankenphp/8.5/fixture/bin/frankenphp");
     worker.metadata_path = paths.worker_runtime_metadata("8.5-test");
-    let mut gateway = RuntimeFixture::start(&paths, gateway)?;
-    let mut worker = RuntimeFixture::start(&paths, worker)?;
+    worker
+}
+
+fn start_daemon_fixture(paths: &PvPaths) -> anyhow::Result<RuntimeFixture> {
+    let mut spec = gateway_spec(paths);
+    spec.command = paths.bin().join("releases/fixture/pv");
+    spec.arguments = vec!["daemon:run".to_owned()];
+    spec.metadata_path = paths.run().join("fixture-daemon.json");
+    RuntimeFixture::start(paths, spec)
+}
+
+#[test]
+fn daemon_enable_and_restart_install_the_current_launch_agent() -> anyhow::Result<()> {
+    for (command, snapshot) in [
+        (
+            "daemon:enable",
+            "daemon_enable_installs_pv_launch_agent_and_starts_it",
+        ),
+        (
+            "daemon:restart",
+            "daemon_restart_replaces_stale_pv_owned_launch_agent",
+        ),
+    ] {
+        let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+        if command == "daemon:restart" {
+            environment.install(&paths, tempdir.path().join("old-pv"))?;
+        }
+        let output = run_with_daemon(&paths, command, &environment, 1)?;
+        let plist = state::fs::read_to_string(&environment.plist)?;
+        assert_eq!(
+            DaemonRegistrationConfig::parse(&plist),
+            Some(DaemonRegistrationConfig::for_paths(&paths))
+        );
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(snapshot, (output, environment.operations(), plist));
+    }
+    Ok(())
+}
+
+/// A running Gateway keeps launchd's sockets on ports 80 and 443, so launchd could open new ones
+/// only once it stops. The restart stops the Gateway and leaves every other runtime running.
+#[test]
+fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+    environment.install(&paths, paths.active_pv_binary())?;
+    let gateway = gateway_spec(&paths);
+    let worker = worker_spec(&paths);
+    let gateway = RuntimeFixture::start(&paths, gateway)?;
+    let worker = RuntimeFixture::start(&paths, worker)?;
     // Health after the restart, health again, then the reconciliation request.
-    let (output, _requests) = run_with_daemon(&paths, "daemon:restart", &environment, 3)?;
-    let gateway_stopped = gateway.records_absent()?;
-    let worker_running = worker.records_exist()?;
+    let output = run_with_daemon(&paths, "daemon:restart", &environment, 2)?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert!(!gateway.records_exist()?);
+    assert!(worker.records_exist()?);
     worker.cleanup()?;
     gateway.cleanup()?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(gateway_stopped);
-    assert!(worker_running);
     assert_eq!(
         environment.operations(),
         vec![
             format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-            format!("bootstrap {daemon_registration_path}"),
+            format!("bootstrap {}", environment.plist),
             format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
         ]
     );
@@ -339,73 +219,32 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
 
 #[test]
 fn daemon_disable_removes_only_pv_owned_launch_agent() -> anyhow::Result<()> {
-    for (name, already_unloaded) in [
-        ("daemon_disable_removes_only_pv_owned_launch_agent", false),
-        (
-            "daemon_disable_removes_pv_owned_plist_when_launch_agent_is_already_unloaded",
-            true,
-        ),
-    ] {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
-        let current_dir = tempdir.path().join("work");
-        let current_exe = tempdir.path().join("pv");
-        let daemon_registration_path = tempdir
-            .path()
-            .join("Library/LaunchAgents/com.prvious.pv.daemon.plist");
-        let mut environment =
-            TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
-        if already_unloaded {
-            environment = environment.with_unloaded_launch_agent();
-        }
-        let paths = PvPaths::for_home(&home);
-        let config = DaemonRegistrationConfig::new(
-            &current_exe,
-            paths.logs().join("launchd.out.log"),
-            paths.logs().join("launchd.err.log"),
-        );
-        write_file(&daemon_registration_path, &config.render()?)?;
-
+    for (installed, already_unloaded) in [(true, false), (true, true), (false, false)] {
+        let (tempdir, paths, mut environment) = TestEnvironment::launch_agent()?;
+        environment.already_unloaded = already_unloaded;
+        let snapshot = if installed {
+            environment.install(&paths, environment.current_exe.clone())?;
+            "daemon_disable_removes_only_pv_owned_launch_agent"
+        } else {
+            "daemon_disable_attempts_bootout_when_launch_agent_plist_is_missing"
+        };
         let output = run_pv(&["daemon:disable"], &environment)?;
-        let plist_after_disable = read_optional_file(&daemon_registration_path)?;
-
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
-        assert!(output.stdout.contains("LaunchAgent removed"), "{name}");
-        assert!(output.stderr.is_empty(), "{name}");
-        assert!(plist_after_disable.is_none(), "{name}");
-
-        with_normalized_tempdir(tempdir.path(), || {
-            assert_debug_snapshot!(
-                name,
-                (output, environment.operations(), plist_after_disable)
-            );
-        });
+        let plist_after_disable = state::fs::read_optional_to_string(&environment.plist)?;
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(
+            snapshot,
+            (output, environment.operations(), plist_after_disable)
+        );
     }
-
     Ok(())
 }
 
 #[test]
 fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
-    let environment = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        &paths.active_pv_binary(),
-        &tempdir.path().join("absent.plist"),
-    )
-    .with_unloaded_launch_agent();
+    let (_tempdir, paths, mut environment) = TestEnvironment::launch_agent()?;
+    environment.already_unloaded = true;
     let gateway = gateway_spec(&paths);
-    let mut worker = gateway.clone();
-    worker.name = "worker".to_owned();
-    worker.resource_name = "frankenphp".to_owned();
-    worker.track = "8.5-test".to_owned();
-    worker.command = paths
-        .resources()
-        .join("frankenphp/8.5/fixture/bin/frankenphp");
-    worker.metadata_path = paths.worker_runtime_metadata("8.5-test");
+    let worker = worker_spec(&paths);
     let mut resource = gateway.clone();
     resource.name = "mailpit".to_owned();
     resource.resource_name = "mailpit".to_owned();
@@ -426,20 +265,11 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
     let _mysql_socket = UnixListener::bind(paths.run().join("resources/mysql-8.4.sock"))?;
     // A runtime that stopped earlier leaves only its config proofs.
     let retained_proof = resource.metadata_path.clone();
-    let mut stopped = RuntimeFixture::start(&paths, resource)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    assert!(
-        runtime.block_on(ProcessSupervisor::new(paths.clone()).stop_subject(
-            &retained_proof,
-            StopSignal::Terminate,
-            Duration::from_secs(1),
-        ))?
-    );
+    let stopped = RuntimeFixture::start(&paths, resource)?;
+    assert!(block_on(supervisor::stop_subject(&paths, &retained_proof))?);
     stopped.cleanup()?;
     assert!(state::fs::path_entry_exists(&retained_proof)?);
-    let mut watch = platform::ProcessExitWatch::new(fixtures[0].descendant_pid()?)?;
+    let mut watch = platform::ProcessExitWatch::new(fixtures[0].descendant_pid)?;
     // Maintenance stop must work even when the database cannot be opened.
     state::fs::write_sensitive_file(paths.db(), "invalid database")?;
     let output = run_pv(&["daemon:disable"], &environment)?;
@@ -455,12 +285,13 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
     // observation must still report its exact successful status after it exits.
     assert!(
         watch
-            .try_exit_status()?
+            .try_events()?
+            .exit
             .is_some_and(|status| status.success())
     );
-    for fixture in &mut fixtures {
-        assert!(!platform::process_group_has_live_members(fixture.pid()?)?);
-        assert!(fixture.records_absent()?);
+    for fixture in fixtures {
+        assert!(!platform::process_group_has_live_members(fixture.pid)?);
+        assert!(!fixture.records_exist()?);
         fixture.cleanup()?;
     }
     assert_eq!(state::fs::read_to_string(paths.db())?, "invalid database");
@@ -469,28 +300,10 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
 
 #[test]
 fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
-    let daemon_registration_path = tempdir.path().join("owned.plist");
-    let environment = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        &paths.active_pv_binary(),
-        &daemon_registration_path,
-    );
-    let config = DaemonRegistrationConfig::new(
-        paths.active_pv_binary(),
-        paths.logs().join("out"),
-        paths.logs().join("err"),
-    );
-    write_file(&daemon_registration_path, &config.render()?)?;
-    let mut daemon_spec = gateway_spec(&paths);
-    daemon_spec.command = paths.bin().join("releases/fixture/pv");
-    daemon_spec.arguments = vec!["daemon:run".to_owned()];
-    daemon_spec.metadata_path = paths.run().join("fixture-daemon.json");
-    let mut daemon = RuntimeFixture::start(&paths, daemon_spec)?;
-    let pid = daemon.pid()?;
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+    environment.install(&paths, paths.active_pv_binary())?;
+    let daemon = start_daemon_fixture(&paths)?;
+    let pid = daemon.pid;
     state::fs::write_sensitive_file(
         &paths.daemon_process_record(),
         &serde_json::to_string(&json!({
@@ -498,13 +311,10 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
             "start_identity": platform::inspect_process_start_identity(pid)?,
         }))?,
     )?;
-    let mut runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
+    let runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
     let daemon_record = state::fs::read_to_string(&paths.daemon_process_record())?;
-    let bootstrap_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     assert!(
-        matches!(bootstrap_runtime.block_on(daemon::RunningDaemon::start(paths.clone(), crate::support::test_host()?)),
+        matches!(block_on(daemon::RunningDaemon::start(paths.clone(), crate::support::test_host()?)),
         Err(daemon::DaemonError::RuntimeCleanupUnproven { pid: recorded_pid, .. }) if recorded_pid == pid)
     );
     assert_eq!(
@@ -515,63 +325,39 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(runtime.records_exist()?);
-    assert!(platform::process_group_has_live_members(runtime.pid()?)?);
-    assert!(state::fs::path_entry_exists(&daemon_registration_path)?);
+    assert!(platform::process_group_has_live_members(runtime.pid)?);
+    assert!(state::fs::path_entry_exists(&environment.plist)?);
     daemon.cleanup()?;
     // Once the captured daemon actually exits, its stale record must not block stop.
     let stopped = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(stopped.exit_code, ExitCode::SUCCESS, "{stopped:?}");
-    assert!(runtime.records_absent()?);
-    runtime.cleanup()?;
-    Ok(())
+    assert!(!runtime.records_exist()?);
+    runtime.cleanup()
 }
 
 #[test]
 fn daemon_disable_keeps_a_live_runtime_record_without_a_monitor_record() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
-    let environment = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        &paths.active_pv_binary(),
-        &tempdir.path().join("absent.plist"),
-    );
-    let mut runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
+    let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+    let runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
     let held_monitors = tempdir.path().join("held-monitors");
     state::fs::rename(&paths.monitors(), &held_monitors)?;
 
-    let output = run_pv(&["daemon:disable"], &environment);
-    if state::fs::path_entry_exists(&paths.monitors())? {
-        state::fs::delete_dir_all(&paths.monitors())?;
-    }
-    state::fs::rename(&held_monitors, &paths.monitors())?;
-    let record_kept = runtime.records_exist()?;
-    let runtime_live = platform::process_group_has_live_members(runtime.pid()?)?;
-    let cleanup = runtime.cleanup();
-    assert_eq!(output?.exit_code, ExitCode::FAILURE);
-    assert!(record_kept);
-    assert!(runtime_live);
-    cleanup?;
-    Ok(())
+    let output = run_pv(&["daemon:disable"], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::FAILURE);
+    assert!(runtime.records_exist()?);
+    assert!(platform::process_group_has_live_members(runtime.pid)?);
+    runtime.cleanup()
 }
 
 #[test]
-fn daemon_disable_keeps_dead_postgres_records_when_cleanup_is_unproven() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
-    let environment = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        &paths.active_pv_binary(),
-        &tempdir.path().join("absent.plist"),
-    );
+fn daemon_disable_keeps_unproven_postgres_records_until_reboot_and_spares_a_reused_pid()
+-> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     let mut spec = gateway_spec(&paths);
     spec.resource_name = "postgres".to_owned();
     spec.track = "18".to_owned();
     spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
-    let mut runtime = RuntimeFixture::start(&paths, spec)?;
+    let runtime = RuntimeFixture::start(&paths, spec)?;
     // Killed, Postgres exits by signal, which proves nothing about its backends.
     runtime.cleanup()?;
     let metadata_path = paths.resource_runtime_metadata("postgres", "18");
@@ -579,60 +365,15 @@ fn daemon_disable_keeps_dead_postgres_records_when_cleanup_is_unproven() -> anyh
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert_eq!(state::fs::read_to_string(&metadata_path)?, metadata);
-    assert!(state::fs::path_entry_exists(
-        &paths
-            .monitor_dir("resources/postgres/18")
-            .join("monitor.json")
-    )?);
-    Ok(())
-}
-
-#[test]
-fn daemon_disable_clears_a_previous_boot_postgres_monitor_without_signalling_reused_pid()
--> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
-    let environment = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        &paths.active_pv_binary(),
-        &tempdir.path().join("absent.plist"),
-    );
-    let mut spec = gateway_spec(&paths);
-    spec.resource_name = "postgres".to_owned();
-    spec.track = "18".to_owned();
-    spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
-    let mut runtime = RuntimeFixture::start(&paths, spec)?;
-    runtime.cleanup()?;
-    // A reboot ends the monitor too, and the runtime's pid may now be another process's.
-    let record_path = paths
-        .monitor_dir("resources/postgres/18")
-        .join("monitor.json");
+    let subject = "resources/postgres/18";
+    let record_path = paths.monitor_dir(subject).join("monitor.json");
     let mut record: serde_json::Value =
         serde_json::from_str(&state::fs::read_to_string(&record_path)?)?;
-    let monitor_pid = record["monitor"]["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .ok_or_else(|| anyhow::anyhow!("monitor record has no pid"))?;
-    let killed = TestCommand::new("/bin/kill")
-        .args(["-KILL", &monitor_pid.to_string()])
-        .status()?;
-    assert!(killed.success());
-    let deadline = real::now() + Duration::from_secs(5);
-    while platform::inspect_process_start_identity(monitor_pid)?.is_some() {
-        assert!(
-            real::now() < deadline,
-            "monitor {monitor_pid} outlived SIGKILL"
-        );
-        clock::poll_blocking(Duration::from_millis(10));
-    }
-    let reused = ChildGuard(
-        TestCommand::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()?,
-    );
+
+    // Simulate a reboot by releasing the fixture's monitor and restoring its record
+    // with an earlier boot ID and a PID that now belongs to another process.
+    block_on(daemon::release_monitor(&paths, subject))?;
+    let reused = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let previous_boot =
         platform::BootSessionId::try_from("00000000-0000-0000-0000-000000000001".to_owned())?;
     record["boot_session_id"] = serde_json::to_value(previous_boot)?;
@@ -641,10 +382,8 @@ fn daemon_disable_clears_a_previous_boot_postgres_monitor_without_signalling_reu
 
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
-    assert!(runtime.records_absent()?);
-    assert!(!state::fs::path_entry_exists(
-        &paths.monitor_dir("resources/postgres/18")
-    )?);
+    assert!(!state::fs::path_entry_exists(&metadata_path)?);
+    assert!(!state::fs::path_entry_exists(&paths.monitor_dir(subject))?);
     assert!(platform::process_group_has_live_members(reused.0.id())?);
     Ok(())
 }
@@ -653,38 +392,19 @@ fn daemon_disable_clears_a_previous_boot_postgres_monitor_without_signalling_reu
 fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Result<()> {
     let clock = clock::install_fake_for_test();
     for publish_during_bootout in [false, true] {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
-        let paths = PvPaths::for_home(&home);
-        let daemon_registration_path = tempdir.path().join("owned.plist");
-        let stale = DaemonRegistrationConfig::new(
-            tempdir.path().join("old-pv"),
-            paths.logs().join("out"),
-            paths.logs().join("err"),
-        );
-        write_file(&daemon_registration_path, &stale.render()?)?;
-        let mut spec = gateway_spec(&paths);
-        spec.command = paths.bin().join("releases/fixture/pv");
-        spec.arguments = vec!["daemon:run".to_owned()];
-        spec.metadata_path = paths.run().join("fixture-daemon.json");
-        let mut previous = RuntimeFixture::start(&paths, spec)?;
-        let pid = previous.pid()?;
+        let (tempdir, paths, mut environment) = TestEnvironment::launch_agent()?;
+        environment.install(&paths, tempdir.path().join("old-pv"))?;
+        let previous = start_daemon_fixture(&paths)?;
+        let pid = previous.pid;
         let record = serde_json::to_string(&json!({
             "pid": pid, "start_identity": platform::inspect_process_start_identity(pid)?,
         }))?;
-        let mut environment = TestEnvironment::new(
-            &home,
-            tempdir.path(),
-            &paths.active_pv_binary(),
-            &daemon_registration_path,
-        );
         if publish_during_bootout {
             environment.bootout_daemon_record = Some((paths.daemon_process_record(), record));
         } else {
             state::fs::write_sensitive_file(&paths.daemon_process_record(), &record)?;
         }
         let (signal, receiver) = mpsc::channel();
-        let cleanup_clock = clock.clone();
         let cleanup = thread::Builder::new()
             .name("daemon-fixture-cleanup".to_owned())
             .spawn(move || -> anyhow::Result<()> {
@@ -692,7 +412,7 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
                     receiver.recv_timeout(Duration::from_secs(5))?;
                     // Exit only once `pv` waits for it, so bootstrapping first fails the test.
                     let give_up_at = real::now() + Duration::from_secs(5);
-                    while !cleanup_clock.is_waiting(&DAEMON_EXIT_GRACE) {
+                    while !clock.is_waiting(&DAEMON_EXIT_GRACE) {
                         anyhow::ensure!(
                             real::now() < give_up_at,
                             "pv never waited for the previous daemon to exit"
@@ -704,17 +424,17 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
                 if result.is_err() {
                     // The daemon may still be alive: let `pv` give up on it instead of waiting on
                     // frozen time, so the test reports this error.
-                    cleanup_clock.advance_when_waiting_in_background(&DAEMON_EXIT_GRACE);
+                    clock.advance_when_waiting_in_background(&DAEMON_EXIT_GRACE);
                 }
                 result
             })?;
         environment.bootout_signal = Some(signal);
         environment.bootstrap_requires_daemon_exit = Some(pid);
-        let result = run_with_daemon(&paths, "daemon:restart", &environment, 2);
+        let result = run_with_daemon(&paths, "daemon:restart", &environment, 1);
         cleanup
             .join()
             .map_err(|_panic| anyhow::anyhow!("daemon fixture cleanup thread failed"))??;
-        let (output, _requests) = result?;
+        let output = result?;
         assert_eq!(
             output.exit_code,
             ExitCode::SUCCESS,
@@ -724,7 +444,7 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
             environment.operations(),
             [
                 format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-                format!("bootstrap {daemon_registration_path}"),
+                format!("bootstrap {}", environment.plist),
                 format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
             ]
         );
@@ -734,45 +454,21 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
 
 #[test]
 fn daemon_disable_keeps_foreign_runtime_records_and_owned_plist() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
-    let daemon_registration_path = tempdir.path().join("owned.plist");
-    let environment = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        &paths.active_pv_binary(),
-        &daemon_registration_path,
-    );
-    let config = DaemonRegistrationConfig::new(
-        paths.active_pv_binary(),
-        paths.logs().join("out"),
-        paths.logs().join("err"),
-    );
-    write_file(&daemon_registration_path, &config.render()?)?;
-    let mut fixture = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
-    let monitor_record = ForeignMonitorRecord::write(&paths, "gateway")?;
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+    environment.install(&paths, paths.active_pv_binary())?;
+    let fixture = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
+    write_foreign_gateway_record(&paths)?;
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(fixture.records_exist()?);
-    assert!(platform::process_group_has_live_members(fixture.pid()?)?);
-    assert!(state::fs::path_entry_exists(&daemon_registration_path)?);
-    monitor_record.restore()?;
-    fixture.cleanup()?;
-    Ok(())
+    assert!(platform::process_group_has_live_members(fixture.pid)?);
+    assert!(state::fs::path_entry_exists(&environment.plist)?);
+    fixture.cleanup()
 }
 
 #[test]
 fn lifecycle_admission_blocks_start_and_disable_before_mutation() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
-    let environment = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        &paths.active_pv_binary(),
-        &tempdir.path().join("absent.plist"),
-    );
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     let admission = state::RuntimeLifecycleLock::acquire_exclusive(&paths)?;
     for arguments in [
         &["setup", "--no-path"][..],
@@ -799,79 +495,26 @@ fn lifecycle_admission_blocks_start_and_disable_before_mutation() -> anyhow::Res
 }
 
 #[test]
-fn daemon_disable_attempts_bootout_when_launch_agent_plist_is_missing() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let current_exe = tempdir.path().join("pv");
-    let daemon_registration_path = tempdir
-        .path()
-        .join("Library/LaunchAgents/com.prvious.pv.daemon.plist");
-    let environment =
-        TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
-
-    let output = run_pv(&["daemon:disable"], &environment)?;
-    let plist_after_disable = read_optional_file(&daemon_registration_path)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("LaunchAgent already absent"));
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        environment.operations(),
-        vec![format!("bootout {DAEMON_REGISTRATION_LABEL}")]
-    );
-    assert!(plist_after_disable.is_none());
-
-    Ok(())
-}
-
-#[test]
-fn daemon_disable_refuses_non_pv_owned_launch_agent() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let current_exe = tempdir.path().join("pv");
-    let daemon_registration_path = tempdir
-        .path()
-        .join("Library/LaunchAgents/com.prvious.pv.daemon.plist");
-    let environment =
-        TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
+fn daemon_commands_refuse_foreign_or_unreadable_launch_agents() -> anyhow::Result<()> {
+    let (tempdir, _paths, environment) = TestEnvironment::launch_agent()?;
     let conflict =
-        "<plist><dict><key>Label</key><string>com.prvious.pv.daemon</string></dict></plist>\n";
-    write_file(&daemon_registration_path, conflict)?;
-
-    let output = run_pv(&["daemon:disable"], &environment)?;
-    let plist_after_disable = read_required_file(&daemon_registration_path)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.contains("not PV-owned"));
-    assert_eq!(plist_after_disable, conflict);
-
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, environment.operations(), plist_after_disable));
-    });
-
-    Ok(())
-}
-
-fn read_required_file(path: &Utf8Path) -> anyhow::Result<String> {
-    read_optional_file(path)?
-        .ok_or_else(|| anyhow::anyhow!("expected fixture file to exist: {path}"))
-}
-
-fn read_optional_file(path: &Utf8Path) -> anyhow::Result<Option<String>> {
-    match state::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
+        b"<plist><dict><key>Label</key><string>com.prvious.pv.daemon</string></dict></plist>\n";
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    state::fs::ensure_user_dir(environment.plist.parent().unwrap())?;
+    for (snapshot, contents) in [
+        (
+            "daemon_commands_refuse_non_pv_owned_launch_agent",
+            &conflict[..],
+        ),
+        ("daemon_commands_refuse_unreadable_launch_agent", &[0xff]),
+    ] {
+        fs_err::write(&environment.plist, contents)?;
+        for command in ["daemon:disable", "daemon:enable", "daemon:restart"] {
+            let output = run_pv(&[command], &environment)?;
+            assert_eq!(state::fs::read_bytes(&environment.plist)?, contents);
+            assert_debug_snapshot!(snapshot, (output, environment.operations()));
         }
-        Err(error) => Err(error.into()),
     }
-}
-
-fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
-    state::fs::write_sensitive_file(path, content)?;
 
     Ok(())
 }
@@ -880,50 +523,15 @@ fn run_with_daemon(
     paths: &PvPaths,
     command: &str,
     environment: &TestEnvironment,
-    expected_requests: usize,
-) -> anyhow::Result<(RunOutput, Vec<String>)> {
+    health_checks: usize,
+) -> anyhow::Result<RunOutput> {
     state::fs::ensure_layout(paths)?;
-    delete_optional_file(&paths.daemon_socket())?;
-    let listener = UnixListener::bind(paths.daemon_socket())?;
-    run_with_daemon_fixture(
-        listener,
-        expected_requests,
-        || run_pv(&[command], environment),
-        |request| {
-            let response = if request.contains(r#""command":"health""#) {
-                json!({
-                    "type": "response",
-                    "protocol_version": daemon::PROTOCOL_VERSION,
-                    "status": "ok",
-                    "message": "daemon healthy",
-                })
-            } else {
-                json!({
-                    "type": "response",
-                    "protocol_version": daemon::PROTOCOL_VERSION,
-                    "status": "accepted",
-                    "message": "job accepted",
-                    "job_id": "job_enable_1",
-                })
-            };
-            Ok((request.to_owned(), response.to_string()))
-        },
-    )
-}
-
-fn delete_optional_file(path: &Utf8Path) -> anyhow::Result<()> {
-    match state::fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(assertion);
+    let reconcile = daemon_fixture::reconcile(serde_json::to_string(&DaemonResponse::accepted(
+        "job accepted",
+        "job_enable_1",
+    ))?);
+    let exchanges = (0..health_checks)
+        .map(|_| health_response())
+        .chain([reconcile]);
+    daemon_fixture::run(paths, environment, &[command], exchanges)
 }

@@ -1,0 +1,69 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: "(installed, invalid, checked, failed_update, failed_prefetched_update, listed)"
+---
+(
+    ManagedResourceInstall {
+        revoked_latest: None,
+        download_path: None,
+        artifact_install: ArtifactInstall {
+            resource_name: ResourceName("redis"),
+            track: TrackName("7.2"),
+            artifact_version: ArtifactVersion("7.2.5-pv1"),
+            release_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
+            previous_release: None,
+            release_existed_before: false,
+        },
+    },
+    Err(
+        Resources(
+            InvalidArtifactLayout {
+                resource: "redis",
+                reason: "missing executable `bin/redis-server`",
+            },
+        ),
+    ),
+    ManagedResourceUpdateCheck {
+        tracks: [
+            ManagedResourceUpdateCheckTrack {
+                status: Failed,
+                resource: "redis",
+                track: "7.2",
+                current_artifact_version: "7.2.5-pv1",
+                current_artifact_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+                latest_artifact_version: None,
+                current_revocation: None,
+                latest_revocation: None,
+                blocked_by: None,
+                reason: Some("invalid artifact layout for `redis`: installed track `7.2` does not point to recorded artifact `7.2.5-pv1`"),
+            },
+        ],
+        manifest_warnings: [],
+    },
+    Err(
+        Resources(
+            InvalidArtifactLayout {
+                resource: "redis",
+                reason: "installed track `7.2` does not point to recorded artifact `7.2.5-pv1`",
+            },
+        ),
+    ),
+    Err(
+        Resources(
+            InvalidArtifactLayout {
+                resource: "redis",
+                reason: "installed track `7.2` does not point to recorded artifact `7.2.5-pv1`",
+            },
+        ),
+    ),
+    [
+        ManagedResourceTrack {
+            resource_name: ResourceName("redis"),
+            track: TrackName("7.2"),
+            installed_version: ArtifactVersion("7.2.5-pv1"),
+            current_artifact_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            usage_count: 0,
+        },
+    ],
+)

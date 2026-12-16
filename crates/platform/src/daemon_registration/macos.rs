@@ -1,15 +1,13 @@
-#[cfg(target_os = "macos")]
-use std::{io, process::Output};
-
 use std::collections::BTreeMap;
+use std::io;
+use std::process::{Command, Output};
 
-#[cfg(target_os = "macos")]
-use camino::Utf8Path;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    GATEWAY_HTTP_PORT, GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_PORT, GATEWAY_HTTPS_SOCKET, PlatformError,
+    GATEWAY_HTTP_PORT, GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_PORT, GATEWAY_HTTPS_SOCKET,
+    PlatformError, Result,
 };
 
 pub const DAEMON_REGISTRATION_LABEL: &str = "com.prvious.pv.daemon";
@@ -45,7 +43,7 @@ impl DaemonRegistrationConfig {
         }
     }
 
-    pub fn render(&self) -> Result<String, PlatformError> {
+    pub fn render(&self) -> Result<String> {
         let mut content = Vec::new();
         plist::to_writer_xml(&mut content, &LaunchAgentPlist::from(self))
             .map_err(|error| PlatformError::LaunchAgent(error.to_string()))?;
@@ -169,37 +167,31 @@ fn insert_pv_marker(content: &str) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn enable(path: &Utf8Path) -> Result<(), PlatformError> {
+pub fn enable(path: &Utf8Path) -> Result<()> {
     let target = launchctl_gui_target();
     let plist_path = path.to_string();
     run_launchctl(&["bootstrap", &target, &plist_path])
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn stop() -> Result<(), PlatformError> {
+pub fn stop() -> Result<()> {
     let service = launchctl_service_target();
     run_launchctl(&["bootout", &service])
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn restart() -> Result<(), PlatformError> {
+pub fn restart() -> Result<()> {
     let service = launchctl_service_target();
     run_launchctl(&["kickstart", "-k", &service])
 }
 
-#[cfg(target_os = "macos")]
 fn launchctl_gui_target() -> String {
     format!("gui/{}", rustix::process::getuid().as_raw())
 }
 
-#[cfg(target_os = "macos")]
 fn launchctl_service_target() -> String {
     format!("{}/{}", launchctl_gui_target(), DAEMON_REGISTRATION_LABEL)
 }
 
-#[cfg(target_os = "macos")]
-fn run_launchctl(args: &[&str]) -> Result<(), PlatformError> {
+fn run_launchctl(args: &[&str]) -> Result<()> {
     let command = format!("/bin/launchctl {}", args.join(" "));
     let output = launchctl_output(args).map_err(|source| PlatformError::LaunchAgentCommand {
         command: command.clone(),
@@ -223,14 +215,6 @@ fn run_launchctl(args: &[&str]) -> Result<(), PlatformError> {
     }
 }
 
-#[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "platform LaunchAgent helper owns launchctl process execution"
-)]
-type StdCommand = std::process::Command;
-
-#[cfg(target_os = "macos")]
 fn launchctl_output(args: &[&str]) -> io::Result<Output> {
-    StdCommand::new("/bin/launchctl").args(args).output()
+    Command::new("/bin/launchctl").args(args).output()
 }

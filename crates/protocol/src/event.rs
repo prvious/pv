@@ -1,5 +1,14 @@
 use serde::Serialize;
 
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+pub struct JobDownloadProgress {
+    pub resource: String,
+    pub track: String,
+    pub artifact_version: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonEvent<'message> {
@@ -14,11 +23,8 @@ pub enum DaemonEvent<'message> {
     },
     DownloadProgress {
         job_id: &'message str,
-        resource: &'message str,
-        track: &'message str,
-        artifact_version: &'message str,
-        downloaded_bytes: u64,
-        total_bytes: u64,
+        #[serde(flatten)]
+        progress: &'message JobDownloadProgress,
     },
     Log {
         job_id: &'message str,

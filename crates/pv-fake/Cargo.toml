@@ -19,24 +19,19 @@ hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true }
 notify = { workspace = true }
 pgwire = { workspace = true }
-platform = { path = "../platform" }
+platform = { path = "../platform", features = ["test-support"] }
 rcgen = { workspace = true }
 redis-protocol = { workspace = true }
+rustix = { workspace = true, features = ["pipe"] }
 rustls = { workspace = true }
 s3s = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 socket2 = { workspace = true }
-state = { path = "../state" }
+state = { path = "../state", features = ["test-support"] }
 time = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["pipe"] }
-
 [dev-dependencies]
-platform = { path = "../platform", features = ["test-support"] }
-
-[target.'cfg(unix)'.dev-dependencies]
 command-fds = { workspace = true }

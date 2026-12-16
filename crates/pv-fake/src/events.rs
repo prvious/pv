@@ -3,8 +3,8 @@ use std::net::SocketAddr;
 
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
-use rustix::process::{getpgrp, getpid, getppid};
-use serde::{Deserialize, Serialize};
+use rustix::process::{getpgrp, getppid};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -14,7 +14,7 @@ use crate::Persona;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Event {
     pub at: String,
-    pub pid: i32,
+    pub pid: u32,
     pub process_group: i32,
     pub parent_pid: Option<i32>,
     #[serde(flatten)]
@@ -43,12 +43,8 @@ pub enum EventKind {
     Held {
         until: Utf8PathBuf,
     },
-    /// A port the fake must bind was busy; it keeps retrying until the port is free.
-    PortBusy {
-        port: u16,
-    },
     DescendantSpawned {
-        descendant_pid: i32,
+        descendant_pid: u32,
     },
     /// Recorded by a descendant once its `descendant_resident_mib` of memory is resident.
     DescendantResident,
@@ -73,27 +69,27 @@ impl EventLog {
     pub(crate) fn record(&self, kind: EventKind) -> Result<()> {
         let event = Event {
             at: OffsetDateTime::now_utc().format(&Rfc3339)?,
-            pid: getpid().as_raw_nonzero().get(),
+            pid: std::process::id(),
             process_group: getpgrp().as_raw_nonzero().get(),
             parent_pid: getppid().map(|pid| pid.as_raw_nonzero().get()),
             kind,
         };
-        let mut line = serde_json::to_string(&event)?;
-        line.push('\n');
-        // A single append-mode write keeps each event on one whole line.
-        state::fs::open_append_file(&self.path)?.write_all(line.as_bytes())?;
-
-        Ok(())
+        append_record(&self.path, &event)
     }
 }
 
-/// Reads complete events, ignoring a trailing line the fake is still writing.
-pub(crate) fn read_events(path: &Utf8Path) -> Result<Vec<Event>> {
-    if !state::fs::path_entry_exists(path)? {
-        return Ok(Vec::new());
-    }
+pub(crate) fn append_record(path: &Utf8Path, record: &impl Serialize) -> Result<()> {
+    let mut line = serde_json::to_string(record)?;
+    line.push('\n');
+    // A single append-mode write keeps each record on one whole line.
+    state::fs::open_private_append_file(path)?.write_all(line.as_bytes())?;
+    Ok(())
+}
 
-    state::fs::read_to_string(path)?
+/// Ignore a trailing line the fake is still writing.
+pub(crate) fn read_records<T: DeserializeOwned>(path: &Utf8Path) -> Result<Vec<T>> {
+    state::fs::read_optional_to_string(path)?
+        .unwrap_or_default()
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
         .map(|line| Ok(serde_json::from_str(line)?))

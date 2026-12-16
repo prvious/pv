@@ -51,8 +51,24 @@ pub fn ports<const COUNT: usize>() -> Result<[u16; COUNT]> {
 /// port must be one no other test can take in between.
 pub fn seed_dns_port(paths: &PvPaths) -> Result<u16> {
     let dns_port = port()?;
-    let assignment = Database::open(paths)?
-        .assign_port(PortRequest::dns(dns_port, dns_port, dns_port), |_port| true)?;
+    let assignment =
+        Database::open(paths)?.assign_port(PortRequest::dns(dns_port), |_port| true)?;
+
+    Ok(assignment.port)
+}
+
+/// Assigns a port from the test pool unless this resource already has one.
+pub fn seed_resource_port(
+    database: &mut Database,
+    name: &str,
+    track: &str,
+    port_name: &str,
+) -> Result<u16> {
+    let port = port()?;
+    let assignment = database
+        .assign_port(PortRequest::resource(name, track, port_name, port), |_| {
+            true
+        })?;
 
     Ok(assignment.port)
 }
@@ -124,7 +140,6 @@ impl Pool {
     }
 }
 
-/// Opens a block's lock file for writing: Windows can't lock a handle opened only to append.
 /// Lock files are never deleted, since a new file at the same path could be locked while another
 /// process still holds the old one.
 #[expect(
@@ -173,7 +188,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
     use std::thread;
 
     use anyhow::{Context, Result, anyhow, bail};
@@ -181,6 +196,7 @@ mod tests {
     use camino_tempfile::tempdir;
 
     use super::{BLOCK_SIZE, FIRST_PORT, LAST_PORT, Pool, is_free, open_lock_file, port};
+    use crate::ChildGuard;
 
     /// A private pool of two blocks outside the shared pool's ports, so these tests never probe a
     /// port another test was handed.
@@ -188,12 +204,6 @@ mod tests {
     const TEST_LAST_PORT: u16 = TEST_FIRST_PORT + 2 * BLOCK_SIZE - 1;
     const CHILD_POOL_DIRECTORY: &str = "PV_FAKE_TEST_PORT_POOL";
     const CHILD_TEST: &str = "port::tests::holds_a_block_until_its_input_closes";
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the cross-process pool test runs a second test process that holds a block"
-    )]
-    type TestProcessCommand = std::process::Command;
 
     #[test]
     fn concurrent_callers_never_get_the_same_port() -> Result<()> {
@@ -256,26 +266,32 @@ mod tests {
         let test_binary = std::env::args_os()
             .next()
             .context("test binary path was missing")?;
-        let mut child = TestProcessCommand::new(test_binary)
-            .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
-            .env(CHILD_POOL_DIRECTORY, directory.path())
-            // One test thread makes libtest print the test name before the child's report, on the
-            // same line, so the parser always handles that format.
-            .env("RUST_TEST_THREADS", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut child_output =
-            BufReader::new(child.stdout.take().context("child stdout was not piped")?);
+        let mut child = ChildGuard::spawn(
+            Command::new(test_binary)
+                .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
+                .env(CHILD_POOL_DIRECTORY, directory.path())
+                // One test thread makes libtest print the test name before the child's report, on the
+                // same line, so the parser always handles that format.
+                .env("RUST_TEST_THREADS", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        )?;
+        let mut child_output = BufReader::new(
+            child
+                .0
+                .stdout
+                .take()
+                .context("child stdout was not piped")?,
+        );
         let child_port = read_child_port(&mut child_output)?;
 
         let mut pool = test_pool(directory.path().to_owned());
         let port_while_child_runs = pool.port()?;
         drop(pool);
-        drop(child.stdin.take());
+        drop(child.0.stdin.take());
         // Reading to the end lets the child report its result before it exits.
         io::copy(&mut child_output, &mut io::sink())?;
-        let child_status = child.wait()?;
+        let child_status = child.0.wait()?;
         let port_after_child_exits = test_pool(directory.path().to_owned()).port()?;
 
         assert!(child_status.success());

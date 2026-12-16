@@ -10,12 +10,11 @@ use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 
 use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
-use crate::{DaemonError, ProcessSupervisor, RuntimeReconciliationFailure, monitor};
+use crate::{DaemonError, Result, monitor, supervisor};
 
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
 pub const DAEMON_EXIT_GRACE: Limit = Limit::new("daemon exit", Duration::from_secs(10));
 /// How long finding a daemon to stop waits to connect to its socket.
-#[cfg(unix)]
 const DAEMON_CONNECT_FOR_STOP_TIMEOUT: Limit =
     Limit::new("daemon connect for stop", Duration::from_secs(3));
 /// How long stopping the Gateway waits for a monitor that is still starting to publish its record.
@@ -32,7 +31,7 @@ pub struct DaemonProcess {
 }
 
 impl DaemonProcess {
-    pub fn wait_for_exit(&self) -> Result<(), DaemonError> {
+    pub fn wait_for_exit(&self) -> Result<()> {
         let deadline = Deadline::after(&DAEMON_EXIT_GRACE);
         while self.matches_current_process()? && !platform::process_is_zombie(self.pid)? {
             if deadline.is_expired() {
@@ -46,7 +45,7 @@ impl DaemonProcess {
         Ok(())
     }
 
-    fn matches_current_process(&self) -> Result<bool, DaemonError> {
+    fn matches_current_process(&self) -> Result<bool> {
         #[cfg(target_os = "linux")]
         if self.boot_session_id != current_boot_session_id()? {
             return Ok(false);
@@ -55,7 +54,7 @@ impl DaemonProcess {
     }
 }
 
-pub(crate) fn record_daemon_process(paths: &PvPaths) -> Result<DaemonProcess, DaemonError> {
+pub(crate) fn record_daemon_process(paths: &PvPaths) -> Result<DaemonProcess> {
     // Shared admission permits concurrent bootstraps. Listener acquisition
     // serializes publication, so repeat the early check after acquiring it.
     require_previous_daemon_exited(paths)?;
@@ -79,25 +78,18 @@ pub(crate) fn record_daemon_process(paths: &PvPaths) -> Result<DaemonProcess, Da
     Ok(record)
 }
 
-fn read_daemon_process_record(paths: &PvPaths) -> Result<Option<DaemonProcess>, DaemonError> {
+fn read_daemon_process_record(paths: &PvPaths) -> Result<Option<DaemonProcess>> {
     let path = paths.daemon_process_record();
     if fs::path_entry_exists(&path)? && !fs::path_is_file(&path)? {
         return Err(DaemonError::InvalidRuntimeRecord { path });
     }
-    match fs::read_to_string(&path) {
-        Ok(content) => serde_json::from_str(&content)
-            .map(Some)
-            .map_err(|source| DaemonError::InvalidDaemonProcessRecord { path, source }),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
+    fs::read_optional_to_string(&path)?
+        .map(|content| serde_json::from_str(&content))
+        .transpose()
+        .map_err(|source| DaemonError::InvalidDaemonProcessRecord { path, source })
 }
 
-pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<(), DaemonError> {
+pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<()> {
     if let Some(record) = read_daemon_process_record(paths)?
         && record.matches_current_process()?
         && !platform::process_is_zombie(record.pid)?
@@ -112,8 +104,7 @@ pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<(), Daem
 }
 
 /// Captures the daemon before stopping registration, including one whose listener has closed.
-pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>, DaemonError> {
-    platform::require_capability(platform::PlatformCapability::DaemonIpc)?;
+pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>> {
     if let Some(record) = read_daemon_process_record(paths)?
         && record.matches_current_process()?
     {
@@ -122,8 +113,7 @@ pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>,
         }
         return Ok(Some(record));
     }
-    #[cfg(unix)]
-    return super::build_runtime()?.block_on(async {
+    super::block_on(async {
         match clock::timeout(&DAEMON_CONNECT_FOR_STOP_TIMEOUT, crate::ipc::connect(paths)).await {
             Ok(Ok(stream)) => {
                 let peer_pid = stream
@@ -152,22 +142,17 @@ pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>,
             Ok(Err(error)) => Err(error),
             Err(error) => Err(io::Error::new(io::ErrorKind::TimedOut, error).into()),
         }
-    });
-    #[cfg(not(unix))]
-    Ok(None)
+    })
 }
 
-fn verify_daemon_process(
-    paths: &PvPaths,
-    pid: u32,
-) -> Result<platform::ProcessIdentity, DaemonError> {
+fn verify_daemon_process(paths: &PvPaths, pid: u32) -> Result<platform::ProcessIdentity> {
     let identity = platform::inspect_process_identity(pid)?
         .ok_or(DaemonError::RuntimeProcessIdentityChanged { pid })?;
     // procfs reports the resolved executable, with " (deleted)" appended once the release is
     // replaced, so compare it with the resolved binaries directory.
     #[cfg(target_os = "linux")]
     let binaries = fs::canonicalize(paths.bin())?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     let binaries = paths.bin();
     if identity.arguments != ["daemon:run"] || !identity.executable.starts_with(binaries) {
         return Err(DaemonError::RuntimeProcessIdentityChanged { pid });
@@ -175,53 +160,41 @@ fn verify_daemon_process(
     Ok(identity)
 }
 
-/// Stops recorded runtimes without opening the database or loading artifacts.
-/// The caller must first close lifecycle admission and verify daemon termination.
-pub fn stop_recorded_runtimes_blocking(paths: PvPaths) -> Result<(), DaemonError> {
-    super::build_runtime()?.block_on(stop_recorded_runtimes(paths))
-}
-
 /// Stops exact recorded runtimes without opening the database.
 /// The caller must hold exclusive lifecycle admission and verify daemon termination.
-pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
-    platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
+pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<()> {
     if !fs::path_entry_exists(paths.run())? {
-        return require_runtimes_stopped(&paths);
+        return require_runtimes_stopped(paths);
     }
     require_directory(paths.run())?;
-    let _jobs_lock = state::JobsLock::acquire(&paths)?;
-    let records = runtime_records(&paths)?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
+    let _jobs_lock = state::JobsLock::acquire(paths)?;
+    let records = runtime_records(paths)?;
     let mut failures = Vec::new();
     let mut stopped_subjects = BTreeSet::new();
     // A published monitor record is enough even when the runtime metadata was never written.
-    for subject in monitor::recorded_monitor_subjects(&paths)? {
-        match supervisor.stop_monitored_for_shutdown(&subject).await {
+    for subject in monitor::recorded_monitor_subjects(paths)? {
+        match supervisor::stop_monitored_for_shutdown(paths, &subject).await {
             Ok(true) => {
                 stopped_subjects.insert(subject);
             }
             Ok(false) => {}
-            Err(error) => failures.push(RuntimeReconciliationFailure::new(subject, error)),
+            Err(error) => failures.push((subject, error)),
         }
     }
     // Only proofs remain once a monitored runtime is gone; one still running keeps them.
     for metadata_path in records {
-        let subject = monitor_subject(&paths, &metadata_path)?;
+        let subject = monitor_subject(paths, &metadata_path)?;
         if let Err(error) = remove_record_without_monitor(
-            &paths,
-            &supervisor,
+            paths,
             &metadata_path,
             &subject,
             stopped_subjects.contains(&subject),
         ) {
-            failures.push(RuntimeReconciliationFailure::new(
-                metadata_path.to_string(),
-                error,
-            ));
+            failures.push((metadata_path.to_string(), error));
         }
     }
     if failures.is_empty() {
-        require_runtimes_stopped(&paths)
+        require_runtimes_stopped(paths)
     } else {
         Err(DaemonError::RuntimeStopFailures { failures })
     }
@@ -229,7 +202,7 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
 
 /// Checks for pending monitor starts and live Postgres clusters after the daemon has stopped.
 /// The caller must hold exclusive lifecycle admission.
-pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<(), DaemonError> {
+pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<()> {
     MonitorReservation::require_none_held(paths).map_err(shutdown_reservation_error)?;
     // A monitor may have published and exited since the initial shutdown scan. Read records
     // after checking reservations, as publication precedes permission for a runtime to start.
@@ -256,24 +229,19 @@ fn shutdown_reservation_error(error: StateError) -> DaemonError {
 /// Stops the recorded Gateway, so it no longer holds ports 80 and 443 when launchd opens them for
 /// a newly loaded LaunchAgent. The caller must verify daemon termination first; the next daemon
 /// starts a fresh Gateway on the new sockets.
-pub fn stop_recorded_gateway_blocking(paths: PvPaths) -> Result<(), DaemonError> {
-    super::build_runtime()?.block_on(stop_recorded_gateway(paths))
-}
-
-async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
+pub async fn stop_recorded_gateway(paths: &PvPaths) -> Result<()> {
     if !fs::path_entry_exists(paths.run())? {
         return Ok(());
     }
     let metadata_path = paths.gateway_runtime_metadata();
-    let subject = monitor_subject(&paths, &metadata_path)?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
+    let subject = monitor_subject(paths, &metadata_path)?;
     // A monitor that is still starting holds the listeners and its reservation before it publishes
     // the record a stop needs, so stop until no monitor holds the reservation.
     let deadline = Deadline::after(&GATEWAY_MONITOR_START);
     let mut stop_proven = false;
     loop {
-        stop_proven |= supervisor.stop_monitored_for_shutdown(&subject).await?;
-        match MonitorReservation::acquire(&paths, &subject) {
+        stop_proven |= supervisor::stop_monitored_for_shutdown(paths, &subject).await?;
+        match MonitorReservation::acquire(paths, &subject) {
             Ok(_reservation) => break,
             Err(StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
                 clock::poll(MONITOR_POLL_INTERVAL).await;
@@ -282,16 +250,15 @@ async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
         }
     }
 
-    remove_record_without_monitor(&paths, &supervisor, &metadata_path, &subject, stop_proven)
+    remove_record_without_monitor(paths, &metadata_path, &subject, stop_proven)
 }
 
 fn remove_record_without_monitor(
     paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
     metadata_path: &Utf8Path,
     subject: &str,
     stop_proven: bool,
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
         return Ok(());
     }
@@ -301,13 +268,13 @@ fn remove_record_without_monitor(
         return Ok(());
     }
     if !stop_proven {
-        supervisor.require_no_unmonitored_runtime(metadata_path, subject)?;
+        supervisor::require_no_unmonitored_runtime(paths, metadata_path, subject)?;
     }
     Ok(fs::remove_file_if_exists(metadata_path)?)
 }
 
 /// The path of every runtime's JSON record.
-fn runtime_records(paths: &PvPaths) -> Result<BTreeSet<Utf8PathBuf>, DaemonError> {
+fn runtime_records(paths: &PvPaths) -> Result<BTreeSet<Utf8PathBuf>> {
     let mut records = BTreeSet::new();
     let gateway = paths.gateway_runtime_metadata();
     if fs::path_entry_exists(&gateway)? {
@@ -334,10 +301,7 @@ fn runtime_records(paths: &PvPaths) -> Result<BTreeSet<Utf8PathBuf>, DaemonError
     Ok(records)
 }
 
-fn collect_records(
-    directory: &Utf8Path,
-    records: &mut BTreeSet<Utf8PathBuf>,
-) -> Result<(), DaemonError> {
+fn collect_records(directory: &Utf8Path, records: &mut BTreeSet<Utf8PathBuf>) -> Result<()> {
     if !fs::path_entry_exists(directory)? {
         return Ok(());
     }
@@ -353,7 +317,7 @@ fn collect_records(
     Ok(())
 }
 
-fn require_directory(path: &Utf8Path) -> Result<(), DaemonError> {
+fn require_directory(path: &Utf8Path) -> Result<()> {
     if !fs::path_is_directory(path)? {
         return Err(DaemonError::InvalidRuntimeRecord {
             path: path.to_owned(),
@@ -364,32 +328,17 @@ fn require_directory(path: &Utf8Path) -> Result<(), DaemonError> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::process::Child;
+    use std::process::Command;
     use std::time::Duration;
 
     use platform::clock::{self, real};
 
     use anyhow::{Result, ensure};
     use camino_tempfile::tempdir;
-    use pv_fake::{EventKind, Persona, install};
+    use pv_fake::{ChildGuard, EventKind, Persona, install};
     use state::{PvPaths, fs};
 
     use super::verify_daemon_process;
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "native identity test starts a controlled fake daemon"
-    )]
-    type TestCommand = std::process::Command;
-
-    struct ChildGuard(Child);
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _kill_result = self.0.kill();
-            let _wait_result = self.0.wait();
-        }
-    }
 
     #[test]
     fn daemon_identity_accepts_a_symlinked_home_and_a_replaced_binary() -> Result<()> {
@@ -400,11 +349,7 @@ mod tests {
         fs::symlink_file(&home, &linked_home)?;
         let paths = PvPaths::for_home(&linked_home);
         let fake = install(&paths.bin().join("fake-daemon"), Persona::LongRunning)?;
-        let child = ChildGuard(
-            TestCommand::new(fake.executable())
-                .arg("daemon:run")
-                .spawn()?,
-        );
+        let child = ChildGuard::spawn(Command::new(fake.executable()).arg("daemon:run"))?;
         let deadline = real::now() + Duration::from_secs(5);
         while !fake
             .events()?
@@ -418,7 +363,7 @@ mod tests {
         let identity = verify_daemon_process(&paths, child.0.id())?;
         assert_eq!(identity.arguments, ["daemon:run"]);
 
-        fs::delete_file(fake.executable())?;
+        fs::remove_file(fake.executable())?;
         let mut expected_identity = identity;
         expected_identity.executable = format!("{} (deleted)", expected_identity.executable).into();
         assert_eq!(

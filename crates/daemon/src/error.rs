@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::io;
 
 use config::ConfigError;
@@ -7,69 +8,13 @@ use platform::DNS_LISTEN_ADDRESS;
 use protocol::ProtocolError;
 use resources::{ManagedResourceCommandError, ManagedResourceUpdate, ResourcesError};
 use serde_json::Error as JsonError;
-use state::StateError;
+use state::{ResourceTrack, StateError};
 use thiserror::Error;
 use tokio::task::JoinError;
 use tokio_util::codec::LinesCodecError;
 
 use crate::caddy_admin::CaddyAdminError;
 use crate::reconciliation::ReconciliationScopeParseError;
-
-#[derive(Debug)]
-pub struct ManagedResourceProjectFailure {
-    resource_name: String,
-    track: String,
-    error: Box<DaemonError>,
-}
-
-impl ManagedResourceProjectFailure {
-    pub(crate) fn new(resource_name: String, track: String, error: DaemonError) -> Self {
-        Self {
-            resource_name,
-            track,
-            error: Box::new(error),
-        }
-    }
-
-    pub fn resource_name(&self) -> &str {
-        &self.resource_name
-    }
-
-    pub fn track(&self) -> &str {
-        &self.track
-    }
-
-    pub fn error(&self) -> &DaemonError {
-        &self.error
-    }
-
-    pub(crate) fn into_error(self) -> DaemonError {
-        *self.error
-    }
-}
-
-#[derive(Debug)]
-pub struct RuntimeReconciliationFailure {
-    runtime_key: String,
-    error: Box<DaemonError>,
-}
-
-impl RuntimeReconciliationFailure {
-    pub(crate) fn new(runtime_key: String, error: DaemonError) -> Self {
-        Self {
-            runtime_key,
-            error: Box::new(error),
-        }
-    }
-
-    pub fn runtime_key(&self) -> &str {
-        &self.runtime_key
-    }
-
-    pub fn error(&self) -> &DaemonError {
-        &self.error
-    }
-}
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -240,15 +185,15 @@ pub enum DaemonError {
     #[error("platform error: {0}")]
     Platform(#[from] platform::PlatformError),
 
-    #[error("Managed Resource default installs failed: {}", default_install_failures(.failures))]
+    #[error("Managed Resource default installs failed: {}", .failures.join("; "))]
     ManagedResourceDefaultInstallFailures { failures: Vec<String> },
 
     #[error(
         "Project Managed Resource reconciliation failed: {}",
-        project_resource_failures(.failures)
+        named_failures(.failures)
     )]
     ManagedResourceProjectFailures {
-        failures: Vec<ManagedResourceProjectFailure>,
+        failures: Vec<(ResourceTrack, DaemonError)>,
     },
 
     #[error(transparent)]
@@ -263,14 +208,14 @@ pub enum DaemonError {
     #[error("System reconciliation failed: {}", system_reconciliation_failures(.failures))]
     SystemReconciliationFailures { failures: Vec<DaemonError> },
 
-    #[error("runtime reconciliation failed: {}", runtime_reconciliation_failures(.failures))]
+    #[error("runtime reconciliation failed: {}", named_failures(.failures))]
     RuntimeReconciliationFailures {
-        failures: Vec<RuntimeReconciliationFailure>,
+        failures: Vec<(String, DaemonError)>,
     },
 
-    #[error("runtime shutdown failed; recovery records were kept: {}", runtime_reconciliation_failures(.failures))]
+    #[error("runtime shutdown failed; recovery records were kept: {}", named_failures(.failures))]
     RuntimeStopFailures {
-        failures: Vec<RuntimeReconciliationFailure>,
+        failures: Vec<(String, DaemonError)>,
     },
 
     #[error("cleanup of process {pid} is unproven: {reason}")]
@@ -362,9 +307,6 @@ pub enum DaemonError {
 
     #[error("file watcher error: {0}")]
     Watch(#[from] notify::Error),
-
-    #[error("process `{name}` started without an observable pid")]
-    MissingProcessId { name: String },
 
     #[error("process `{name}` started without observable identity for pid {pid}")]
     MissingProcessIdentity { name: String, pid: u32 },
@@ -459,8 +401,18 @@ pub enum DaemonError {
     TimeFormat(#[from] time::error::Format),
 }
 
-fn default_install_failures(failures: &[String]) -> String {
-    failures.join("; ")
+impl From<pv_fs::Error> for DaemonError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::State(error.into())
+    }
+}
+
+impl DaemonError {
+    pub(crate) fn unexpected(reason: impl Into<String>) -> Self {
+        Self::UnexpectedProtocolResponse {
+            reason: reason.into(),
+        }
+    }
 }
 
 fn system_reconciliation_failures(failures: &[DaemonError]) -> String {
@@ -479,30 +431,17 @@ fn system_reconciliation_failures(failures: &[DaemonError]) -> String {
         .join("; ")
 }
 
-fn project_resource_failures(failures: &[ManagedResourceProjectFailure]) -> String {
+fn named_failures(failures: &[(impl Display, DaemonError)]) -> String {
     failures
         .iter()
-        .map(|failure| {
-            format!(
-                "{} {}: {}",
-                failure.resource_name, failure.track, failure.error
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-fn runtime_reconciliation_failures(failures: &[RuntimeReconciliationFailure]) -> String {
-    failures
-        .iter()
-        .map(|failure| format!("{}: {}", failure.runtime_key, failure.error))
+        .map(|(subject, error)| format!("{subject}: {error}"))
         .collect::<Vec<_>>()
         .join("; ")
 }
 
 fn managed_resource_partial_update_summary(update: &ManagedResourceUpdate) -> String {
     let installs = update
-        .installs()
+        .installs
         .iter()
         .map(|install| {
             format!(
@@ -520,3 +459,5 @@ fn managed_resource_partial_update_summary(update: &ManagedResourceUpdate) -> St
         installs.join(", ")
     )
 }
+
+pub type Result<T> = std::result::Result<T, DaemonError>;

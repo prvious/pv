@@ -1,167 +1,127 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::process::Output;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
-use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
-#[cfg(unix)]
-use daemon::{MonitorStop, StopSignal};
-use daemon::{
-    ProcessSpec, ProcessSupervisor, READINESS_PROBE_TIMEOUT, ReadinessCheck,
-    wait_for_custom_readiness, wait_for_readiness,
+use crate::host::{
+    IDLE_SHELL_LOOP, RuntimeGuard, process_spec, runtime_metadata, wait_for_process_exit,
 };
+use anyhow::{Context, Result, anyhow};
+use camino::Utf8Path;
+use camino_tempfile::tempdir;
+use daemon::gateway::gateway_readiness_check;
+use daemon::supervisor::ConfigUpdate::{Applied, Pending, Restored};
+use daemon::{DaemonError, MonitorStop, StopSignal};
+use daemon::{READINESS_PROBE_TIMEOUT, ReadinessCheck, supervisor};
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::Persona;
-use rustix::process::{Pid, test_kill_process};
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
-use state::PvPaths;
+use state::StateError;
+use state::testing::{initialized_home, test_home};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-#[cfg(unix)]
-use crate::monitor::{
-    monitor_clock, postgres_stop_fixture, wait_for_fake_signal, wait_for_postgres_to_serve,
-};
+use crate::monitor::{monitor_clock, postgres_stop_fixture, wait_for_postgres_to_serve};
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "regression tests spawn a nested test process to control inherited env without unsafe mutation"
-)]
-type TestProcessCommand = std::process::Command;
-
-/// Keeps a shell alive until it is stopped, but for 150 s at most, so a test that dies before
-/// stopping it leaves nothing running for long. That outlasts the CI profile's 120 s limit on a
-/// test, so a stalled test can't pass because its fixture exited on its own.
-const IDLE_SHELL_LOOP: &str = "i=0; while [ $i -lt 150 ]; do sleep 1; i=$((i + 1)); done";
 const READINESS: Limit = Limit::new("test readiness", Duration::from_secs(5));
 
 #[tokio::test]
 async fn tcp_readiness_succeeds_for_listening_ports_and_times_out() -> Result<()> {
-    let port = pv_fake::port()?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-
-    wait_for_readiness(
-        ReadinessCheck::Tcp {
-            host: "127.0.0.1".to_string(),
-            port,
-        },
-        &READINESS,
-    )
-    .await?;
-
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let check = ReadinessCheck::Tcp {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr()?.port(),
+    };
+    check.wait(&READINESS).await?;
     drop(listener);
     clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = wait_for_readiness(
-        ReadinessCheck::Tcp {
-            host: "127.0.0.1".to_string(),
-            port,
-        },
-        &READINESS,
-    )
-    .await;
+    assert!(check.wait(&READINESS).await.is_err());
+    Ok(())
+}
 
-    assert!(result.is_err());
+async fn http_listener() -> Result<(TcpListener, ReadinessCheck)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let check = ReadinessCheck::Http {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr()?.port(),
+        path: "/health".into(),
+    };
+    Ok((listener, check))
+}
 
+async fn respond(listener: &TcpListener, status: &str) -> Result<()> {
+    let (mut stream, _) = listener.accept().await?;
+    let _bytes = stream.read(&mut [0; 1024]).await?;
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+    stream.write_all(response.as_bytes()).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn readiness_timeout_reports_the_last_probe_failure() -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let accepted = Arc::clone(&connections);
-    let server = tokio::spawn(async move {
-        let result: Result<(), std::io::Error> = async {
-            loop {
-                let (mut stream, _address) = listener.accept().await?;
-                accepted.fetch_add(1, Ordering::SeqCst);
-                let mut request = [0_u8; 1024];
-                let _bytes = stream.read(&mut request).await?;
-                stream
-                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-                    .await?;
+    let clock = clock::install_fake_for_test();
+    for failed_once in [false, true] {
+        let (listener, check) = http_listener().await?;
+        let server = async {
+            if failed_once {
+                respond(&listener, "500 Internal Server Error").await?;
             }
-
-            #[expect(unreachable_code, reason = "test server runs until aborted")]
-            Ok(())
-        }
-        .await;
-
-        result
-    });
-
-    let fake_clock = clock::install_fake_for_test();
-    let check = ReadinessCheck::Http {
-        host: "127.0.0.1".to_string(),
-        port,
-        path: "/health".to_string(),
-    };
-    let (result, ()) = tokio::try_join!(
-        async { Ok::<_, anyhow::Error>(wait_for_readiness(check, &READINESS).await) },
-        async {
-            // A second connection means the first probe has failed.
-            while connections.load(Ordering::SeqCst) < 2 {
-                tokio::task::yield_now().await;
-            }
-            fake_clock.advance_when_waiting(&READINESS).await?;
-            Ok(())
-        },
-    )?;
-
-    assert!(
-        matches!(
-            &result,
-            Err(daemon::DaemonError::ReadinessTimedOut {
-                last_error: Some(reason),
-                ..
-            }) if reason.contains("HTTP readiness returned non-success status")
-        ),
-        "unexpected readiness result: {result:?}"
-    );
-    server.abort();
-
+            // Leave the connection open until the entire readiness budget expires.
+            let (held, _) = listener.accept().await?;
+            clock.advance_when_waiting(&READINESS).await?;
+            Ok::<_, anyhow::Error>(held)
+        };
+        let (result, held) = real::timeout(Duration::from_secs(5), async {
+            tokio::join!(check.wait(&READINESS), server)
+        })
+        .await?;
+        drop(held?);
+        let Err(DaemonError::ReadinessTimedOut {
+            last_error: Some(reason),
+            ..
+        }) = result
+        else {
+            panic!("unexpected readiness result: {result:?}");
+        };
+        let expected = if failed_once {
+            "HTTP readiness returned non-success status"
+        } else {
+            "deadline has elapsed"
+        };
+        assert!(reason.contains(expected), "{reason}");
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn http_readiness_succeeds_for_successful_responses() -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio::spawn(async move {
-        let (mut stream, _address) = listener.accept().await?;
-        let mut request = [0_u8; 1024];
-        let _bytes = stream.read(&mut request).await?;
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-
-        Ok::<(), std::io::Error>(())
-    });
-
-    wait_for_readiness(
-        ReadinessCheck::Http {
-            host: "127.0.0.1".to_string(),
-            port,
-            path: "/health".to_string(),
-        },
-        &READINESS,
-    )
-    .await?;
-    server.await??;
-
+async fn http_readiness_succeeds_immediately_or_after_one_probe_hangs() -> Result<()> {
+    let clock = clock::install_fake_for_test();
+    for hang_once in [false, true] {
+        let (listener, check) = http_listener().await?;
+        let server = async {
+            let _held = if hang_once {
+                let (stream, _) = listener.accept().await?;
+                clock.advance_when_waiting(&READINESS_PROBE_TIMEOUT).await?;
+                Some(stream)
+            } else {
+                None
+            };
+            respond(&listener, "200 OK").await
+        };
+        let (result, served) = real::timeout(Duration::from_secs(5), async {
+            tokio::join!(check.wait(&READINESS), server)
+        })
+        .await?;
+        served?;
+        result?;
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn gateway_https_readiness_accepts_non_success_status_lines() -> Result<()> {
+async fn gateway_readiness_needs_the_identity_response_over_tls() -> Result<()> {
     let tempdir = tempdir()?;
     let ca_certificate_path = tempdir.path().join("ca.pem");
     let certified_key = rcgen::generate_simple_self_signed(vec!["acme.test".to_owned()])?;
@@ -181,93 +141,41 @@ async fn gateway_https_readiness_accepts_non_success_status_lines() -> Result<()
     let http_port = http_listener.local_addr()?.port();
     let https_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let https_port = https_listener.local_addr()?.port();
+    // Only the final HTTPS response proves the Gateway is serving its health route.
     let server = tokio::spawn(async move {
-        let result: Result<(), std::io::Error> = async {
-            loop {
-                let (stream, _address) = https_listener.accept().await?;
-                let mut stream = match acceptor.accept(stream).await {
-                    Ok(stream) => stream,
-                    Err(_error) => continue,
-                };
-                let mut request = [0_u8; 1024];
-                let _bytes = stream.read(&mut request).await?;
-                stream
-                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-                    .await?;
-            }
-
-            #[expect(unreachable_code, reason = "test server runs until aborted")]
-            Ok(())
+        for response in [
+            "",
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 5\r\n\r\nready",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nother",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready",
+        ] {
+            let mut request = [0; 1024];
+            let (mut http, _) = http_listener.accept().await?;
+            let _bytes = http.read(&mut request).await?;
+            http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready")
+                .await?;
+            http.shutdown().await?;
+            let (stream, _) = https_listener.accept().await?;
+            let mut https = acceptor.accept(stream).await?;
+            let _bytes = https.read(&mut request).await?;
+            https.write_all(response.as_bytes()).await?;
+            https.shutdown().await?;
         }
-        .await;
-
-        result
+        Ok::<_, std::io::Error>(())
     });
-
-    wait_for_readiness(
-        ReadinessCheck::GatewayHttps {
-            http_host: "127.0.0.1".to_owned(),
-            http_port,
-            https_host: "127.0.0.1".to_owned(),
-            https_port,
-            server_name: "acme.test".to_owned(),
-            ca_certificate_path,
-        },
-        &READINESS,
-    )
+    ReadinessCheck::GatewayIdentity {
+        http_host: "127.0.0.1".to_owned(),
+        http_port,
+        https_host: "127.0.0.1".to_owned(),
+        https_port,
+        server_name: "acme.test".to_owned(),
+        path: "/__pv/health".to_owned(),
+        expected_body: "ready".to_owned(),
+        ca_certificate_path,
+    }
+    .wait(&READINESS)
     .await?;
-
-    server.abort();
-    drop(http_listener);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn gateway_https_readiness_accepts_tls_handshake_without_app_response() -> Result<()> {
-    let tempdir = tempdir()?;
-    let ca_certificate_path = tempdir.path().join("ca.pem");
-    let certified_key = rcgen::generate_simple_self_signed(vec!["acme.test".to_owned()])?;
-    state::fs::write_sensitive_file(&ca_certificate_path, &certified_key.cert.pem())?;
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| anyhow!("TLS protocol configuration failed: {error}"))?
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certified_key.cert.der().clone()],
-        PrivateKeyDer::Pkcs8(certified_key.signing_key.serialize_der().into()),
-    )?;
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
-    let http_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let http_port = http_listener.local_addr()?.port();
-    let https_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let https_port = https_listener.local_addr()?.port();
-    let server = tokio::spawn(async move {
-        let (stream, _address) = https_listener.accept().await?;
-        let _stream = acceptor.accept(stream).await?;
-        std::future::pending::<()>().await;
-
-        Ok::<(), std::io::Error>(())
-    });
-
-    wait_for_readiness(
-        ReadinessCheck::GatewayHttps {
-            http_host: "127.0.0.1".to_owned(),
-            http_port,
-            https_host: "127.0.0.1".to_owned(),
-            https_port,
-            server_name: "acme.test".to_owned(),
-            ca_certificate_path,
-        },
-        &READINESS,
-    )
-    .await?;
-
-    server.abort();
-    drop(http_listener);
-
+    real::timeout(Duration::from_secs(5), server).await???;
     Ok(())
 }
 
@@ -281,20 +189,9 @@ async fn gateway_identity_readiness_rejects_generic_tcp_listeners() -> Result<()
     let https_port = https_listener.local_addr()?.port();
 
     clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = wait_for_readiness(
-        ReadinessCheck::GatewayIdentity {
-            http_host: "127.0.0.1".to_owned(),
-            http_port,
-            https_host: "127.0.0.1".to_owned(),
-            https_port,
-            server_name: "pv-gateway.localhost".to_owned(),
-            path: "/__pv/health".to_owned(),
-            expected_body: "pv-gateway-health-v2".to_owned(),
-            ca_certificate_path,
-        },
-        &READINESS,
-    )
-    .await;
+    let result = gateway_readiness_check(http_port, https_port, &ca_certificate_path)
+        .wait(&READINESS)
+        .await;
 
     assert!(result.is_err());
     drop(http_listener);
@@ -303,168 +200,62 @@ async fn gateway_identity_readiness_rejects_generic_tcp_listeners() -> Result<()
     Ok(())
 }
 
-#[tokio::test]
-async fn http_readiness_times_out_even_when_the_server_keeps_the_socket_open() -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let server = tokio::spawn(async move {
-        let (_stream, _address) = listener.accept().await?;
-        std::future::pending::<()>().await;
-
-        Ok::<(), std::io::Error>(())
-    });
-
-    clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = real::timeout(
-        Duration::from_secs(5),
-        wait_for_readiness(
-            ReadinessCheck::Http {
-                host: "127.0.0.1".to_string(),
-                port,
-                path: "/health".to_string(),
-            },
-            &READINESS,
-        ),
-    )
-    .await?;
-
-    assert!(result.is_err());
-    server.abort();
-
-    Ok(())
+#[test]
+fn supervisor_isolates_php_settings_and_captures_logs_and_metadata() -> Result<()> {
+    crate::run_with_parent_php_ini_env("supervisor_foundation::supervised_environment_inner")
 }
 
 #[tokio::test]
-async fn readiness_retries_after_one_probe_hangs() -> Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let hanging_probe_accepted = Arc::new(AtomicBool::new(false));
-    let accepted = Arc::clone(&hanging_probe_accepted);
-    let server = tokio::spawn(async move {
-        let (_hanging_stream, _address) = listener.accept().await?;
-        accepted.store(true, Ordering::SeqCst);
-        let (mut stream, _address) = listener.accept().await?;
-        let mut request = [0_u8; 1024];
-        let _bytes = stream.read(&mut request).await?;
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-
-        Ok::<(), std::io::Error>(())
-    });
-
-    let fake_clock = clock::install_fake_for_test();
-    let check = ReadinessCheck::Http {
-        host: "127.0.0.1".to_string(),
-        port,
-        path: "/health".to_string(),
-    };
-    tokio::try_join!(
-        async { Ok::<_, anyhow::Error>(wait_for_readiness(check, &READINESS).await?) },
-        async {
-            // The first probe hangs until its own limit passes; the second one succeeds.
-            while !hanging_probe_accepted.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-            fake_clock
-                .advance_when_waiting(&READINESS_PROBE_TIMEOUT)
-                .await?;
-            Ok(())
-        },
-    )?;
-    server.await??;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn custom_readiness_retries_until_the_check_succeeds() -> Result<()> {
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let check_attempts = std::sync::Arc::clone(&attempts);
-
-    wait_for_custom_readiness("test-custom", &READINESS, move || {
-        let attempts = std::sync::Arc::clone(&check_attempts);
-        async move { attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 }
-    })
-    .await?;
-
-    assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn custom_readiness_timeout_bounds_a_hanging_check_future() -> Result<()> {
-    clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = real::timeout(
-        Duration::from_secs(5),
-        wait_for_custom_readiness("hanging-custom", &READINESS, || {
-            std::future::pending::<bool>()
-        }),
-    )
-    .await?;
-
-    assert!(result.is_err());
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let process = supervisor
-        .start(process_spec(
-            &paths,
-            "test-runtime",
-            "/bin/sh",
-            vec![
-                "-c".to_string(),
-                "printf 'runtime ready\\n'; sleep 30".to_string(),
-            ],
-        ))
-        .await?;
-
-    let log = wait_for_file_contains(process.log_path(), "runtime ready").await?;
-    let mut metadata: serde_json::Value =
-        serde_json::from_str(&state::testing::read_to_string(process.metadata_path())?)?;
+#[ignore]
+async fn supervised_environment_inner() -> Result<()> {
+    let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    let spec = process_spec(
+        &paths,
+        "test-runtime",
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            r#"printf 'PHPRC=%s PHP_INI_SCAN_DIR=%s\n' "${PHPRC-unset}" "${PHP_INI_SCAN_DIR-unset}"; sleep 30"#.to_owned(),
+        ],
+    );
+    let process = supervisor::start(&paths, &spec).await?;
     let pid = process.pid();
+    let log = wait_for_line(&spec.log_path).await;
+    let metadata = runtime_metadata(&spec.metadata_path);
+    process.stop(Duration::from_secs(1)).await?;
+
+    runtimes.cleanup().await?;
+    let log = log?;
+    let mut metadata = metadata?;
     assert!(pid > 0);
+    assert_eq!(metadata["pid"], pid);
+    assert_eq!(metadata["arguments"], json!(spec.arguments));
+    assert_eq!(metadata["log_path"], spec.log_path.as_str());
+    assert_eq!(metadata["config_path"], spec.config_path.as_str());
     metadata["pid"] = json!("<pid>");
+    metadata["arguments"][1] = json!("<command>");
     metadata["monitor_instance"] = json!("<monitor-instance>");
     metadata["config_path"] = json!("<home>/.pv/config/test-runtime.json");
     metadata["log_path"] = json!("<home>/.pv/logs/test-runtime.log");
     metadata["started_at"] = json!("<timestamp>");
 
-    process.stop(Duration::from_secs(1)).await?;
-
-    with_normalized_process_values(|| {
-        assert_debug_snapshot!(("<pid>", log, metadata));
-        Ok::<(), anyhow::Error>(())
-    })?;
-
+    assert_debug_snapshot!("supervised_environment", (log, metadata));
     Ok(())
 }
 
 #[test]
 fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let empty_private_env = process_spec(
-        &paths,
-        "empty-private-env",
-        "/bin/sh",
-        vec!["-c".to_string(), "sleep 30".to_string()],
-    );
-    let mut private_env = process_spec(
-        &paths,
-        "private-env",
-        "/bin/sh",
-        vec!["-c".to_string(), "sleep 30".to_string()],
-    );
+    let (tempdir, paths) = test_home()?;
+    let spec = |name| {
+        process_spec(
+            &paths,
+            name,
+            "/bin/sh",
+            vec!["-c".to_string(), "sleep 30".to_string()],
+        )
+    };
+    let empty_private_env = spec("empty-private-env");
+    let mut private_env = spec("private-env");
     private_env.private_environment = BTreeMap::from([
         ("RUSTFS_ACCESS_KEY".to_string(), "pv-rustfs".to_string()),
         (
@@ -477,10 +268,7 @@ fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Re
     settings.add_filter(tempdir.path().as_str(), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
     settings.bind(|| {
-        assert_debug_snapshot!(
-            "process_spec_debug_omits_empty_private_environment_and_redacts_values",
-            (empty_private_env, private_env)
-        );
+        assert_debug_snapshot!((empty_private_env, private_env));
     });
 
     Ok(())
@@ -488,243 +276,94 @@ fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Re
 
 #[tokio::test]
 async fn supervisor_stops_its_runtime_when_runtime_metadata_persistence_fails() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
+    let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let fake = pv_fake::install(
         &paths.root().join("fake-release/bin/runtime"),
         Persona::LongRunning,
     )?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let metadata_parent_blocker = paths.run().join("metadata-parent");
-    state::fs::write_sensitive_file(&metadata_parent_blocker, "not a directory")?;
-
-    let result = supervisor
-        .start(ProcessSpec {
-            name: "metadata-failure".to_string(),
-            command: fake.executable().to_owned(),
-            arguments: Vec::new(),
-            private_environment: Default::default(),
-            config_path: paths.config().join("metadata-failure.json"),
-            config_fingerprint: None,
-            log_path: paths.logs().join("metadata-failure.log"),
-            metadata_path: metadata_parent_blocker.join("metadata.json"),
-            resource_name: "metadata-failure".to_string(),
-            track: "test".to_string(),
-        })
-        .await;
-
-    assert!(result.is_err());
+    let mut spec = process_spec(&paths, "metadata-failure", fake.executable(), Vec::new());
+    // The monitor creates the log after the preflight PID check. Only then does the
+    // metadata parent become a file, so persisting the started runtime must fail.
+    spec.log_path = paths.run().join("metadata-parent");
+    spec.metadata_path = spec.log_path.join("metadata.json");
+    let Err(DaemonError::State(StateError::Filesystem { path, .. })) =
+        supervisor::start(&paths, &spec).await
+    else {
+        panic!("expected a filesystem error writing metadata");
+    };
+    assert_eq!(path, spec.log_path);
+    assert!(path.is_file());
     // A monitor is released only once its runtime's whole process group is proven gone.
     assert!(daemon::recorded_monitor_subjects(&paths)?.is_empty());
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
 async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
+    let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let fake = pv_fake::install(
         &paths.root().join("fake-release/bin/runtime"),
         Persona::LongRunning,
     )?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let spec = process_spec(&paths, "adoptable-runtime", fake.executable(), Vec::new());
-    let process = supervisor.start(spec.clone()).await?;
+    let environment =
+        |key: &str| BTreeMap::from([("RUSTFS_SECRET_KEY".to_string(), key.to_string())]);
+    let mut spec = process_spec(&paths, "adoptable-runtime", fake.executable(), Vec::new());
+    spec.private_environment = environment("initial-secret");
+    let process = supervisor::start(&paths, &spec).await?;
+    let owned = || supervisor::verify_ownership(&paths, &spec)?.context("runtime lost ownership");
+    assert_eq!(owned()?.pid(), process.pid());
+    let mut changed = spec.clone();
+    changed.private_environment = environment("changed-secret");
+    assert!(supervisor::verify_ownership(&paths, &changed)?.is_none());
 
-    let owned = supervisor
-        .verify_ownership(&spec)?
-        .ok_or_else(|| anyhow!("runtime was not verified as PV-owned"))?;
-    let adopted = supervisor
-        .adopt(&spec)?
-        .ok_or_else(|| anyhow!("runtime was not adopted"))?;
-
-    assert_eq!(owned.pid(), process.pid());
-    assert_eq!(adopted.pid(), process.pid());
-    assert!(supervisor.record_applied_config(&spec, "sha256:v1:applied")?);
-    let applied = supervisor
-        .verify_ownership(&spec)?
-        .ok_or_else(|| anyhow!("runtime with applied config lost ownership"))?;
-    assert_eq!(
-        applied.applied_config_fingerprint(),
-        Some("sha256:v1:applied")
-    );
-    let mut invalid_metadata = runtime_metadata(process.metadata_path())?;
+    let applied = "sha256:v1:applied";
+    let pending = "sha256:v1:pending";
+    assert!(Applied(applied).record(&paths, &spec)?);
+    assert_eq!(owned()?.applied_config_fingerprint(), Some(applied));
+    let mut invalid_metadata = runtime_metadata(&spec.metadata_path)?;
     invalid_metadata["replacement_required"] = json!(true);
     state::fs::write_sensitive_file(
-        process.metadata_path(),
+        &spec.metadata_path,
         &serde_json::to_string(&invalid_metadata)?,
     )?;
-    let invalid = supervisor
-        .verify_ownership(&spec)?
-        .ok_or_else(|| anyhow!("runtime with invalid config state lost ownership"))?;
-    assert!(invalid.applied_config_fingerprint().is_none());
-    assert!(supervisor.record_applied_config(&spec, "sha256:v1:applied")?);
-    assert!(supervisor.mark_replacement_required(&spec, "sha256:v1:pending")?);
-    let pending_metadata = runtime_metadata(process.metadata_path())?;
+    assert!(owned()?.applied_config_fingerprint().is_none());
+    assert!(Applied(applied).record(&paths, &spec)?);
+    assert!(Pending(pending).record(&paths, &spec)?);
+    let pending_metadata = runtime_metadata(&spec.metadata_path)?;
     assert_eq!(pending_metadata["replacement_required"], true);
     assert!(pending_metadata["applied_config_fingerprint"].is_null());
-    assert_eq!(
-        pending_metadata["desired_config_fingerprint"],
-        "sha256:v1:pending"
-    );
-    let replacement = supervisor
-        .verify_ownership(&spec)?
-        .ok_or_else(|| anyhow!("replacement-required runtime lost ownership"))?;
-    assert!(replacement.replacement_required());
-    assert!(supervisor.adopt(&spec)?.is_some());
-    let replacement = supervisor
-        .adopt_recorded(&spec.metadata_path)?
-        .ok_or_else(|| anyhow!("replacement-required runtime was not adoptable by its record"))?;
+    assert_eq!(pending_metadata["desired_config_fingerprint"], pending);
+    assert!(owned()?.replacement_required());
+    let replacement = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
+        .context("replacement-required runtime was not adoptable by its record")?;
     assert_eq!(replacement.pid(), process.pid());
-    assert!(supervisor.clear_replacement_required(&spec)?);
-    let cleared_metadata = runtime_metadata(process.metadata_path())?;
-    assert_eq!(
-        cleared_metadata["desired_config_fingerprint"],
-        "sha256:v1:pending"
-    );
-    assert!(
-        !supervisor
-            .verify_ownership(&spec)?
-            .ok_or_else(|| anyhow!("cleared runtime lost ownership"))?
-            .replacement_required()
-    );
+    assert!(Restored(None).record(&paths, &spec)?);
+    let cleared_metadata = runtime_metadata(&spec.metadata_path)?;
+    assert_eq!(cleared_metadata["desired_config_fingerprint"], pending);
+    assert!(!owned()?.replacement_required());
 
     process.stop(Duration::from_secs(1)).await?;
-
-    assert!(supervisor.adopt(&spec)?.is_none());
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn supervisor_rejects_owned_runtime_when_private_environment_changes() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-    let fake = pv_fake::install(
-        &paths.root().join("fake-release/bin/runtime"),
-        Persona::LongRunning,
-    )?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let mut spec = process_spec(&paths, "private-env-runtime", fake.executable(), Vec::new());
-    spec.private_environment = BTreeMap::from([(
-        "RUSTFS_SECRET_KEY".to_string(),
-        "initial-secret".to_string(),
-    )]);
-    let process = supervisor.start(spec.clone()).await?;
-    let mut changed_spec = spec.clone();
-    changed_spec.private_environment = BTreeMap::from([(
-        "RUSTFS_SECRET_KEY".to_string(),
-        "changed-secret".to_string(),
-    )]);
-
-    assert!(supervisor.verify_ownership(&spec)?.is_some());
-    assert!(supervisor.verify_ownership(&changed_spec)?.is_none());
-
-    process.stop(Duration::from_secs(1)).await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn supervisor_start_strips_parent_php_ini_env_when_private_env_omits_it() -> Result<()> {
-    let tempdir = tempdir()?;
-    let output = run_ignored_test_with_parent_php_ini_env(
-        "supervisor_foundation::supervisor_start_strips_parent_php_ini_env_inner",
-        tempdir.path(),
-    )?;
-
-    assert_nested_test_succeeded(output)
-}
-
-#[tokio::test]
-#[ignore]
-async fn supervisor_start_strips_parent_php_ini_env_inner() -> Result<()> {
-    let root = Utf8Path::new(".");
-    let paths = PvPaths::for_home(root.join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-    let runtime = root.join("env-runtime");
-    let ready = root.join("runtime-ready");
-    let observed_phprc = root.join("observed-phprc");
-    let observed_scan_dir = root.join("observed-scan-dir");
-    state::fs::write_sensitive_file(
-        &runtime,
-        &format!(
-            r#"#!/bin/sh
-set -eu
-printf '%s' "${{PHPRC-}}" > {}
-printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
-: > {}
-{IDLE_SHELL_LOOP}
-"#,
-            shell_single_quoted(observed_phprc.as_str()),
-            shell_single_quoted(observed_scan_dir.as_str()),
-            shell_single_quoted(ready.as_str()),
-        ),
-    )?;
-    set_executable(&runtime)?;
-    let spec = process_spec(&paths, "env-runtime", runtime.clone(), Vec::new());
-    let mut process = ProcessSupervisor::new(paths).start(spec).await?;
-
-    let readiness = real::timeout(Duration::from_secs(30), async {
-        while !ready.exists() {
-            ensure!(!process.has_exited()?, "fixture process exited");
-            clock::poll(Duration::from_millis(20)).await;
-        }
-
-        Ok(())
-    })
-    .await
-    .context("timed out waiting for fixture readiness")
-    .and_then(|result| result)
-    .with_context(|| {
-        let log_path = process.log_path();
-        let log = state::testing::read_to_string(log_path)
-            .unwrap_or_else(|error| format!("could not read fixture log: {error}"));
-        format!("PHP environment fixture did not write {ready}\n{log_path}:\n{log}")
-    });
-    let cleanup = process.stop(Duration::from_secs(1)).await;
-    readiness?;
-    cleanup?;
-
-    let phprc = state::testing::read_to_string(&observed_phprc)?;
-    let scan_dir = state::testing::read_to_string(&observed_scan_dir)?;
-
-    assert_eq!(phprc, "");
-    assert_eq!(scan_dir, "");
-
-    Ok(())
+    // The owner already released the monitor. An adopted handle can finish too.
+    replacement.stop(Duration::from_secs(1)).await?;
+    assert!(supervisor::verify_ownership(&paths, &spec)?.is_none());
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
 async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
+    let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let child_pid_path = paths.run().join("descendant.pid");
-    let process = ProcessSupervisor::new(paths.clone())
-        .start(process_spec(
-            &paths,
-            "descendant-runtime",
-            "/bin/sh",
-            vec![
-                "-c".to_string(),
-                format!(
-                    "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; {IDLE_SHELL_LOOP}' & echo $! > \"{child_pid_path}\"; {IDLE_SHELL_LOOP}"
-                ),
-            ],
-        ))
-        .await?;
-    wait_for_path(&child_pid_path).await?;
-    let child_pid = wait_for_file_contains(&child_pid_path, "\n")
+    let script = format!(
+        "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; {IDLE_SHELL_LOOP}' & echo $! > \"{child_pid_path}\"; {IDLE_SHELL_LOOP}"
+    );
+    let spec = process_spec(
+        &paths,
+        "descendant-runtime",
+        "/bin/sh",
+        vec!["-c".to_string(), script],
+    );
+    let process = supervisor::start(&paths, &spec).await?;
+    let child_pid = wait_for_line(&child_pid_path)
         .await?
         .trim()
         .parse::<u32>()?;
@@ -732,76 +371,32 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
     process.stop(Duration::from_millis(50)).await?;
 
     wait_for_process_exit(child_pid).await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-    let fake = pv_fake::install(
-        &paths.root().join("fake-release/bin/runtime"),
-        Persona::LongRunning,
-    )?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let spec = process_spec(
-        &paths,
-        "already-stopped-runtime",
-        fake.executable(),
-        Vec::new(),
-    );
-    let process = supervisor.start(spec.clone()).await?;
-    let adopted = supervisor
-        .adopt_recorded(&spec.metadata_path)?
-        .ok_or_else(|| anyhow!("runtime was not adoptable before owner cleanup"))?;
-
-    process.stop(Duration::from_secs(1)).await?;
-    adopted.stop(Duration::from_secs(1)).await?;
-
-    Ok(())
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable() -> Result<()> {
     for shutdown in [false, true] {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::ensure_layout(&paths)?;
-        pv_fake::install_monitor(&paths)?;
+        let (_tempdir, paths) = initialized_home()?;
         let clock = monitor_clock(&paths)?;
         let (fake, arguments) = postgres_stop_fixture(&paths, true, false)?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
         let mut spec = process_spec(&paths, "postgres", fake.executable(), arguments);
         spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
         spec.track = "18".to_owned();
-        let process = supervisor.start(spec.clone()).await?;
+        let process = supervisor::start(&paths, &spec).await?;
         wait_for_postgres_to_serve(&fake).await?;
 
         tokio::try_join!(
             async {
                 if shutdown {
-                    daemon::stop_recorded_runtimes(paths.clone()).await?;
+                    daemon::stop_recorded_runtimes(&paths).await?;
                 } else {
-                    // Reconciliation passes the ordinary resource grace to the supervisor.
-                    assert!(
-                        supervisor
-                            .stop_subject(
-                                &spec.metadata_path,
-                                StopSignal::Interrupt,
-                                Duration::from_secs(10),
-                            )
-                            .await?
-                    );
+                    assert!(supervisor::stop_subject(&paths, &spec.metadata_path).await?);
                 }
                 Ok::<_, anyhow::Error>(())
             },
             async {
-                wait_for_fake_signal(&fake, "SIGINT").await?;
+                fake.wait_for_signal("SIGINT").await?;
                 let state = daemon::monitor_state(&paths, "resources/postgres/18").await?;
                 assert_eq!(
                     state.stop,
@@ -812,7 +407,7 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
                 );
                 assert_eq!(state.exit, None);
                 state::fs::write_sensitive_file(&clock.join("stop-grace"), "")?;
-                wait_for_fake_signal(&fake, "SIGQUIT").await
+                fake.wait_for_signal("SIGQUIT").await
             },
         )?;
         assert!(daemon::recorded_monitor_subjects(&paths)?.is_empty());
@@ -822,126 +417,14 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
     Ok(())
 }
 
-async fn wait_for_file_contains(path: &camino::Utf8Path, needle: &str) -> Result<String> {
+async fn wait_for_line(path: &Utf8Path) -> Result<String> {
     for _attempt in 0..50 {
-        let content = state::testing::read_to_string(path)?;
-
-        if content.contains(needle) {
+        if let Some(content) = state::fs::read_optional_to_string(path)?
+            && content.contains('\n')
+        {
             return Ok(content);
         }
-
         clock::poll(Duration::from_millis(20)).await;
     }
-
-    Err(anyhow!("file {path} did not contain {needle:?}"))
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test fixture marks fake runtime executable"
-)]
-fn set_executable(path: &Utf8Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(path, permissions)?;
-
-    Ok(())
-}
-
-async fn wait_for_process_exit(pid: u32) -> Result<()> {
-    let raw_pid = i32::try_from(pid)?;
-    let pid = Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid process id {raw_pid}"))?;
-
-    for _attempt in 0..50 {
-        if test_kill_process(pid).is_err() {
-            return Ok(());
-        }
-
-        clock::poll(Duration::from_millis(20)).await;
-    }
-
-    Err(anyhow!("process {pid:?} was still running"))
-}
-
-async fn wait_for_path(path: &camino::Utf8Path) -> Result<()> {
-    for _attempt in 0..50 {
-        if path.exists() {
-            return Ok(());
-        }
-
-        clock::poll(Duration::from_millis(20)).await;
-    }
-
-    Err(anyhow!("file {path} did not exist"))
-}
-
-fn runtime_metadata(path: &Utf8Path) -> Result<serde_json::Value> {
-    Ok(serde_json::from_str(&state::testing::read_to_string(
-        path,
-    )?)?)
-}
-
-fn with_normalized_process_values(assertion: impl FnOnce() -> Result<()>) -> Result<()> {
-    Settings::clone_current().bind(assertion)
-}
-
-fn run_ignored_test_with_parent_php_ini_env(
-    test_name: &str,
-    working_dir: &Utf8Path,
-) -> Result<Output> {
-    let mut command = TestProcessCommand::new(current_test_binary()?);
-    command
-        .args(["--exact", test_name, "--ignored", "--nocapture"])
-        .current_dir(working_dir)
-        .env("PHPRC", "parent-phprc")
-        .env("PHP_INI_SCAN_DIR", "parent-scan-dir");
-
-    Ok(command.output()?)
-}
-
-fn current_test_binary() -> Result<OsString> {
-    std::env::args_os()
-        .next()
-        .ok_or_else(|| anyhow!("test binary path was missing"))
-}
-
-fn assert_nested_test_succeeded(output: Output) -> Result<()> {
-    // A name that matches no test also exits successfully, so the run must report one pass.
-    if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(" 1 passed;") {
-        return Ok(());
-    }
-
-    anyhow::bail!(
-        "nested test failed: status={}; stdout={}; stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn process_spec(
-    paths: &PvPaths,
-    name: &str,
-    command: impl Into<Utf8PathBuf>,
-    arguments: Vec<String>,
-) -> ProcessSpec {
-    ProcessSpec {
-        name: name.to_string(),
-        command: command.into(),
-        arguments,
-        private_environment: Default::default(),
-        config_path: paths.config().join(format!("{name}.json")),
-        config_fingerprint: None,
-        log_path: paths.logs().join(format!("{name}.log")),
-        metadata_path: paths.run().join(format!("{name}.json")),
-        resource_name: name.to_string(),
-        track: "test".to_string(),
-    }
-}
-
-fn shell_single_quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
+    Err(anyhow!("no complete line in {path}"))
 }

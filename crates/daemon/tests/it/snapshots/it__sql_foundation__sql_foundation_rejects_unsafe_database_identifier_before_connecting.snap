@@ -1,5 +1,0 @@
----
-source: crates/daemon/tests/it/sql_foundation.rs
-expression: snapshot
----
-"Err(\n    InvalidSqlIdentifier {\n        identifier: \"bad-name\",\n    },\n)"

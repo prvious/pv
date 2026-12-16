@@ -14,12 +14,13 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use args::Cli;
+use clap::Parser;
 use clap::error::ErrorKind;
-use clap::{CommandFactory, FromArgMatches};
-pub use environment::{Environment, ProcessEnvironment};
+pub use environment::{Environment, ProcessEnvironment, Terminals};
 pub use error::CliError;
-use error::ExecuteError;
-use output::{Presentation, Streams, Surface};
+use error::{ExecuteError, ExecuteResult};
+pub use helper_release::HelperReleaseMetadata;
+use output::{CommandContext, Presentation, Surface};
 pub use prompt::{Answer, Choice, Prompt, PromptKind, Validator};
 
 pub fn run<I, Argument>(
@@ -36,7 +37,7 @@ where
 
 pub fn run_with_environment<I, Argument>(
     args: I,
-    environment: &impl Environment,
+    environment: &dyn Environment,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<ExitCode>
@@ -46,34 +47,25 @@ where
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let presentation = Presentation::detect(&args, environment);
-    let mut clap_command = Cli::command();
-    let matches = match clap_command.try_get_matches_from_mut(&args) {
-        Ok(matches) => matches,
-        Err(error) => {
-            let status_code = error.exit_code();
-            write_clap_error(error, presentation, stdout, stderr)?;
-            return Ok(exit_code(status_code));
-        }
-    };
-    let cli = match Cli::from_arg_matches(&matches) {
+    let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
             let status_code = error.exit_code();
             write_clap_error(error, presentation, stdout, stderr)?;
-            return Ok(exit_code(status_code));
+            return Ok(ExitCode::from(u8::try_from(status_code).unwrap_or(1)));
         }
     };
 
-    environment.set_terminal_colors(presentation.stderr.color());
-    let mut streams = Streams::new(stdout, stderr, presentation);
-    let result = commands::execute(cli, environment, &mut streams);
+    environment.set_terminal_colors(presentation.stderr.color);
+    let mut context = CommandContext::new(environment, stdout, stderr, presentation);
+    let result = commands::execute(cli, &mut context);
 
-    finish_execution(result, &mut streams)
+    finish_execution(result, &mut context)
 }
 
 fn finish_execution(
-    result: Result<ExitCode, ExecuteError>,
-    streams: &mut Streams<'_>,
+    result: ExecuteResult<ExitCode>,
+    context: &mut CommandContext<'_>,
 ) -> Result<ExitCode> {
     let terminal_hint = match &result {
         Err(ExecuteError::User(CliError::ResourceOnlyProjectCannotOpen { .. })) => {
@@ -87,7 +79,7 @@ fn finish_execution(
     let closed = match &result {
         Ok(exit_code) if *exit_code == ExitCode::SUCCESS => Ok(()),
         Err(ExecuteError::User(CliError::PromptCancelled)) => Ok(()),
-        _ => streams.out.flow_stopped(),
+        _ => context.out.flow_stopped(),
     };
     let message = match result {
         Ok(exit_code) => {
@@ -101,26 +93,15 @@ fn finish_execution(
         Err(ExecuteError::State(error)) => format!("{:#}", anyhow::Error::from(error)),
         Err(error) => error.to_string(),
     };
-    streams.err.error(&message)?;
+    context.err.error(&message)?;
     if let Some((label, command)) = terminal_hint
-        && streams.err.surface().decorated()
+        && context.err.surface.decorated
     {
-        streams.err.hint(label, command)?;
+        context.err.hint(label, command)?;
     }
     closed?;
 
     Ok(ExitCode::FAILURE)
-}
-
-fn exit_code(code: i32) -> ExitCode {
-    if code == 0 {
-        return ExitCode::SUCCESS;
-    }
-
-    match u8::try_from(code) {
-        Ok(code) => ExitCode::from(code),
-        Err(_) => ExitCode::FAILURE,
-    }
 }
 
 /// Writes help and version to stdout and usage errors to stderr, in clap's
@@ -139,7 +120,7 @@ fn write_clap_error(
     } else {
         (stderr, presentation.stderr)
     };
-    if surface.color() {
+    if surface.color {
         write!(writer, "{}", error.render().ansi())
     } else {
         write!(writer, "{error}")

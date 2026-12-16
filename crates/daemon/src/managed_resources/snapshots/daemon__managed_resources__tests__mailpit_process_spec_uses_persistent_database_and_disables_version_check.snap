@@ -5,9 +5,9 @@ expression: snapshot
 (
     [
         "--smtp",
-        "127.0.0.1:<port>",
+        "127.0.0.1:<smtp_port>",
         "--listen",
-        "127.0.0.1:<port>",
+        "127.0.0.1:<dashboard_port>",
         "--database",
         "<tempdir>/home/.pv/resources/mailpit/1.0/data/mailpit.db",
         "--disable-version-check",

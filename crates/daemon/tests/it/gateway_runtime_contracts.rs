@@ -2,40 +2,29 @@
 //! supervisor, admin client, and readiness checks. Each contract runs against the `pv-fake` Caddy
 //! and FrankenPHP personas, and against the real artifacts when `PV_E2E_REAL_ARTIFACTS=1`, so the
 //! fakes can't drift from what PV actually depends on.
-#![cfg(unix)]
 
 use std::net::{Ipv4Addr, TcpStream};
 use std::time::Duration;
 
+use crate::host::{install_latest, runtime_log};
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
-use camino_tempfile::{Utf8TempDir, tempdir};
 use daemon::gateway::{
-    CaddyCliCommand, PhpWorkerRuntimePlan, RuntimeProject, gateway_process_spec,
-    gateway_readiness_check, worker_process_spec,
+    PhpWorkerRuntimePlan, RuntimeProject, gateway_process_spec, gateway_readiness_check,
+    validate_config, worker_process_spec,
 };
 use daemon::gateway_config::{
-    GatewayConfigInput, GatewayProjectRoute, GatewayUpstream, PhpWorkerConfigInput,
-    PhpWorkerProject, render_gateway_config, render_gateway_project_config,
+    GatewayUpstream, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config,
 };
-use daemon::{
-    CaddyAdminClient, CaddyAdminEndpoint, ProcessSupervisor, ReadinessCheck, wait_for_readiness,
-};
+use daemon::{ReadinessCheck, load_caddyfile, supervisor, wait_until_ready};
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
-use pv_fake::{Persona, real_artifact_manifest_url};
-use resources::{
-    ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
-    php_adapter,
-};
+use pv_fake::Persona;
+use resources::caddy_adapter;
+use resources::testing::real_artifact_home;
 use state::PvPaths;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "runtime contracts run the runtime CLI the way PV's validation step does"
-)]
-type RuntimeCommand = std::process::Command;
+use state::testing::initialized_home;
 
 const READINESS: Limit = Limit::new("contract readiness", Duration::from_secs(30));
 const RELOAD: Limit = Limit::new("contract reload readiness", Duration::from_secs(5));
@@ -44,7 +33,7 @@ const WORKER_PHP_TRACK: &str = "8.4";
 
 #[tokio::test]
 async fn fake_caddy_satisfies_the_gateway_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
+    let (_tempdir, paths) = initialized_home()?;
     let executable = paths.home().join("caddy-release/bin/caddy");
     pv_fake::install(&executable, Persona::Caddy)?;
 
@@ -54,14 +43,10 @@ async fn fake_caddy_satisfies_the_gateway_contract() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_caddy_satisfies_the_gateway_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-    let client = resources::UreqResourceHttpClient::new();
-    let caddy = commands.install(&caddy_adapter()?, TrackSelector::Latest, &client)?;
+    let caddy = install_latest(&commands, "caddy")?;
     let executable = caddy_adapter()?.executable_path(caddy.current_artifact_path());
 
     gateway_contract(&paths, &executable).await
@@ -69,7 +54,7 @@ async fn real_caddy_satisfies_the_gateway_contract() -> Result<()> {
 
 #[tokio::test]
 async fn fake_frankenphp_satisfies_the_worker_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
+    let (_tempdir, paths) = initialized_home()?;
     let artifact_root = paths.home().join("frankenphp-release");
     pv_fake::install(&artifact_root.join("bin/frankenphp"), Persona::FrankenPhp)?;
 
@@ -79,19 +64,10 @@ async fn fake_frankenphp_satisfies_the_worker_contract() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_frankenphp_satisfies_the_worker_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-    let client = resources::UreqResourceHttpClient::new();
-    let php = commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
-    let frankenphp = commands.install(
-        &frankenphp_adapter()?,
-        TrackSelector::Track(php.track().clone()),
-        &client,
-    )?;
+    let frankenphp = crate::install_php_pair(&commands)?.frankenphp;
 
     worker_contract(
         &paths,
@@ -104,6 +80,7 @@ async fn real_frankenphp_satisfies_the_worker_contract() -> Result<()> {
 /// Start PV's rendered config with inherited listeners, then load a Project and check that
 /// the Gateway still serves its identity routes without opening Caddy's default ports.
 async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> {
+    pv_fake::install_monitor(paths)?;
     pv_fake::seed_local_ca(paths)?;
     let [
         http_port,
@@ -121,36 +98,28 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
     let config = gateway_config(paths, default_http_port, default_https_port)?;
     let config_path = paths.gateway_root_config();
     state::fs::write_sensitive_file(&config_path, &config)?;
-    let command = CaddyCliCommand::caddy(executable);
-    let endpoint = CaddyAdminEndpoint::new(paths.gateway_admin_socket());
+    let spec = gateway_process_spec(paths, executable);
+    let endpoint = paths.gateway_admin_socket();
     let identity = gateway_readiness_check(http_port, https_port, &paths.ca_certificate());
 
-    validate_rendered_config(executable, &command, &config_path)?;
-    let process = ProcessSupervisor::new(paths.clone())
-        .start_gateway(gateway_process_spec(paths, &command), &listeners)
-        .await?;
+    validate_config(paths, &spec, &config_path).await?;
+    let process = supervisor::start_gateway(paths, &spec, &listeners).await?;
     let serving = async {
-        CaddyAdminClient::new()
-            .wait_until_ready(&endpoint, &READINESS)
-            .await?;
-        wait_for_readiness(identity.clone(), &READINESS).await?;
+        wait_until_ready(&endpoint, &READINESS).await?;
+        identity.wait(&READINESS).await?;
 
         state::fs::write_sensitive_file(
             &paths
                 .gateway_projects_config_dir()
                 .join("contract.Caddyfile"),
-            &render_gateway_project_config(&GatewayProjectRoute {
-                id: "contract".to_owned(),
-                render_config: true,
-                primary_hostname: "contract.test".to_owned(),
-                upstream: GatewayUpstream::Php(worker_port),
-                access_log_path: paths.gateway_access_log(),
-            })?,
+            &render_gateway_project_config(
+                paths,
+                "contract.test",
+                GatewayUpstream::Php(worker_port),
+            )?,
         )?;
-        CaddyAdminClient::new()
-            .load_caddyfile(&endpoint, config.as_bytes())
-            .await?;
-        wait_for_readiness(identity, &RELOAD).await?;
+        load_caddyfile(&endpoint, config.as_bytes()).await?;
+        identity.wait(&RELOAD).await?;
         ensure_ports_closed(&[default_http_port, default_https_port])?;
         Ok::<(), anyhow::Error>(())
     }
@@ -161,24 +130,18 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
 
 /// Validate and start PV's rendered worker config, then reload it with a new health port.
 async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &str) -> Result<()> {
+    pv_fake::install_monitor(paths)?;
     let [port, moved_port] = pv_fake::ports()?;
     let runtime_key = php_track.to_owned();
     let project_root = paths.home().join("contract-project");
     state::fs::ensure_user_dir(&project_root)?;
-    let project = PhpWorkerProject {
-        primary_hostname: "contract.test".to_owned(),
-        project_root: project_root.clone(),
-        root: project_root.clone(),
-    };
     let projects_dir = paths.worker_projects_config_dir(&runtime_key);
     let worker_config = |port| {
-        render_php_worker_config(&PhpWorkerConfigInput {
-            php_track: php_track.to_owned(),
+        render_php_worker_config(
+            &paths.worker_admin_socket(&runtime_key),
             port,
-            admin_socket_path: paths.worker_admin_socket(&runtime_key),
-            projects_config_glob: projects_dir.join("*.Caddyfile"),
-            projects: vec![project.clone()],
-        })
+            Some(&projects_dir),
+        )
     };
     let config = worker_config(port)?;
     let config_path = paths.worker_root_config(&runtime_key);
@@ -186,71 +149,40 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     state::fs::write_sensitive_file(&config_path, &config)?;
     state::fs::write_sensitive_file(
         &fragment_path,
-        &render_php_worker_project_config(&project, port)?,
+        &render_php_worker_project_config("contract.test", &project_root, port)?,
     )?;
     resources::ensure_php_track_defaults(paths, php_track)?;
-    let executable = frankenphp_adapter()?.executable_path(artifact_root);
-    let command = CaddyCliCommand::frankenphp(&executable);
     let worker = PhpWorkerRuntimePlan {
         php_track: php_track.to_owned(),
         runtime_key: runtime_key.clone(),
         port,
-        admin_socket_path: paths.worker_admin_socket(&runtime_key),
         projects: vec![RuntimeProject {
             id: "contract".to_owned(),
             render_config: true,
-            primary_hostname: project.primary_hostname.clone(),
-            project_root: project_root.clone(),
-            root: project_root,
+            primary_hostname: "contract.test".to_owned(),
+            root: project_root.clone(),
         }],
     };
-    let endpoint = CaddyAdminEndpoint::new(paths.worker_admin_socket(&runtime_key));
+    let endpoint = paths.worker_admin_socket(&runtime_key);
 
-    validate_rendered_config(&executable, &command, &config_path)?;
-    let process = ProcessSupervisor::new(paths.clone())
-        .start(worker_process_spec(
-            paths,
-            &worker,
-            &command,
-            artifact_root,
-        )?)
-        .await?;
+    let spec = worker_process_spec(paths, &worker, artifact_root)?;
+    validate_config(paths, &spec, &config_path).await?;
+    let process = supervisor::start(paths, &spec).await?;
     let serving = async {
-        CaddyAdminClient::new()
-            .wait_until_ready(&endpoint, &READINESS)
-            .await?;
-        wait_for_readiness(worker_identity(port), &READINESS).await?;
+        wait_until_ready(&endpoint, &READINESS).await?;
+        worker_identity(port).wait(&READINESS).await?;
 
         state::fs::write_sensitive_file(
             &fragment_path,
-            &render_php_worker_project_config(&project, moved_port)?,
+            &render_php_worker_project_config("contract.test", &project_root, moved_port)?,
         )?;
-        CaddyAdminClient::new()
-            .load_caddyfile(&endpoint, worker_config(moved_port)?.as_bytes())
-            .await?;
-        wait_for_readiness(worker_identity(moved_port), &RELOAD).await?;
+        load_caddyfile(&endpoint, worker_config(moved_port)?.as_bytes()).await?;
+        worker_identity(moved_port).wait(&RELOAD).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
     process.stop(STOP_GRACE_PERIOD).await?;
     serving.with_context(|| runtime_log(&paths.worker_log(&runtime_key)))
-}
-
-fn validate_rendered_config(
-    executable: &Utf8Path,
-    command: &CaddyCliCommand,
-    config_path: &Utf8Path,
-) -> Result<()> {
-    let valid = RuntimeCommand::new(executable)
-        .args(command.validate_arguments(config_path))
-        .output()?;
-    ensure!(
-        valid.status.success(),
-        "validate rejected the rendered config: {}",
-        String::from_utf8_lossy(&valid.stderr)
-    );
-
-    Ok(())
 }
 
 /// The production root config, with Caddy's default ports moved to `default_http_port` and
@@ -261,16 +193,11 @@ fn gateway_config(
     default_https_port: u16,
 ) -> Result<String> {
     with_test_global_options(
-        &render_gateway_config(&GatewayConfigInput {
-            admin_socket_path: paths.gateway_admin_socket(),
-            ca_certificate_path: paths.ca_certificate(),
-            ca_private_key_path: paths.ca_private_key(),
-            storage_path: paths.root().join("certificates/caddy"),
-            access_log_path: paths.gateway_access_log(),
-            error_log_path: paths.gateway_error_log(),
-            projects_config_glob: paths.gateway_projects_config_dir().join("*.Caddyfile"),
-            import_project_configs: true,
-        })?,
+        &render_gateway_config(
+            paths,
+            &paths.certificates().join("caddy"),
+            Some(&paths.gateway_projects_config_dir()),
+        )?,
         &[
             format!("http_port {default_http_port}"),
             format!("https_port {default_https_port}"),
@@ -299,15 +226,6 @@ fn ensure_ports_closed(ports: &[u16]) -> Result<()> {
     Ok(())
 }
 
-fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-
-    Ok((tempdir, paths))
-}
-
 /// Adds `options` to the rendered global options block.
 fn with_test_global_options(config: &str, options: &[String]) -> Result<String> {
     let Some(global_options) = config.strip_prefix("{\n") else {
@@ -319,9 +237,4 @@ fn with_test_global_options(config: &str, options: &[String]) -> Result<String> 
         .collect::<String>();
 
     Ok(format!("{{\n{options}{global_options}"))
-}
-
-fn runtime_log(path: &Utf8Path) -> String {
-    let log = state::fs::read_to_string(path).unwrap_or_default();
-    format!("runtime log {path}:\n{log}")
 }

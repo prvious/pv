@@ -1,0 +1,26 @@
+---
+source: crates/pv-release/tests/it/app_publication.rs
+expression: failures
+---
+[
+    (
+        "app downgrade",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-amd64.json`: candidate app version `0.2.0` must not be older than current stable app manifest `0.3.0`\n",
+    ),
+    (
+        "helper bytes changed",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-amd64.json`: an existing helper version must keep its published protocol, checksum, and size\n",
+    ),
+    (
+        "helper downgrade",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-amd64.json`: candidate helper version `1.0.0` must not be older than current stable `1.1.0`\n",
+    ),
+    (
+        "minimum PV version changed",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: equal-version app publication must preserve minimum_pv_version\n",
+    ),
+    (
+        "base URL changed",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-amd64.json`: equal-version app publication must preserve the current darwin-amd64 app asset\n",
+    ),
+]

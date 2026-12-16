@@ -1,50 +1,33 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use self_update::{AppUpdateVersion, Sha256Digest};
+use platform::PrivilegedHelperStatus;
+use resources::app_update;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::error::{CliError, ExecuteError};
+use crate::error::{CliError, ExecuteResult};
 
 const HELPER_METADATA_FILE_NAME: &str = "pv-helper.json";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct HelperReleaseMetadata {
-    version: String,
-    protocol_version: u32,
-    sha256: String,
+pub struct HelperReleaseMetadata {
+    pub version: String,
+    pub protocol_version: u32,
+    pub sha256: String,
 }
 
 impl HelperReleaseMetadata {
-    pub(crate) fn new(
-        version: impl Into<String>,
-        protocol_version: u32,
-        sha256: impl Into<String>,
-    ) -> Result<Self, CliError> {
-        let metadata = Self {
-            version: version.into(),
-            protocol_version,
-            sha256: sha256.into(),
-        };
-        metadata.validate(Utf8Path::new(HELPER_METADATA_FILE_NAME))?;
-
-        Ok(metadata)
-    }
-
-    pub(crate) fn read(helper_path: &Utf8Path) -> Result<Self, ExecuteError> {
+    pub(crate) fn read(helper_path: &Utf8Path) -> ExecuteResult<Self> {
         let metadata_path = metadata_path(helper_path);
         let content = state::fs::read_to_string(&metadata_path)?;
-        let metadata = serde_json::from_str::<Self>(&content).map_err(|error| {
-            CliError::InvalidPrivilegedHelperReleaseMetadata {
-                path: metadata_path.to_string(),
-                reason: error.to_string(),
-            }
-        })?;
+        let metadata = serde_json::from_str::<Self>(&content)
+            .map_err(|error| invalid(&metadata_path, error))?;
         metadata.validate(&metadata_path)?;
 
         Ok(metadata)
     }
 
-    pub(crate) fn write(&self, helper_path: &Utf8Path) -> Result<(), ExecuteError> {
+    pub(crate) fn write(&self, helper_path: &Utf8Path) -> ExecuteResult<()> {
         let metadata_path = metadata_path(helper_path);
         self.validate(&metadata_path)?;
         let mut content = serde_json::to_string_pretty(self)?;
@@ -54,39 +37,35 @@ impl HelperReleaseMetadata {
         Ok(())
     }
 
-    pub(crate) fn version(&self) -> &str {
-        &self.version
+    pub(crate) fn verify_checksum(&self, helper_path: &Utf8Path) -> ExecuteResult<()> {
+        let bytes = pv_fs::read_bytes(helper_path).map_err(|error| error.source)?;
+        let actual = format!("{:x}", Sha256::digest(bytes));
+        let expected = &self.sha256;
+        if actual != *expected {
+            let message = format!("helper checksum mismatch: expected {expected}, got {actual}");
+            return Err(invalid(&metadata_path(helper_path), message).into());
+        }
+        Ok(())
     }
 
-    pub(crate) const fn protocol_version(&self) -> u32 {
-        self.protocol_version
-    }
-
-    pub(crate) fn sha256(&self) -> &str {
-        &self.sha256
+    pub(crate) fn matches_status(&self, status: &PrivilegedHelperStatus) -> bool {
+        self.version == status.version && self.protocol_version == status.protocol_version
     }
 
     fn validate(&self, path: &Utf8Path) -> Result<(), CliError> {
-        AppUpdateVersion::parse(self.version.clone()).map_err(|error| {
-            CliError::InvalidPrivilegedHelperReleaseMetadata {
-                path: path.to_string(),
-                reason: error.to_string(),
-            }
-        })?;
+        app_update::parse_version(&self.version).map_err(|error| invalid(path, error))?;
         if self.protocol_version == 0 {
-            return Err(CliError::InvalidPrivilegedHelperReleaseMetadata {
-                path: path.to_string(),
-                reason: "protocol_version must be greater than zero".to_string(),
-            });
+            return Err(invalid(path, "protocol_version must be greater than zero"));
         }
-        Sha256Digest::parse(self.sha256.clone()).map_err(|error| {
-            CliError::InvalidPrivilegedHelperReleaseMetadata {
-                path: path.to_string(),
-                reason: error.to_string(),
-            }
-        })?;
-
+        app_update::parse_sha256(&self.sha256).map_err(|error| invalid(path, error))?;
         Ok(())
+    }
+}
+
+fn invalid(path: &Utf8Path, reason: impl ToString) -> CliError {
+    CliError::InvalidPrivilegedHelperReleaseMetadata {
+        path: path.to_string(),
+        reason: reason.to_string(),
     }
 }
 

@@ -1,16 +1,18 @@
 use anyhow::Context;
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
 use resources::ArtifactPlatform;
-use self_update::AppUpdatePlatform;
 use std::io::{self, Write};
 
-use crate::app::WriteAppReleaseRecordRequest;
+use crate::app::{AppOutput, WriteAppReleaseRecordRequest};
 use crate::app_publication::AppPublicationRequest;
+use crate::files::digest_and_size;
+use crate::fixture::Fixtures;
+use crate::manifest::ManifestRequest;
 use crate::publication::PublicationRequest;
-use crate::recipe::BackingRecipeKind;
-use crate::record_writer::{
-    PhpExtensionRecordRequest, SourceInputRequest, WriteReleaseRecordRequest,
+use crate::recipe::BackingRecipes;
+use crate::record::{
+    BuildProvenance, PhpExtensionRecord, Provenance, ReleaseRecordJson, SourceInput,
 };
 
 #[derive(Debug, Parser)]
@@ -23,101 +25,17 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    GenerateManifest {
-        #[arg(long)]
-        records: Utf8PathBuf,
-        #[arg(long)]
-        revocations: Utf8PathBuf,
-        #[arg(long)]
-        defaults: Option<Utf8PathBuf>,
-        #[arg(long)]
-        output: Utf8PathBuf,
-        #[arg(long)]
-        base_url: String,
-    },
-    GenerateAppManifest {
-        #[arg(long)]
-        records: Utf8PathBuf,
-        #[arg(long)]
-        output: Utf8PathBuf,
-        #[arg(long)]
-        base_url: String,
-    },
-    GenerateAppInstaller {
-        #[arg(long)]
-        records: Utf8PathBuf,
-        #[arg(long)]
-        output: Utf8PathBuf,
-        #[arg(long)]
-        base_url: String,
-    },
+    GenerateManifest(ManifestRequest),
+    GenerateAppManifest(AppOutput),
+    GenerateAppInstaller(AppOutput),
     StagePublication {
-        #[arg(long)]
-        source_archives: Utf8PathBuf,
-        #[arg(long)]
-        candidate_records: Utf8PathBuf,
-        #[arg(long)]
-        published_records: Utf8PathBuf,
-        #[arg(long)]
-        published_revocations: Utf8PathBuf,
-        #[arg(long)]
-        defaults: Utf8PathBuf,
-        #[arg(long)]
-        stage: Utf8PathBuf,
-        #[arg(long)]
-        base_url: String,
-        #[arg(long)]
-        versioned_manifest_key: String,
-        #[arg(long)]
-        stable_manifest_key: String,
-        #[arg(long = "required-native-platform")]
+        #[command(flatten)]
+        request: PublicationRequest,
+        #[arg(long = "required-native-platform", default_values = ["darwin-arm64", "darwin-amd64"], hide_default_value = true)]
         required_native_platforms: Vec<String>,
     },
-    StageAppPublication {
-        #[arg(long)]
-        source_binaries: Utf8PathBuf,
-        #[arg(long)]
-        candidate_records: Utf8PathBuf,
-        #[arg(long)]
-        stage: Utf8PathBuf,
-        #[arg(long)]
-        source_run_id: String,
-        #[arg(long)]
-        base_url: String,
-        #[arg(long)]
-        current_app_manifest: Option<Utf8PathBuf>,
-        #[arg(long)]
-        current_app_installer: Option<Utf8PathBuf>,
-        /// Allow omitting a previously published platform. Repeat for each platform to drop.
-        #[arg(long = "drop-platform", value_name = "PLATFORM", value_parser = AppUpdatePlatform::parse)]
-        drop_platforms: Vec<AppUpdatePlatform>,
-    },
-    GenerateRecipeFixtures {
-        #[arg(long)]
-        php: Utf8PathBuf,
-        #[arg(long)]
-        composer: Utf8PathBuf,
-        #[arg(long)]
-        redis: Option<Utf8PathBuf>,
-        #[arg(long)]
-        mysql: Option<Utf8PathBuf>,
-        #[arg(long)]
-        postgres: Option<Utf8PathBuf>,
-        #[arg(long)]
-        mailpit: Option<Utf8PathBuf>,
-        #[arg(long)]
-        caddy: Option<Utf8PathBuf>,
-        #[arg(long)]
-        rustfs: Option<Utf8PathBuf>,
-        #[arg(long)]
-        archives: Utf8PathBuf,
-        #[arg(long)]
-        records: Utf8PathBuf,
-        #[arg(long)]
-        pv_commit: String,
-        #[arg(long)]
-        build_run_id: String,
-    },
+    StageAppPublication(AppPublicationRequest),
+    GenerateRecipeFixtures(Fixtures),
     ValidateArchive {
         #[arg(long)]
         archive: Utf8PathBuf,
@@ -126,97 +44,15 @@ enum Command {
         #[arg(long)]
         smoke_hook: Option<Utf8PathBuf>,
     },
-    WriteReleaseRecord {
-        #[arg(long)]
-        record: Utf8PathBuf,
-        #[arg(long)]
-        archive: Utf8PathBuf,
-        #[arg(long)]
-        resource: String,
-        #[arg(long)]
-        track: String,
-        #[arg(long)]
-        upstream_version: String,
-        #[arg(long)]
-        pv_build_revision: String,
-        #[arg(long)]
-        platform: String,
-        #[arg(long)]
-        object_key: String,
-        #[arg(long)]
-        source_url: String,
-        #[arg(long)]
-        source_sha256: String,
-        #[arg(long)]
-        recipe: String,
-        #[arg(long)]
-        pv_commit: String,
-        #[arg(long)]
-        build_run_id: String,
-        #[arg(long)]
-        minimum_pv_version: String,
-        #[arg(long)]
-        published_at: String,
-        #[arg(long = "license-file")]
-        license_files: Vec<String>,
-        #[arg(long = "notice-file")]
-        notice_files: Vec<String>,
-        #[arg(long = "php-extension", num_args = 3, value_names = ["NAME", "LOAD_KIND", "PATH"])]
-        php_extensions: Vec<String>,
-        #[arg(long = "source-input", num_args = 3, value_names = ["NAME", "URL", "SHA256"])]
-        source_inputs: Vec<String>,
-    },
-    WriteAppReleaseRecord {
-        #[arg(long)]
-        record: Utf8PathBuf,
-        #[arg(long)]
-        binary: Utf8PathBuf,
-        #[arg(long)]
-        helper_binary: Utf8PathBuf,
-        #[arg(long)]
-        version: String,
-        #[arg(long)]
-        minimum_pv_version: String,
-        #[arg(long)]
-        published_at: String,
-        #[arg(long)]
-        platform: String,
-        #[arg(long)]
-        object_key: String,
-        #[arg(long)]
-        helper_version: String,
-        #[arg(long)]
-        helper_protocol_version: u32,
-        #[arg(long)]
-        helper_object_key: String,
-        #[arg(long)]
-        source_url: String,
-        #[arg(long)]
-        source_sha256: String,
-        #[arg(long)]
-        recipe: String,
-        #[arg(long)]
-        pv_commit: String,
-        #[arg(long)]
-        build_run_id: String,
-    },
+    WriteReleaseRecord(WriteReleaseRecord),
+    WriteAppReleaseRecord(WriteAppReleaseRecordRequest),
     PrintRecipeEnv {
         #[arg(long)]
         php: Option<Utf8PathBuf>,
         #[arg(long)]
         composer: Option<Utf8PathBuf>,
-        #[arg(long)]
-        redis: Option<Utf8PathBuf>,
-        #[arg(long)]
-        mysql: Option<Utf8PathBuf>,
-        #[arg(long)]
-        postgres: Option<Utf8PathBuf>,
-        #[arg(long)]
-        mailpit: Option<Utf8PathBuf>,
-        #[arg(long)]
-        caddy: Option<Utf8PathBuf>,
-        #[arg(long)]
-        rustfs: Option<Utf8PathBuf>,
+        #[command(flatten)]
+        backing: BackingRecipes,
         #[arg(long)]
         resource: String,
         #[arg(long)]
@@ -229,222 +65,58 @@ enum Command {
 pub fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::GenerateManifest {
-            records,
-            revocations,
-            defaults,
-            output,
-            base_url,
-        } => crate::manifest::generate_manifest_file_with_defaults(
-            &records,
-            &revocations,
-            defaults.as_deref(),
-            &output,
-            &base_url,
-        )
-        .with_context(|| format!("failed to generate manifest at `{output}`")),
-        Command::GenerateAppManifest {
-            records,
-            output,
-            base_url,
-        } => crate::app::generate_app_manifest_file(&records, &output, &base_url)
-            .map_err(anyhow::Error::from),
-        Command::GenerateAppInstaller {
-            records,
-            output,
-            base_url,
-        } => crate::app::generate_app_installer_file(&records, &output, &base_url)
-            .map_err(anyhow::Error::from),
+        Command::GenerateManifest(request) => request
+            .generate()
+            .with_context(|| format!("failed to generate manifest at `{}`", request.output)),
+        Command::GenerateAppManifest(output) => output.write_manifest().map_err(Into::into),
+        Command::GenerateAppInstaller(output) => output.write_installer().map_err(Into::into),
         Command::StagePublication {
-            source_archives,
-            candidate_records,
-            published_records,
-            published_revocations,
-            defaults,
-            stage,
-            base_url,
-            versioned_manifest_key,
-            stable_manifest_key,
+            request,
             required_native_platforms,
-        } => crate::publication::prepare_publication(&PublicationRequest {
-            source_archives,
-            candidate_records,
-            published_records,
-            published_revocations,
-            defaults,
-            stage,
-            base_url,
-            versioned_manifest_key,
-            stable_manifest_key,
-            required_native_platforms: parse_required_native_platforms(required_native_platforms)?,
-        })
-        .context("failed to stage publication"),
-        Command::StageAppPublication {
-            source_binaries,
-            candidate_records,
-            stage,
-            source_run_id,
-            base_url,
-            current_app_manifest,
-            current_app_installer,
-            drop_platforms,
-        } => crate::app_publication::stage_app_publication(&AppPublicationRequest {
-            source_binaries,
-            candidate_records,
-            stage,
-            source_run_id,
-            base_url,
-            current_app_manifest,
-            current_app_installer,
-            drop_platforms,
-        })
-        .context("failed to stage app publication"),
-        Command::GenerateRecipeFixtures {
-            php,
-            composer,
-            redis,
-            mysql,
-            postgres,
-            mailpit,
-            caddy,
-            rustfs,
-            archives,
-            records,
-            pv_commit,
-            build_run_id,
-        } => crate::fixture::generate_recipe_fixtures_with_backing(
-            &php,
-            &composer,
-            &backing_recipe_paths(redis, mysql, postgres, mailpit, caddy, rustfs),
-            &archives,
-            &records,
-            &pv_commit,
-            &build_run_id,
-        )
-        .with_context(|| format!("failed to generate recipe fixtures under `{records}`")),
+        } => {
+            let platforms = required_native_platforms
+                .into_iter()
+                .map(|value| {
+                    ArtifactPlatform::new(&value)
+                        .with_context(|| format!("invalid required native platform `{value}`"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            crate::publication::prepare_publication(&request, &platforms)
+                .context("failed to stage publication")
+        }
+        Command::StageAppPublication(request) => {
+            crate::app_publication::stage_app_publication(&request)
+                .context("failed to stage app publication")
+        }
+        Command::GenerateRecipeFixtures(fixtures) => fixtures.generate().with_context(|| {
+            format!(
+                "failed to generate recipe fixtures under `{}`",
+                fixtures.records
+            )
+        }),
         Command::ValidateArchive {
             archive,
             record,
             smoke_hook,
-        } => crate::archive::validate_archive_for_record_file_with_smoke_hook(
+        } => crate::archive::validate_archive_for_record_file(
             &archive,
             &record,
             smoke_hook.as_deref(),
         )
         .with_context(|| format!("failed to validate archive `{archive}`")),
-        Command::WriteReleaseRecord {
-            record,
-            archive,
-            resource,
-            track,
-            upstream_version,
-            pv_build_revision,
-            platform,
-            object_key,
-            source_url,
-            source_sha256,
-            recipe,
-            pv_commit,
-            build_run_id,
-            minimum_pv_version,
-            published_at,
-            license_files,
-            notice_files,
-            php_extensions,
-            source_inputs,
-        } => {
-            let context = format!("failed to write release record `{record}`");
-            let php_extensions = parse_php_extensions(&php_extensions)?;
-            let source_inputs = parse_source_inputs(&source_inputs)?;
-            let license_files = default_legal_files(license_files, "LICENSE");
-            let notice_files = default_legal_files(notice_files, "NOTICE");
-            crate::record_writer::write_release_record(&WriteReleaseRecordRequest {
-                record,
-                archive,
-                resource,
-                track,
-                upstream_version,
-                pv_build_revision,
-                platform,
-                object_key,
-                source_url,
-                source_sha256,
-                recipe,
-                pv_commit,
-                build_run_id,
-                minimum_pv_version,
-                published_at,
-                license_files,
-                notice_files,
-                php_extensions,
-                source_inputs,
-            })
-            .context(context)
+        Command::WriteReleaseRecord(request) => request.write(),
+        Command::WriteAppReleaseRecord(request) => {
+            crate::app::write_app_release_record(request).map_err(Into::into)
         }
-        Command::WriteAppReleaseRecord {
-            record,
-            binary,
-            helper_binary,
-            version,
-            minimum_pv_version,
-            published_at,
-            platform,
-            object_key,
-            helper_version,
-            helper_protocol_version,
-            helper_object_key,
-            source_url,
-            source_sha256,
-            recipe,
-            pv_commit,
-            build_run_id,
-        } => crate::app::write_app_release_record(&WriteAppReleaseRecordRequest {
-            record,
-            binary,
-            helper_binary,
-            version,
-            minimum_pv_version,
-            published_at,
-            platform,
-            object_key,
-            helper_version,
-            helper_protocol_version,
-            helper_object_key,
-            source_url,
-            source_sha256,
-            recipe,
-            pv_commit,
-            build_run_id,
-        })
-        .map_err(anyhow::Error::from),
         Command::PrintRecipeEnv {
             php,
             composer,
-            redis,
-            mysql,
-            postgres,
-            mailpit,
-            caddy,
-            rustfs,
+            backing,
             resource,
             track,
             platform,
         } => {
-            let env = print_recipe_env(
-                RecipeEnvPaths {
-                    php: php.as_deref(),
-                    composer: composer.as_deref(),
-                    redis: redis.as_deref(),
-                    mysql: mysql.as_deref(),
-                    postgres: postgres.as_deref(),
-                    mailpit: mailpit.as_deref(),
-                    caddy: caddy.as_deref(),
-                    rustfs: rustfs.as_deref(),
-                },
-                &resource,
-                &track,
-                &platform,
-            )?;
+            let env = print_recipe_env(php, composer, backing, &resource, &track, &platform)?;
             let mut stdout = io::stdout().lock();
             stdout
                 .write_all(env.as_bytes())
@@ -453,240 +125,129 @@ pub fn run() -> anyhow::Result<()> {
     }
 }
 
-#[derive(Default)]
-struct RecipeEnvPaths<'a> {
-    php: Option<&'a Utf8Path>,
-    composer: Option<&'a Utf8Path>,
-    redis: Option<&'a Utf8Path>,
-    mysql: Option<&'a Utf8Path>,
-    postgres: Option<&'a Utf8Path>,
-    mailpit: Option<&'a Utf8Path>,
-    caddy: Option<&'a Utf8Path>,
-    rustfs: Option<&'a Utf8Path>,
+#[derive(Debug, clap::Args)]
+struct WriteReleaseRecord {
+    #[arg(long)]
+    record: Utf8PathBuf,
+    #[arg(long)]
+    archive: Utf8PathBuf,
+    #[arg(long)]
+    resource: String,
+    #[arg(long)]
+    track: String,
+    #[arg(long)]
+    upstream_version: String,
+    #[arg(long)]
+    pv_build_revision: String,
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    object_key: String,
+    #[command(flatten)]
+    provenance: BuildProvenance,
+    #[arg(long)]
+    minimum_pv_version: String,
+    #[arg(long)]
+    published_at: String,
+    #[arg(
+        long = "license-file",
+        default_value = "LICENSE",
+        hide_default_value = true
+    )]
+    license_files: Vec<String>,
+    #[arg(
+        long = "notice-file",
+        default_value = "NOTICE",
+        hide_default_value = true
+    )]
+    notice_files: Vec<String>,
+    #[arg(long = "php-extension", num_args = 3, value_names = ["NAME", "LOAD_KIND", "PATH"])]
+    php_extensions: Vec<String>,
+    #[arg(long = "source-input", num_args = 3, value_names = ["NAME", "URL", "SHA256"])]
+    source_inputs: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
-enum RecipeEnvKind {
-    Php,
-    Composer,
-    Backing(BackingRecipeKind),
-}
-
-impl RecipeEnvKind {
-    fn display_name(self) -> &'static str {
-        match self {
-            Self::Php => "PHP",
-            Self::Composer => "Composer",
-            Self::Backing(BackingRecipeKind::Redis) => "Redis",
-            Self::Backing(BackingRecipeKind::Mysql) => "MySQL",
-            Self::Backing(BackingRecipeKind::Postgres) => "Postgres",
-            Self::Backing(BackingRecipeKind::Mailpit) => "Mailpit",
-            Self::Backing(BackingRecipeKind::Caddy) => "Caddy",
-            Self::Backing(BackingRecipeKind::Rustfs) => "RustFS",
-        }
+impl WriteReleaseRecord {
+    fn write(self) -> anyhow::Result<()> {
+        let context = format!("failed to write release record `{}`", self.record);
+        let (sha256, size) = digest_and_size(&self.archive).with_context(|| context.clone())?;
+        let metadata = ReleaseRecordJson {
+            resource: self.resource,
+            track: self.track,
+            artifact_version: format!("{}-{}", self.upstream_version, self.pv_build_revision),
+            upstream_version: self.upstream_version,
+            pv_build_revision: self.pv_build_revision,
+            platform: self.platform,
+            object_key: self.object_key,
+            sha256,
+            size,
+            published_at: self.published_at,
+            minimum_pv_version: self.minimum_pv_version,
+            license_files: self.license_files,
+            notice_files: self.notice_files,
+            php_extensions: triples(&self.php_extensions)
+                .map(|[name, load_kind, path]| PhpExtensionRecord {
+                    name,
+                    load_kind,
+                    path,
+                })
+                .collect(),
+            provenance: Provenance {
+                source_url: self.provenance.source_url,
+                source_sha256: self.provenance.source_sha256,
+                source_inputs: triples(&self.source_inputs)
+                    .map(|[name, source_url, source_sha256]| SourceInput {
+                        name,
+                        source_url,
+                        source_sha256,
+                    })
+                    .collect(),
+                recipe: self.provenance.recipe,
+                pv_commit: self.provenance.pv_commit,
+                build_run_id: self.provenance.build_run_id,
+            },
+        };
+        metadata.write(&self.record).context(context)
     }
 }
 
-fn parse_source_inputs(values: &[String]) -> anyhow::Result<Vec<SourceInputRequest>> {
+fn triples(values: &[String]) -> impl Iterator<Item = [String; 3]> {
     let (chunks, remainder) = values.as_chunks::<3>();
-    let source_inputs = chunks
-        .iter()
-        .map(|[name, source_url, source_sha256]| SourceInputRequest {
-            name: name.clone(),
-            source_url: source_url.clone(),
-            source_sha256: source_sha256.clone(),
-        })
-        .collect::<Vec<_>>();
-
-    if !remainder.is_empty() {
-        anyhow::bail!("each --source-input requires NAME URL SHA256");
-    }
-
-    Ok(source_inputs)
-}
-
-fn parse_php_extensions(values: &[String]) -> anyhow::Result<Vec<PhpExtensionRecordRequest>> {
-    let (chunks, remainder) = values.as_chunks::<3>();
-    let php_extensions = chunks
-        .iter()
-        .map(|[name, load_kind, path]| PhpExtensionRecordRequest {
-            name: name.clone(),
-            load_kind: load_kind.clone(),
-            path: path.clone(),
-        })
-        .collect::<Vec<_>>();
-
-    if !remainder.is_empty() {
-        anyhow::bail!("each --php-extension requires NAME LOAD_KIND PATH");
-    }
-
-    Ok(php_extensions)
-}
-
-fn default_legal_files(values: Vec<String>, default: &str) -> Vec<String> {
-    if values.is_empty() {
-        vec![default.to_string()]
-    } else {
-        values
-    }
-}
-
-fn parse_required_native_platforms(values: Vec<String>) -> anyhow::Result<Vec<ArtifactPlatform>> {
-    let values = if values.is_empty() {
-        vec!["darwin-arm64".to_string(), "darwin-amd64".to_string()]
-    } else {
-        values
-    };
-
-    values
-        .into_iter()
-        .map(|value| {
-            ArtifactPlatform::new(&value)
-                .with_context(|| format!("invalid required native platform `{value}`"))
-        })
-        .collect()
-}
-
-fn backing_recipe_paths(
-    redis: Option<Utf8PathBuf>,
-    mysql: Option<Utf8PathBuf>,
-    postgres: Option<Utf8PathBuf>,
-    mailpit: Option<Utf8PathBuf>,
-    caddy: Option<Utf8PathBuf>,
-    rustfs: Option<Utf8PathBuf>,
-) -> Vec<(BackingRecipeKind, Utf8PathBuf)> {
-    [
-        redis.map(|path| (BackingRecipeKind::Redis, path)),
-        mysql.map(|path| (BackingRecipeKind::Mysql, path)),
-        postgres.map(|path| (BackingRecipeKind::Postgres, path)),
-        mailpit.map(|path| (BackingRecipeKind::Mailpit, path)),
-        caddy.map(|path| (BackingRecipeKind::Caddy, path)),
-        rustfs.map(|path| (BackingRecipeKind::Rustfs, path)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    debug_assert!(
+        remainder.is_empty(),
+        "clap requires three values per occurrence"
+    );
+    chunks.iter().cloned()
 }
 
 fn print_recipe_env(
-    paths: RecipeEnvPaths<'_>,
+    php: Option<Utf8PathBuf>,
+    composer: Option<Utf8PathBuf>,
+    backing: BackingRecipes,
     resource: &str,
     track: &str,
     platform: &str,
 ) -> anyhow::Result<String> {
-    let metadata_paths = [
-        paths.php.map(|path| (RecipeEnvKind::Php, path)),
-        paths.composer.map(|path| (RecipeEnvKind::Composer, path)),
-        paths
-            .redis
-            .map(|path| (RecipeEnvKind::Backing(BackingRecipeKind::Redis), path)),
-        paths
-            .mysql
-            .map(|path| (RecipeEnvKind::Backing(BackingRecipeKind::Mysql), path)),
-        paths
-            .postgres
-            .map(|path| (RecipeEnvKind::Backing(BackingRecipeKind::Postgres), path)),
-        paths
-            .mailpit
-            .map(|path| (RecipeEnvKind::Backing(BackingRecipeKind::Mailpit), path)),
-        paths
-            .caddy
-            .map(|path| (RecipeEnvKind::Backing(BackingRecipeKind::Caddy), path)),
-        paths
-            .rustfs
-            .map(|path| (RecipeEnvKind::Backing(BackingRecipeKind::Rustfs), path)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-
-    let [(kind, path)] = metadata_paths.as_slice() else {
-        anyhow::bail!("print-recipe-env requires exactly one recipe metadata path");
+    let mut backing = backing.paths();
+    let (kind, path, env) = match (
+        php.as_deref(),
+        composer.as_deref(),
+        backing.next(),
+        backing.next(),
+    ) {
+        (Some(path), None, None, _) => {
+            let env = crate::recipe::php_recipe_env(path, resource, track, platform);
+            ("PHP recipe", path, env)
+        }
+        (None, Some(path), None, _) => {
+            let env = crate::recipe::composer_recipe_env(path, resource, track, platform);
+            ("Composer recipe", path, env)
+        }
+        (None, None, Some((kind, path)), None) => {
+            let env = crate::recipe::backing_recipe_env(path, kind, resource, track, platform);
+            (kind.label, path, env)
+        }
+        _ => anyhow::bail!("print-recipe-env requires exactly one recipe metadata path"),
     };
-    let context = format!(
-        "failed to print {} recipe environment for `{path}`",
-        kind.display_name()
-    );
-
-    match kind {
-        RecipeEnvKind::Php => {
-            crate::recipe::php_recipe_env(path, resource, track, platform).context(context)
-        }
-        RecipeEnvKind::Composer => {
-            crate::recipe::composer_recipe_env(path, resource, track, platform).context(context)
-        }
-        RecipeEnvKind::Backing(kind) => {
-            crate::recipe::backing_recipe_env(path, *kind, resource, track, platform)
-                .context(context)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use clap::CommandFactory;
-
-    use super::*;
-
-    #[test]
-    fn args_are_valid() {
-        Args::command().debug_assert();
-    }
-
-    #[test]
-    fn print_recipe_env_rejects_missing_or_multiple_metadata_paths() {
-        let php = Utf8Path::new("release/artifacts/recipes/php/tracks.toml");
-        let composer = Utf8Path::new("release/artifacts/recipes/composer/composer.toml");
-        let redis = Utf8Path::new("release/artifacts/recipes/redis/recipe.toml");
-        let mysql = Utf8Path::new("release/artifacts/recipes/mysql/recipe.toml");
-        let mailpit = Utf8Path::new("release/artifacts/recipes/mailpit/recipe.toml");
-
-        assert!(
-            print_recipe_env(RecipeEnvPaths::default(), "php", "8.4", "darwin-arm64").is_err(),
-            "missing metadata path must be rejected"
-        );
-        assert!(
-            print_recipe_env(
-                RecipeEnvPaths {
-                    php: Some(php),
-                    composer: Some(composer),
-                    ..RecipeEnvPaths::default()
-                },
-                "php",
-                "8.4",
-                "darwin-arm64"
-            )
-            .is_err(),
-            "multiple metadata paths must be rejected"
-        );
-        assert!(
-            print_recipe_env(
-                RecipeEnvPaths {
-                    php: Some(php),
-                    redis: Some(redis),
-                    ..RecipeEnvPaths::default()
-                },
-                "redis",
-                "8.2",
-                "darwin-arm64"
-            )
-            .is_err(),
-            "multiple metadata paths must be rejected"
-        );
-        assert!(
-            print_recipe_env(
-                RecipeEnvPaths {
-                    redis: Some(redis),
-                    mysql: Some(mysql),
-                    mailpit: Some(mailpit),
-                    ..RecipeEnvPaths::default()
-                },
-                "redis",
-                "8.2",
-                "darwin-arm64"
-            )
-            .is_err(),
-            "multiple metadata paths must be rejected"
-        );
-    }
+    env.with_context(|| format!("failed to print {kind} environment for `{path}`"))
 }

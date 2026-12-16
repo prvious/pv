@@ -1,52 +1,47 @@
 use std::collections::BTreeMap;
+use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
-use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
-use platform::clock::real;
-use pv_fake::real_artifact_manifest_url;
-use resources::{
-    ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
-    php_adapter,
+use crate::daemon_fixture::{shutdown_after, start_without_adapters};
+use crate::host::{
+    RuntimeGuard, install_latest, link_project, reconcile_installed_gateway,
+    reconciliation_phase_events,
 };
-use state::{Database, LinkProjectInput, PortOwner, PvPaths};
+use anyhow::{Context, Result, bail, ensure};
+use camino::Utf8Path;
+use platform::clock::real;
+use resources::testing::real_artifact_home;
+use state::{Database, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    pv_fake::install_monitor(&paths)?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-    let client = resources::UreqResourceHttpClient::new();
-
-    commands.install(&caddy_adapter()?, TrackSelector::Latest, &client)?;
-    let php_install = commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
-    commands.install(
-        &frankenphp_adapter()?,
-        TrackSelector::Track(php_install.track().clone()),
-        &client,
-    )?;
+    let mut runtimes = RuntimeGuard::new(&paths)?;
+    install_latest(&commands, "caddy")?;
+    let php_install = crate::install_php_pair(&commands)?.php;
     pv_fake::seed_local_ca(&paths)?;
 
-    let parent = create_php_project(tempdir.path(), "parent", "root: public\n")?;
-    // The extension gives this Project its own worker, so only the Gateway can pick it.
-    let admin = create_php_project(
-        tempdir.path(),
-        "admin",
-        "root: public\nphp:\n  extensions: [apcu]\n",
-    )?;
-    let mut database = Database::open(&paths)?;
-    link_project(&mut database, &parent, "laravel.test")?;
-    link_project(&mut database, &admin, "admin.laravel.test")?;
-    drop(database);
+    // The extension gives the admin Project its own worker, so only the Gateway can pick it.
+    for (name, hostname, config) in [
+        ("parent", "laravel.test", "root: public\n"),
+        (
+            "admin",
+            "admin.laravel.test",
+            "root: public\nphp:\n  extensions: [apcu]\n",
+        ),
+    ] {
+        let root = tempdir.path().join(name);
+        state::fs::write_sensitive_file(
+            &root.join("public/index.php"),
+            &format!("<?php echo '{name}';"),
+        )?;
+        link_project(&paths, &root, hostname, config)?;
+    }
 
     let php_track = php_install.track().as_str();
     let worker_runtime_keys = [
@@ -54,66 +49,58 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
         state::php_runtime_key(php_track, &["apcu".to_owned()])?,
     ];
     let gateway_listeners = crate::host::test_gateway_listeners()?;
-    preserve_gateway_request_result(
-        verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await,
-        daemon::stop_recorded_runtimes(paths.clone())
-            .await
-            .map_err(Into::into),
-        || real_artifact_diagnostics(&paths, &worker_runtime_keys),
+    let request = verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await;
+    let cleanup = runtimes.cleanup().await;
+    pv_fake::propagate_after_cleanup(
+        request.with_context(|| real_artifact_diagnostics(&paths, &worker_runtime_keys)),
+        cleanup.context("gateway runtime cleanup failed"),
     )
 }
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
     pv_fake::install_monitor(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-    commands.install(
-        &caddy_adapter()?,
-        TrackSelector::Latest,
-        &resources::UreqResourceHttpClient::new(),
-    )?;
+    install_latest(&commands, "caddy")?;
     pv_fake::seed_local_ca(&paths)?;
 
     let upstream_port = pv_fake::port()?;
-    let project_root = tempdir.path().join("api");
-    state::fs::write_sensitive_file(
-        &project_root.join("pv.yml"),
+    let hostname = "api.laravel.test";
+    let project = link_project(
+        &paths,
+        &tempdir.path().join("api"),
+        hostname,
         &format!("proxy: {upstream_port}\n"),
     )?;
-    let hostname = "api.laravel.test";
-    link_project(&mut Database::open(&paths)?, &project_root, hostname)?;
-    let project = Database::open(&paths)?
-        .project_by_path(&project_root)?
-        .context("proxy Project was not linked")?;
     let scope = format!("project:{}", project.id);
 
     let host = crate::host::test_host()?;
     let (_, https_port) = host.gateway_listeners.ports();
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(&paths, host).await?;
     let request = async {
         reconcile(&paths, "system").await?;
         let unavailable = request_gateway_https_with_curl(
-            &paths, https_port, hostname,
+            &paths,
+            https_port,
+            hostname,
             &["--no-fail", "--write-out", "\n%{http_code}"],
         )?;
         ensure!(
-            unavailable == format!(
-                "PV could not reach http://127.0.0.1:{upstream_port}. Start your app and check that it listens on this address.\n502"
-            ),
+            unavailable
+                == format!(
+                    "PV could not reach http://127.0.0.1:{upstream_port}. Start your app and check that it listens on this address.\n502"
+                ),
             "an offline upstream returned {unavailable:?}"
         );
 
         state::fs::write_sensitive_file(&project.config_path, "proxy: 0\n")?;
-        ensure!(reconcile(&paths, &scope).await.is_err(), "an invalid proxy port was applied");
+        ensure!(
+            reconcile(&paths, &scope).await.is_err(),
+            "an invalid proxy port was applied"
+        );
 
         let upstream = TcpListener::bind(("127.0.0.1", upstream_port)).await?;
         let request_paths = paths.clone();
@@ -132,37 +119,48 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
             "the upstream received {response:?}"
         );
         let database = Database::open(&paths)?;
-        ensure!(database.managed_resource_tracks()?.iter().all(|track| track.resource_name == "caddy"));
-        ensure!(database.assigned_ports()?.iter().all(|port| !matches!(port.owner, PortOwner::PhpWorker { .. })));
+        let tracks = database.managed_resource_tracks()?;
+        let ports = database.assigned_ports()?;
+        ensure!(tracks.iter().all(|track| track.resource_name == "caddy"));
+        ensure!(
+            ports
+                .iter()
+                .all(|port| !matches!(port.owner, PortOwner::PhpWorker { .. }))
+        );
         drop(database);
 
-        state::fs::write_sensitive_file(&project.config_path, &format!("serve: false\nproxy: {upstream_port}\n"))?;
+        state::fs::write_sensitive_file(
+            &project.config_path,
+            &format!("serve: false\nproxy: {upstream_port}\n"),
+        )?;
         let stopped = reconcile(&paths, &scope).await?;
         let removed = request_gateway_https_with_curl(&paths, https_port, hostname, &["--no-fail"]);
-        ensure!(removed.is_err(), "{hostname} still answered after serving was disabled: {removed:?}");
-        ensure!(!paths.gateway_projects_config_dir().join(format!("{}.Caddyfile", project.id)).exists());
-        let targeted_gateway = state::fs::read_to_string(&paths.daemon_log())?
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .any(|record| record["job_id"] == stopped.id && record["phase"] == "gateway"
-                && record["subject"] == "target_project");
-        ensure!(targeted_gateway, "proxy removal should reconcile only the target Project");
+        ensure!(
+            removed.is_err(),
+            "{hostname} still answered after serving was disabled: {removed:?}"
+        );
+        ensure!(
+            !paths
+                .gateway_projects_config_dir()
+                .join(format!("{}.Caddyfile", project.id))
+                .exists()
+        );
+        let targeted_gateway = reconciliation_phase_events(&paths, &stopped.id)?
+            .iter()
+            .any(|record| record["phase"] == "gateway" && record["subject"] == "target_project");
+        ensure!(
+            targeted_gateway,
+            "proxy removal should reconcile only the target Project"
+        );
         Ok(())
-    }.await;
-    let shutdown = daemon.shutdown().await;
-    let stop = daemon::stop_recorded_runtimes(paths.clone()).await;
-    preserve_gateway_request_result(request, shutdown.and(stop).map_err(Into::into), || {
-        real_artifact_diagnostics(&paths, &[])
-    })
+    };
+    shutdown_after(daemon, &paths, request)
+        .await
+        .with_context(|| real_artifact_diagnostics(&paths, &[]))
 }
 
 async fn reconcile(paths: &PvPaths, scope: &str) -> Result<daemon::CompletedJob> {
-    let paths = paths.clone();
-    let scope = scope.to_owned();
-    Ok(
-        tokio::task::spawn_blocking(move || daemon::run_job_blocking(paths, "reconcile", &scope))
-            .await??,
-    )
+    Ok(daemon::run_job(paths, "reconcile", scope, &mut ()).await?)
 }
 
 async fn echo_proxy_request(upstream: TcpListener) -> Result<()> {
@@ -199,7 +197,7 @@ async fn verify_worker_routing(
     gateway_listeners: &daemon::GatewayListenerHolder,
     admin_runtime_key: &str,
 ) -> Result<()> {
-    daemon::gateway::reconcile_gateway_runtimes(paths, gateway_listeners).await?;
+    reconcile_installed_gateway(paths, gateway_listeners).await?;
     let (_, https_port) = gateway_listeners.source().ports();
     ensure!(
         paths.worker_runtime_metadata(admin_runtime_key).exists(),
@@ -220,47 +218,6 @@ async fn verify_worker_routing(
     }
 
     Ok(())
-}
-
-fn create_php_project(root: &Utf8Path, name: &str, config: &str) -> Result<Utf8PathBuf> {
-    let project_root = root.join(name);
-    state::fs::write_sensitive_file(
-        &project_root.join("public/index.php"),
-        &format!("<?php echo '{name}';"),
-    )?;
-    state::fs::write_sensitive_file(&project_root.join("pv.yml"), config)?;
-
-    Ok(project_root)
-}
-
-fn link_project(database: &mut Database, project_root: &Utf8Path, hostname: &str) -> Result<()> {
-    database.link_project(LinkProjectInput {
-        path: project_root.to_path_buf(),
-        original_path: project_root.to_path_buf(),
-        primary_hostname: hostname.to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: None,
-    })?;
-
-    Ok(())
-}
-
-fn preserve_gateway_request_result<T>(
-    request: Result<T>,
-    cleanup: Result<()>,
-    diagnostics: impl FnOnce() -> String,
-) -> Result<T> {
-    match (request, cleanup) {
-        (Ok(response), Ok(())) => Ok(response),
-        (Ok(_response), Err(cleanup_error)) => {
-            Err(cleanup_error.context("gateway runtime cleanup failed"))
-        }
-        (Err(error), Ok(())) => Err(error.context(diagnostics())),
-        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
-            "{}\ngateway runtime cleanup also failed: {cleanup_error:#}",
-            diagnostics()
-        ))),
-    }
 }
 
 fn real_artifact_diagnostics(paths: &PvPaths, worker_runtime_keys: &[String]) -> String {
@@ -296,10 +253,6 @@ fn append_optional_file(diagnostics: &mut String, path: &Utf8Path) {
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "ignored real-artifact E2E shells out to curl to verify TLS with PV's CA"
-)]
 fn request_gateway_https_with_curl(
     paths: &PvPaths,
     https_port: u16,
@@ -309,7 +262,7 @@ fn request_gateway_https_with_curl(
     let ca_certificate = paths.ca_certificate().to_string();
     let resolve = format!("{hostname}:{https_port}:127.0.0.1");
     let url = format!("https://{hostname}:{https_port}/");
-    let output = std::process::Command::new("/usr/bin/curl")
+    let output = Command::new("/usr/bin/curl")
         .args([
             "--silent",
             "--show-error",

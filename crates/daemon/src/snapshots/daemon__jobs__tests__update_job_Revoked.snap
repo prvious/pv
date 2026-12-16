@@ -1,0 +1,9 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "report.join(\"\\n\")"
+---
+Succeeded summary=Some("updated 1 artifact(s); reconciled: Gateway runtime reconciled; php/frankenphp 8.5: blocked (no installable artifact exists for frankenphp track 8.5 on <platform>; installed 8.5.0-pv1 revoked: bad build)") error=None
+caddy 2 Current current="2.11.4-pv1" latest=Some("2.11.4-pv1") installed=Some("2.11.4-pv1") minimum=None reason=None
+composer 2 UpdateAvailable current="2.8.0-pv1" latest=Some("2.8.1-pv1") installed=Some("2.8.1-pv1") minimum=None reason=None
+frankenphp 8.5 Revoked current="8.5.0-pv1" latest=None installed=Some("8.5.0-pv1") minimum=None reason=Some("no installable artifact exists for frankenphp track 8.5 on <platform>")
+php 8.5 Blocked current="8.5.0-pv1" latest=None installed=Some("8.5.0-pv1") minimum=None reason=Some("no installable artifact exists for frankenphp track 8.5 on <platform>")

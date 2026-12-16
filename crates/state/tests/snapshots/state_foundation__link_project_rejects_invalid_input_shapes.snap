@@ -1,0 +1,23 @@
+---
+source: crates/state/tests/state_foundation.rs
+expression: invalid.map(|input| database.link_project(input).unwrap_err())
+---
+[
+    InvalidProjectPath {
+        kind: "path",
+        path: "relative",
+        reason: "path must be absolute",
+    },
+    InvalidProjectPath {
+        kind: "original path",
+        path: "relative",
+        reason: "path must be absolute",
+    },
+    InvalidProjectHostname {
+        hostname: "Acme.test",
+        reason: "hostname must be normalized lowercase",
+    },
+    InvalidProjectTrack {
+        track: "",
+    },
+]

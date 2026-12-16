@@ -13,7 +13,7 @@ pub(super) struct LinuxDistribution {
 }
 
 impl LinuxDistribution {
-    pub(super) fn read(environment: &impl Environment) -> Self {
+    pub(super) fn read(environment: &dyn Environment) -> Self {
         let path = environment.os_release_path();
         let pretty_name = Utf8Path::from_path(&path)
             .and_then(|path| fs::read_to_string(path).ok())

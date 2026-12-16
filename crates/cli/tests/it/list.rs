@@ -1,116 +1,52 @@
-use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::{RunOutput, run_pv};
+use crate::support::resource_cli::{REPORT_TRACKS, seed_installed_tracks};
+use crate::support::{RunOutput, TestEnvironment, cli_home, run_pv, tempdir_settings};
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
-use cli::Environment;
-use insta::{Settings, assert_debug_snapshot, assert_snapshot};
+use insta::{assert_debug_snapshot, assert_snapshot};
+use pv_fake::{acme_project, write_fixture};
+use state::testing::{project_input, resource_only_input, test_home};
 use state::{
-    Database, LinkProjectInput, ManagedResourceTrackInstallInput, PortRequest,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectManagedResourceInput,
-    ProjectMode, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+    Database, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject,
 };
 
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    terminal_width: Cell<Option<usize>>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: current_dir.as_std_path().to_path_buf(),
-            terminal_width: Cell::new(None),
-        }
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.get().is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width.get()
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
-fn list_json_outputs_linked_projects() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "mysql:\n  version: \"8.0\"\n")?;
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, &project);
-    seed_project(&paths, &project)?;
+fn list_json_tracks_a_linked_project_when_its_directory_disappears() -> anyhow::Result<()> {
+    let (tempdir, paths, project) = acme_project("mysql:\n  version: \"8.0\"\n")?;
+    let environment = TestEnvironment::new(paths.home(), tempdir.path());
+    let mut database = Database::open(&paths)?;
+    let linked = database
+        .link_project(project_input(&project, "acme.test", Some("8.4")))?
+        .project;
+    database
+        .replace_project_managed_resources(&linked.id, &[ResourceTrack::new("mysql", "8.0")])?;
+    drop(database);
 
-    let output = run_pv(&["list", "--json"], &environment)?;
-    let json = parse_json_output(output)?;
-
-    assert_list_json_snapshot("list_json_outputs_linked_projects", tempdir.path(), &json);
-
+    let list = || parse_json_output(run_pv(&["list", "--json"], &environment)?);
+    assert_list_json_snapshot(
+        "list_json_outputs_linked_projects",
+        tempdir.path(),
+        &list()?,
+    );
+    fs_err::rename(&project, tempdir.path().join("moved"))?;
+    assert_list_json_snapshot(
+        "list_reports_a_project_whose_directory_is_gone_as_missing",
+        tempdir.path(),
+        &list()?,
+    );
     Ok(())
 }
 
 #[test]
 fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
-        "env_file: development.env\nenv:\n  APP_URL: \"${url}\"\n",
-    )?;
-    let paths = PvPaths::for_home(&home);
-    let environment = TestEnvironment::new(&home, &project);
+    let (tempdir, paths, project) =
+        acme_project("env_file: development.env\nenv:\n  APP_URL: \"${url}\"\n")?;
+    let environment = TestEnvironment::new(paths.home(), &project);
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project.clone(),
-            original_path: project.clone(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: project.join("pv.yml"),
-            desired_php_track: None,
-        })?
+        .link_project(project_input(&project, "acme.test", None))?
         .project;
     database.record_project_env_observed_snapshot(
         &project.id,
@@ -118,9 +54,9 @@ fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> 
         Some("Project config error: missing Project env context"),
         &[],
     )?;
-    write_file(&project.path.join("pv.yml"), "env_file: development.env\n")?;
-    write_file(
-        &project.path.join("development.env"),
+    fs_err::write(project.path.join("pv.yml"), "env_file: development.env\n")?;
+    fs_err::write(
+        project.path.join("development.env"),
         "# >>> PV MANAGED\nAPP_URL=https://old.test\n",
     )?;
     let before_reconciliation = parse_json_output(run_pv(&["list", "--json"], &environment)?)?;
@@ -152,114 +88,44 @@ fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> 
 }
 
 #[test]
-fn list_reports_a_project_whose_directory_is_gone_as_missing() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, tempdir.path());
-    seed_project(&paths, &project)?;
-
-    let output = run_pv(&["list", "--json"], &environment)?;
-    let json = parse_json_output(output)?;
-
-    assert_eq!(json["projects"][0]["status"], "missing");
-    assert_list_json_snapshot(
-        "list_reports_a_project_whose_directory_is_gone_as_missing",
-        tempdir.path(),
-        &json,
-    );
-
-    Ok(())
-}
-
-#[test]
-fn list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Resource Project");
-    create_dir(&project.join("config"))?;
-    write_file(
-        &project.join("pv.yml"),
+fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Result<()> {
+    let (tempdir, paths) = test_home()?;
+    let served = tempdir.path().join("acme");
+    let resource_only = tempdir.path().join("Billing Worker");
+    write_fixture(
+        &served.join("pv.yml"),
+        "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\nredis:\n  version: \"7.4\"\n",
+    )?;
+    fs_err::create_dir_all(resource_only.join("config"))?;
+    fs_err::write(
+        resource_only.join("pv.yml"),
         "serve: false\nenv_file: config/development.env\n",
     )?;
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, &project);
+    let environment = TestEnvironment::new(paths.home(), &served);
+    let empty = render_list_on_terminal(&environment, 80)?;
     let mut database = Database::open(&paths)?;
-    database.link_project_with_mode(
-        LinkProjectInput {
-            path: project.clone(),
-            original_path: project.clone(),
-            primary_hostname: "ignored.test".to_string(),
-            config_path: project.join("pv.yml"),
-            desired_php_track: None,
-        },
-        ProjectMode::ResourceOnly,
-    )?;
-    drop(database);
-
+    database.link_project(resource_only_input(&resource_only, None))?;
     let output = run_pv(&["list", "--json"], &environment)?;
     assert!(!output.stdout.contains(".invalid"));
     let json = parse_json_output(output)?;
-    let project = &json["projects"][0];
-
-    assert_eq!(project["mode"], "resource-only");
-    assert_eq!(project["slug"], "resource-project");
-    assert_eq!(project["hostname"], serde_json::Value::Null);
-    assert_eq!(project["env_file"], "config/development.env");
     assert_list_json_snapshot(
         "list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel",
         tempdir.path(),
         &json,
     );
+    fs_err::write(resource_only.join("pv.yml"), "unexpected: true\n")?;
 
-    Ok(())
-}
-
-#[test]
-fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let served = tempdir.path().join("acme");
-    let resource_only = tempdir.path().join("Billing Worker");
-    create_dir(&served)?;
-    create_dir(&resource_only)?;
-    write_file(
-        &served.join("pv.yml"),
-        "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\nredis:\n  version: \"7.4\"\n",
-    )?;
-    write_file(&resource_only.join("pv.yml"), "unexpected: true\n")?;
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, &served);
-    let empty = render_list_on_terminal(&environment, 80)?;
-    let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: served.clone(),
-            original_path: served.clone(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: served.join("pv.yml"),
-            desired_php_track: Some("8.4".to_string()),
-        })?
+        .link_project(project_input(&served, "acme.test", Some("8.4")))?
         .project;
     database.record_project_env_observed_snapshot(
         &project.id,
         ProjectEnvObservedStatus::Warning,
         Some("rendered with warnings"),
-        &[ProjectEnvObservedWarningInput {
+        &[ProjectEnvWarning {
             kind: "duplicate_key".to_string(),
             message: "APP_URL already exists outside the PV block".to_string(),
         }],
-    )?;
-    database.link_project_with_mode(
-        LinkProjectInput {
-            path: resource_only.clone(),
-            original_path: resource_only.clone(),
-            primary_hostname: "ignored.test".to_string(),
-            config_path: resource_only.join("pv.yml"),
-            desired_php_track: None,
-        },
-        ProjectMode::ResourceOnly,
     )?;
     drop(database);
 
@@ -271,8 +137,8 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
     let wide = render_list_on_terminal(&environment, 200)?;
     let narrow = render_list_on_terminal(&environment, 60)?;
     let compact = render_list_on_terminal(&environment, 40)?;
-    write_file(
-        &served.join("pv.yml"),
+    fs_err::write(
+        served.join("pv.yml"),
         "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\n",
     )?;
     let edited = render_list_on_terminal(&environment, 60)?;
@@ -291,21 +157,10 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
 
 #[test]
 fn list_reports_global_php_default_on_both_surfaces() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "")?;
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, &project);
+    let (tempdir, paths, project) = acme_project("")?;
+    let environment = TestEnvironment::new(paths.home(), &project);
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: project.clone(),
-        original_path: project.clone(),
-        primary_hostname: "acme.test".to_string(),
-        config_path: project.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&project, "acme.test", None))?;
     database.record_global_php_default_track("8.4")?;
     drop(database);
 
@@ -323,11 +178,23 @@ fn list_reports_global_php_default_on_both_surfaces() -> anyhow::Result<()> {
 
 #[test]
 fn resource_list_json_outputs_installed_tracks_and_aliases() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, &home);
-    seed_resource_tracks(&paths)?;
+    let (tempdir, paths, environment) = cli_home()?;
+    let tracks = REPORT_TRACKS.into_iter().chain([
+        ("frankenphp", "8.4", "8.4.8-pv1"),
+        ("composer", "2", "2.8.1-pv1"),
+    ]);
+    let mut database = seed_installed_tracks(&paths, tracks)?;
+    database.record_runtime_observed_snapshot(
+        RuntimeSubject::resource("mysql", "8.0"),
+        RuntimeObservedStatus::Running,
+        Some("Managed Resource runtime is ready"),
+    )?;
+    database.assign_port(
+        PortRequest::resource("mysql", "8.0", "tcp", 3306).with_fallback(45000..=48999),
+        |_| true,
+    )?;
+
+    drop(database);
     let commands = [
         "php:list",
         "redis:list",
@@ -371,100 +238,6 @@ fn parse_json_output(output: RunOutput) -> anyhow::Result<serde_json::Value> {
     assert!(output.stderr.is_empty());
 
     Ok(serde_json::from_str(&output.stdout)?)
-}
-
-fn seed_project(paths: &PvPaths, project_path: &Utf8Path) -> anyhow::Result<()> {
-    let mut database = Database::open(paths)?;
-    let project = database
-        .link_project(LinkProjectInput {
-            path: project_path.to_path_buf(),
-            original_path: project_path.to_path_buf(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: project_path.join("pv.yml"),
-            desired_php_track: Some("8.4".to_string()),
-        })?
-        .project;
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        }],
-    )?;
-
-    Ok(())
-}
-
-fn seed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {
-    let mut database = Database::open(paths)?;
-    let installs = [
-        ("php", "8.4", "8.4.8-pv1"),
-        ("frankenphp", "8.4", "8.4.8-pv1"),
-        ("composer", "2", "2.8.1-pv1"),
-        ("redis", "7", "7.2.5-pv1"),
-        ("mysql", "8.0", "8.0.36-pv1"),
-        ("postgres", "16", "16.4-pv1"),
-        ("mailpit", "1", "1.20.0-pv1"),
-        ("rustfs", "1", "1.0.0-pv1"),
-    ];
-
-    for (resource_name, track, installed_version) in installs {
-        let artifact_path = paths
-            .resources()
-            .join(resource_name)
-            .join(track)
-            .join("artifact");
-        database.record_managed_resource_tracks_desired_and_installed(&[
-            ManagedResourceTrackInstallInput {
-                resource_name,
-                track,
-                installed_version,
-                current_artifact_path: &artifact_path,
-            },
-        ])?;
-    }
-
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "mysql".to_string(),
-            track: "8.0".to_string(),
-        },
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
-    )?;
-    database.assign_port(
-        PortRequest::resource_port("mysql", "8.0", "tcp", 3306, 45000, 48999),
-        |_| true,
-    )?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI list tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI list tests write fixture config files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
-}
-
-fn tempdir_settings(tempdir: &Utf8Path) -> Settings {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings
 }
 
 fn assert_list_json_snapshot(

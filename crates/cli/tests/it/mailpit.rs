@@ -1,178 +1,55 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
-use camino::Utf8Path;
-use camino_tempfile::tempdir;
-use cli::Environment;
-use state::{
-    Database, LinkProjectInput, ProjectManagedResourceInput, PvPaths, RuntimeObservedStatus,
-    RuntimeSubject,
-};
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    opened_urls: RefCell<Vec<String>>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: current_dir.as_std_path().to_path_buf(),
-            opened_urls: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn opened_urls(&self) -> Vec<String> {
-        self.opened_urls.borrow().clone()
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, url: &str) -> io::Result<()> {
-        self.opened_urls.borrow_mut().push(url.to_string());
-
-        Ok(())
-    }
-}
+use crate::support::{TestEnvironment, register_project, run_pv};
+use pv_fake::acme_project;
+use state::{Database, ResourceTrack, RuntimeObservedStatus, RuntimeSubject};
 
 #[test]
 fn mailpit_open_opens_running_dashboard_without_mutating_state() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "mailpit:\n  version: \"1.0\"\n")?;
-    let paths = PvPaths::for_home(home.clone());
-    let project = record_linked_mailpit_project(&paths, &project)?;
-    let environment = TestEnvironment::new(&home, &project.path);
-    let before = observed_mailpit_state(&paths)?;
-
-    let output = run_pv(&["mailpit:open"], &environment)?;
-    let after = observed_mailpit_state(&paths)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(
-        output.stdout,
-        "Opened Mailpit dashboard at http://127.0.0.1:8025\n"
-    );
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        environment.opened_urls(),
-        vec!["http://127.0.0.1:8025".to_string()]
-    );
-    assert_eq!(after, before);
-
-    Ok(())
-}
-
-fn record_linked_mailpit_project(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-) -> anyhow::Result<state::ProjectRecord> {
-    let mut database = Database::open(paths)?;
-    let project = database
-        .link_project(LinkProjectInput {
-            path: project_path.to_path_buf(),
-            original_path: project_path.to_path_buf(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: project_path.join("pv.yml"),
-            desired_php_track: None,
-        })?
-        .project;
-
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ProjectManagedResourceInput {
-            resource_name: "mailpit".to_string(),
-            track: "1.0".to_string(),
-        }],
-    )?;
+    let (_tempdir, paths, project) = acme_project("mailpit:\n  version: \"1.0\"\n")?;
+    let project = register_project(paths.home(), &project, Some("acme.test"))?;
+    let environment = TestEnvironment::new(paths.home(), &project.path);
+    let mut database = Database::open(&paths)?;
+    let track = ResourceTrack::new("mailpit", "1.0");
+    let url = "http://127.0.0.1:8025";
+    database.replace_project_managed_resources(&project.id, &[track])?;
     database.record_managed_resource_track_env_context(
         "mailpit",
         "1.0",
         &BTreeMap::from([
-            ("smtp_host".to_string(), "127.0.0.1".to_string()),
-            ("smtp_port".to_string(), "1025".to_string()),
-            (
-                "dashboard_url".to_string(),
-                "http://127.0.0.1:8025".to_string(),
-            ),
+            ("smtp_host".into(), "127.0.0.1".into()),
+            ("smtp_port".into(), "1025".into()),
+            ("dashboard_url".into(), url.into()),
         ]),
     )?;
+    let idle = run_pv(&["mail:open"], &environment)?;
+    assert!(environment.opened_urls().is_empty());
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::Resource {
-            name: "mailpit".to_string(),
-            track: "1.0".to_string(),
-        },
+        RuntimeSubject::resource("mailpit", "1.0"),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;
+    let state = || -> anyhow::Result<_> {
+        Ok((
+            database.managed_resource_track("mailpit", "1.0")?,
+            database.runtime_observed_states()?,
+        ))
+    };
+    let before = state()?;
+    let output = run_pv(&["mailpit:open"], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        output.stdout,
+        format!("Opened Mailpit dashboard at {url}\n")
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(run_pv(&["mail:open"], &environment)?, output);
+    assert_eq!(environment.opened_urls(), [url, url]);
+    assert_eq!(state()?, before);
 
-    Ok(project)
-}
-
-fn observed_mailpit_state(
-    paths: &PvPaths,
-) -> anyhow::Result<(
-    state::ManagedResourceTrackRecord,
-    Vec<state::RuntimeObservedStateRecord>,
-)> {
-    let database = Database::open(paths)?;
-
-    Ok((
-        database.managed_resource_track("mailpit", "1.0")?,
-        database.runtime_observed_states()?,
-    ))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI Mailpit tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI Mailpit tests write fixture config files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
-
+    database.replace_project_managed_resources(&project.id, &[])?;
+    assert_eq!(run_pv(&["mailpit:open"], &environment)?, idle);
+    assert_eq!(environment.opened_urls(), [url, url]);
     Ok(())
 }

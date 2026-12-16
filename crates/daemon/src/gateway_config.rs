@@ -1,12 +1,10 @@
-use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use state::{StateError, fs};
-use thiserror::Error;
+use state::{PvPaths, fs};
 
-use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError};
+use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError, Result, structured_log};
 
 static CANDIDATE_CONFIG_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const GATEWAY_HEALTH_HOSTNAME: &str = "pv-gateway.localhost";
@@ -25,248 +23,195 @@ pub(crate) fn worker_health_response(port: u16) -> String {
     format!("pv-worker-health-v1:{port}")
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GatewayConfigInput {
-    pub admin_socket_path: Utf8PathBuf,
-    pub ca_certificate_path: Utf8PathBuf,
-    pub ca_private_key_path: Utf8PathBuf,
-    pub storage_path: Utf8PathBuf,
-    pub access_log_path: Utf8PathBuf,
-    pub error_log_path: Utf8PathBuf,
-    pub projects_config_glob: Utf8PathBuf,
-    pub import_project_configs: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GatewayProjectRoute {
-    pub id: String,
-    pub render_config: bool,
-    pub primary_hostname: String,
-    pub upstream: GatewayUpstream,
-    pub access_log_path: Utf8PathBuf,
-}
-
+/// PHP routes use a port on the wire and a worker key when recovering a saved route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GatewayUpstream {
-    Php(u16),
+pub enum GatewayUpstream<Worker = u16> {
+    Php(Worker),
     Proxy(u16),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PhpWorkerConfigInput {
-    pub php_track: String,
-    pub port: u16,
-    pub admin_socket_path: Utf8PathBuf,
-    pub projects_config_glob: Utf8PathBuf,
-    pub projects: Vec<PhpWorkerProject>,
+const LOCAL_TLS: &str = "    tls {
+        issuer internal {
+            ca local
+        }
+    }";
+
+pub fn render_gateway_config(
+    paths: &PvPaths,
+    storage_path: &Utf8Path,
+    projects_dir: Option<&Utf8Path>,
+) -> Result<String> {
+    let admin = admin_endpoint(&paths.gateway_admin_socket())?;
+    let error_log = file_log(&paths.gateway_error_log())?;
+    let storage = quoted_caddyfile_token(storage_path.as_str())?;
+    let certificate = quoted_caddyfile_token(paths.ca_certificate().as_str())?;
+    let key = quoted_caddyfile_token(paths.ca_private_key().as_str())?;
+    let access_log = file_log(&paths.gateway_access_log())?;
+    let health = format!(r#"    respond {HEALTH_PATH} "{GATEWAY_HEALTH_RESPONSE}" 200"#);
+    let import = project_import(projects_dir)?;
+
+    // Inherited listeners can't serve HTTP/3, and Caddy adds no automatic HTTPS redirect.
+    Ok(format!(
+        "{{
+    admin {admin}
+    persist_config off
+    skip_install_trust
+{error_log}
+    storage file_system {{
+        root {storage}
+    }}
+    servers {{
+        protocols h1 h2
+    }}
+    pki {{
+        ca local {{
+            root {{
+                format pem_file
+                cert {certificate}
+                key {key}
+            }}
+        }}
+    }}
+}}
+
+http://{GATEWAY_HEALTH_HOSTNAME} {{
+    bind {GATEWAY_HTTP_LISTENER}
+{access_log}
+{health}
+}}
+
+https://{GATEWAY_HEALTH_HOSTNAME} {{
+    bind {GATEWAY_HTTPS_LISTENER}
+{access_log}
+{LOCAL_TLS}
+{health}
+}}
+
+http:// {{
+    bind {GATEWAY_HTTP_LISTENER}
+{access_log}
+    redir https://{{host}}{{uri}} 308
+}}
+{import}"
+    ))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PhpWorkerProject {
-    pub primary_hostname: String,
-    pub project_root: Utf8PathBuf,
-    pub root: Utf8PathBuf,
-}
-
-pub fn render_gateway_config(input: &GatewayConfigInput) -> Result<String, DaemonError> {
-    let mut output = String::new();
-    output.push_str("{\n");
-    append_admin_socket(&mut output, &input.admin_socket_path)?;
-    output.push_str("    persist_config off\n");
-    output.push_str("    skip_install_trust\n");
-    append_file_log(&mut output, "    ", input.error_log_path.as_str())?;
-    output.push_str("    storage file_system {\n");
-    output.push_str(&format!(
-        "        root {}\n",
-        quoted_caddyfile_token(input.storage_path.as_str())?
-    ));
-    output.push_str("    }\n");
-    // HTTP/3 can't use an inherited listener.
-    output.push_str("    servers {\n");
-    output.push_str("        protocols h1 h2\n");
-    output.push_str("    }\n");
-    output.push_str("    pki {\n");
-    output.push_str("        ca local {\n");
-    output.push_str("            root {\n");
-    output.push_str("                format pem_file\n");
-    output.push_str(&format!(
-        "                cert {}\n",
-        quoted_caddyfile_token(input.ca_certificate_path.as_str())?
-    ));
-    output.push_str(&format!(
-        "                key {}\n",
-        quoted_caddyfile_token(input.ca_private_key_path.as_str())?
-    ));
-    output.push_str("            }\n");
-    output.push_str("        }\n");
-    output.push_str("    }\n");
-    output.push_str("}\n");
-    output.push_str(&format!(
-        "\nhttp://{GATEWAY_HEALTH_HOSTNAME} {{\n    bind {GATEWAY_HTTP_LISTENER}\n"
-    ));
-    append_file_log(&mut output, "    ", input.access_log_path.as_str())?;
-    output.push_str(&format!(
-        "    respond {HEALTH_PATH} \"{GATEWAY_HEALTH_RESPONSE}\" 200\n}}\n"
-    ));
-    output.push_str(&format!(
-        "\nhttps://{GATEWAY_HEALTH_HOSTNAME} {{\n    bind {GATEWAY_HTTPS_LISTENER}\n"
-    ));
-    append_file_log(&mut output, "    ", input.access_log_path.as_str())?;
-    output.push_str("    tls {\n");
-    output.push_str("        issuer internal {\n");
-    output.push_str("            ca local\n");
-    output.push_str("        }\n");
-    output.push_str("    }\n");
-    output.push_str(&format!(
-        "    respond {HEALTH_PATH} \"{GATEWAY_HEALTH_RESPONSE}\" 200\n}}\n"
-    ));
-    // Caddy adds no HTTP-to-HTTPS redirect for inherited listeners, so the Gateway has its own.
-    output.push_str(&format!("\nhttp:// {{\n    bind {GATEWAY_HTTP_LISTENER}\n"));
-    append_file_log(&mut output, "    ", input.access_log_path.as_str())?;
-    output.push_str("    redir https://{host}{uri} 308\n}\n");
-
-    if input.import_project_configs {
-        output.push('\n');
-        output.push_str(&format!(
-            "import {}\n",
-            quoted_caddyfile_token(input.projects_config_glob.as_str())?
-        ));
-    }
-
-    Ok(output)
-}
-
-pub fn render_php_worker_config(input: &PhpWorkerConfigInput) -> Result<String, DaemonError> {
-    let mut output = String::new();
-    output.push_str("{\n");
-    append_admin_socket(&mut output, &input.admin_socket_path)?;
-    output.push_str("    persist_config off\n");
-    output.push_str("}\n");
+pub fn render_php_worker_config(
+    admin_socket: &Utf8Path,
+    port: u16,
+    projects_dir: Option<&Utf8Path>,
+) -> Result<String> {
+    let admin = admin_endpoint(admin_socket)?;
+    let response = worker_health_response(port);
+    let import = project_import(projects_dir)?;
     // Caddy answers this route itself, so readiness proves the worker serves this config's port.
-    output.push_str(&format!(
-        "\nhttp://{WORKER_HEALTH_HOSTNAME}:{} {{\n    bind 127.0.0.1\n    respond {HEALTH_PATH} \"{}\" 200\n}}\n",
-        input.port,
-        worker_health_response(input.port)
-    ));
-    if !input.projects.is_empty() {
-        output.push('\n');
-        output.push_str(&format!(
-            "import {}\n",
-            quoted_caddyfile_token(input.projects_config_glob.as_str())?
-        ));
-    }
+    Ok(format!(
+        r#"{{
+    admin {admin}
+    persist_config off
+}}
 
-    Ok(output)
+http://{WORKER_HEALTH_HOSTNAME}:{port} {{
+    bind 127.0.0.1
+    respond {HEALTH_PATH} "{response}" 200
+}}
+{import}"#
+    ))
 }
 
-pub fn render_gateway_project_config(route: &GatewayProjectRoute) -> Result<String, DaemonError> {
-    let mut output = String::new();
-
-    let hostnames = comma_separated_gateway_sites(&route.primary_hostname, route.upstream)?;
-    let port = match route.upstream {
-        GatewayUpstream::Php(port) | GatewayUpstream::Proxy(port) => port,
+fn project_import(projects_dir: Option<&Utf8Path>) -> Result<String> {
+    let Some(dir) = projects_dir else {
+        return Ok(String::new());
     };
-    output.push_str(&format!("{hostnames} {{\n"));
-    output.push_str(&format!("    bind {GATEWAY_HTTPS_LISTENER}\n"));
-    append_file_log(&mut output, "    ", route.access_log_path.as_str())?;
-    output.push_str("    tls {\n");
-    output.push_str("        issuer internal {\n");
-    output.push_str("            ca local\n");
-    output.push_str("        }\n");
-    output.push_str("    }\n");
-    match route.upstream {
-        GatewayUpstream::Php(_) => {
-            output.push_str(&format!("    reverse_proxy 127.0.0.1:{port} {{\n"));
-            output.push_str("        header_up Host {host}\n");
-            output.push_str("        header_up X-Forwarded-Host {host}\n");
-            // An explicit transport lets Caddy close idle worker connections on reload.
-            output.push_str("        transport http {\n");
-            output.push_str("            keepalive 2m\n");
-            output.push_str("        }\n");
-            output.push_str("    }\n");
-        }
-        GatewayUpstream::Proxy(_) => {
-            output.push_str(&format!(
-                "    reverse_proxy 127.0.0.1:{port}\n    handle_errors 502 {{\n        respond \"PV could not reach http://127.0.0.1:{port}. Start your app and check that it listens on this address.\" 502\n    }}\n"
-            ));
-        }
-    }
-    output.push_str("}\n");
+    let glob = quoted_caddyfile_token(dir.join("*.Caddyfile").as_str())?;
+    Ok(format!("\nimport {glob}\n"))
+}
 
-    Ok(output)
+pub fn render_gateway_project_config(
+    paths: &PvPaths,
+    primary_hostname: &str,
+    upstream: GatewayUpstream,
+) -> Result<String> {
+    let sites = gateway_sites(primary_hostname, upstream)?;
+    let log = file_log(&paths.gateway_access_log())?;
+    let handler = match upstream {
+        // An explicit transport lets Caddy close idle worker connections on reload.
+        GatewayUpstream::Php(port) => format!(
+            "    reverse_proxy 127.0.0.1:{port} {{
+        header_up Host {{host}}
+        header_up X-Forwarded-Host {{host}}
+        transport http {{
+            keepalive 2m
+        }}
+    }}"
+        ),
+        GatewayUpstream::Proxy(port) => format!(
+            r#"    reverse_proxy 127.0.0.1:{port}
+    handle_errors 502 {{
+        respond "PV could not reach http://127.0.0.1:{port}. Start your app and check that it listens on this address." 502
+    }}"#
+        ),
+    };
+    Ok(format!(
+        "{sites} {{\n    bind {GATEWAY_HTTPS_LISTENER}\n{log}\n{LOCAL_TLS}\n{handler}\n}}\n"
+    ))
 }
 
 pub fn render_php_worker_project_config(
-    project: &PhpWorkerProject,
+    primary_hostname: &str,
+    root: &Utf8Path,
     port: u16,
-) -> Result<String, DaemonError> {
-    let mut output = String::new();
-
-    output.push_str(&format!(
-        "{} {{\n",
-        comma_separated_worker_sites(&project.primary_hostname, port)?
-    ));
-    output.push_str("    bind 127.0.0.1\n");
-    output.push_str(&format!(
-        "    root * {}\n",
-        quoted_caddyfile_token(project.root.as_str())?
-    ));
-    output.push_str("    php_server\n");
-    output.push_str("    file_server\n");
-    output.push_str("}\n");
-
-    Ok(output)
+) -> Result<String> {
+    let sites = worker_sites(primary_hostname, port)?;
+    let root = quoted_caddyfile_token(root.as_str())?;
+    Ok(format!(
+        "{sites} {{\n    bind 127.0.0.1\n    root * {root}\n    php_server\n    file_server\n}}\n"
+    ))
 }
 
-pub(crate) async fn promote_validated_config_tree_async<Validate, Validation, Promote>(
+// Corrupt text cannot be used for rollback. Missing fragments after a directory
+// listing still signal an I/O error, while an absent root is normal on first use.
+pub(super) fn read_active_root(path: &Utf8Path) -> pv_fs::Result<Option<String>> {
+    Ok(pv_fs::optional(read_active_fragment(path))?.flatten())
+}
+
+pub(super) fn read_active_fragment(path: &Utf8Path) -> pv_fs::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Err(error) if error.source.kind() == io::ErrorKind::InvalidData => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+pub(super) async fn promote_validated_config_tree(
+    paths: &PvPaths,
     path: &Utf8Path,
     candidate_content: &str,
     active_content: &str,
-    validate: Validate,
-    promote_fragments: Promote,
-) -> Result<PromotedConfigTree, DaemonError>
-where
-    Validate: FnOnce(Utf8PathBuf) -> Validation,
-    Validation: Future<Output = Result<(), DaemonError>>,
-    Promote: FnOnce() -> Result<PromotedConfigDir, DaemonError>,
-{
-    let candidate_path = candidate_path_for(path);
-    let mut candidate = CandidateConfigGuard::new(candidate_path.clone());
-    let previous_root_content = match fs::read_to_string(path) {
-        Ok(content) => Some(content),
-        Err(StateError::Filesystem { source, .. })
-            if matches!(
-                source.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-            ) =>
-        {
-            None
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if let Err(error) = write_candidate_config(&candidate_path, candidate_content) {
-        return Err(candidate.preserve_error(error));
+    active_dir: &Utf8Path,
+    candidate_dir: &Utf8Path,
+    validate: impl AsyncFnOnce(&Utf8Path) -> Result<()>,
+) -> Result<PromotedConfigTree> {
+    let candidate_path = temporary_config_path(path, "candidate");
+    let candidate = ConfigEntry::Root.guard(paths, &candidate_path);
+    let previous_root_content = read_active_root(path)?;
+    let result = async {
+        fs::write_sensitive_file(&candidate_path, candidate_content)?;
+        validate(&candidate_path).await?;
+        fs::write_sensitive_file(&candidate_path, active_content)?;
+        PromotedConfig::replace(ConfigEntry::Root, path, &candidate_path)
     }
-
-    if let Err(error) = validate(candidate_path.clone()).await {
-        return Err(candidate.preserve_error(error));
-    }
-
-    if let Err(error) = write_candidate_config(&candidate_path, active_content) {
-        return Err(candidate.preserve_error(error));
-    }
-    let root = match promote_config_file(path, &candidate_path) {
-        Ok(root) => {
-            candidate.disarm();
-            root
-        }
-        Err(error) => return Err(candidate.preserve_error(error)),
-    };
-    let fragments = match promote_fragments() {
+    .await;
+    let root = candidate.finish(result)?;
+    let fragments = match PromotedConfig::replace(ConfigEntry::Fragments, active_dir, candidate_dir)
+    {
         Ok(fragments) => fragments,
         Err(error) => {
             if let Err(restore_error) = root.rollback() {
-                return Err(rollback_failed_error(error, restore_error));
+                return Err(CaddyAdminError::rollback_failed(
+                    CaddyAdminOperation::Load,
+                    error,
+                    restore_error,
+                ));
             }
 
             return Err(error);
@@ -282,8 +227,8 @@ where
 
 #[derive(Debug)]
 pub(crate) struct PromotedConfigTree {
-    root: PromotedConfigFile,
-    fragments: PromotedConfigDir,
+    root: PromotedConfig,
+    fragments: PromotedConfig,
     previous_root_content: Option<String>,
 }
 
@@ -296,145 +241,133 @@ impl PromotedConfigTree {
         }
     }
 
-    pub(crate) fn cleanup(self) -> Result<(), ConfigBackupCleanupError> {
-        let fragment_backup_path = self.fragments.backup_dir.clone();
-        let root_backup_path = self.root.backup_path.clone();
-        let fragment_cleanup = self.fragments.cleanup();
-        let root_cleanup = self.root.cleanup();
-
-        match (fragment_cleanup, root_cleanup) {
+    pub(crate) fn cleanup(self) -> std::result::Result<(), String> {
+        match (self.fragments.cleanup(), self.root.cleanup()) {
             (Ok(()), Ok(())) => Ok(()),
-            (Err(source), Ok(())) => Err(ConfigBackupCleanupError::Backup {
-                path: fragment_backup_path,
-                source: Box::new(source),
-            }),
-            (Ok(()), Err(source)) => Err(ConfigBackupCleanupError::Backup {
-                path: root_backup_path,
-                source: Box::new(source),
-            }),
-            (Err(first_error), Err(second_error)) => Err(ConfigBackupCleanupError::Multiple {
-                first_path: fragment_backup_path,
-                first_error: Box::new(first_error),
-                second_path: root_backup_path,
-                second_error: Box::new(second_error),
-            }),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => {
+                Err(format!("failed to remove config backup {error}"))
+            }
+            (Err(first), Err(second)) => {
+                Err(format!("failed to remove config backups {first}; {second}"))
+            }
         }
     }
 
-    pub(crate) fn rollback(self) -> Result<(), DaemonError> {
-        let fragments = self.fragments.rollback();
-        let root = self.root.rollback();
-
-        match (fragments, root) {
+    pub(crate) fn rollback(self) -> Result<()> {
+        match (self.fragments.rollback(), self.root.rollback()) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(error), Err(restore_error)) => Err(rollback_failed_error(error, restore_error)),
+            (Err(error), Err(restore_error)) => Err(CaddyAdminError::rollback_failed(
+                CaddyAdminOperation::Load,
+                error,
+                restore_error,
+            )),
         }
     }
 }
 
-#[derive(Debug, Error)]
-pub(crate) enum ConfigBackupCleanupError {
-    #[error("failed to remove config backup `{path}`: {source}")]
-    Backup {
-        path: Utf8PathBuf,
-        #[source]
-        source: Box<DaemonError>,
-    },
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ConfigEntry {
+    Root,
+    Fragments,
+}
 
-    #[error(
-        "failed to remove config backups `{first_path}`: {first_error}; `{second_path}`: {second_error}"
-    )]
-    Multiple {
-        first_path: Utf8PathBuf,
-        first_error: Box<DaemonError>,
-        second_path: Utf8PathBuf,
-        second_error: Box<DaemonError>,
-    },
+impl ConfigEntry {
+    pub(super) fn guard<'a>(
+        self,
+        paths: &'a PvPaths,
+        path: &'a Utf8Path,
+    ) -> CandidateConfigGuard<'a> {
+        CandidateConfigGuard {
+            paths,
+            path,
+            entry: self,
+            armed: true,
+        }
+    }
+
+    fn remove(self, path: &Utf8Path) -> Result<()> {
+        match self {
+            Self::Root => fs::remove_file_if_exists(path),
+            Self::Fragments => fs::remove_dir_all_if_exists(path).map(drop),
+        }
+        .map_err(Into::into)
+    }
 }
 
 #[derive(Debug)]
-struct PromotedConfigFile {
+struct PromotedConfig {
+    kind: ConfigEntry,
     active_path: Utf8PathBuf,
     backup_path: Utf8PathBuf,
-    active_existed: bool,
-}
-
-impl PromotedConfigFile {
-    fn cleanup(self) -> Result<(), DaemonError> {
-        if self.active_existed {
-            delete_optional_config(&self.backup_path)?;
-        }
-
-        Ok(())
-    }
-
-    fn rollback(self) -> Result<(), DaemonError> {
-        delete_optional_config(&self.active_path)?;
-        if self.active_existed {
-            rename_candidate_config(&self.backup_path, &self.active_path)?;
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct PromotedConfigDir {
-    active_dir: Utf8PathBuf,
-    backup_dir: Utf8PathBuf,
     active_existed: bool,
     previous_contents_readable: bool,
 }
 
-impl PromotedConfigDir {
-    fn cleanup(self) -> Result<(), DaemonError> {
-        if self.active_existed {
-            delete_optional_dir(&self.backup_dir)?;
+impl PromotedConfig {
+    fn replace(
+        kind: ConfigEntry,
+        active_path: &Utf8Path,
+        candidate_path: &Utf8Path,
+    ) -> Result<Self> {
+        let backup_path = temporary_config_path(active_path, "previous");
+        let active_existed = active_path.exists();
+        let mut previous_contents_readable = true;
+        if active_existed && matches!(kind, ConfigEntry::Fragments) {
+            for path in fs::read_dir_paths(active_path)? {
+                if !path.as_str().ends_with(".Caddyfile") {
+                    continue;
+                }
+                previous_contents_readable &= read_active_fragment(&path)?.is_some();
+            }
         }
+        kind.remove(&backup_path)?;
+        if active_existed {
+            rename_config(active_path, &backup_path)?;
+        }
+        if let Err(error) = rename_config(candidate_path, active_path) {
+            if active_existed && let Err(restore_error) = rename_config(&backup_path, active_path) {
+                return Err(CaddyAdminError::rollback_failed(
+                    CaddyAdminOperation::Load,
+                    error,
+                    restore_error,
+                ));
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            kind,
+            active_path: active_path.to_owned(),
+            backup_path,
+            active_existed,
+            previous_contents_readable,
+        })
+    }
 
+    fn cleanup(self) -> std::result::Result<(), String> {
+        if self.active_existed {
+            self.kind
+                .remove(&self.backup_path)
+                .map_err(|error| format!("`{}`: {error}", self.backup_path))?;
+        }
         Ok(())
     }
 
-    fn rollback(self) -> Result<(), DaemonError> {
-        delete_optional_dir(&self.active_dir)?;
+    fn rollback(self) -> Result<()> {
+        self.kind.remove(&self.active_path)?;
         if self.active_existed {
-            rename_config_dir(&self.backup_dir, &self.active_dir)?;
+            rename_config(&self.backup_path, &self.active_path)?;
         }
-
         Ok(())
     }
-}
-
-pub(crate) fn promote_validated_config(
-    path: &Utf8Path,
-    content: &str,
-    validate: impl FnOnce(&Utf8Path) -> Result<(), DaemonError>,
-) -> Result<(), DaemonError> {
-    let candidate_path = candidate_path_for(path);
-    let mut candidate = CandidateConfigGuard::new(candidate_path.clone());
-    if let Err(error) = write_candidate_config(&candidate_path, content) {
-        return Err(candidate.preserve_error(error));
-    }
-
-    if let Err(error) = validate(&candidate_path) {
-        return Err(candidate.preserve_error(error));
-    }
-
-    if let Err(error) = rename_candidate_config(&candidate_path, path) {
-        return Err(candidate.preserve_error(error));
-    }
-    candidate.disarm();
-
-    Ok(())
 }
 
 pub(crate) fn gateway_project_sites_match(
     fragment: &str,
     primary_hostname: &str,
     upstream: GatewayUpstream,
-) -> Result<bool, DaemonError> {
-    let sites = comma_separated_gateway_sites(primary_hostname, upstream)?;
+) -> Result<bool> {
+    let sites = gateway_sites(primary_hostname, upstream)?;
     Ok(project_sites_match(fragment, &sites))
 }
 
@@ -442,8 +375,8 @@ pub(crate) fn worker_project_sites_match(
     fragment: &str,
     primary_hostname: &str,
     port: u16,
-) -> Result<bool, DaemonError> {
-    let sites = comma_separated_worker_sites(primary_hostname, port)?;
+) -> Result<bool> {
+    let sites = worker_sites(primary_hostname, port)?;
     Ok(project_sites_match(fragment, &sites))
 }
 
@@ -514,41 +447,36 @@ fn project_directive_has_rendered_shape(directive: &str) -> bool {
     !quoted
 }
 
-fn comma_separated_gateway_sites(
-    primary_hostname: &str,
-    upstream: GatewayUpstream,
-) -> Result<String, DaemonError> {
-    let [primary, wildcard] = project_site_hostnames(primary_hostname)?;
+fn gateway_sites(primary: &str, upstream: GatewayUpstream) -> Result<String> {
+    let (primary, wildcard) = project_site_hostnames(primary)?;
     Ok(match upstream {
         GatewayUpstream::Php(_) => format!("{primary}, {wildcard}"),
-        GatewayUpstream::Proxy(_) => primary,
+        GatewayUpstream::Proxy(_) => primary.to_owned(),
     })
 }
 
-fn comma_separated_worker_sites(primary_hostname: &str, port: u16) -> Result<String, DaemonError> {
-    let sites = project_site_hostnames(primary_hostname)?
-        .map(|hostname| format!("http://{hostname}:{port}"));
-
-    Ok(sites.join(", "))
+fn worker_sites(primary: &str, port: u16) -> Result<String> {
+    let (primary, wildcard) = project_site_hostnames(primary)?;
+    Ok(format!("http://{primary}:{port}, http://{wildcard}:{port}"))
 }
 
-fn project_site_hostnames(primary_hostname: &str) -> Result<[String; 2], DaemonError> {
+fn project_site_hostnames(primary_hostname: &str) -> Result<(&str, String)> {
     if primary_hostname.is_empty() {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: "gateway config requires a primary hostname per route".to_owned(),
-        });
+        return Err(DaemonError::unexpected(
+            "gateway config requires a primary hostname per route",
+        ));
     }
 
     // Caddy orders site blocks with a `*` after exact ones and longest host first, so a
     // Project linked as `<label>.<primary>` always wins over this one-label wildcard.
-    Ok([primary_hostname.to_owned(), format!("*.{primary_hostname}")])
+    Ok((primary_hostname, format!("*.{primary_hostname}")))
 }
 
-fn quoted_caddyfile_token(value: &str) -> Result<String, DaemonError> {
+fn quoted_caddyfile_token(value: &str) -> Result<String> {
     if value.chars().any(char::is_control) {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: format!("Caddyfile token contains a control character: {value:?}"),
-        });
+        return Err(DaemonError::unexpected(format!(
+            "Caddyfile token contains a control character: {value:?}"
+        )));
     }
 
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
@@ -556,306 +484,138 @@ fn quoted_caddyfile_token(value: &str) -> Result<String, DaemonError> {
     Ok(format!("\"{escaped}\""))
 }
 
-fn append_file_log(output: &mut String, indentation: &str, path: &str) -> Result<(), DaemonError> {
-    let path = quoted_caddyfile_token(path)?;
-    output.push_str(&format!(
-        "{indentation}log {{\n{indentation}    output file {path} {{\n{indentation}        roll_size {LOG_ROLL_SIZE}\n{indentation}        roll_uncompressed\n{indentation}        roll_keep {LOG_ROLL_KEEP}\n{indentation}        roll_keep_for {LOG_ROLL_KEEP_FOR}\n{indentation}    }}\n{indentation}    format json\n{indentation}}}\n"
-    ));
-
-    Ok(())
-}
-
-fn append_admin_socket(output: &mut String, path: &Utf8Path) -> Result<(), DaemonError> {
-    let endpoint = format!("unix/{}|0600", path.as_str());
-    output.push_str(&format!(
-        "    admin {}\n",
-        quoted_caddyfile_token(&endpoint)?
-    ));
-
-    Ok(())
-}
-
-fn candidate_path_for(path: &Utf8Path) -> Utf8PathBuf {
-    let file_name = path.file_name().unwrap_or("config");
-    let process_id = std::process::id();
-    let counter = CANDIDATE_CONFIG_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    path.with_file_name(format!("{file_name}.candidate.{process_id}.{counter}.tmp"))
-}
-
-struct CandidateConfigGuard {
-    path: Utf8PathBuf,
-    armed: bool,
-}
-
-impl CandidateConfigGuard {
-    fn new(path: Utf8PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-
-    fn preserve_error(mut self, error: DaemonError) -> DaemonError {
-        match delete_optional_config(&self.path) {
-            Ok(()) => {
-                self.disarm();
-                error
-            }
-            Err(cleanup) => DaemonError::RuntimeCleanupFailed {
-                runtime: format!("candidate config `{}`", self.path),
-                source: Box::new(error),
-                cleanup: Box::new(cleanup),
-            },
-        }
-    }
-}
-
-impl Drop for CandidateConfigGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _cleanup_result = delete_optional_config(&self.path);
-        }
-    }
-}
-
-fn backup_path_for(path: &Utf8Path) -> Utf8PathBuf {
-    let file_name = path.file_name().unwrap_or("config");
-    let process_id = std::process::id();
-    let counter = CANDIDATE_CONFIG_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    path.with_file_name(format!("{file_name}.previous.{process_id}.{counter}.tmp"))
-}
-
-fn write_candidate_config(path: &Utf8Path, content: &str) -> Result<(), DaemonError> {
-    fs::write_sensitive_file(path, content)?;
-
-    Ok(())
-}
-
-fn promote_config_file(
-    active_path: &Utf8Path,
-    candidate_path: &Utf8Path,
-) -> Result<PromotedConfigFile, DaemonError> {
-    let backup_path = backup_path_for(active_path);
-    let active_existed = active_path.exists();
-    delete_optional_config(&backup_path)?;
-    if active_existed {
-        rename_candidate_config(active_path, &backup_path)?;
-    }
-
-    if let Err(error) = rename_candidate_config(candidate_path, active_path) {
-        if active_existed
-            && let Err(restore_error) = rename_candidate_config(&backup_path, active_path)
-        {
-            return Err(rollback_failed_error(error, restore_error));
-        }
-
-        return Err(error);
-    }
-
-    Ok(PromotedConfigFile {
-        active_path: active_path.to_path_buf(),
-        backup_path,
-        active_existed,
-    })
-}
-
-pub(crate) fn promote_config_dir(
-    active_dir: &Utf8Path,
-    candidate_dir: &Utf8Path,
-) -> Result<PromotedConfigDir, DaemonError> {
-    let backup_dir = backup_path_for(active_dir);
-    let active_existed = active_dir.exists();
-    let mut previous_contents_readable = true;
-    if active_existed {
-        for path in fs::read_dir_paths(active_dir)? {
-            if !path.as_str().ends_with(".Caddyfile") {
-                continue;
-            }
-            match fs::read_to_string(&path) {
-                Ok(_content) => {}
-                Err(StateError::Filesystem { source, .. })
-                    if source.kind() == io::ErrorKind::InvalidData =>
-                {
-                    previous_contents_readable = false;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-    delete_optional_dir(&backup_dir)?;
-    if active_existed {
-        rename_config_dir(active_dir, &backup_dir)?;
-    }
-
-    if let Err(error) = rename_config_dir(candidate_dir, active_dir) {
-        if active_existed && let Err(restore_error) = rename_config_dir(&backup_dir, active_dir) {
-            return Err(rollback_failed_error(error, restore_error));
-        }
-
-        return Err(error);
-    }
-
-    Ok(PromotedConfigDir {
-        active_dir: active_dir.to_path_buf(),
-        backup_dir,
-        active_existed,
-        previous_contents_readable,
-    })
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon gateway config promotion owns direct candidate file replacement"
-)]
-fn rename_candidate_config(from: &Utf8Path, to: &Utf8Path) -> Result<(), DaemonError> {
-    std::fs::rename(from, to)?;
-
-    Ok(())
-}
-
-fn delete_optional_config(path: &Utf8Path) -> Result<(), DaemonError> {
-    match fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon gateway config promotion owns direct candidate directory replacement"
-)]
-fn rename_config_dir(from: &Utf8Path, to: &Utf8Path) -> Result<(), DaemonError> {
-    std::fs::rename(from, to)?;
-
-    Ok(())
-}
-
-fn delete_optional_dir(path: &Utf8Path) -> Result<(), DaemonError> {
-    match fs::delete_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn rollback_failed_error(original: DaemonError, rollback: DaemonError) -> DaemonError {
-    DaemonError::CaddyAdmin(CaddyAdminError::rollback_failed(
-        daemon_error_as_caddy_admin(original, CaddyAdminOperation::Load),
-        daemon_error_as_caddy_admin(rollback, CaddyAdminOperation::Rollback),
+fn file_log(path: &Utf8Path) -> Result<String> {
+    let path = quoted_caddyfile_token(path.as_str())?;
+    Ok(format!(
+        "    log {{
+        output file {path} {{
+            roll_size {LOG_ROLL_SIZE}
+            roll_uncompressed
+            roll_keep {LOG_ROLL_KEEP}
+            roll_keep_for {LOG_ROLL_KEEP_FOR}
+        }}
+        format json
+    }}"
     ))
 }
 
-fn daemon_error_as_caddy_admin(
-    error: DaemonError,
-    operation: CaddyAdminOperation,
-) -> CaddyAdminError {
-    match error {
-        DaemonError::CaddyAdmin(error) => error,
-        error => CaddyAdminError::TaskFailed {
-            operation,
-            reason: error.to_string(),
-        },
+fn admin_endpoint(path: &Utf8Path) -> Result<String> {
+    quoted_caddyfile_token(&format!("unix/{path}|0600"))
+}
+
+fn temporary_config_path(path: &Utf8Path, kind: &str) -> Utf8PathBuf {
+    let file_name = path.file_name().unwrap_or("config");
+    let process_id = std::process::id();
+    let counter = CANDIDATE_CONFIG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!("{file_name}.{kind}.{process_id}.{counter}.tmp"))
+}
+
+/// A successful promotion moves the candidate into place. On error remove it now so
+/// the caller sees cleanup failures. Drop covers cancellation and retries failed cleanup.
+pub(super) struct CandidateConfigGuard<'a> {
+    paths: &'a PvPaths,
+    path: &'a Utf8Path,
+    entry: ConfigEntry,
+    armed: bool,
+}
+
+impl CandidateConfigGuard<'_> {
+    pub(super) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        if result.is_err()
+            && let Err(cleanup) = self.entry.remove(self.path)
+        {
+            let runtime = match self.entry {
+                ConfigEntry::Root => format!("candidate config `{}`", self.path),
+                ConfigEntry::Fragments => self.path.to_string(),
+            };
+            return result.map_err(|source| DaemonError::RuntimeCleanupFailed {
+                runtime,
+                source: Box::new(source),
+                cleanup: Box::new(cleanup),
+            });
+        }
+        self.armed = false;
+        result
     }
+}
+
+impl Drop for CandidateConfigGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(error) = self.entry.remove(self.path)
+            && matches!(self.entry, ConfigEntry::Fragments)
+        {
+            structured_log::runtime_config_cleanup_failed(
+                self.paths,
+                &format!("candidate config directory `{}`", self.path),
+                &error.to_string(),
+            );
+        }
+    }
+}
+
+fn rename_config(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
+    pv_fs::rename(from, to).map_err(|error| error.source.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use camino_tempfile::tempdir;
+    use state::testing::test_home;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn cleanup_attempts_root_and_fragment_backups_independently()
-    -> Result<(), Box<dyn std::error::Error>> {
-        for root_delete_fails in [false, true] {
-            let tempdir = tempdir()?;
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for (root_fails, fragments_fail) in [(false, true), (true, false), (true, true)] {
+            let (tempdir, paths) = test_home()?;
             let root_config = tempdir.path().join("Caddyfile");
             let active_dir = tempdir.path().join("active-fragments");
             let candidate_dir = tempdir.path().join("candidate-fragments");
-            create_dir_all(&active_dir)?;
-            create_dir_all(&candidate_dir)?;
+            fs_err::create_dir_all(&active_dir)?;
+            fs_err::create_dir_all(&candidate_dir)?;
             state::fs::write_sensitive_file(&root_config, "previous\n")?;
             state::fs::write_sensitive_file(&active_dir.join("project.Caddyfile"), "old\n")?;
             state::fs::write_sensitive_file(&candidate_dir.join("project.Caddyfile"), "new\n")?;
 
-            let promoted = promote_validated_config_tree_async(
+            let promoted = promote_validated_config_tree(
+                &paths,
                 &root_config,
                 "candidate\n",
                 "candidate\n",
-                |_candidate_path| async { Ok(()) },
-                || promote_config_dir(&active_dir, &candidate_dir),
+                &active_dir,
+                &candidate_dir,
+                async |_| Ok(()),
             )
             .await?;
             let root_backup_path = promoted.root.backup_path.clone();
-            let fragment_backup_path = promoted.fragments.backup_dir.clone();
-            let (failed_path, cleaned_path) = if root_delete_fails {
-                state::fs::delete_file(&root_backup_path)?;
-                create_dir(&root_backup_path)?;
-                (&root_backup_path, &fragment_backup_path)
-            } else {
-                rustix::fs::chmod(
-                    fragment_backup_path.as_std_path(),
-                    rustix::fs::Mode::from_raw_mode(0o500),
-                )?;
-                (&fragment_backup_path, &root_backup_path)
-            };
+            let fragment_backup_path = promoted.fragments.backup_path.clone();
+            if root_fails {
+                state::fs::remove_file(&root_backup_path)?;
+                fs_err::create_dir(&root_backup_path)?;
+            }
+            if fragments_fail {
+                pv_fs::set_mode(&fragment_backup_path, 0o500)?;
+            }
 
             let cleanup_result = promoted.cleanup();
-            if !root_delete_fails {
-                rustix::fs::chmod(
-                    fragment_backup_path.as_std_path(),
-                    rustix::fs::Mode::from_raw_mode(0o700),
-                )?;
+            if fragments_fail {
+                pv_fs::set_mode(&fragment_backup_path, 0o700)?;
             }
-            let Err(cleanup_error) = cleanup_result else {
-                return Err(format!("cleanup of {failed_path} must fail").into());
-            };
-
-            assert!(matches!(
-                cleanup_error,
-                ConfigBackupCleanupError::Backup { path, .. } if path == *failed_path
-            ));
-            assert!(failed_path.exists());
-            assert!(!cleaned_path.exists());
+            let error = cleanup_result.unwrap_err();
+            for (path, failed) in [
+                (root_backup_path, root_fails),
+                (fragment_backup_path, fragments_fail),
+            ] {
+                assert_eq!(error.contains(&format!("`{path}`")), failed, "{error}");
+                assert_eq!(path.exists(), failed);
+            }
             assert_eq!(state::fs::read_to_string(&root_config)?, "candidate\n");
             assert_eq!(
                 state::fs::read_to_string(&active_dir.join("project.Caddyfile"))?,
                 "new\n"
             );
         }
-
-        Ok(())
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test fixture blocks root config rollback by replacing the file with a directory"
-    )]
-    fn create_dir(path: &Utf8Path) -> Result<(), DaemonError> {
-        std::fs::create_dir(path)?;
-
-        Ok(())
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test fixture creates the candidate fragment tree"
-    )]
-    fn create_dir_all(path: &Utf8Path) -> Result<(), DaemonError> {
-        std::fs::create_dir_all(path)?;
 
         Ok(())
     }

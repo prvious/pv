@@ -1,0 +1,9 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "report.join(\"\\n\")"
+---
+Succeeded summary=Some("php/frankenphp 8.5: blocked (artifact manifest does not include Managed Resource `php`); composer 2: blocked (artifact manifest does not include Managed Resource `composer`); caddy 2: blocked (artifact manifest does not include Managed Resource `caddy`)") error=None
+caddy 2 Blocked current="2.11.4-pv1" latest=None installed=Some("2.11.4-pv1") minimum=None reason=Some("artifact manifest does not include Managed Resource `caddy`")
+composer 2 Blocked current="2.8.0-pv1" latest=None installed=Some("2.8.0-pv1") minimum=None reason=Some("artifact manifest does not include Managed Resource `composer`")
+frankenphp 8.5 Blocked current="8.5.0-pv1" latest=None installed=Some("8.5.0-pv1") minimum=None reason=Some("artifact manifest does not include Managed Resource `php`")
+php 8.5 Blocked current="8.5.0-pv1" latest=None installed=Some("8.5.0-pv1") minimum=None reason=Some("artifact manifest does not include Managed Resource `php`")

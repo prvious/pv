@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -10,6 +9,7 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use command_fds::{CommandFdExt as _, FdMapping};
 use futures_util::StreamExt as _;
+use futures_util::future::OptionFuture;
 use platform::clock::{self, Deadline, Limit};
 use platform::{
     BootSessionId, GatewayListeners, ProcessEvents, ProcessExitWatch, ProcessStartIdentity,
@@ -27,14 +27,13 @@ use super::{
     LiveRuntime, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, MonitorCleanup, MonitorErrorKind,
     MonitorExit, MonitorHooks, MonitorPause, MonitorStart, MonitorState, MonitorStop, rotation,
 };
-use crate::DaemonError;
 use crate::supervisor::{
-    reap_process_if_child, stop_process_group, subject_resource_name, wait_for_process_group_exit,
+    clear_inherited_php_ini, reap_process_if_child, stop_process_group, subject_resource_name,
+    wait_for_process_group_exit,
 };
-use crate::{StopSignal, build_runtime};
+use crate::{DaemonError, Result, StopSignal, startup_error_after_cleanup};
 
 const PROTOCOL_VERSION: u32 = 1;
-const PHP_INI_ENVIRONMENT_KEYS: [&str; 2] = ["PHPRC", "PHP_INI_SCAN_DIR"];
 /// macOS keeps a Unix socket path in 104 bytes, including its terminating NUL.
 const SOCKET_PATH_LIMIT: usize = 103;
 const RECORD_FILE: &str = "monitor.json";
@@ -54,27 +53,29 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PAUSE_POLLS: u32 = 15_000;
 const ROTATION_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The startup request a controller writes to a new monitor's stdout socket.
 #[derive(Deserialize, Serialize)]
-struct StartRequest {
+struct Message<T> {
     version: u32,
     instance: String,
     #[serde(flatten)]
-    start: MonitorStart,
+    body: T,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+impl<T> Message<T> {
+    fn new(instance: String, body: T) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            instance,
+            body,
+        }
+    }
+}
+
+// Check version and instance before decoding an operation we might not support.
+#[derive(Deserialize)]
 struct RequestHeader {
     version: u32,
     instance: String,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct Request {
-    version: u32,
-    instance: String,
-    #[serde(flatten)]
-    operation: Operation,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -86,14 +87,6 @@ enum Operation {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct Reply {
-    version: u32,
-    instance: String,
-    #[serde(flatten)]
-    result: ReplyResult,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 enum ReplyResult {
     State(MonitorState),
@@ -102,16 +95,6 @@ enum ReplyResult {
         kind: MonitorErrorKind,
         message: String,
     },
-}
-
-impl Reply {
-    fn new(instance: &str, result: ReplyResult) -> Self {
-        Self {
-            version: PROTOCOL_VERSION,
-            instance: instance.to_owned(),
-            result,
-        }
-    }
 }
 
 /// What a monitor records in `monitor.json` before its runtime may start: enough for a later
@@ -153,22 +136,13 @@ struct GateFailure {
 ///
 /// The reservation passes to the monitor as its stdin, so it stays held with no gap. Any failure
 /// kills the monitor and recovers what it left.
+/// When provided, the Gateway listeners stay at descriptors 3 and 4 in both processes.
 pub async fn start_monitor(
     paths: &PvPaths,
     executable: &Utf8Path,
     start: MonitorStart,
-) -> Result<MonitorState, DaemonError> {
-    start_monitor_with_listeners(paths, executable, start, None).await
-}
-
-/// Starts a monitor as [`start_monitor`] does, passing the Gateway's `listeners`, when given, to
-/// the monitor at descriptors 3 and 4. The monitor and its runtime keep them at those numbers.
-pub async fn start_monitor_with_listeners(
-    paths: &PvPaths,
-    executable: &Utf8Path,
-    start: MonitorStart,
     listeners: Option<&GatewayListeners>,
-) -> Result<MonitorState, DaemonError> {
+) -> Result<MonitorState> {
     let subject = start.subject.clone();
     monitor_socket(paths, &subject)?;
     let reservation = MonitorReservation::acquire(paths, &subject)
@@ -180,11 +154,8 @@ pub async fn start_monitor_with_listeners(
         });
     }
     remove_monitor_dir(paths, &subject)?;
-    let request = StartRequest {
-        version: PROTOCOL_VERSION,
-        instance: new_instance()?,
-        start,
-    };
+    let instance = crate::random_hex().map_err(io::Error::other)?;
+    let request = Message::new(instance, start);
     let (controller_end, monitor_end) = StdUnixStream::pair()?;
     let mut monitor = spawn_monitor(paths, executable, &reservation, monitor_end, listeners)?;
 
@@ -194,20 +165,17 @@ pub async fn start_monitor_with_listeners(
         Err(error) => {
             let _kill_result = monitor.start_kill();
             let _wait_result = monitor.wait().await;
-            match recover_reserved(paths, &subject).await {
-                Ok(()) => Err(error),
-                Err(cleanup) => Err(DaemonError::StartupCleanupFailed {
-                    source: Box::new(error),
-                    cleanup: Box::new(cleanup),
-                }),
-            }
+            Err(startup_error_after_cleanup(
+                error,
+                recover_reserved(paths, &subject).await,
+            ))
         }
     }
 }
 
 /// Asks the monitor of `subject` for its state.
-pub async fn monitor_state(paths: &PvPaths, subject: &str) -> Result<MonitorState, DaemonError> {
-    match request(paths, subject, Operation::State).await?.1 {
+pub async fn monitor_state(paths: &PvPaths, subject: &str) -> Result<MonitorState> {
+    match request(paths, subject, Operation::State).await? {
         ReplyResult::State(state) => Ok(state),
         ReplyResult::Accepted | ReplyResult::Error { .. } => Err(unavailable(
             subject,
@@ -223,7 +191,7 @@ pub async fn stop_monitor(
     paths: &PvPaths,
     subject: &str,
     stop: MonitorStop,
-) -> Result<MonitorState, DaemonError> {
+) -> Result<MonitorState> {
     request(paths, subject, Operation::Stop(stop)).await?;
 
     loop {
@@ -237,7 +205,7 @@ pub async fn stop_monitor(
 
 /// Releases the monitor of `subject` once its runtime has exited and its cleanup is complete.
 /// The monitor removes its own records before it exits; its reservation proves it has exited.
-pub async fn release_monitor(paths: &PvPaths, subject: &str) -> Result<(), DaemonError> {
+pub async fn release_monitor(paths: &PvPaths, subject: &str) -> Result<()> {
     request(paths, subject, Operation::Release).await?;
     drop(wait_for_reservation(paths, subject).await?);
 
@@ -247,7 +215,7 @@ pub async fn release_monitor(paths: &PvPaths, subject: &str) -> Result<(), Daemo
 /// Recovers after the monitor of `subject` died: stops its runtime if the runtime is exactly the
 /// recorded process, then removes the records. A live monitor holds its reservation, so this
 /// refuses to touch it.
-pub async fn recover_monitor(paths: &PvPaths, subject: &str) -> Result<(), DaemonError> {
+pub async fn recover_monitor(paths: &PvPaths, subject: &str) -> Result<()> {
     let reservation = MonitorReservation::acquire(paths, subject)
         .map_err(|error| reservation_error(subject, error))?;
     let result = recover_reserved(paths, subject).await;
@@ -256,7 +224,7 @@ pub async fn recover_monitor(paths: &PvPaths, subject: &str) -> Result<(), Daemo
     result
 }
 
-async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<(), DaemonError> {
+async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<()> {
     let Some(record) = read_record(paths, subject)? else {
         return remove_monitor_dir(paths, subject);
     };
@@ -291,7 +259,7 @@ async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<(), DaemonEr
 /// It needs no request to the monitor: an identity lookup never finds a process that has exited,
 /// and the monitor reaps its runtime only after recording the exit. So `Some` means the monitor
 /// is alive and its runtime has not exited.
-pub fn live_runtime(paths: &PvPaths, subject: &str) -> Result<Option<LiveRuntime>, DaemonError> {
+pub fn live_runtime(paths: &PvPaths, subject: &str) -> Result<Option<LiveRuntime>> {
     let Some(record) = read_record(paths, subject)? else {
         return Ok(None);
     };
@@ -306,23 +274,20 @@ pub fn live_runtime(paths: &PvPaths, subject: &str) -> Result<Option<LiveRuntime
 }
 
 /// The instance that `subject`'s published monitor record names, whether or not it still runs.
-pub fn recorded_monitor_instance(
-    paths: &PvPaths,
-    subject: &str,
-) -> Result<Option<String>, DaemonError> {
+pub fn recorded_monitor_instance(paths: &PvPaths, subject: &str) -> Result<Option<String>> {
     Ok(read_record(paths, subject)?.map(|record| record.instance))
 }
 
 /// Whether `subject`'s published monitor record was written during an earlier boot, so nothing it
 /// names can still run.
-pub fn monitor_from_earlier_boot(paths: &PvPaths, subject: &str) -> Result<bool, DaemonError> {
+pub fn monitor_from_earlier_boot(paths: &PvPaths, subject: &str) -> Result<bool> {
     let current_boot = platform::current_boot_session_id()?;
 
     Ok(read_record(paths, subject)?.is_some_and(|record| record.boot_session_id != current_boot))
 }
 
 /// The subjects of every monitor that has published its record.
-pub fn recorded_monitor_subjects(paths: &PvPaths) -> Result<Vec<String>, DaemonError> {
+pub fn recorded_monitor_subjects(paths: &PvPaths) -> Result<Vec<String>> {
     let directories = match fs::read_dir_paths(&paths.monitors()) {
         Ok(directories) => directories,
         Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -345,12 +310,12 @@ pub fn recorded_monitor_subjects(paths: &PvPaths) -> Result<Vec<String>, DaemonE
     Ok(subjects)
 }
 
-fn process_matches(process: RecordedProcess) -> Result<bool, DaemonError> {
+fn process_matches(process: RecordedProcess) -> Result<bool> {
     Ok(platform::inspect_process_start_identity(process.pid)? == Some(process.start_identity))
 }
 
 #[expect(
-    clippy::disallowed_types,
+    clippy::disallowed_methods,
     reason = "the monitor controller owns spawning monitor processes"
 )]
 fn spawn_monitor(
@@ -359,7 +324,7 @@ fn spawn_monitor(
     reservation: &MonitorReservation,
     monitor_end: StdUnixStream,
     listeners: Option<&GatewayListeners>,
-) -> Result<tokio::process::Child, DaemonError> {
+) -> Result<tokio::process::Child> {
     let mut command = tokio::process::Command::new(executable);
     command
         .arg(MONITOR_RUN_COMMAND)
@@ -389,9 +354,9 @@ fn spawn_monitor(
 
 async fn complete_startup(
     stream: StdUnixStream,
-    request: &StartRequest,
-) -> Result<MonitorState, DaemonError> {
-    let subject = &request.start.subject;
+    request: &Message<MonitorStart>,
+) -> Result<MonitorState> {
+    let subject = &request.body.subject;
     stream.set_nonblocking(true)?;
     let mut startup = transport(UnixStream::from_std(stream)?);
     write_line(&mut startup, request).await?;
@@ -408,7 +373,7 @@ async fn complete_startup(
         ));
     }
 
-    match reply.result {
+    match reply.body {
         ReplyResult::State(state) => Ok(state),
         ReplyResult::Error { message, .. } => Err(startup_failed(subject, message)),
         ReplyResult::Accepted => Err(startup_failed(
@@ -419,12 +384,8 @@ async fn complete_startup(
 }
 
 /// Sends `operation` to the monitor of `subject` after proving the socket is served by the
-/// recorded monitor process, from this boot, and returns its record with the reply.
-async fn request(
-    paths: &PvPaths,
-    subject: &str,
-    operation: Operation,
-) -> Result<(MonitorRecord, ReplyResult), DaemonError> {
+/// recorded monitor process from this boot.
+async fn request(paths: &PvPaths, subject: &str, operation: Operation) -> Result<ReplyResult> {
     let record = read_record(paths, subject)?
         .ok_or_else(|| unavailable(subject, "no monitor is recorded"))?;
     let socket = monitor_socket(paths, subject)?;
@@ -439,23 +400,19 @@ async fn request(
         ));
     }
     let mut connection = transport(stream);
-    let request = Request {
-        version: PROTOCOL_VERSION,
-        instance: record.instance.clone(),
-        operation,
-    };
+    let request = Message::new(record.instance, operation);
     write_line(&mut connection, &request).await?;
     let reply = clock::timeout(&REQUEST_TIMEOUT, read_reply(&mut connection))
         .await
         .map_err(|_elapsed| unavailable(subject, "the monitor did not reply"))??
         .ok_or_else(|| unavailable(subject, "the monitor closed the connection"))?;
-    if reply.version != PROTOCOL_VERSION || reply.instance != record.instance {
+    if reply.version != PROTOCOL_VERSION || reply.instance != request.instance {
         return Err(unavailable(
             subject,
             "the reply came from another protocol version or instance",
         ));
     }
-    if let ReplyResult::Error { kind, message } = reply.result {
+    if let ReplyResult::Error { kind, message } = reply.body {
         return Err(DaemonError::MonitorRejected {
             subject: subject.to_owned(),
             kind,
@@ -463,10 +420,10 @@ async fn request(
         });
     }
 
-    Ok((record, reply.result))
+    Ok(reply.body)
 }
 
-fn peer_is_monitor(stream: &UnixStream, record: &MonitorRecord) -> Result<bool, DaemonError> {
+fn peer_is_monitor(stream: &UnixStream, record: &MonitorRecord) -> Result<bool> {
     let credentials = stream.peer_cred()?;
     let peer_pid = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
 
@@ -479,7 +436,7 @@ fn peer_is_monitor(stream: &UnixStream, record: &MonitorRecord) -> Result<bool, 
 
 async fn read_reply(
     connection: &mut DaemonTransport<UnixStream>,
-) -> Result<Option<Reply>, DaemonError> {
+) -> Result<Option<Message<ReplyResult>>> {
     let Some(line) = connection.next().await else {
         return Ok(None);
     };
@@ -489,10 +446,7 @@ async fn read_reply(
     )?))
 }
 
-async fn wait_for_reservation(
-    paths: &PvPaths,
-    subject: &str,
-) -> Result<MonitorReservation, DaemonError> {
+async fn wait_for_reservation(paths: &PvPaths, subject: &str) -> Result<MonitorReservation> {
     let deadline = Deadline::after(&RELEASE_TIMEOUT);
 
     loop {
@@ -509,11 +463,10 @@ async fn wait_for_reservation(
 /// Runs a monitor: `pv monitor:run`. Its stdin is the reservation and its stdout the startup
 /// socket. Returns once a controller releases it, or the lifeline closes and the runtime is
 /// cleaned up.
-pub fn run_monitor_blocking(paths: PvPaths, hooks: MonitorHooks) -> Result<(), DaemonError> {
-    platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
+pub fn run_monitor_blocking(paths: PvPaths, hooks: MonitorHooks) -> Result<()> {
     // A session of its own, so a signal for the controller's group or terminal never reaches it.
     rustix::process::setsid().map_err(io::Error::from)?;
-    let runtime = build_runtime()?;
+    let runtime = platform::current_thread_runtime()?;
     let result = runtime.block_on(run_monitor(&paths, &hooks));
     // A held rotation or the lifeline reader must not keep the monitor alive.
     runtime.shutdown_background();
@@ -521,7 +474,7 @@ pub fn run_monitor_blocking(paths: PvPaths, hooks: MonitorHooks) -> Result<(), D
     result
 }
 
-async fn run_monitor(paths: &PvPaths, hooks: &MonitorHooks) -> Result<(), DaemonError> {
+async fn run_monitor(paths: &PvPaths, hooks: &MonitorHooks) -> Result<()> {
     let startup = StdUnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
     startup.set_nonblocking(true)?;
     let mut startup = transport(UnixStream::from_std(startup)?);
@@ -536,40 +489,33 @@ async fn run_monitor(paths: &PvPaths, hooks: &MonitorHooks) -> Result<(), Daemon
                 "the controller closed before sending a startup request",
             )
         })?;
-    let request: StartRequest = serde_json::from_str(&line.map_err(ProtocolError::from)?)?;
+    let request: Message<MonitorStart> = serde_json::from_str(&line.map_err(ProtocolError::from)?)?;
 
-    let monitor = match start_runtime(paths, hooks, &request).await {
-        Ok(monitor) => monitor,
-        Err(error) => {
-            let message = match &error {
+    let monitor = start_runtime(paths, hooks, &request).await;
+    let result = match &monitor {
+        Ok(monitor) => ReplyResult::State(monitor.state()),
+        Err(error) => ReplyResult::Error {
+            kind: MonitorErrorKind::StartupFailed,
+            message: match error {
                 DaemonError::MonitorStartupFailed { message, .. } => message.clone(),
                 error => error.to_string(),
-            };
-            let reply = Reply::new(
-                &request.instance,
-                ReplyResult::Error {
-                    kind: MonitorErrorKind::StartupFailed,
-                    message,
-                },
-            );
-            let _reply_result = write_line(&mut startup, &reply).await;
-            return Err(error);
-        }
+            },
+        },
     };
-    let reply = Reply::new(&request.instance, ReplyResult::State(monitor.state()));
-    // The runtime is running: keep supervising it even if the controller has gone.
+    let reply = Message::new(request.instance, result);
+    // Keep supervising a started runtime even if the controller has gone.
     let _reply_result = write_line(&mut startup, &reply).await;
     drop(startup);
 
-    monitor.run(hooks).await
+    monitor?.run(hooks).await
 }
 
 async fn start_runtime(
     paths: &PvPaths,
     hooks: &MonitorHooks,
-    request: &StartRequest,
-) -> Result<Monitor, DaemonError> {
-    let start = &request.start;
+    request: &Message<MonitorStart>,
+) -> Result<Monitor> {
+    let start = &request.body;
     let subject = &start.subject;
     if request.version != PROTOCOL_VERSION {
         return Err(startup_failed(
@@ -583,7 +529,7 @@ async fn start_runtime(
     let reservation =
         MonitorReservation::adopt(paths, subject, io::stdin().as_fd().try_clone_to_owned()?)?;
     let socket = monitor_socket(paths, subject)?;
-    let log = fs::open_private_log_file(&start.log_path)?;
+    let log = fs::open_private_append_file(&start.log_path)?;
     let lifeline = start
         .lifeline_fd
         .or(hooks.lifeline_fd)
@@ -628,17 +574,14 @@ type SupervisedGate = (
 async fn supervise_gate(
     paths: &PvPaths,
     hooks: &MonitorHooks,
-    request: &StartRequest,
+    request: &Message<MonitorStart>,
     pid: u32,
     gate: StdUnixStream,
     socket: &Utf8Path,
     gate_program: &Path,
-) -> Result<SupervisedGate, DaemonError> {
-    let start = &request.start;
+) -> Result<SupervisedGate> {
+    let start = &request.body;
     let subject = &start.subject;
-    #[cfg(target_os = "macos")]
-    let process_watch = ProcessExitWatch::with_exec(pid)?;
-    #[cfg(target_os = "linux")]
     let process_watch = ProcessExitWatch::new(pid)?;
     // Process notifications are readable; kqueue cannot be registered as writable.
     let mut watch = AsyncFd::with_interest(process_watch, Interest::READABLE)?;
@@ -693,7 +636,7 @@ async fn confirm_exec(
     subject: &str,
     _pid: u32,
     _gate_program: &Path,
-) -> Result<ProcessEvents, DaemonError> {
+) -> Result<ProcessEvents> {
     let mut gate_open = true;
 
     loop {
@@ -730,7 +673,7 @@ async fn confirm_exec(
     subject: &str,
     pid: u32,
     gate_program: &Path,
-) -> Result<ProcessEvents, DaemonError> {
+) -> Result<ProcessEvents> {
     if let Some(line) = gate.next().await {
         let line = line.map_err(ProtocolError::from)?;
         return Err(startup_failed(subject, failure_message(&line)));
@@ -744,7 +687,7 @@ async fn confirm_exec(
     // caller's timeout; the gate's own name remains inconclusive.
     // ponytail: same-name runtimes fail closed; kernel exec events would remove this limit.
     loop {
-        let exit = watch.get_mut().try_exit_status()?;
+        let exit = watch.get_mut().try_events()?.exit;
         let runtime_name = platform::inspect_process_comm(pid)?.ok_or_else(|| {
             DaemonError::MissingProcessIdentity {
                 name: "runtime gate".to_owned(),
@@ -778,7 +721,7 @@ fn failure_message(line: &str) -> String {
     )
 }
 
-async fn next_events(watch: &mut AsyncFd<ProcessExitWatch>) -> Result<ProcessEvents, DaemonError> {
+async fn next_events(watch: &mut AsyncFd<ProcessExitWatch>) -> Result<ProcessEvents> {
     loop {
         let mut ready = watch.readable_mut().await?;
         let events = ready.get_inner_mut().try_events()?;
@@ -802,18 +745,15 @@ async fn abandon_gate(paths: &PvPaths, subject: &str, pid: u32) {
 }
 
 #[expect(
-    clippy::disallowed_types,
-    reason = "the monitor spawns its gate with std, so no Tokio waiter can reap the runtime"
-)]
-#[expect(
     clippy::disallowed_methods,
-    reason = "the gate is this same monitor executable"
+    clippy::disallowed_types,
+    reason = "the monitor passes its open log to its own executable and uses std so no Tokio waiter can reap the runtime"
 )]
 fn spawn_gate(
     start: &MonitorStart,
     log: &std::fs::File,
     gate_end: StdUnixStream,
-) -> Result<(u32, PathBuf), DaemonError> {
+) -> Result<(u32, PathBuf)> {
     let gate_program = std::env::current_exe()?;
     let mut command = std::process::Command::new(&gate_program);
     command
@@ -822,9 +762,7 @@ fn spawn_gate(
         .stdin(OwnedFd::from(gate_end))
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?);
-    for key in PHP_INI_ENVIRONMENT_KEYS {
-        command.env_remove(key);
-    }
+    clear_inherited_php_ini(&mut command);
     command.envs(&start.private_environment);
 
     // Dropping the std child neither waits for nor kills it.
@@ -834,8 +772,7 @@ fn spawn_gate(
 /// Starts the runtime: `pv monitor:gate`. Its stdin is the monitor's gate socket. It waits for
 /// the monitor's permission, then execs the runtime, so the runtime keeps this process's pid and
 /// birth identity. Returns only if it cannot.
-pub fn run_monitor_gate(hooks: &MonitorHooks) -> Result<(), DaemonError> {
-    platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
+pub fn run_monitor_gate(hooks: &MonitorHooks) -> Result<()> {
     let mut socket = StdUnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut line = String::new();
     BufReader::new(&socket).read_line(&mut line)?;
@@ -849,24 +786,16 @@ pub fn run_monitor_gate(hooks: &MonitorHooks) -> Result<(), DaemonError> {
     let permission: GatePermission = serde_json::from_str(&line)?;
     pause_blocking(hooks, MonitorPause::GateAfterPermission);
 
-    let error = runtime_command(&permission).exec();
+    let error = std::process::Command::new(&permission.command)
+        .args(&permission.arguments)
+        .stdin(Stdio::null())
+        .exec();
     let failure = GateFailure {
         message: format!("cannot start {}: {error}", permission.command),
     };
     let _report_result = writeln!(socket, "{}", serde_json::to_string(&failure)?);
 
     Err(error.into())
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "the gate replaces itself with the runtime"
-)]
-fn runtime_command(permission: &GatePermission) -> std::process::Command {
-    let mut command = std::process::Command::new(&permission.command);
-    command.args(&permission.arguments).stdin(Stdio::null());
-
-    command
 }
 
 /// A running monitor's view of its runtime.
@@ -888,15 +817,15 @@ struct Monitor {
     cleanup: MonitorCleanup,
     /// Whether the stop executor proved the group empty, before the exit event arrived.
     stopped: bool,
-    executor: Option<JoinHandle<Result<(), DaemonError>>>,
-    rotation: Option<JoinHandle<Result<(), DaemonError>>>,
+    executor: Option<JoinHandle<Result<()>>>,
+    rotation: Option<JoinHandle<Result<()>>>,
     log_rotation_error: Option<String>,
 }
 
 enum Command {
     State(oneshot::Sender<MonitorState>),
     Stop(MonitorStop),
-    Release(oneshot::Sender<Result<(), String>>),
+    Release(oneshot::Sender<std::result::Result<(), String>>),
     Exit,
 }
 
@@ -913,7 +842,7 @@ impl Monitor {
         }
     }
 
-    async fn run(mut self, hooks: &MonitorHooks) -> Result<(), DaemonError> {
+    async fn run(mut self, hooks: &MonitorHooks) -> Result<()> {
         let (commands, mut requests) = mpsc::channel(16);
         let mut lifeline = self.lifeline.take().map(watch_lifeline).transpose()?;
         let mut self_release = false;
@@ -944,12 +873,13 @@ impl Monitor {
                 }
             }
 
+            let watch = self.watch.as_mut().map(next_events);
             tokio::select! {
-                events = next_optional_events(&mut self.watch) => self.observe(events?, hooks),
+                Some(events) = OptionFuture::from(watch) => self.observe(events?, hooks),
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, _address)) => {
                         let instance = self.record.instance.clone();
-                        tokio::spawn(serve_connection(stream, instance, commands.clone()));
+                        tokio::spawn(answer(stream, instance, commands.clone()));
                     }
                     // A persistent failure such as EMFILE stays ready; don't spin on it.
                     Err(_error) => clock::poll(ACCEPT_ERROR_BACKOFF).await,
@@ -970,11 +900,11 @@ impl Monitor {
                         return remove_monitor_dir(&self.paths, &self.record.subject);
                     }
                 },
-                stopped = join_optional(&mut self.executor) => {
+                Some(stopped) = OptionFuture::from(self.executor.as_mut()) => {
                     self.executor = None;
-                    self.finish_stop(stopped, hooks);
+                    self.finish_stop(stopped.map_err(DaemonError::from).flatten(), hooks);
                 }
-                () = lifeline_closed(&mut lifeline) => {
+                Some(_) = OptionFuture::from(lifeline.as_mut()) => {
                     lifeline = None;
                     self_release = true;
                     self.start_cleanup(self.record.fallback_stop);
@@ -989,9 +919,10 @@ impl Monitor {
                         Err(error) => self.log_rotation_error = Some(error.to_string()),
                     }
                 }
-                rotated = join_optional(&mut self.rotation) => {
+                Some(rotated) = OptionFuture::from(self.rotation.as_mut()) => {
                     self.rotation = None;
-                    self.log_rotation_error = rotated.err().map(|error| error.to_string());
+                    let result = rotated.map_err(DaemonError::from).flatten();
+                    self.log_rotation_error = result.err().map(|error| error.to_string());
                 }
             }
         }
@@ -1045,7 +976,7 @@ impl Monitor {
         }));
     }
 
-    fn finish_stop(&mut self, stopped: Result<(), DaemonError>, hooks: &MonitorHooks) {
+    fn finish_stop(&mut self, stopped: Result<()>, hooks: &MonitorHooks) {
         if stopped.is_err() {
             self.cleanup = MonitorCleanup::Unproven;
             return;
@@ -1069,7 +1000,7 @@ impl Monitor {
         };
     }
 
-    fn releasable(&self) -> Result<(), String> {
+    fn releasable(&self) -> std::result::Result<(), String> {
         if self.exit.is_some() && self.cleanup == MonitorCleanup::Complete {
             return Ok(());
         }
@@ -1077,10 +1008,7 @@ impl Monitor {
         Err("the runtime has not exited with its cleanup complete".to_owned())
     }
 
-    fn start_rotation(
-        &self,
-        hooks: &MonitorHooks,
-    ) -> Result<JoinHandle<Result<(), DaemonError>>, DaemonError> {
+    fn start_rotation(&self, hooks: &MonitorHooks) -> Result<JoinHandle<Result<()>>> {
         let log = self.log.try_clone()?;
         let path = self.record.log_path.clone();
         let threshold = hooks.rotation_bytes.unwrap_or(rotation::ROTATION_BYTES);
@@ -1094,15 +1022,11 @@ impl Monitor {
     }
 }
 
-async fn serve_connection(stream: UnixStream, instance: String, commands: mpsc::Sender<Command>) {
-    let _answer_result = answer(stream, &instance, &commands).await;
-}
-
 async fn answer(
     stream: UnixStream,
-    instance: &str,
-    commands: &mpsc::Sender<Command>,
-) -> Result<(), DaemonError> {
+    instance: String,
+    commands: mpsc::Sender<Command>,
+) -> Result<()> {
     if stream.peer_cred()?.uid() != rustix::process::getuid().as_raw() {
         return Ok(());
     }
@@ -1117,20 +1041,20 @@ async fn answer(
     };
     let line = line.map_err(ProtocolError::from)?;
     let mut released = false;
-    let result = match parse_request(&line, instance) {
+    let result = match parse_request(&line, &instance) {
         Err((kind, message)) => ReplyResult::Error { kind, message },
         Ok(Operation::State) => {
             let (reply, state) = oneshot::channel();
-            send(commands, Command::State(reply)).await?;
+            send(&commands, Command::State(reply)).await?;
             ReplyResult::State(state.await.map_err(|_closed| monitor_closing())?)
         }
         Ok(Operation::Stop(stop)) => {
-            send(commands, Command::Stop(stop)).await?;
+            send(&commands, Command::Stop(stop)).await?;
             ReplyResult::Accepted
         }
         Ok(Operation::Release) => {
             let (reply, releasable) = oneshot::channel();
-            send(commands, Command::Release(reply)).await?;
+            send(&commands, Command::Release(reply)).await?;
             match releasable.await.map_err(|_closed| monitor_closing())? {
                 Ok(()) => {
                     released = true;
@@ -1143,16 +1067,19 @@ async fn answer(
             }
         }
     };
-    let written = write_line(&mut connection, &Reply::new(instance, result)).await;
+    let written = write_line(&mut connection, &Message::new(instance, result)).await;
     if released {
-        send(commands, Command::Exit).await?;
+        send(&commands, Command::Exit).await?;
     }
     written?;
 
     Ok(())
 }
 
-fn parse_request(line: &str, instance: &str) -> Result<Operation, (MonitorErrorKind, String)> {
+fn parse_request(
+    line: &str,
+    instance: &str,
+) -> std::result::Result<Operation, (MonitorErrorKind, String)> {
     let invalid = |error: serde_json::Error| (MonitorErrorKind::InvalidRequest, error.to_string());
     let header: RequestHeader = serde_json::from_str(line).map_err(invalid)?;
     if header.version != PROTOCOL_VERSION {
@@ -1170,12 +1097,11 @@ fn parse_request(line: &str, instance: &str) -> Result<Operation, (MonitorErrorK
             "the request names another monitor instance".to_owned(),
         ));
     }
-    let request: Request = serde_json::from_str(line).map_err(invalid)?;
-
-    Ok(request.operation)
+    let request: Message<Operation> = serde_json::from_str(line).map_err(invalid)?;
+    Ok(request.body)
 }
 
-async fn send(commands: &mpsc::Sender<Command>, command: Command) -> Result<(), DaemonError> {
+async fn send(commands: &mpsc::Sender<Command>, command: Command) -> Result<()> {
     commands
         .send(command)
         .await
@@ -1186,34 +1112,7 @@ fn monitor_closing() -> DaemonError {
     io::Error::other("the monitor is shutting down").into()
 }
 
-async fn next_optional_events(
-    watch: &mut Option<AsyncFd<ProcessExitWatch>>,
-) -> Result<ProcessEvents, DaemonError> {
-    match watch {
-        Some(watch) => next_events(watch).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn join_optional(
-    handle: &mut Option<JoinHandle<Result<(), DaemonError>>>,
-) -> Result<(), DaemonError> {
-    match handle {
-        Some(handle) => handle.await?,
-        None => std::future::pending().await,
-    }
-}
-
-async fn lifeline_closed(lifeline: &mut Option<oneshot::Receiver<()>>) {
-    match lifeline {
-        Some(closed) => {
-            let _closed_result = closed.await;
-        }
-        None => std::future::pending().await,
-    }
-}
-
-fn open_lifeline(fd: i32) -> Result<io::PipeReader, DaemonError> {
+fn open_lifeline(fd: i32) -> Result<io::PipeReader> {
     if fd > 2
         && let Ok(lifeline) = fs::open_inherited_pipe(fd)
     {
@@ -1227,7 +1126,7 @@ fn open_lifeline(fd: i32) -> Result<io::PipeReader, DaemonError> {
     .into())
 }
 
-fn watch_lifeline(mut lifeline: io::PipeReader) -> Result<oneshot::Receiver<()>, DaemonError> {
+fn watch_lifeline(mut lifeline: io::PipeReader) -> Result<oneshot::Receiver<()>> {
     let (closed, receiver) = oneshot::channel();
     std::thread::Builder::new()
         .name("pv-monitor-lifeline".to_owned())
@@ -1247,7 +1146,7 @@ async fn pause(hooks: &MonitorHooks, point: MonitorPause) {
     if let Some((reached, resume)) = pause_files(hooks, point) {
         announce(&reached);
         for _poll in 0..PAUSE_POLLS {
-            if fs::path_exists(&resume) {
+            if resume.exists() {
                 return;
             }
             clock::poll(POLL_INTERVAL).await;
@@ -1260,7 +1159,7 @@ fn pause_blocking(hooks: &MonitorHooks, point: MonitorPause) {
     if let Some((reached, resume)) = pause_files(hooks, point) {
         announce(&reached);
         for _poll in 0..PAUSE_POLLS {
-            if fs::path_exists(&resume) {
+            if resume.exists() {
                 return;
             }
             clock::poll_blocking(POLL_INTERVAL);
@@ -1294,7 +1193,7 @@ impl From<ExitStatus> for MonitorExit {
     }
 }
 
-fn recorded_process(pid: u32) -> Result<RecordedProcess, DaemonError> {
+fn recorded_process(pid: u32) -> Result<RecordedProcess> {
     let start_identity = platform::inspect_process_start_identity(pid)?.ok_or_else(|| {
         DaemonError::MissingProcessIdentity {
             name: "monitor".to_owned(),
@@ -1308,7 +1207,7 @@ fn recorded_process(pid: u32) -> Result<RecordedProcess, DaemonError> {
     })
 }
 
-fn monitor_socket(paths: &PvPaths, subject: &str) -> Result<Utf8PathBuf, DaemonError> {
+fn monitor_socket(paths: &PvPaths, subject: &str) -> Result<Utf8PathBuf> {
     let path = paths.monitor_dir(subject).join(SOCKET_FILE);
     if path.as_str().len() > SOCKET_PATH_LIMIT {
         return Err(DaemonError::MonitorSocketPathTooLong {
@@ -1324,53 +1223,33 @@ fn record_path(paths: &PvPaths, subject: &str) -> Utf8PathBuf {
     paths.monitor_dir(subject).join(RECORD_FILE)
 }
 
-fn read_record(paths: &PvPaths, subject: &str) -> Result<Option<MonitorRecord>, DaemonError> {
+fn read_record(paths: &PvPaths, subject: &str) -> Result<Option<MonitorRecord>> {
     read_record_at(record_path(paths, subject))
 }
 
 /// The monitor record at `path`, refusing one written under another protocol version: its
 /// identities and stop policy may not mean what this version reads them as.
-fn read_record_at(path: Utf8PathBuf) -> Result<Option<MonitorRecord>, DaemonError> {
-    match fs::read_bytes(&path) {
-        Ok(content) => {
-            let corrupt = |source| DaemonError::CorruptMonitorRecord {
-                path: path.clone(),
-                source,
-            };
-            let record: serde_json::Value = serde_json::from_slice(&content).map_err(corrupt)?;
-            if let Some(version) = record["version"].as_u64()
-                && version != u64::from(PROTOCOL_VERSION)
-            {
-                return Err(DaemonError::IncompatibleMonitorRecord { path, version });
-            }
-
-            Ok(Some(serde_json::from_value(record).map_err(corrupt)?))
-        }
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
+fn read_record_at(path: Utf8PathBuf) -> Result<Option<MonitorRecord>> {
+    let Some(content) = pv_fs::optional(fs::read_bytes(&path))? else {
+        return Ok(None);
+    };
+    let corrupt = |source| DaemonError::CorruptMonitorRecord {
+        path: path.clone(),
+        source,
+    };
+    let record: serde_json::Value = serde_json::from_slice(&content).map_err(corrupt)?;
+    if let Some(version) = record["version"].as_u64()
+        && version != u64::from(PROTOCOL_VERSION)
+    {
+        return Err(DaemonError::IncompatibleMonitorRecord { path, version });
     }
+
+    Ok(Some(serde_json::from_value(record).map_err(corrupt)?))
 }
 
-fn remove_monitor_dir(paths: &PvPaths, subject: &str) -> Result<(), DaemonError> {
-    match fs::delete_dir_all(&paths.monitor_dir(subject)) {
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        result => Ok(result?),
-    }
-}
-
-fn new_instance() -> Result<String, DaemonError> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    let mut instance = String::with_capacity(32);
-    for byte in bytes {
-        let _write_result = write!(instance, "{byte:02x}");
-    }
-
-    Ok(instance)
+fn remove_monitor_dir(paths: &PvPaths, subject: &str) -> Result<()> {
+    fs::remove_dir_all_if_exists(&paths.monitor_dir(subject))?;
+    Ok(())
 }
 
 fn reservation_error(subject: &str, error: StateError) -> DaemonError {

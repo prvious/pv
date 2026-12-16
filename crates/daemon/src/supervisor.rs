@@ -1,25 +1,27 @@
 use std::collections::BTreeMap;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, future::Future, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use futures_util::{Stream, StreamExt, stream};
-use platform::PlatformCapability;
+use futures_util::future::BoxFuture;
 use platform::clock::{self, Deadline, Limit};
-#[cfg(unix)]
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use state::{MonitorReservation, PvPaths, StateError, fs};
+use state::{MonitorReservation, PvPaths, fs, timestamp};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::monitor::{self, MonitorCleanup, MonitorExit, MonitorStart, MonitorState, MonitorStop};
-use crate::{DaemonError, structured_log};
+use crate::monitor::{
+    self, LiveRuntime, MonitorCleanup, MonitorExit, MonitorStart, MonitorState, MonitorStop,
+};
+use crate::{DaemonError, Result, structured_log};
 
+const ADMIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// The most one readiness probe may take before PV counts it as failed and probes again.
 pub const READINESS_PROBE_TIMEOUT: Limit = Limit::new("readiness probe", Duration::from_secs(1));
@@ -30,7 +32,6 @@ const MONITOR_STOP_MARGIN: Duration = Duration::from_secs(5);
 const POSTGRES_IMMEDIATE_SHUTDOWN_GRACE: Limit =
     Limit::new("PostgreSQL immediate shutdown", Duration::from_secs(10));
 /// How long a process group gets to exit after SIGKILL.
-#[cfg(unix)]
 const PROCESS_GROUP_KILL_TIMEOUT: Limit = Limit::new("process group kill", Duration::from_secs(1));
 const PRIVATE_ENVIRONMENT_REDACTION: &str = "<redacted>";
 const PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX: &str = "sha256:v1:";
@@ -50,13 +51,6 @@ pub enum StopSignal {
     /// shutdown. PostgreSQL's SIGINT is its fast shutdown: it disconnects clients and still writes
     /// a shutdown checkpoint.
     Interrupt,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProcessSignal {
-    #[cfg(unix)]
-    Stop(StopSignal),
-    Kill,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -112,11 +106,6 @@ impl fmt::Debug for PrivateEnvironmentDebug<'_> {
     }
 }
 
-#[derive(Debug)]
-pub struct ProcessSupervisor {
-    paths: PvPaths,
-}
-
 /// A runtime this supervisor has just started under a monitor.
 pub struct ManagedProcess {
     paths: PvPaths,
@@ -125,8 +114,6 @@ pub struct ManagedProcess {
     start_identity: Option<platform::ProcessStartIdentity>,
     subject: String,
     instance: String,
-    log_path: Utf8PathBuf,
-    metadata_path: Utf8PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,33 +128,32 @@ pub(crate) enum RecordedConfigFingerprint {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnedRuntime {
     paths: PvPaths,
-    pid: u32,
     subject: String,
-    instance: String,
+    live: LiveRuntime,
     command: Utf8PathBuf,
     replacement_required: bool,
     applied_config_fingerprint: Option<String>,
     desired_config_fingerprint: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AdoptedProcess {
-    owned: OwnedRuntime,
+pub struct AdminProbe {
+    name: String,
+    check: Box<dyn Fn() -> BoxFuture<'static, Result<()>> + Send + Sync>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+impl fmt::Debug for AdminProbe {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.name)
+    }
+}
+
+#[derive(Debug)]
 pub enum ReadinessCheck {
+    /// A resource admin operation can use the whole startup budget.
+    Admin(AdminProbe),
     Tcp {
         host: String,
         port: u16,
-    },
-    GatewayHttps {
-        http_host: String,
-        http_port: u16,
-        https_host: String,
-        https_port: u16,
-        server_name: String,
-        ca_certificate_path: Utf8PathBuf,
     },
     GatewayIdentity {
         http_host: String,
@@ -228,390 +214,321 @@ struct RuntimeMetadata {
     started_at: String,
 }
 
-impl ProcessSupervisor {
-    pub fn new(paths: PvPaths) -> Self {
-        Self { paths }
-    }
+/// Starts `spec`'s runtime under a new monitor, run by the installed `pv`, and records it.
+pub async fn start(paths: &PvPaths, spec: &ProcessSpec) -> Result<ManagedProcess> {
+    start_with_listeners(paths, spec, None).await
+}
 
-    /// Starts `spec`'s runtime under a new monitor, run by the installed `pv`, and records it.
-    pub async fn start(&self, spec: ProcessSpec) -> Result<ManagedProcess, DaemonError> {
-        self.start_with_listeners(spec, None).await
-    }
+/// Starts the Gateway as [`start`] does, serving `listeners` at descriptors
+/// 3 and 4.
+pub async fn start_gateway(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+    listeners: &platform::GatewayListeners,
+) -> Result<ManagedProcess> {
+    start_with_listeners(paths, spec, Some(listeners)).await
+}
 
-    /// Starts the Gateway as [`ProcessSupervisor::start`] does, serving `listeners` at descriptors
-    /// 3 and 4.
-    pub async fn start_gateway(
-        &self,
-        spec: ProcessSpec,
-        listeners: &platform::GatewayListeners,
-    ) -> Result<ManagedProcess, DaemonError> {
-        self.start_with_listeners(spec, Some(listeners)).await
-    }
-
-    async fn start_with_listeners(
-        &self,
-        spec: ProcessSpec,
-        listeners: Option<&platform::GatewayListeners>,
-    ) -> Result<ManagedProcess, DaemonError> {
-        require_process_containment()?;
-        state::fs::ensure_layout(&self.paths)?;
-        let subject = monitor_subject(&self.paths, &spec.metadata_path)?;
-        let stop = stop_policy(&spec.resource_name);
-        // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
-        self.stop_subject(&spec.metadata_path, stop.signal, stop.grace())
-            .await?;
-        if let Some(track) = subject.strip_prefix("resources/postgres/") {
-            let _reservation = MonitorReservation::acquire(&self.paths, &subject)?;
-            let data = self.paths.resource_data_dir("postgres", track);
-            match read_postgres_lock(&data)? {
-                Some(PostgresLock::EarlierBoot(path)) => {
-                    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-                    fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
-                }
-                Some(PostgresLock::Live(path)) => {
-                    return Err(DaemonError::UnprovenPostgresLock { path });
-                }
-                // Postgres handles stale locks and checks for surviving backends on startup.
-                Some(PostgresLock::Stale) | None => {}
+async fn start_with_listeners(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+    listeners: Option<&platform::GatewayListeners>,
+) -> Result<ManagedProcess> {
+    state::fs::ensure_layout(paths)?;
+    let subject = monitor_subject(paths, &spec.metadata_path)?;
+    // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
+    stop_subject(paths, &spec.metadata_path).await?;
+    if let Some(track) = subject.strip_prefix("resources/postgres/") {
+        let _reservation = MonitorReservation::acquire(paths, &subject)?;
+        let data = paths.resource_data_dir("postgres", track);
+        match read_postgres_lock(&data)? {
+            Some(PostgresLock::EarlierBoot(path)) => {
+                let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+                fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
             }
+            Some(PostgresLock::Live(path)) => {
+                return Err(DaemonError::UnprovenPostgresLock { path });
+            }
+            // Postgres handles stale locks and checks for surviving backends on startup.
+            Some(PostgresLock::Stale) | None => {}
         }
-
-        let state = monitor::start_monitor_with_listeners(
-            &self.paths,
-            &self.paths.active_pv_binary(),
-            MonitorStart {
-                subject: subject.clone(),
-                command: spec.command.clone(),
-                arguments: spec.arguments.clone(),
-                private_environment: spec.private_environment.clone(),
-                log_path: spec.log_path.clone(),
-                fallback_stop: stop,
-                lifeline_fd: None,
-            },
-            listeners,
-        )
-        .await?;
-        let instance =
-            monitor::recorded_monitor_instance(&self.paths, &subject)?.ok_or_else(|| {
-                DaemonError::MonitorUnavailable {
-                    subject: subject.clone(),
-                    reason: "the monitor published no record".to_owned(),
-                }
-            })?;
-        let process = ManagedProcess {
-            paths: self.paths.clone(),
-            pid: state.runtime_pid,
-            start_identity: platform::inspect_process_start_identity(state.runtime_pid)?,
-            subject,
-            instance,
-            log_path: spec.log_path.clone(),
-            metadata_path: spec.metadata_path.clone(),
-        };
-        if let Err(error) = write_runtime_metadata(&spec, process.pid, &process.instance) {
-            let _stop_result = stop_monitored_runtime(
-                &self.paths,
-                &process.subject,
-                &process.instance,
-                stop,
-                structured_log::runtime_exited,
-            )
-            .await;
-            return Err(error);
-        }
-
-        Ok(process)
     }
 
-    /// Whether a monitor for `metadata_path`'s subject still runs its runtime, recorded or not.
-    pub(crate) fn subject_runtime_is_live(
-        &self,
-        metadata_path: &Utf8Path,
-    ) -> Result<bool, DaemonError> {
-        require_process_containment()?;
-        let subject = monitor_subject(&self.paths, metadata_path)?;
-
-        Ok(monitor::live_runtime(&self.paths, &subject)?.is_some())
-    }
-
-    /// Stops `subject`'s monitored runtime for disable or uninstall, by its usual stop. Postgres
-    /// counts as stopped only once it has exited 0: its backends can leave its process group,
-    /// and the postmaster exits successfully only after they have.
-    pub(crate) async fn stop_monitored_for_shutdown(
-        &self,
-        subject: &str,
-    ) -> Result<bool, DaemonError> {
-        let Some(instance) = monitor::recorded_monitor_instance(&self.paths, subject)? else {
-            return Ok(false);
-        };
-        stop_monitored_runtime(
-            &self.paths,
-            subject,
-            &instance,
-            stop_policy(subject_resource_name(subject)),
-            structured_log::shutdown_runtime_exited,
-        )
-        .await?;
-        Ok(true)
-    }
-
-    /// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
-    /// record beside it, one whose runtime has exited, and one that died. Returns whether there
-    /// was one.
-    pub async fn stop_subject(
-        &self,
-        metadata_path: &Utf8Path,
-        signal: StopSignal,
-        grace_period: Duration,
-    ) -> Result<bool, DaemonError> {
-        require_process_containment()?;
-        let subject = monitor_subject(&self.paths, metadata_path)?;
-        let blocked = |source| DaemonError::RuntimeReplacementBlocked {
+    let state = monitor::start_monitor(
+        paths,
+        &paths.active_pv_binary(),
+        MonitorStart {
             subject: subject.clone(),
-            source: Box::new(source),
-        };
-        let Some(instance) = monitor::recorded_monitor_instance(&self.paths, &subject)? else {
-            let _reservation = MonitorReservation::acquire(&self.paths, &subject)
-                .map_err(|error| blocked(error.into()))?;
-            if let Some(instance) = monitor::recorded_monitor_instance(&self.paths, &subject)? {
-                return Err(blocked(DaemonError::MonitorUnresolved {
-                    subject: subject.clone(),
-                    instance,
-                }));
-            }
-            self.require_no_unmonitored_runtime(metadata_path, &subject)?;
-            return Ok(false);
-        };
-        stop_monitored_runtime(
-            &self.paths,
-            &subject,
-            &instance,
-            monitor_stop(signal, grace_period),
+            command: spec.command.clone(),
+            arguments: spec.arguments.clone(),
+            private_environment: spec.private_environment.clone(),
+            log_path: spec.log_path.clone(),
+            fallback_stop: stop_policy(&subject),
+            lifeline_fd: None,
+        },
+        listeners,
+    )
+    .await?;
+    let instance = monitor::recorded_monitor_instance(paths, &subject)?.ok_or_else(|| {
+        DaemonError::MonitorUnavailable {
+            subject: subject.clone(),
+            reason: "the monitor published no record".to_owned(),
+        }
+    })?;
+    let process = ManagedProcess {
+        paths: paths.clone(),
+        pid: state.runtime_pid,
+        start_identity: platform::inspect_process_start_identity(state.runtime_pid)?,
+        subject,
+        instance,
+    };
+    if let Err(error) = write_runtime_metadata(spec, process.pid, &process.instance) {
+        let _stop_result = stop_monitored_runtime(
+            paths,
+            &process.subject,
+            &process.instance,
+            None,
             structured_log::runtime_exited,
         )
-        .await
-        .map_err(blocked)?;
-        if let Some(PostgresLock::Live(path)) = self.postgres_lock(&subject)? {
-            return Err(DaemonError::UnprovenPostgresLock { path });
+        .await;
+        return Err(error);
+    }
+
+    Ok(process)
+}
+
+/// Whether a monitor for `metadata_path`'s subject still runs its runtime, recorded or not.
+pub(crate) fn subject_runtime_is_live(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<bool> {
+    let subject = monitor_subject(paths, metadata_path)?;
+
+    Ok(monitor::live_runtime(paths, &subject)?.is_some())
+}
+
+/// Stops `subject`'s monitored runtime for disable or uninstall, by its usual stop. Postgres
+/// counts as stopped only once it has exited 0: its backends can leave its process group,
+/// and the postmaster exits successfully only after they have.
+pub(crate) async fn stop_monitored_for_shutdown(paths: &PvPaths, subject: &str) -> Result<bool> {
+    let Some(instance) = monitor::recorded_monitor_instance(paths, subject)? else {
+        return Ok(false);
+    };
+    stop_monitored_runtime(
+        paths,
+        subject,
+        &instance,
+        None,
+        structured_log::shutdown_runtime_exited,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
+/// record beside it, one whose runtime has exited, and one that died. Returns whether there
+/// was one.
+pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<bool> {
+    let subject = monitor_subject(paths, metadata_path)?;
+    let blocked = |source| DaemonError::RuntimeReplacementBlocked {
+        subject: subject.clone(),
+        source: Box::new(source),
+    };
+    let Some(instance) = monitor::recorded_monitor_instance(paths, &subject)? else {
+        let _reservation =
+            MonitorReservation::acquire(paths, &subject).map_err(|error| blocked(error.into()))?;
+        if let Some(instance) = monitor::recorded_monitor_instance(paths, &subject)? {
+            return Err(blocked(DaemonError::MonitorUnresolved {
+                subject: subject.clone(),
+                instance,
+            }));
         }
-        // Failed adoption may leave unreadable metadata. The monitor has now proved the stop.
-        if subject_resource_name(&subject) == "postgres"
-            || matches!(
-                read_runtime_metadata(metadata_path),
-                Err(DaemonError::Json(_))
-            )
-        {
-            fs::remove_file_if_exists(metadata_path)?;
-        }
-
-        Ok(true)
+        require_no_unmonitored_runtime(paths, metadata_path, &subject)?;
+        return Ok(false);
+    };
+    stop_monitored_runtime(
+        paths,
+        &subject,
+        &instance,
+        None,
+        structured_log::runtime_exited,
+    )
+    .await
+    .map_err(blocked)?;
+    if let Some(PostgresLock::Live(path)) = postgres_lock(paths, &subject)? {
+        return Err(DaemonError::UnprovenPostgresLock { path });
+    }
+    // Failed adoption may leave unreadable metadata. The monitor has now proved the stop.
+    if subject_resource_name(&subject) == "postgres"
+        || matches!(
+            read_runtime_metadata(metadata_path),
+            Err(DaemonError::Json(_))
+        )
+    {
+        fs::remove_file_if_exists(metadata_path)?;
     }
 
-    pub(crate) fn require_no_unmonitored_runtime(
-        &self,
-        metadata_path: &Utf8Path,
-        subject: &str,
-    ) -> Result<(), DaemonError> {
-        if let Some(PostgresLock::Live(path)) = self.postgres_lock(subject)? {
-            return Err(DaemonError::UnprovenPostgresLock { path });
-        }
-        let pid_path = metadata_path.with_extension("pid");
-        if fs::path_entry_exists(&pid_path)? {
-            return Err(DaemonError::UnprovenUnmonitoredRuntime { path: pid_path });
-        }
-        let Some(content) = read_optional_file(metadata_path)? else {
-            return Ok(());
-        };
-        let unproven = || DaemonError::UnprovenUnmonitoredRuntime {
-            path: metadata_path.to_owned(),
-        };
-        let record: serde_json::Value = serde_json::from_str(&content).map_err(|_| unproven())?;
-        let pid = record["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .filter(|pid| *pid != 0)
-            .ok_or_else(unproven)?;
-        if platform::inspect_process_start_identity(pid)?.is_some()
-            || !process_group_has_exited(pid)?
-        {
-            return Err(unproven());
-        }
-        Ok(())
+    Ok(true)
+}
+
+pub(crate) fn require_no_unmonitored_runtime(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+    subject: &str,
+) -> Result<()> {
+    if let Some(PostgresLock::Live(path)) = postgres_lock(paths, subject)? {
+        return Err(DaemonError::UnprovenPostgresLock { path });
+    }
+    let pid_path = metadata_path.with_extension("pid");
+    if fs::path_entry_exists(&pid_path)? {
+        return Err(DaemonError::UnprovenUnmonitoredRuntime { path: pid_path });
+    }
+    let Some(content) = fs::read_optional_to_string(metadata_path)? else {
+        return Ok(());
+    };
+    let unproven = || DaemonError::UnprovenUnmonitoredRuntime {
+        path: metadata_path.to_owned(),
+    };
+    let record: serde_json::Value = serde_json::from_str(&content).map_err(|_| unproven())?;
+    let pid = record["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0)
+        .ok_or_else(unproven)?;
+    if platform::inspect_process_start_identity(pid)?.is_some() || !process_group_has_exited(pid)? {
+        return Err(unproven());
+    }
+    Ok(())
+}
+
+fn postgres_lock(paths: &PvPaths, subject: &str) -> Result<Option<PostgresLock>> {
+    let Some(track) = subject.strip_prefix("resources/postgres/") else {
+        return Ok(None);
+    };
+    read_postgres_lock(&paths.resource_data_dir("postgres", track))
+}
+
+/// The runtime `spec` describes, if its monitor still runs it as recorded.
+pub fn verify_ownership(paths: &PvPaths, spec: &ProcessSpec) -> Result<Option<OwnedRuntime>> {
+    let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
+        return Ok(None);
+    };
+    if !metadata.matches(spec) {
+        return Ok(None);
     }
 
-    fn postgres_lock(&self, subject: &str) -> Result<Option<PostgresLock>, DaemonError> {
-        let Some(track) = subject.strip_prefix("resources/postgres/") else {
-            return Ok(None);
-        };
-        read_postgres_lock(&self.paths.resource_data_dir("postgres", track))
+    owned_runtime(paths, &spec.metadata_path, metadata)
+}
+
+/// Returns recorded config identity without proving that a process is alive.
+pub(crate) fn recorded_config_fingerprint(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+) -> Result<Option<RecordedConfigFingerprint>> {
+    let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
+        return Ok(None);
+    };
+    // A record that names no monitor is incomplete.
+    if metadata.matches(spec) && metadata.monitor_instance.is_some() {
+        return Ok(metadata.recorded_config_fingerprint());
     }
 
-    /// The runtime `spec` describes, if its monitor still runs it as recorded.
-    pub fn verify_ownership(
-        &self,
-        spec: &ProcessSpec,
-    ) -> Result<Option<OwnedRuntime>, DaemonError> {
-        require_process_containment()?;
-        let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
-            return Ok(None);
-        };
-        if !metadata.matches(spec) {
-            return Ok(None);
-        }
+    // The installed artifact changed under a live runtime: prove the prior recording
+    // against its recorded spec so old applied fingerprints stay readable. Live
+    // ownership decisions still use verify_ownership against the current spec.
+    Ok(adopt_recorded(paths, &spec.metadata_path)?
+        .and_then(|runtime| runtime.applied_config_fingerprint)
+        .map(RecordedConfigFingerprint::Applied))
+}
 
-        self.owned_runtime(&spec.metadata_path, metadata)
-    }
+/// A change in the proof attached to the runtime's configuration.
+pub enum ConfigUpdate<'a> {
+    Pending(&'a str),
+    Applied(&'a str),
+    /// The load was rejected. The previous applied fingerprint may be unknown.
+    Restored(Option<&'a str>),
+}
 
-    /// Returns recorded config identity without proving that a process is alive.
-    pub(crate) fn recorded_config_fingerprint(
-        &self,
-        spec: &ProcessSpec,
-    ) -> Result<Option<RecordedConfigFingerprint>, DaemonError> {
-        let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
-            return Ok(None);
-        };
-        // A record that names no monitor is incomplete.
-        if metadata.matches(spec) && metadata.monitor_instance.is_some() {
-            return Ok(metadata.recorded_config_fingerprint());
-        }
-
-        // The installed artifact changed under a live runtime: prove the prior recording
-        // against its recorded spec so old applied fingerprints stay readable. Live
-        // ownership decisions still use verify_ownership against the current spec.
-        let Some(adopted) = self.adopt_recorded(&spec.metadata_path)? else {
-            return Ok(None);
-        };
-
-        Ok(adopted
-            .into_owned()
-            .applied_config_fingerprint()
-            .map(|fingerprint| RecordedConfigFingerprint::Applied(fingerprint.to_owned())))
-    }
-
-    pub fn mark_replacement_required(
-        &self,
-        spec: &ProcessSpec,
-        desired_config_fingerprint: &str,
-    ) -> Result<bool, DaemonError> {
-        self.set_config_application_state(spec, true, None, Some(desired_config_fingerprint))
-    }
-
-    pub fn clear_replacement_required(&self, spec: &ProcessSpec) -> Result<bool, DaemonError> {
-        self.set_config_application_state(spec, false, None, None)
-    }
-
-    pub fn record_applied_config(
-        &self,
-        spec: &ProcessSpec,
-        fingerprint: &str,
-    ) -> Result<bool, DaemonError> {
-        self.set_config_application_state(spec, false, Some(fingerprint), Some(fingerprint))
-    }
-
-    pub(crate) fn record_restored_config(
-        &self,
-        spec: &ProcessSpec,
-        fingerprint: &str,
-    ) -> Result<bool, DaemonError> {
-        self.set_config_application_state(spec, false, Some(fingerprint), None)
-    }
-
-    fn set_config_application_state(
-        &self,
-        spec: &ProcessSpec,
-        replacement_required: bool,
-        applied_config_fingerprint: Option<&str>,
-        desired_config_fingerprint: Option<&str>,
-    ) -> Result<bool, DaemonError> {
-        require_process_containment()?;
+impl ConfigUpdate<'_> {
+    pub fn record(self, paths: &PvPaths, spec: &ProcessSpec) -> Result<bool> {
         let Some(mut metadata) = read_runtime_metadata(&spec.metadata_path)? else {
             return Ok(false);
         };
         if !metadata.matches(spec)
-            || self
-                .owned_monitor(&spec.metadata_path, &metadata)?
-                .is_none()
+            || owned_monitor(paths, &spec.metadata_path, &metadata)?.is_none()
         {
             return Ok(false);
         }
 
-        metadata.replacement_required = replacement_required;
-        metadata.applied_config_fingerprint = applied_config_fingerprint.map(str::to_owned);
-        if let Some(desired_config_fingerprint) = desired_config_fingerprint {
-            metadata.desired_config_fingerprint = Some(desired_config_fingerprint.to_owned());
-        } else if metadata.desired_config_fingerprint.is_none()
-            && let Some(applied_config_fingerprint) = applied_config_fingerprint
-        {
-            metadata.desired_config_fingerprint = Some(applied_config_fingerprint.to_owned());
-        }
-        let encoded = serde_json::to_string(&metadata)?;
-        fs::write_sensitive_file(&spec.metadata_path, &encoded)?;
-
+        metadata.replacement_required = matches!(self, Self::Pending(_));
+        let applied = match self {
+            Self::Pending(desired) => {
+                metadata.desired_config_fingerprint = Some(desired.to_owned());
+                None
+            }
+            Self::Applied(fingerprint) => {
+                metadata.desired_config_fingerprint = Some(fingerprint.to_owned());
+                Some(fingerprint)
+            }
+            Self::Restored(previous) => {
+                // Keep the newer desired fingerprint so the health tick can retry it.
+                if metadata.desired_config_fingerprint.is_none() {
+                    metadata.desired_config_fingerprint = previous.map(str::to_owned);
+                }
+                previous
+            }
+        };
+        metadata.applied_config_fingerprint = applied.map(str::to_owned);
+        fs::write_sensitive_file(&spec.metadata_path, &serde_json::to_string(&metadata)?)?;
         Ok(true)
     }
+}
 
-    pub fn adopt(&self, spec: &ProcessSpec) -> Result<Option<AdoptedProcess>, DaemonError> {
-        require_process_containment()?;
-        Ok(self
-            .verify_ownership(spec)?
-            .map(|owned| AdoptedProcess { owned }))
-    }
+/// The runtime recorded at `metadata_path`, if its monitor still runs it, whatever its
+/// current spec.
+pub fn adopt_recorded(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<Option<OwnedRuntime>> {
+    let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
+        return Ok(None);
+    };
 
-    /// The runtime recorded at `metadata_path`, if its monitor still runs it, whatever its
-    /// current spec.
-    pub fn adopt_recorded(
-        &self,
-        metadata_path: &Utf8Path,
-    ) -> Result<Option<AdoptedProcess>, DaemonError> {
-        require_process_containment()?;
-        let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
-            return Ok(None);
-        };
+    owned_runtime(paths, metadata_path, metadata)
+}
 
-        Ok(self
-            .owned_runtime(metadata_path, metadata)?
-            .map(|owned| AdoptedProcess { owned }))
-    }
+fn owned_runtime(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+    metadata: RuntimeMetadata,
+) -> Result<Option<OwnedRuntime>> {
+    let Some((subject, live)) = owned_monitor(paths, metadata_path, &metadata)? else {
+        return Ok(None);
+    };
 
-    fn owned_runtime(
-        &self,
-        metadata_path: &Utf8Path,
-        metadata: RuntimeMetadata,
-    ) -> Result<Option<OwnedRuntime>, DaemonError> {
-        let Some((subject, instance)) = self.owned_monitor(metadata_path, &metadata)? else {
-            return Ok(None);
-        };
+    Ok(Some(OwnedRuntime {
+        paths: paths.clone(),
+        subject,
+        live,
+        command: metadata.command.into(),
+        replacement_required: metadata.replacement_required,
+        applied_config_fingerprint: if metadata.replacement_required {
+            None
+        } else {
+            metadata.applied_config_fingerprint
+        },
+        desired_config_fingerprint: metadata.desired_config_fingerprint,
+    }))
+}
 
-        Ok(Some(OwnedRuntime {
-            paths: self.paths.clone(),
-            pid: metadata.pid,
-            subject,
-            instance,
-            command: metadata.command.as_str().into(),
-            replacement_required: metadata.replacement_required,
-            applied_config_fingerprint: match metadata.recorded_config_fingerprint() {
-                Some(RecordedConfigFingerprint::Applied(fingerprint)) => Some(fingerprint),
-                Some(RecordedConfigFingerprint::Pending) | None => None,
-            },
-            desired_config_fingerprint: metadata.desired_config_fingerprint,
-        }))
-    }
-
-    /// The subject and instance of the monitor `metadata` names, while it still runs the
-    /// recorded runtime.
-    fn owned_monitor(
-        &self,
-        metadata_path: &Utf8Path,
-        metadata: &RuntimeMetadata,
-    ) -> Result<Option<(String, String)>, DaemonError> {
-        let Some(instance) = &metadata.monitor_instance else {
-            return Ok(None);
-        };
-        let subject = monitor_subject(&self.paths, metadata_path)?;
-        let owned = monitor::live_runtime(&self.paths, &subject)?
-            .is_some_and(|live| &live.instance == instance && live.runtime_pid == metadata.pid);
-
-        Ok(owned.then(|| (subject, instance.clone())))
-    }
+/// The subject and live runtime of the monitor `metadata` names, while it still runs the
+/// recorded runtime.
+fn owned_monitor(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+    metadata: &RuntimeMetadata,
+) -> Result<Option<(String, LiveRuntime)>> {
+    let Some(instance) = &metadata.monitor_instance else {
+        return Ok(None);
+    };
+    let subject = monitor_subject(paths, metadata_path)?;
+    Ok(monitor::live_runtime(paths, &subject)?
+        .filter(|live| &live.instance == instance && live.runtime_pid == metadata.pid)
+        .map(|live| (subject, live)))
 }
 
 impl ManagedProcess {
@@ -619,17 +536,9 @@ impl ManagedProcess {
         self.pid
     }
 
-    pub fn log_path(&self) -> &Utf8Path {
-        &self.log_path
-    }
-
-    pub fn metadata_path(&self) -> &Utf8Path {
-        &self.metadata_path
-    }
-
     /// Whether the runtime has exited. An identity lookup never finds an exited process, so a
     /// changed identity is enough; the monitor keeps the exit status.
-    pub fn has_exited(&mut self) -> Result<bool, DaemonError> {
+    pub fn has_exited(&self) -> Result<bool> {
         let Some(start_identity) = self.start_identity else {
             return Ok(true);
         };
@@ -637,78 +546,51 @@ impl ManagedProcess {
         Ok(platform::inspect_process_start_identity(self.pid)? != Some(start_identity))
     }
 
-    pub async fn stop(self, grace_period: Duration) -> Result<(), DaemonError> {
-        self.stop_with(StopSignal::Terminate, grace_period).await
-    }
-
-    pub async fn stop_with(
-        self,
-        signal: StopSignal,
-        grace_period: Duration,
-    ) -> Result<(), DaemonError> {
-        require_process_containment()?;
+    pub async fn stop(self, grace_period: Duration) -> Result<()> {
         stop_monitored_runtime(
             &self.paths,
             &self.subject,
             &self.instance,
-            monitor_stop(signal, grace_period),
+            Some(grace_period),
             structured_log::runtime_exited,
         )
         .await
     }
 }
 
-pub(crate) async fn wait_for_started_runtime_readiness<Readiness>(
-    process: &mut ManagedProcess,
+pub(crate) async fn wait_for_started_runtime_readiness(
+    process: &ManagedProcess,
     runtime_name: &str,
-    readiness: Readiness,
+    readiness: impl Future<Output = Result<()>>,
     process_exit_poll_interval: Duration,
-) -> Result<(), DaemonError>
-where
-    Readiness: Future<Output = Result<(), DaemonError>>,
-{
+) -> Result<()> {
     tokio::pin!(readiness);
-
     loop {
-        tokio::select! {
-            result = &mut readiness => {
-                if result.is_err() && process.has_exited()? {
-                    return Err(runtime_exited_before_readiness_error(runtime_name));
-                }
-
-                return result;
-            }
-            () = clock::poll(process_exit_poll_interval) => {
-                if process.has_exited()? {
-                    return Err(runtime_exited_before_readiness_error(runtime_name));
-                }
-            }
+        let failure = tokio::select! {
+            result = &mut readiness => match result {
+                Ok(()) => return Ok(()),
+                Err(error) => Some(error),
+            },
+            () = clock::poll(process_exit_poll_interval) => None,
+        };
+        if process.has_exited()? {
+            return Err(runtime_exited_before_readiness_error(runtime_name));
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
     }
 }
 
-pub(crate) fn bounded_runtime_readiness<Item, Output, Wait, Readiness>(
-    items: impl IntoIterator<Item = Item>,
-    wait: Wait,
-) -> impl Stream<Item = Output>
-where
-    Wait: FnMut(Item) -> Readiness,
-    Readiness: Future<Output = Output>,
-{
-    stream::iter(items)
-        .map(wait)
-        .buffer_unordered(RUNTIME_READINESS_CONCURRENCY_LIMIT)
-}
-
 pub(crate) fn runtime_exited_before_readiness_error(runtime_name: &str) -> DaemonError {
-    DaemonError::UnexpectedProtocolResponse {
-        reason: format!("runtime `{runtime_name}` exited before readiness was verified"),
-    }
+    DaemonError::unexpected(format!(
+        "runtime `{runtime_name}` exited before readiness was verified"
+    ))
 }
 
 impl OwnedRuntime {
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.live.runtime_pid
     }
 
     pub fn replacement_required(&self) -> bool {
@@ -725,175 +607,105 @@ impl OwnedRuntime {
             .is_some_and(|desired| self.applied_config_fingerprint.as_ref() == Some(desired))
     }
 
-    /// Whether the monitor still runs this runtime as recorded.
-    fn matches_live(&self) -> Result<bool, DaemonError> {
-        Ok(monitor::live_runtime(&self.paths, &self.subject)?
-            .is_some_and(|live| live.instance == self.instance && live.runtime_pid == self.pid))
-    }
-}
-
-impl AdoptedProcess {
-    pub fn pid(&self) -> u32 {
-        self.owned.pid()
-    }
-
-    pub(crate) fn into_owned(self) -> OwnedRuntime {
-        self.owned
-    }
-
     pub(crate) fn uses_current_artifact(&self, artifact_root: &Utf8Path) -> bool {
-        !self.owned.replacement_required() && self.owned.command.starts_with(artifact_root)
-    }
-
-    pub(crate) fn has_applied_desired_config(&self) -> bool {
-        self.owned.has_applied_desired_config()
+        !self.replacement_required() && self.command.starts_with(artifact_root)
     }
 
     pub(crate) fn has_unapplied_config_change(&self) -> bool {
-        self.owned.desired_config_fingerprint != self.owned.applied_config_fingerprint
+        self.desired_config_fingerprint != self.applied_config_fingerprint
     }
 
-    /// Kills a still-matching test process group and synchronously verifies that no live member
-    /// remains. Its monitor reaps the leader and keeps the exit until released.
-    #[doc(hidden)]
-    pub fn kill_and_wait_for_test(&self, timeout: Duration) -> Result<(), DaemonError> {
-        require_process_containment()?;
-        if !self.owned.matches_live()? {
-            if !process_group_has_exited(self.owned.pid)? {
-                return Err(io::Error::other(format!(
-                    "process {} remained after its recorded identity stopped matching",
-                    self.owned.pid
-                ))
-                .into());
-            }
-            return Ok(());
-        }
-
-        signal_process_group(self.owned.pid, ProcessSignal::Kill)?;
-        let deadline = Deadline::after(&Limit::new("test process group kill", timeout));
-        loop {
-            if process_group_has_exited(self.owned.pid)? {
-                return Ok(());
-            }
-            if deadline.is_expired() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "process group {} did not exit and reap after kill signal",
-                        self.owned.pid
-                    ),
-                )
-                .into());
-            }
-            clock::poll_blocking(READINESS_POLL_INTERVAL);
-        }
-    }
-
-    pub async fn stop(self, grace_period: Duration) -> Result<(), DaemonError> {
-        self.stop_with(StopSignal::Terminate, grace_period).await
-    }
-
-    pub async fn stop_with(
-        self,
-        signal: StopSignal,
-        grace_period: Duration,
-    ) -> Result<(), DaemonError> {
-        require_process_containment()?;
+    pub async fn stop(self, grace_period: Duration) -> Result<()> {
         stop_monitored_runtime(
-            &self.owned.paths,
-            &self.owned.subject,
-            &self.owned.instance,
-            monitor_stop(signal, grace_period),
+            &self.paths,
+            &self.subject,
+            &self.live.instance,
+            Some(grace_period),
             structured_log::runtime_exited,
         )
         .await
     }
 }
 
-pub async fn wait_for_readiness(check: ReadinessCheck, budget: &Limit) -> Result<(), DaemonError> {
+/// Probe at least once. Bounded probes keep the last completed error if the budget
+/// cuts off a retry. A probe allowed the whole budget reports its own timeout.
+pub(crate) async fn poll_readiness<E, F: Future<Output = std::result::Result<(), String>>>(
+    budget: &Limit,
+    probe_limit: Option<&Limit>,
+    interval: Duration,
+    mut before_probe: impl FnMut() -> std::result::Result<(), E>,
+    mut probe: impl FnMut() -> F,
+    timed_out: impl FnOnce(Option<String>) -> E,
+) -> std::result::Result<(), E> {
     let deadline = Deadline::after(budget);
+    let limit = probe_limit.unwrap_or(budget);
     let mut last_error = None;
-
-    // Probe at least once, even when the budget passed before the first probe could start.
     loop {
-        match deadline
-            .timeout(&READINESS_PROBE_TIMEOUT, check_once(&check))
-            .await
-        {
+        before_probe()?;
+        match deadline.timeout(limit, probe()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
-                last_error = Some(error.to_string());
-                clock::poll(READINESS_POLL_INTERVAL).await;
+                last_error = Some(error);
+                clock::poll(interval).await;
             }
-            // A probe the budget cut short says less than the failure before it.
+            Err(elapsed) if probe_limit.is_none() => {
+                return Err(timed_out(Some(elapsed.to_string())));
+            }
             Err(elapsed) if last_error.is_none() || !deadline.is_expired() => {
-                last_error = Some(elapsed.to_string());
+                last_error = Some(elapsed.to_string())
             }
-            Err(_elapsed) => {}
+            Err(_) => {}
         }
         if deadline.is_expired() {
-            break;
+            return Err(timed_out(last_error));
         }
     }
-
-    Err(DaemonError::ReadinessTimedOut {
-        check: check.name(),
-        timeout_ms: budget.duration().as_millis(),
-        last_error,
-    })
-}
-
-pub(crate) async fn probe_readiness_once(check: &ReadinessCheck) -> Result<(), DaemonError> {
-    check_once(check).await
-}
-
-pub async fn wait_for_custom_readiness<F, Fut>(
-    name: &str,
-    budget: &Limit,
-    mut check: F,
-) -> Result<(), DaemonError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let deadline = Deadline::after(budget);
-
-    // Check at least once, even when the budget passed before the first check could start.
-    let last_error = loop {
-        let error = match deadline.timeout(budget, check()).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => "custom readiness returned false".to_string(),
-            Err(elapsed) => break elapsed.to_string(),
-        };
-        clock::poll(READINESS_POLL_INTERVAL).await;
-        if deadline.is_expired() {
-            break error;
-        }
-    };
-
-    Err(DaemonError::ReadinessTimedOut {
-        check: format!("custom:{name}"),
-        timeout_ms: budget.duration().as_millis(),
-        last_error: Some(last_error),
-    })
 }
 
 impl ReadinessCheck {
+    pub(crate) fn admin(
+        name: impl Into<String>,
+        check: impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Admin(AdminProbe {
+            name: name.into(),
+            check: Box::new(check),
+        })
+    }
+
+    pub async fn wait(&self, budget: &Limit) -> Result<()> {
+        self.wait_while(budget, || Ok(()), Self::name).await
+    }
+
+    pub(crate) async fn wait_while(
+        &self,
+        budget: &Limit,
+        before_probe: impl FnMut() -> Result<()>,
+        describe: impl FnOnce(&Self) -> String,
+    ) -> Result<()> {
+        let (probe_limit, interval) = match self {
+            Self::Admin(_) => (None, ADMIN_POLL_INTERVAL),
+            _ => (Some(&READINESS_PROBE_TIMEOUT), READINESS_POLL_INTERVAL),
+        };
+        poll_readiness(
+            budget,
+            probe_limit,
+            interval,
+            before_probe,
+            || async { self.probe_once().await.map_err(|error| error.to_string()) },
+            |last_error| DaemonError::ReadinessTimedOut {
+                check: describe(self),
+                timeout_ms: budget.duration().as_millis(),
+                last_error,
+            },
+        )
+        .await
+    }
+
     fn name(&self) -> String {
         match self {
+            Self::Admin(probe) => format!("async:{}", probe.name),
             Self::Tcp { host, port } => format!("tcp:{host}:{port}"),
-            Self::GatewayHttps {
-                http_host,
-                http_port,
-                https_host,
-                https_port,
-                server_name,
-                ..
-            } => {
-                format!(
-                    "gateway:https:{server_name}:{https_host}:{https_port};tcp:{http_host}:{http_port}"
-                )
-            }
             Self::GatewayIdentity {
                 http_host,
                 http_port,
@@ -918,84 +730,78 @@ impl ReadinessCheck {
             Self::Http { host, port, path } => format!("http:{host}:{port}{path}"),
         }
     }
-}
 
-async fn check_once(check: &ReadinessCheck) -> Result<(), DaemonError> {
-    match check {
-        ReadinessCheck::Tcp { host, port } => check_tcp_once(host, *port).await,
-        ReadinessCheck::GatewayHttps {
-            http_host,
-            http_port,
-            https_host,
-            https_port,
-            server_name,
-            ca_certificate_path,
-        } => {
-            check_tcp_once(http_host, *http_port).await?;
-            check_https_once(https_host, *https_port, server_name, ca_certificate_path).await
-        }
-        ReadinessCheck::GatewayIdentity {
-            http_host,
-            http_port,
-            https_host,
-            https_port,
-            server_name,
-            path,
-            expected_body,
-            ca_certificate_path,
-        } => {
-            let http_stream = TcpStream::connect((http_host.as_str(), *http_port)).await?;
-            check_identity_response(http_stream, server_name, path, expected_body).await?;
-            let tcp_stream = TcpStream::connect((https_host.as_str(), *https_port)).await?;
-            let connector = TlsConnector::from(tls_client_config(ca_certificate_path)?);
-            let server_name_text = server_name.to_owned();
-            let tls_server_name =
-                ServerName::try_from(server_name_text.clone()).map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid TLS server name `{server_name_text}`: {error}"),
-                    )
-                })?;
-            let tls_stream = connector.connect(tls_server_name, tcp_stream).await?;
+    pub(crate) async fn is_ready(&self, limit: &Limit) -> bool {
+        matches!(clock::timeout(limit, self.probe_once()).await, Ok(Ok(())))
+    }
 
-            check_identity_response(tls_stream, server_name, path, expected_body).await
-        }
-        ReadinessCheck::WorkerIdentity {
-            host,
-            port,
-            server_name,
-            path,
-            expected_body,
-        } => {
-            let stream = TcpStream::connect((host.as_str(), *port)).await?;
-            check_identity_response(stream, server_name, path, expected_body).await
-        }
-        ReadinessCheck::RedisPing { host, port } => {
-            let url = format!("redis://{host}:{port}/");
-            let client = redis::Client::open(url)?;
-            let mut connection = client.get_multiplexed_async_connection().await?;
-            let pong: String = redis::cmd("PING").query_async(&mut connection).await?;
-            if pong == "PONG" {
-                return Ok(());
+    pub(crate) async fn probe_once(&self) -> Result<()> {
+        match self {
+            Self::Admin(probe) => (probe.check)().await,
+            Self::Tcp { host, port } => check_tcp_once(host, *port).await,
+            Self::GatewayIdentity {
+                http_host,
+                http_port,
+                https_host,
+                https_port,
+                server_name,
+                path,
+                expected_body,
+                ca_certificate_path,
+            } => {
+                let http_stream = TcpStream::connect((http_host.as_str(), *http_port)).await?;
+                check_identity_response(http_stream, server_name, path, expected_body).await?;
+                let tcp_stream = TcpStream::connect((https_host.as_str(), *https_port)).await?;
+                let connector = TlsConnector::from(tls_client_config(ca_certificate_path)?);
+                let server_name_text = server_name.to_owned();
+                let tls_server_name =
+                    ServerName::try_from(server_name_text.clone()).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid TLS server name `{server_name_text}`: {error}"),
+                        )
+                    })?;
+                let tls_stream = connector.connect(tls_server_name, tcp_stream).await?;
+
+                check_identity_response(tls_stream, server_name, path, expected_body).await
             }
-
-            Err(DaemonError::DaemonRejected {
-                message: format!("Redis PING returned {pong}"),
-            })
-        }
-        ReadinessCheck::Http { host, port, path } => {
-            let mut stream = TcpStream::connect((host.as_str(), *port)).await?;
-            let request =
-                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-            stream.write_all(request.as_bytes()).await?;
-
-            let mut response = [0_u8; 12];
-            let bytes = stream.read(&mut response).await?;
-            if http_status_is_success(&response, bytes) {
-                return Ok(());
+            Self::WorkerIdentity {
+                host,
+                port,
+                server_name,
+                path,
+                expected_body,
+            } => {
+                let stream = TcpStream::connect((host.as_str(), *port)).await?;
+                check_identity_response(stream, server_name, path, expected_body).await
             }
+            Self::RedisPing { host, port } => {
+                let url = format!("redis://{host}:{port}/");
+                let client = redis::Client::open(url)?;
+                let mut connection = client.get_multiplexed_async_connection().await?;
+                let pong: String = redis::cmd("PING").query_async(&mut connection).await?;
+                if pong == "PONG" {
+                    return Ok(());
+                }
 
-            Err(io::Error::other("HTTP readiness returned non-success status").into())
+                Err(DaemonError::DaemonRejected {
+                    message: format!("Redis PING returned {pong}"),
+                })
+            }
+            Self::Http { host, port, path } => {
+                let mut stream = TcpStream::connect((host.as_str(), *port)).await?;
+                let request =
+                    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                stream.write_all(request.as_bytes()).await?;
+
+                let mut response = [0_u8; 12];
+                let bytes = stream.read(&mut response).await?;
+                if http_status_is_success(&response, bytes) {
+                    return Ok(());
+                }
+
+                Err(io::Error::other("HTTP readiness returned non-success status").into())
+            }
         }
     }
 }
@@ -1005,7 +811,7 @@ async fn check_identity_response<Stream>(
     server_name: &str,
     path: &str,
     expected_body: &str,
-) -> Result<(), DaemonError>
+) -> Result<()>
 where
     Stream: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1031,28 +837,8 @@ fn http_response_has_success_body(response: &[u8], expected_body: &[u8]) -> bool
     http_status_is_success(response, response.len()) && body == expected_body
 }
 
-async fn check_tcp_once(host: &str, port: u16) -> Result<(), DaemonError> {
+async fn check_tcp_once(host: &str, port: u16) -> Result<()> {
     let _stream = TcpStream::connect((host, port)).await?;
-
-    Ok(())
-}
-
-async fn check_https_once(
-    host: &str,
-    port: u16,
-    server_name: &str,
-    ca_certificate_path: &Utf8Path,
-) -> Result<(), DaemonError> {
-    let tcp_stream = TcpStream::connect((host, port)).await?;
-    let connector = TlsConnector::from(tls_client_config(ca_certificate_path)?);
-    let server_name_text = server_name.to_owned();
-    let server_name = ServerName::try_from(server_name_text.clone()).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid TLS server name `{server_name_text}`: {error}"),
-        )
-    })?;
-    let _stream = connector.connect(server_name, tcp_stream).await?;
 
     Ok(())
 }
@@ -1061,12 +847,10 @@ fn http_status_is_success(response: &[u8], bytes: usize) -> bool {
     bytes >= 10 && (response.starts_with(b"HTTP/1.1 2") || response.starts_with(b"HTTP/1.0 2"))
 }
 
-fn tls_client_config(
-    ca_certificate_path: &Utf8Path,
-) -> Result<Arc<rustls::ClientConfig>, DaemonError> {
+fn tls_client_config(ca_certificate_path: &Utf8Path) -> Result<Arc<rustls::ClientConfig>> {
     let certificate_pem = fs::read_to_string(ca_certificate_path)?;
     let mut reader = certificate_pem.as_bytes();
-    let certificates = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
+    let certificates = rustls_pemfile::certs(&mut reader).collect::<io::Result<Vec<_>>>()?;
     let mut root_store = rustls::RootCertStore::empty();
     let (added, _ignored) = root_store.add_parsable_certificates(certificates);
     if added == 0 {
@@ -1087,14 +871,7 @@ fn tls_client_config(
     ))
 }
 
-fn require_process_containment() -> Result<(), DaemonError> {
-    platform::require_capability(PlatformCapability::ProcessContainment)?;
-
-    Ok(())
-}
-
-#[cfg(unix)]
-fn process_group_pid(pid: u32) -> Result<Pid, DaemonError> {
+fn process_group_pid(pid: u32) -> Result<Pid> {
     let raw_pid =
         i32::try_from(pid).map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
 
@@ -1106,15 +883,8 @@ fn process_group_pid(pid: u32) -> Result<Pid, DaemonError> {
     })
 }
 
-#[cfg(unix)]
-fn signal_process_group(pid: u32, signal: ProcessSignal) -> Result<(), DaemonError> {
+fn signal_process_group(pid: u32, signal: Signal) -> Result<()> {
     let process_group = process_group_pid(pid)?;
-    let signal = match signal {
-        ProcessSignal::Stop(StopSignal::Terminate) => Signal::TERM,
-        ProcessSignal::Stop(StopSignal::Interrupt) => Signal::INT,
-        ProcessSignal::Kill => Signal::KILL,
-    };
-
     match kill_process_group(process_group, signal) {
         // macOS answers EPERM, not ESRCH, when no member can take a signal: each is an
         // unreaped zombie or already exiting, as a killed runtime's children briefly are.
@@ -1124,21 +894,19 @@ fn signal_process_group(pid: u32, signal: ProcessSignal) -> Result<(), DaemonErr
     }
 }
 
-#[cfg(not(unix))]
-fn signal_process_group(_pid: u32, _signal: ProcessSignal) -> Result<(), DaemonError> {
-    require_process_containment()
-}
-
 /// Signals `pid`'s process group, waits for graceful shutdown, then escalates if needed.
 /// Escalates only while `leader_still_owned` proves the group still belongs to the runtime.
-#[cfg(unix)]
 pub(crate) async fn stop_process_group(
     pid: u32,
     stop: MonitorStop,
     postgres: bool,
-    leader_still_owned: impl Fn() -> Result<bool, DaemonError>,
-) -> Result<(), DaemonError> {
-    signal_process_group(pid, ProcessSignal::Stop(stop.signal))?;
+    leader_still_owned: impl Fn() -> Result<bool>,
+) -> Result<()> {
+    let signal = match stop.signal {
+        StopSignal::Terminate => Signal::TERM,
+        StopSignal::Interrupt => Signal::INT,
+    };
+    signal_process_group(pid, signal)?;
 
     if wait_for_process_group_exit(pid, &Limit::new("stop grace", stop.grace())).await? {
         return Ok(());
@@ -1167,8 +935,7 @@ pub(crate) async fn stop_process_group(
         }
     }
     prove_ownership()?;
-    signal_process_group(pid, ProcessSignal::Kill)?;
-
+    signal_process_group(pid, Signal::KILL)?;
     if wait_for_process_group_exit(pid, &PROCESS_GROUP_KILL_TIMEOUT).await? {
         return Ok(());
     }
@@ -1180,11 +947,7 @@ pub(crate) async fn stop_process_group(
     .into())
 }
 
-#[cfg(unix)]
-pub(crate) async fn wait_for_process_group_exit(
-    pid: u32,
-    limit: &Limit,
-) -> Result<bool, DaemonError> {
+pub(crate) async fn wait_for_process_group_exit(pid: u32, limit: &Limit) -> Result<bool> {
     let deadline = Deadline::after(limit);
 
     while !deadline.is_expired() {
@@ -1200,10 +963,7 @@ pub(crate) async fn wait_for_process_group_exit(
 
 /// The monitor subject of the runtime recorded at `metadata_path`: the record's path under
 /// `run/` without its extension, such as `gateway`, `workers/php-8.4` or `resources/redis/7`.
-pub(crate) fn monitor_subject(
-    paths: &PvPaths,
-    metadata_path: &Utf8Path,
-) -> Result<String, DaemonError> {
+pub(crate) fn monitor_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<String> {
     metadata_path
         .strip_prefix(paths.run())
         .ok()
@@ -1230,22 +990,14 @@ pub(crate) fn subject_resource_name(subject: &str) -> &str {
     }
 }
 
-/// How a runtime is stopped when nobody chooses otherwise: Postgres by its fast shutdown, and
-/// the Gateway and workers with less grace than the data stores.
-pub(crate) fn stop_policy(resource_name: &str) -> MonitorStop {
-    let (signal, grace_ms) = match resource_name {
+/// Recovery, replacement and shutdown all use the monitored subject's stop policy.
+fn stop_policy(subject: &str) -> MonitorStop {
+    let (signal, grace_ms) = match subject_resource_name(subject) {
         "postgres" => (StopSignal::Interrupt, 60_000),
         "caddy" | "frankenphp" => (StopSignal::Terminate, 1_000),
         _ => (StopSignal::Terminate, 10_000),
     };
     MonitorStop { signal, grace_ms }
-}
-
-fn monitor_stop(signal: StopSignal, grace_period: Duration) -> MonitorStop {
-    MonitorStop {
-        signal,
-        grace_ms: u64::try_from(grace_period.as_millis()).unwrap_or(u64::MAX),
-    }
 }
 
 /// Stops the runtime of `subject`'s monitor `instance`, logs how it exited, and releases the
@@ -1255,11 +1007,11 @@ async fn stop_monitored_runtime(
     paths: &PvPaths,
     subject: &str,
     instance: &str,
-    stop: MonitorStop,
+    grace_period: Option<Duration>,
     log_exit: fn(&PvPaths, &str, &str),
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let postgres = subject_resource_name(subject) == "postgres";
-    match stop_monitor_instance(paths, subject, instance, stop).await? {
+    match stop_monitor_instance(paths, subject, instance, grace_period).await? {
         MonitorStopped::Stopped(state) if postgres && state.exit != Some(MonitorExit::Code(0)) => {
             Err(DaemonError::RuntimeCleanupUnproven {
                 pid: state.runtime_pid,
@@ -1288,7 +1040,7 @@ async fn stop_monitored_runtime(
     }
 }
 
-pub(crate) enum MonitorStopped {
+enum MonitorStopped {
     /// The runtime exited and its whole process group is proven gone; the monitor awaits release.
     Stopped(MonitorState),
     /// The monitor could not be reached; it may have died.
@@ -1299,24 +1051,24 @@ pub(crate) enum MonitorStopped {
 
 /// Has `subject`'s monitor `instance` stop its runtime, allowing time for each shutdown stage.
 /// Cleanup that the monitor cannot prove keeps the monitor and its records, and fails.
-pub(crate) async fn stop_monitor_instance(
+async fn stop_monitor_instance(
     paths: &PvPaths,
     subject: &str,
     instance: &str,
-    stop: MonitorStop,
-) -> Result<MonitorStopped, DaemonError> {
+    grace_period: Option<Duration>,
+) -> Result<MonitorStopped> {
     if monitor::recorded_monitor_instance(paths, subject)?.as_deref() != Some(instance) {
         return Ok(MonitorStopped::Gone);
     }
-    let resource_name = subject_resource_name(subject);
-    let (stop, escalation_grace) = if resource_name == "postgres" {
-        // Send the fast shutdown grace with the request, including to surviving monitors.
-        (
-            stop_policy(resource_name),
-            POSTGRES_IMMEDIATE_SHUTDOWN_GRACE.duration(),
-        )
+    let mut stop = stop_policy(subject);
+    let escalation_grace = if subject_resource_name(subject) == "postgres" {
+        // Postgres always gets the full fast shutdown grace, even on a surviving monitor.
+        POSTGRES_IMMEDIATE_SHUTDOWN_GRACE.duration()
     } else {
-        (stop, Duration::ZERO)
+        if let Some(grace) = grace_period {
+            stop.grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        }
+        Duration::ZERO
     };
     let monitor_stop = Limit::new(
         "monitor stop",
@@ -1356,11 +1108,7 @@ pub(crate) fn exit_description(exit: Option<MonitorExit>) -> String {
     }
 }
 
-fn write_runtime_metadata(
-    spec: &ProcessSpec,
-    pid: u32,
-    monitor_instance: &str,
-) -> Result<(), DaemonError> {
+fn write_runtime_metadata(spec: &ProcessSpec, pid: u32, monitor_instance: &str) -> Result<()> {
     let started_at = timestamp()?;
     let metadata = RuntimeMetadata {
         name: spec.name.clone(),
@@ -1386,15 +1134,15 @@ fn write_runtime_metadata(
     Ok(())
 }
 
-fn read_runtime_metadata(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, DaemonError> {
-    let Some(content) = read_optional_file(path)? else {
+fn read_runtime_metadata(path: &Utf8Path) -> Result<Option<RuntimeMetadata>> {
+    let Some(content) = fs::read_optional_to_string(path)? else {
         return Ok(None);
     };
 
     Ok(Some(serde_json::from_str(&content)?))
 }
 
-fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, DaemonError> {
+fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetadata>> {
     match read_runtime_metadata(path) {
         Err(DaemonError::Json(_)) => Ok(None),
         result => result,
@@ -1407,9 +1155,9 @@ pub(crate) enum PostgresLock {
     Stale,
 }
 
-pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>, DaemonError> {
+pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>> {
     let path = data.join("postmaster.pid");
-    let Some(content) = read_optional_file(&path)? else {
+    let Some(content) = fs::read_optional_to_string(&path)? else {
         return Ok(None);
     };
     let mut lines = content.lines();
@@ -1435,23 +1183,11 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
     Ok(Some(PostgresLock::Stale))
 }
 
-fn read_optional_file(path: &Utf8Path) -> Result<Option<String>, DaemonError> {
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[cfg(unix)]
-fn process_group_has_exited(pid: u32) -> Result<bool, DaemonError> {
+fn process_group_has_exited(pid: u32) -> Result<bool> {
     Ok(!platform::process_group_has_live_members(pid)?)
 }
 
-#[cfg(unix)]
-pub(crate) fn reap_process_if_child(pid: u32) -> Result<(), DaemonError> {
+pub(crate) fn reap_process_if_child(pid: u32) -> Result<()> {
     let process = process_group_pid(pid)?;
     match waitpid(Some(process), WaitOptions::NOHANG) {
         Ok(_) | Err(rustix::io::Errno::CHILD) => Ok(()),
@@ -1459,22 +1195,10 @@ pub(crate) fn reap_process_if_child(pid: u32) -> Result<(), DaemonError> {
     }
 }
 
-#[cfg(not(unix))]
-fn process_group_has_exited(_pid: u32) -> Result<bool, DaemonError> {
-    require_process_containment()?;
-
-    Ok(true)
-}
-
 impl RuntimeMetadata {
-    fn recorded_config_fingerprint(&self) -> Option<RecordedConfigFingerprint> {
-        match (
-            self.replacement_required,
-            self.applied_config_fingerprint.as_deref(),
-        ) {
-            (false, Some(fingerprint)) => {
-                Some(RecordedConfigFingerprint::Applied(fingerprint.to_owned()))
-            }
+    fn recorded_config_fingerprint(self) -> Option<RecordedConfigFingerprint> {
+        match (self.replacement_required, self.applied_config_fingerprint) {
+            (false, Some(fingerprint)) => Some(RecordedConfigFingerprint::Applied(fingerprint)),
             (true, None) => Some(RecordedConfigFingerprint::Pending),
             _ => None,
         }
@@ -1498,6 +1222,12 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
+/// Validators and monitored runtimes start without the launching shell's PHP settings.
+/// A worker's private environment can then select its own track and extensions.
+pub(crate) fn clear_inherited_php_ini(command: &mut Command) {
+    command.env_remove("PHPRC").env_remove("PHP_INI_SCAN_DIR");
+}
+
 fn private_environment_fingerprint(environment: &BTreeMap<String, String>) -> Option<String> {
     if environment.is_empty() {
         return None;
@@ -1517,178 +1247,45 @@ fn private_environment_fingerprint(environment: &BTreeMap<String, String>) -> Op
     ))
 }
 
-fn timestamp() -> Result<String, DaemonError> {
-    let format =
-        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
-
-    Ok(time::OffsetDateTime::now_utc().format(format)?)
-}
-
 #[cfg(test)]
-mod bounded_readiness_tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use std::time::Duration;
-
-    use anyhow::{Result, anyhow};
-    use platform::clock::real;
-    use tokio::sync::Semaphore;
-
-    use super::bounded_runtime_readiness;
-    use futures_util::StreamExt;
-
-    #[tokio::test]
-    async fn readiness_waits_overlap_at_the_fixed_bound() -> Result<()> {
-        let started = Arc::new(AtomicUsize::new(0));
-        let active = Arc::new(AtomicUsize::new(0));
-        let maximum_active = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(Semaphore::new(0));
-        let task = tokio::spawn(
-            bounded_runtime_readiness(0..8, {
-                let started = Arc::clone(&started);
-                let active = Arc::clone(&active);
-                let maximum_active = Arc::clone(&maximum_active);
-                let gate = Arc::clone(&gate);
-
-                move |item| {
-                    let started = Arc::clone(&started);
-                    let active = Arc::clone(&active);
-                    let maximum_active = Arc::clone(&maximum_active);
-                    let gate = Arc::clone(&gate);
-
-                    async move {
-                        started.fetch_add(1, Ordering::SeqCst);
-                        let active_now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        maximum_active.fetch_max(active_now, Ordering::SeqCst);
-                        let permit = gate
-                            .acquire_owned()
-                            .await
-                            .map_err(|error| anyhow!("readiness gate closed: {error}"))?;
-                        permit.forget();
-                        active.fetch_sub(1, Ordering::SeqCst);
-
-                        Ok::<_, anyhow::Error>(item)
-                    }
-                }
-            })
-            .collect::<Vec<_>>(),
-        );
-
-        real::timeout(Duration::from_secs(1), async {
-            while started.load(Ordering::SeqCst) < 4 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        for _attempt in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(started.load(Ordering::SeqCst), 4);
-        assert_eq!(active.load(Ordering::SeqCst), 4);
-        assert_eq!(maximum_active.load(Ordering::SeqCst), 4);
-
-        gate.add_permits(8);
-        let outcomes = real::timeout(Duration::from_secs(1), task)
-            .await??
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-
-        assert_eq!(outcomes.len(), 8);
-        assert_eq!(maximum_active.load(Ordering::SeqCst), 4);
-
-        Ok(())
-    }
-}
-
-#[cfg(all(test, unix))]
 mod tests {
     use std::time::Duration;
 
-    use anyhow::{Result, anyhow, bail};
-    use camino::Utf8PathBuf;
-    use camino_tempfile::tempdir;
-    use platform::clock;
-    use rustix::process::{Pid, test_kill_process};
+    use anyhow::Result;
 
-    use super::{ProcessSpec, ProcessSupervisor, RecordedConfigFingerprint, monitor_subject};
-    use crate::StopSignal;
-    use crate::monitor::{self, MonitorStart, MonitorStop};
-    use state::PvPaths;
-
-    /// Keeps a shell alive until it is stopped, but for 150 s at most, so a test that dies before
-    /// stopping it leaves nothing running for long. That outlasts the CI profile's 120 s limit on
-    /// a test, so a stalled test can't pass because its fixture exited on its own.
-    const IDLE_SHELL_LOOP: &str = "i=0; while [ $i -lt 150 ]; do sleep 1; i=$((i + 1)); done";
+    use super::{ConfigUpdate::Applied, RecordedConfigFingerprint};
+    use crate::supervisor;
+    use crate::test_host::{IDLE_SHELL_LOOP, RuntimeGuard, process_spec, wait_for_process_exit};
 
     #[tokio::test]
-    async fn start_replaces_a_monitor_left_without_a_record() -> Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::ensure_layout(&paths)?;
-        pv_fake::install_monitor(&paths)?;
-        let spec = descendant_spec(
+    async fn orphan_replacement_proves_its_applied_config_only_while_live() -> Result<()> {
+        let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+        let spec = process_spec(
             &paths,
             "orphaned",
-            "/bin/sh".into(),
+            "/bin/sh",
             vec!["-c".to_owned(), IDLE_SHELL_LOOP.to_owned()],
         );
-        // As a start cancelled after its monitor began, before the runtime's record was written.
-        let orphan = monitor::start_monitor(
-            &paths,
-            &paths.active_pv_binary(),
-            MonitorStart {
-                subject: monitor_subject(&paths, &spec.metadata_path)?,
-                command: spec.command.clone(),
-                arguments: spec.arguments.clone(),
-                private_environment: spec.private_environment.clone(),
-                log_path: spec.log_path.clone(),
-                fallback_stop: MonitorStop {
-                    signal: StopSignal::Terminate,
-                    grace_ms: 1_000,
-                },
-                lifeline_fd: None,
-            },
-        )
-        .await?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
+        let orphan = supervisor::start(&paths, &spec).await?;
+        // Recreate the gap after monitor startup but before publishing runtime metadata.
+        fs_err::remove_file(&spec.metadata_path)?;
+        let process = supervisor::start(&paths, &spec).await?;
+        wait_for_process_exit(orphan.pid()).await?;
+        assert_ne!(process.pid(), orphan.pid());
 
-        let process = supervisor.start(spec.clone()).await?;
-        let orphan_exited = wait_for_test_process_exit(orphan.runtime_pid).await?;
-        let owned = supervisor.verify_ownership(&spec)?;
-        let replacement_pid = process.pid();
-        process.stop(Duration::from_secs(5)).await?;
-
-        assert!(orphan_exited);
-        assert_ne!(replacement_pid, orphan.runtime_pid);
-        assert_eq!(owned.map(|owned| owned.pid()), Some(replacement_pid));
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn recorded_fingerprint_accepts_prior_proof_only_while_process_is_live() -> Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::ensure_layout(&paths)?;
-        pv_fake::install_monitor(&paths)?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
-        let spec = descendant_spec(
-            &paths,
-            "prior-proof",
-            "/bin/sleep".into(),
-            vec!["60".to_string()],
-        );
-        let process = supervisor.start(spec.clone()).await?;
-        assert!(supervisor.record_applied_config(&spec, "sha256:v1:applied")?);
+        // The first handle must not stop its replacement.
+        orphan.stop(Duration::from_secs(5)).await?;
+        let owned = supervisor::verify_ownership(&paths, &spec)?;
+        assert_eq!(owned.map(|owned| owned.pid()), Some(process.pid()));
+        assert!(Applied("sha256:v1:applied").record(&paths, &spec)?);
 
         // The installed artifact changed: strict proof against the new spec fails, but the
         // live prior recording still proves the old applied fingerprint.
         let mut changed_spec = spec.clone();
         changed_spec.command = "/bin/changed-artifact".into();
+        assert!(supervisor::verify_ownership(&paths, &changed_spec)?.is_none());
         assert_eq!(
-            supervisor.recorded_config_fingerprint(&changed_spec)?,
+            supervisor::recorded_config_fingerprint(&paths, &changed_spec)?,
             Some(RecordedConfigFingerprint::Applied(
                 "sha256:v1:applied".to_owned()
             ))
@@ -1698,53 +1295,8 @@ mod tests {
         // record is intact.
         process.stop(Duration::from_secs(5)).await?;
         assert!(spec.metadata_path.exists());
-        assert!(
-            supervisor
-                .recorded_config_fingerprint(&changed_spec)?
-                .is_none()
-        );
+        assert!(supervisor::recorded_config_fingerprint(&paths, &changed_spec)?.is_none());
 
-        Ok(())
-    }
-
-    fn descendant_spec(
-        paths: &PvPaths,
-        name: &str,
-        command: Utf8PathBuf,
-        arguments: Vec<String>,
-    ) -> ProcessSpec {
-        ProcessSpec {
-            name: name.to_string(),
-            command,
-            arguments,
-            private_environment: Default::default(),
-            config_path: paths.config().join(format!("{name}.json")),
-            config_fingerprint: None,
-            log_path: paths.logs().join(format!("{name}.log")),
-            metadata_path: paths.run().join(format!("{name}-metadata.json")),
-            resource_name: name.to_string(),
-            track: "test".to_string(),
-        }
-    }
-
-    async fn wait_for_test_process_exit(pid: u32) -> Result<bool> {
-        let pid = test_pid(pid)?;
-        for _attempt in 0..50 {
-            match test_kill_process(pid) {
-                Err(rustix::io::Errno::SRCH) => return Ok(true),
-                Ok(()) => {}
-                Err(error) => bail!("failed to inspect process {pid}: {error}"),
-            }
-
-            clock::poll(Duration::from_millis(20)).await;
-        }
-
-        Ok(false)
-    }
-
-    fn test_pid(pid: u32) -> Result<Pid> {
-        let raw_pid = i32::try_from(pid)?;
-
-        Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid process id {raw_pid}"))
+        runtimes.cleanup().await
     }
 }

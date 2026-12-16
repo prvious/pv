@@ -8,10 +8,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 aws-smithy-http-client = { workspace = true }
 bytes = { workspace = true }
 camino = { workspace = true }
+command-fds = { workspace = true, features = ["tokio"] }
 config = { path = "../config" }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
@@ -23,12 +25,14 @@ notify = { workspace = true }
 platform = { path = "../platform" }
 protocol = { path = "../protocol" }
 redis = { workspace = true }
+pv-fs = { path = "../pv-fs" }
+resources = { path = "../resources" }
+rustix = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-resources = { path = "../resources" }
-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 sqlx = { workspace = true }
 state = { path = "../state" }
 thiserror = { workspace = true }
@@ -37,19 +41,18 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-command-fds = { workspace = true, features = ["tokio"] }
-rustix = { workspace = true }
-
 [dev-dependencies]
 anyhow = { workspace = true }
 camino = { workspace = true }
 camino-tempfile = { workspace = true }
 flate2 = { workspace = true }
+fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }
 pv-fake = { path = "../pv-fake" }
+resources = { path = "../resources", features = ["test-support"] }
 rcgen = { workspace = true }
+regex = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
 socket2 = { workspace = true }

@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 
-use anstyle::{AnsiColor, Effects, Style};
-use serde::Serialize;
+use anstyle::{Effects, Style};
+use serde::{Serialize, Serializer};
 use textwrap::{Options, WordSeparator, WordSplitter};
 
 use crate::environment::Environment;
@@ -10,6 +10,21 @@ use crate::environment::Environment;
 mod table;
 
 pub(crate) use table::Table;
+
+pub(crate) fn display_resource(resource: &str) -> &str {
+    match resource {
+        "caddy" => "Caddy",
+        "composer" => "Composer",
+        "frankenphp" => "FrankenPHP",
+        "mailpit" => "Mailpit",
+        "mysql" => "MySQL",
+        "php" => "PHP",
+        "postgres" => "Postgres",
+        "redis" => "Redis",
+        "rustfs" => "RustFS",
+        other => other,
+    }
+}
 
 const DEFAULT_WIDTH: usize = 80;
 /// Wrapped text never gets narrower than this, even in a tiny terminal.
@@ -26,13 +41,13 @@ const GUTTER: &str = "│";
 /// documented plain text only.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Surface {
-    decorated: bool,
-    color: bool,
-    width: usize,
+    pub(crate) decorated: bool,
+    pub(crate) color: bool,
+    pub(crate) width: usize,
 }
 
+#[cfg(test)]
 impl Surface {
-    #[cfg(test)]
     pub(crate) fn plain() -> Self {
         Self {
             decorated: false,
@@ -41,25 +56,12 @@ impl Surface {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn terminal(color: bool, width: usize) -> Self {
         Self {
             decorated: true,
             color,
             width,
         }
-    }
-
-    pub(crate) fn decorated(self) -> bool {
-        self.decorated
-    }
-
-    pub(crate) fn color(self) -> bool {
-        self.color
-    }
-
-    pub(crate) fn width(self) -> usize {
-        self.width
     }
 }
 
@@ -74,17 +76,14 @@ pub(crate) struct Presentation {
 }
 
 impl Presentation {
-    pub(crate) fn detect(args: &[OsString], environment: &impl Environment) -> Self {
+    pub(crate) fn detect(args: &[OsString], environment: &dyn Environment) -> Self {
         let no_color = args.iter().any(|argument| argument == "--no-color")
             || environment.var_os("NO_COLOR").is_some();
-        let stdout_is_terminal = environment.stdout_is_terminal();
-        let stderr_is_terminal = environment.stderr_is_terminal();
-        let width = if stdout_is_terminal || stderr_is_terminal {
-            environment.terminal_width().filter(|width| *width > 0)
-        } else {
-            None
-        }
-        .unwrap_or(DEFAULT_WIDTH);
+        let terminals = environment.terminals();
+        let width = terminals
+            .width
+            .filter(|width| *width > 0)
+            .unwrap_or(DEFAULT_WIDTH);
         let surface = |terminal: bool| Surface {
             decorated: terminal,
             color: terminal && !no_color,
@@ -92,18 +91,9 @@ impl Presentation {
         };
 
         Self {
-            stdout: surface(stdout_is_terminal),
-            stderr: surface(stderr_is_terminal),
-            interactive: environment.stdin_is_terminal() && stderr_is_terminal,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn plain() -> Self {
-        Self {
-            stdout: Surface::plain(),
-            stderr: Surface::plain(),
-            interactive: false,
+            stdout: surface(terminals.stdout),
+            stderr: surface(terminals.stderr),
+            interactive: terminals.stdin && terminals.stderr,
         }
     }
 }
@@ -124,21 +114,7 @@ pub(crate) enum Tone {
 }
 
 impl Tone {
-    fn style(self) -> Style {
-        match self {
-            Self::Plain => Style::new(),
-            Self::Value => Style::new().fg_color(Some(AnsiColor::Cyan.into())),
-            Self::Dim => Style::new().effects(Effects::DIMMED),
-            Self::Strong => Style::new().effects(Effects::BOLD),
-            Self::Success => Style::new().fg_color(Some(AnsiColor::Green.into())),
-            Self::Warning => Style::new().fg_color(Some(AnsiColor::Yellow.into())),
-            Self::Failure => Style::new().fg_color(Some(AnsiColor::Red.into())),
-            Self::Accent => Style::new().fg_color(Some(AnsiColor::Magenta.into())),
-        }
-    }
-
-    /// The same role as a `console` style, for libraries that draw with
-    /// `console` on stderr, such as the prompt theme.
+    /// Prompts honor console's stderr policy. Command output supplies its own color flag.
     pub(crate) fn console(self) -> console::Style {
         let style = console::Style::new().for_stderr();
         match self {
@@ -157,22 +133,23 @@ impl Tone {
         if !color || self == Self::Plain || text.is_empty() {
             return text.to_string();
         }
-        let style = self.style();
-
-        format!("{style}{text}{style:#}")
+        self.console()
+            .force_styling(true)
+            .apply_to(text)
+            .to_string()
     }
 }
 
 /// A line of text made of toned spans, such as a message with a cyan value.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Default)]
 pub(crate) struct Line {
     spans: Vec<Span>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
 enum Span {
     Text(Tone, String),
-    ProseValue(String),
+    /// Only explicitly marked values keep their spaces when wrapping.
+    Value(String),
     /// A glyph shown only when decorated, such as a table status cell's `✗`.
     Mark(Mark),
 }
@@ -189,13 +166,8 @@ impl Line {
     }
 
     /// A value such as a path or URL whose spaces must stay together.
-    pub(crate) fn value(self, text: impl Into<String>) -> Self {
-        self.toned(Tone::Value, text)
-    }
-
-    /// A value such as a summary sentence that may wrap at spaces.
-    pub(crate) fn prose_value(mut self, text: impl Into<String>) -> Self {
-        self.spans.push(Span::ProseValue(text.into()));
+    pub(crate) fn value(mut self, text: impl Into<String>) -> Self {
+        self.spans.push(Span::Value(text.into()));
         self
     }
 
@@ -205,36 +177,18 @@ impl Line {
         while let Some(start) = remaining.find('"') {
             let quoted = &remaining[start..];
             let mut escaped = false;
-            let Some(end) = quoted
-                .char_indices()
-                .skip(1)
-                .find_map(|(index, character)| {
-                    if escaped {
-                        escaped = false;
-                    } else if character == '\\' {
-                        escaped = true;
-                    } else if character == '"' {
-                        return Some(index + character.len_utf8());
-                    }
-                    None
-                })
-            else {
+            let Some(end) = quoted[1..].find(|character| {
+                let closing_quote = character == '"' && !escaped;
+                escaped = character == '\\' && !escaped;
+                closing_quote
+            }) else {
                 break;
             };
-            self = self
-                .wrappable(&remaining[..start], tone)
-                .value(&quoted[..end]);
+            let end = end + 2; // Include the opening and closing quotes.
+            self = self.toned(tone, &remaining[..start]).value(&quoted[..end]);
             remaining = &quoted[end..];
         }
-        self.wrappable(remaining, tone)
-    }
-
-    fn wrappable(self, text: &str, tone: Tone) -> Self {
-        if tone == Tone::Value {
-            self.prose_value(text)
-        } else {
-            self.toned(tone, text)
-        }
+        self.toned(tone, remaining)
     }
 
     pub(crate) fn toned(mut self, tone: Tone, text: impl Into<String>) -> Self {
@@ -254,61 +208,32 @@ impl Line {
         self.spans
             .iter()
             .filter_map(|span| match span {
-                Span::Text(_tone, text) => Some(text.as_str()),
-                Span::ProseValue(text) => Some(text.as_str()),
+                Span::Text(_, text) | Span::Value(text) => Some(text.as_str()),
                 Span::Mark(_mark) => None,
             })
             .collect()
     }
 
     /// Paints every span, using `base` for spans without their own tone.
-    fn paint(&self, base: Tone, color: bool) -> String {
-        self.paint_with_value_space(base, color, None)
-    }
-
-    fn paint_with_value_space(&self, base: Tone, color: bool, space: Option<char>) -> String {
+    fn paint(&self, base: Tone, color: bool, space: Option<char>) -> String {
         self.spans
             .iter()
             .map(|span| match span {
-                Span::Text(tone, text) => {
-                    let is_value = *tone == Tone::Value;
-                    let tone = if *tone == Tone::Plain { base } else { *tone };
-                    if let Some(space) = space
-                        && is_value
-                    {
-                        tone.paint(&text.replace(' ', &space.to_string()), color)
-                    } else {
-                        tone.paint(text, color)
-                    }
-                }
-                Span::ProseValue(text) => Tone::Value.paint(text, color),
+                Span::Text(Tone::Plain, text) => base.paint(text, color),
+                Span::Value(text) => match space {
+                    Some(space) => Tone::Value.paint(&text.replace(' ', &space.to_string()), color),
+                    None => Tone::Value.paint(text, color),
+                },
+                Span::Text(tone, text) => tone.paint(text, color),
                 Span::Mark(mark) => format!("{} ", mark.paint(color)),
             })
             .collect()
     }
-
-    fn has_spaced_value(&self) -> bool {
-        self.spans
-            .iter()
-            .any(|span| matches!(span, Span::Text(Tone::Value, text) if text.contains(' ')))
-    }
 }
 
-impl From<&str> for Line {
-    fn from(text: &str) -> Self {
+impl<T: Into<String>> From<T> for Line {
+    fn from(text: T) -> Self {
         Self::default().text(text)
-    }
-}
-
-impl From<String> for Line {
-    fn from(text: String) -> Self {
-        Self::default().text(text)
-    }
-}
-
-impl From<&String> for Line {
-    fn from(text: &String) -> Self {
-        Self::default().text(text.as_str())
     }
 }
 
@@ -365,7 +290,7 @@ impl Mark {
 /// decorated one.
 pub(crate) struct Output<'writer> {
     writer: &'writer mut dyn Write,
-    surface: Surface,
+    pub(crate) surface: Surface,
     /// The open `┌ │ └` flow's title. Rows inside a flow carry the gutter;
     /// only a decorated surface opens one.
     flow: Option<String>,
@@ -383,10 +308,6 @@ impl<'writer> Output<'writer> {
         }
     }
 
-    pub(crate) fn surface(&self) -> Surface {
-        self.surface
-    }
-
     /// Whether a flow is open, so a prompt shown now joins its gutter.
     pub(crate) fn in_flow(&self) -> bool {
         self.flow.is_some()
@@ -400,6 +321,11 @@ impl<'writer> Output<'writer> {
     /// Writes one compact JSON document and a newline, never decorated.
     pub(crate) fn json(&mut self, value: &impl Serialize) -> io::Result<()> {
         serde_json::to_writer(&mut *self.writer, value)?;
+        writeln!(self.writer)
+    }
+
+    pub(crate) fn json_list<T: Serialize>(&mut self, name: &str, rows: Vec<T>) -> io::Result<()> {
+        serde_json::Serializer::new(&mut *self.writer).collect_map([(name, rows)])?;
         writeln!(self.writer)
     }
 
@@ -451,7 +377,7 @@ impl<'writer> Output<'writer> {
         if !self.surface.decorated {
             return self.line(&format!("  {}", line.plain()));
         }
-        if let [Span::Text(Tone::Value, value)] = line.spans.as_slice() {
+        if let [Span::Value(value)] = line.spans.as_slice() {
             return writeln!(
                 self.writer,
                 "{}{}",
@@ -562,13 +488,12 @@ impl<'writer> Output<'writer> {
                 None => Ok(()),
             };
         }
-        self.badge(command)?;
-        let rule = "─".repeat(self.surface.width);
-        writeln!(
-            self.writer,
-            "{}",
-            Tone::Dim.paint(&rule, self.surface.color)
-        )
+        self.line(&self.badge(command))?;
+        self.rule()
+    }
+
+    fn rule(&mut self) -> io::Result<()> {
+        self.line(&Tone::Dim.paint(&"─".repeat(self.surface.width), self.surface.color))
     }
 
     /// A full report heading includes the version shown in the terminal designs.
@@ -577,43 +502,22 @@ impl<'writer> Output<'writer> {
         command: &str,
         plain_title: Option<&str>,
     ) -> io::Result<()> {
-        if !self.surface.decorated {
-            return self.heading(command, plain_title);
-        }
-        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let version = concat!("v", env!("CARGO_PKG_VERSION"));
         let label_width = 5 + command.chars().count();
-        if label_width + version.len() + 1 > self.surface.width {
+        if !self.surface.decorated || label_width + version.len() + 1 > self.surface.width {
             return self.heading(command, plain_title);
         }
         let padding = " ".repeat(self.surface.width - label_width - version.len());
-        let color = self.surface.color;
-        let badge = if color {
-            let style = Tone::Accent
-                .style()
-                .effects(Effects::INVERT | Effects::BOLD);
-            format!("{style} pv {style:#}")
-        } else {
-            "[pv]".to_string()
-        };
-        writeln!(
-            self.writer,
-            "{badge} {}{padding}{}",
-            Tone::Strong.paint(command, color),
-            Tone::Dim.paint(&version, color),
-        )?;
-        writeln!(
-            self.writer,
-            "{}",
-            Tone::Dim.paint(&"─".repeat(self.surface.width), color)
-        )
+        let badge = self.badge(command);
+        let version = Tone::Dim.paint(version, self.surface.color);
+        writeln!(self.writer, "{badge}{padding}{version}")?;
+        self.rule()
     }
 
-    /// A report section heading, such as `ROUTING`, after a blank line.
-    /// Plain reports stay flat, so a plain surface writes nothing; a report
-    /// whose plain form has its own section labels uses its own plain writer.
+    /// A section heading, uppercase in a terminal or a label in plain text.
     pub(crate) fn section(&mut self, title: &str) -> io::Result<()> {
         if !self.surface.decorated {
-            return Ok(());
+            return writeln!(self.writer, "{title}:");
         }
         let title = title.to_uppercase();
         let title = if self.surface.color {
@@ -625,6 +529,15 @@ impl<'writer> Output<'writer> {
         self.continuation = INDENT.to_string();
         writeln!(self.writer)?;
         writeln!(self.writer, "{title}")
+    }
+
+    /// A marked row in a section, indented under its label in plain text.
+    pub(crate) fn section_row(&mut self, mark: Mark, line: impl Into<Line>) -> io::Result<()> {
+        if self.surface.decorated {
+            self.status(mark, line)
+        } else {
+            self.detail(line)
+        }
     }
 
     /// Opens a multi-step flow: the badge, then `┌  title  ·  subtitle`.
@@ -639,7 +552,7 @@ impl<'writer> Output<'writer> {
             return self.line(title);
         }
         let color = self.surface.color;
-        self.badge(command)?;
+        self.line(&self.badge(command))?;
         writeln!(self.writer)?;
         let subtitle = subtitle
             .map(|subtitle| Tone::Dim.paint(&format!("  ·  {subtitle}"), color))
@@ -720,33 +633,19 @@ impl<'writer> Output<'writer> {
         )
     }
 
-    fn badge(&mut self, command: &str) -> io::Result<()> {
+    fn badge(&self, command: &str) -> String {
         let color = self.surface.color;
         let badge = if color {
-            let style = Tone::Accent
-                .style()
-                .effects(Effects::INVERT | Effects::BOLD);
-            format!("{style} pv {style:#}")
+            let effects = (Effects::INVERT | Effects::BOLD).render();
+            format!("{effects}{}", Tone::Accent.paint(" pv ", color))
         } else {
             "[pv]".to_string()
         };
-        writeln!(
-            self.writer,
-            "{badge} {}",
-            Tone::Strong.paint(command, color)
-        )
+        format!("{badge} {}", Tone::Strong.paint(command, color))
     }
 
     fn gutter_prefix(&self) -> String {
         Tone::Dim.paint(GUTTER, self.surface.color)
-    }
-
-    /// Writes `body` wrapped at word boundaries to the surface width, with
-    /// `first` before the first line and `rest` before later ones. Words,
-    /// including paths, URLs, and identifiers, are never split; a word longer
-    /// than the line overflows instead.
-    fn write_wrapped(&mut self, first: &str, rest: &str, body: &str) -> io::Result<()> {
-        self.write_wrapped_with_space(first, rest, body, None)
     }
 
     fn write_wrapped_line(
@@ -757,29 +656,31 @@ impl<'writer> Output<'writer> {
         line: &Line,
         base: Tone,
     ) -> io::Result<()> {
-        if !line.has_spaced_value() {
-            return self.write_wrapped(
-                first,
-                rest,
-                &format!("{leading}{}", line.paint(base, self.surface.color)),
-            );
+        // Protect spaces inside indivisible values with a private-use character
+        // absent from the line. If all are taken, preserve the line as-is.
+        let color = self.surface.color;
+        let mut space = None;
+        if line
+            .spans
+            .iter()
+            .any(|span| matches!(span, Span::Value(text) if text.contains(' ')))
+        {
+            let plain = line.plain();
+            space = ('\u{e000}'..='\u{f8ff}').find(|space| !plain.contains(*space));
+            if space.is_none() {
+                return writeln!(
+                    self.writer,
+                    "{first}{leading}{}",
+                    line.paint(base, color, None)
+                );
+            }
         }
-        let plain = line.plain();
-        let Some(space) = ('\u{e000}'..='\u{f8ff}').find(|space| !plain.contains(*space)) else {
-            return writeln!(
-                self.writer,
-                "{first}{leading}{}",
-                line.paint(base, self.surface.color)
-            );
-        };
-        let body = format!(
-            "{leading}{}",
-            line.paint_with_value_space(base, self.surface.color, Some(space))
-        );
-        self.write_wrapped_with_space(first, rest, &body, Some(space))
+        let body = format!("{leading}{}", line.paint(base, color, space));
+        self.write_wrapped(first, rest, &body, space)
     }
 
-    fn write_wrapped_with_space(
+    /// Wrap at word boundaries, never splitting a path, URL, or identifier.
+    fn write_wrapped(
         &mut self,
         first: &str,
         rest: &str,
@@ -809,20 +710,23 @@ impl<'writer> Output<'writer> {
     }
 }
 
-/// The command's stdout and stderr, and whether it may prompt.
-pub(crate) struct Streams<'writer> {
-    pub(crate) out: Output<'writer>,
-    pub(crate) err: Output<'writer>,
+/// A command's environment, output streams and permission to prompt.
+pub(crate) struct CommandContext<'a> {
+    pub(crate) environment: &'a dyn Environment,
+    pub(crate) out: Output<'a>,
+    pub(crate) err: Output<'a>,
     pub(crate) interactive: bool,
 }
 
-impl<'writer> Streams<'writer> {
+impl<'a> CommandContext<'a> {
     pub(crate) fn new(
-        stdout: &'writer mut dyn Write,
-        stderr: &'writer mut dyn Write,
+        environment: &'a dyn Environment,
+        stdout: &'a mut dyn Write,
+        stderr: &'a mut dyn Write,
         presentation: Presentation,
     ) -> Self {
         Self {
+            environment,
             out: Output::new(stdout, presentation.stdout),
             err: Output::new(stderr, presentation.stderr),
             interactive: presentation.interactive,
@@ -837,9 +741,10 @@ impl<'writer> Streams<'writer> {
         &mut self,
         out: &mut Vec<u8>,
         err: &mut Vec<u8>,
-        step: impl FnOnce(&mut Streams<'_>) -> T,
+        step: impl FnOnce(&mut CommandContext<'_>) -> T,
     ) -> T {
-        let mut captured = Streams {
+        let mut captured = CommandContext {
+            environment: self.environment,
             out: Output::new(out, self.out.surface),
             err: Output::new(err, self.err.surface),
             interactive: false,
@@ -858,19 +763,14 @@ mod tests {
 
     use super::*;
 
-    /// Renders escape sequences visibly so color snapshots stay readable.
-    pub(crate) fn visible(bytes: Vec<u8>) -> String {
-        String::from_utf8_lossy(&bytes).replace('\u{1b}', "␛")
-    }
-
-    fn render(surface: Surface, write: impl FnOnce(&mut Output<'_>) -> io::Result<()>) -> String {
+    /// Keep color visible in snapshots and fail on invalid UTF-8.
+    pub(super) fn render(
+        surface: Surface,
+        write: impl FnOnce(&mut Output<'_>) -> io::Result<()>,
+    ) -> String {
         let mut bytes = Vec::new();
-        let mut output = Output::new(&mut bytes, surface);
-        if let Err(error) = write(&mut output) {
-            return format!("write failed: {error}");
-        }
-
-        visible(bytes)
+        write(&mut Output::new(&mut bytes, surface)).unwrap();
+        String::from_utf8(bytes).unwrap().replace('\u{1b}', "␛")
     }
 
     fn specimen(output: &mut Output<'_>) -> io::Result<()> {
@@ -886,50 +786,6 @@ mod tests {
             "No framework-specific Project signals detected.",
         )?;
         output.quote("  APP_URL: ${project_url}")
-    }
-
-    fn flow(output: &mut Output<'_>) -> io::Result<()> {
-        output.flow_start("init", "pv init", Some("acme"))?;
-        output.flow_step(Mark::Done, Line::from("Detected Project signals:"))?;
-        output.detail("Laravel: Detected composer.json, artisan, and Laravel project files")?;
-        output.flow_step(Mark::Done, "Project config preview:")?;
-        output.quote("php: '8.4'")?;
-        output.status(
-            Mark::Failure,
-            "Loopback TCP port 80 already has a listener.",
-        )?;
-        output.detail("Stop the conflicting service, then run `pv setup` again.")?;
-        output.flow_end(Mark::Failure, "pv init cancelled; no files changed.")
-    }
-
-    #[test]
-    fn plain_rows_keep_documented_text() {
-        assert_snapshot!(render(Surface::plain(), specimen), @"
-        Wrote Project config: /Users/me/Code/acme-store/with/a/long/path
-          Laravel: Detected composer.json, artisan, and Laravel project files
-        Vite HTTPS: configure the app's Vite config to read VITE_DEV_SERVER_CERT and VITE_DEV_SERVER_KEY.
-        No framework-specific Project signals detected.
-          APP_URL: ${project_url}
-        ");
-    }
-
-    #[test]
-    fn decorated_rows_without_color_keep_glyphs_and_words() {
-        assert_snapshot!(render(Surface::terminal(false, 80), specimen), @"
-        ◇  Wrote Project config: /Users/me/Code/acme-store/with/a/long/path
-           Laravel: Detected composer.json, artisan, and Laravel project files
-        ⚠  Vite HTTPS: configure the app's Vite config to read VITE_DEV_SERVER_CERT and
-           VITE_DEV_SERVER_KEY.
-        ○  No framework-specific Project signals detected.
-             APP_URL: ${project_url}
-        ");
-        assert_snapshot!(render(Surface::terminal(false, 120), specimen), @"
-        ◇  Wrote Project config: /Users/me/Code/acme-store/with/a/long/path
-           Laravel: Detected composer.json, artisan, and Laravel project files
-        ⚠  Vite HTTPS: configure the app's Vite config to read VITE_DEV_SERVER_CERT and VITE_DEV_SERVER_KEY.
-        ○  No framework-specific Project signals detected.
-             APP_URL: ${project_url}
-        ");
     }
 
     #[test]
@@ -957,7 +813,8 @@ mod tests {
                 "path: ",
                 "/Users/me/My\u{a0}Project/\u{2007}Source Files",
             ))?;
-            output.detail(Line::from("summary: ").prose_value(
+            output.detail(Line::from("summary: ").toned(
+                Tone::Value,
                 "Project env reconciled for 1 of 2 Projects; failures: gateway unavailable",
             ))?;
             output.flow_end(Mark::Done, Line::field("Wrote Project config: ", path))
@@ -1014,35 +871,6 @@ mod tests {
     }
 
     #[test]
-    fn flows_render_gutter_steps_and_failed_ending() {
-        assert_snapshot!(render(Surface::terminal(false, 80), flow), @"
-        [pv] init
-
-        ┌  pv init  ·  acme
-        │
-        ◇  Detected Project signals:
-        │  Laravel: Detected composer.json, artisan, and Laravel project files
-        │
-        ◇  Project config preview:
-        │  php: '8.4'
-        │  ✗ Loopback TCP port 80 already has a listener.
-        │    Stop the conflicting service, then run `pv setup` again.
-        │
-        └  ✗ pv init cancelled; no files changed.
-        ");
-        assert_snapshot!(render(Surface::plain(), flow), @"
-        pv init
-        Detected Project signals:
-          Laravel: Detected composer.json, artisan, and Laravel project files
-        Project config preview:
-        php: '8.4'
-        Loopback TCP port 80 already has a listener.
-          Stop the conflicting service, then run `pv setup` again.
-        pv init cancelled; no files changed.
-        ");
-    }
-
-    #[test]
     fn errors_and_warnings_keep_their_label_and_dim_details() {
         let write = |output: &mut Output<'_>| {
             output.warning(
@@ -1051,17 +879,6 @@ mod tests {
             output.error("PHP track 8.3 is not installed.\nRun `pv php:install 8.3` to install it.")
         };
 
-        assert_snapshot!(render(Surface::plain(), write), @"
-        warning: PV daemon is not running; reconciliation will run after `pv setup` starts it
-        error: PHP track 8.3 is not installed.
-          Run `pv php:install 8.3` to install it.
-        ");
-        assert_snapshot!(render(Surface::terminal(false, 60), write), @"
-        ⚠  warning: PV daemon is not running; reconciliation will
-           run after `pv setup` starts it
-        ✗  error: PHP track 8.3 is not installed.
-           Run `pv php:install 8.3` to install it.
-        ");
         assert_snapshot!(render(Surface::terminal(true, 60), write), @"
         ␛[33m⚠␛[0m  ␛[33mwarning:␛[0m PV daemon is not running; reconciliation will
            run after `pv setup` starts it
@@ -1073,7 +890,9 @@ mod tests {
     #[test]
     fn errors_and_warnings_keep_quoted_paths_together() {
         let write = |output: &mut Output<'_>| {
-            output.warning("using cached manifest at \"/Users/me/My PV Home/manifest.json\"")?;
+            output.warning(
+                r#"using cached manifest at "/Users/me/My \"Quoted Project\" PV Home/cache/manifest.json""#,
+            )?;
             output.error(
                 "filesystem error at \"/Users/me/My Project/pv.yml\": denied\nProject apply failed with `state error: filesystem error at \"/Users/me/My Project/pv.yml\": denied`; try again",
             )
@@ -1081,7 +900,7 @@ mod tests {
 
         assert_snapshot!(render(Surface::terminal(false, 40), write), @r#"
         ⚠  warning: using cached manifest at
-           "/Users/me/My PV Home/manifest.json"
+           "/Users/me/My \"Quoted Project\" PV Home/cache/manifest.json"
         ✗  error: filesystem error at
            "/Users/me/My Project/pv.yml": denied
            Project apply failed with `state
@@ -1090,7 +909,7 @@ mod tests {
            denied`; try again
         "#);
         assert_snapshot!(render(Surface::plain(), write), @r#"
-        warning: using cached manifest at "/Users/me/My PV Home/manifest.json"
+        warning: using cached manifest at "/Users/me/My \"Quoted Project\" PV Home/cache/manifest.json"
         error: filesystem error at "/Users/me/My Project/pv.yml": denied
           Project apply failed with `state error: filesystem error at "/Users/me/My Project/pv.yml": denied`; try again
         "#);

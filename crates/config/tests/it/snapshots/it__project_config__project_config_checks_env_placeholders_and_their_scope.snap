@@ -5,62 +5,62 @@ expression: rejected
 [
     (
         "env:\n  APP_URL: \"${missing_value}\"\n",
-        Err(
-            "unknown Project config env placeholder `missing_value` in `env.APP_URL`",
-        ),
+        "unknown Project config env placeholder `missing_value` in `env.APP_URL`",
     ),
     (
         "env:\n  APP_URL: \"${ProjectUrl}\"\n",
-        Err(
-            "invalid Project config env placeholder `ProjectUrl` in `env.APP_URL`: placeholder names must use lowercase snake_case",
-        ),
+        "invalid Project config env placeholder `ProjectUrl` in `env.APP_URL`: placeholder names must use lowercase snake_case",
     ),
     (
         "env:\n  TLS_PATH: \"${tls_ca}\"\n",
-        Err(
-            "unknown Project config env placeholder `tls_ca` in `env.TLS_PATH`",
-        ),
+        "unknown Project config env placeholder `tls_ca` in `env.TLS_PATH`",
     ),
     (
         "env:\n  TLS_PATH: \"${tls_cert}\"\n",
-        Err(
-            "unknown Project config env placeholder `tls_cert` in `env.TLS_PATH`",
-        ),
+        "unknown Project config env placeholder `tls_cert` in `env.TLS_PATH`",
     ),
     (
         "env:\n  TLS_PATH: \"${tls_key}\"\n",
-        Err(
-            "unknown Project config env placeholder `tls_key` in `env.TLS_PATH`",
-        ),
+        "unknown Project config env placeholder `tls_key` in `env.TLS_PATH`",
     ),
     (
         "env:\n  TLS_PATH: \"${tls.other}\"\n",
-        Err(
-            "invalid Project config env placeholder `tls.other` in `env.TLS_PATH`: placeholder names must use lowercase snake_case",
-        ),
+        "invalid Project config env placeholder `tls.other` in `env.TLS_PATH`: placeholder names must use lowercase snake_case",
     ),
     (
         "env:\n  DB_DATABASE: \"${database}\"\n",
-        Err(
-            "unknown Project config env placeholder `database` in `env.DB_DATABASE`",
-        ),
+        "unknown Project config env placeholder `database` in `env.DB_DATABASE`",
     ),
     (
         "mysql:\n  env:\n    DB_DATABASE: \"${database}\"\n",
-        Err(
-            "unknown Project config env placeholder `database` in `mysql.env.DB_DATABASE`",
-        ),
+        "unknown Project config env placeholder `database` in `mysql.env.DB_DATABASE`",
     ),
     (
         "mysql:\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
-        Err(
-            "unknown Project config env placeholder `smtp_host` in `mysql.env.MAIL_HOST`",
-        ),
+        "unknown Project config env placeholder `smtp_host` in `mysql.env.MAIL_HOST`",
     ),
     (
         "redis:\n  allocations:\n    app:\n      env:\n        S3_BUCKET: \"${bucket}\"\n",
-        Err(
-            "unknown Project config env placeholder `bucket` in `redis.allocations.app.env.S3_BUCKET`",
-        ),
+        "unknown Project config env placeholder `bucket` in `redis.allocations.app.env.S3_BUCKET`",
+    ),
+    (
+        "mailpit:\n  env:\n    MAIL_URL: \"${url}\"\n",
+        "unknown Project config env placeholder `url` in `mailpit.env.MAIL_URL`",
+    ),
+    (
+        "mysql:\n  allocations:\n    app:\n      env:\n        DATABASE_URL: \"${database_url}\"\n",
+        "unknown Project config env placeholder `database_url` in `mysql.allocations.app.env.DATABASE_URL`",
+    ),
+    (
+        "env:\n  VALUE: \"ç$\"\n",
+        "invalid Project config env placeholder `$` in `env.VALUE`: literal dollar signs must be escaped as `$$`",
+    ),
+    (
+        "env:\n  VALUE: \"ç${url\"\n",
+        "invalid Project config env placeholder `${url` in `env.VALUE`: placeholder must end with `}`",
+    ),
+    (
+        "env:\n  VALUE: \"${}\"\n",
+        "invalid Project config env placeholder `` in `env.VALUE`: placeholder name must not be empty",
     ),
 ]

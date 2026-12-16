@@ -1,14 +1,19 @@
 use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::NamedUtf8TempFile;
+use camino_tempfile::{NamedUtf8TempFile, Utf8TempDir};
 use platform::GeneratedLocalCa;
+use platform::clock::{self, real};
 use state::PvPaths;
+use state::testing::test_home;
 
-use crate::events::{Event, read_events};
+use crate::events::{Event, EventKind, read_records};
 use crate::{
-    BUILD_ID, FakeSettings, Persona, Scenario, ScenarioFile, events_path, lifeline, scenario_path,
+    BUILD_ID, FakeSettings, Lifeline, Persona, Scenario, ScenarioFile, events_path, lifeline,
+    scenario_path,
 };
 
 /// Atomically publish an owner-only file in a disposable test home. A fake and a
@@ -23,26 +28,61 @@ pub fn write_fixture(path: &Utf8Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn acme_project(config: &str) -> Result<(Utf8TempDir, PvPaths, Utf8PathBuf)> {
+    let (directory, paths) = test_home()?;
+    let project = directory.path().join("acme");
+    write_fixture(&project.join("pv.yml"), config)?;
+    Ok((directory, paths, project))
+}
+
+/// A minimal Laravel project with Vite and managed resource environment keys.
+pub fn laravel_project(parent: &Utf8Path, name: &str) -> Result<Utf8PathBuf> {
+    let project = parent.join(name);
+    for (file, content) in [
+        ("artisan", ""),
+        ("bootstrap/app.php", "<?php\n"),
+        ("config/app.php", "<?php\n"),
+        ("public/index.php", "<?php\n"),
+        (
+            "composer.json",
+            r#"{"require":{"php":"^8.4","laravel/framework":"^12.0"}}"#,
+        ),
+        (
+            "package.json",
+            r#"{"devDependencies":{"vite":"^7.0.0","laravel-vite-plugin":"^2.0.0"}}"#,
+        ),
+        (
+            ".env.example",
+            r#"APP_URL=http://localhost
+DB_CONNECTION=mysql
+REDIS_HOST=127.0.0.1
+CACHE_STORE=redis
+MAIL_MAILER=smtp
+AWS_ACCESS_KEY_ID=
+AWS_SECRET_ACCESS_KEY=
+"#,
+        ),
+    ] {
+        write_fixture(&project.join(file), content)?;
+    }
+    Ok(project)
+}
+
+/// Mirror `git worktree add`, with references in both the checkout and the common Git directory.
+pub fn register_worktree(repo: &Utf8Path, entry: &str, checkout: &Utf8Path) -> Result<Utf8PathBuf> {
+    let directory = repo.join(".git/worktrees").join(entry);
+    write_fixture(&directory.join("gitdir"), &format!("{checkout}/.git\n"))?;
+    write_fixture(&directory.join("commondir"), "../..\n")?;
+    write_fixture(&checkout.join(".git"), &format!("gitdir: {directory}\n"))?;
+    Ok(directory)
+}
+
 /// Provide the Gateway a local CA without installing trust on the host.
 pub fn seed_local_ca(paths: &PvPaths) -> Result<GeneratedLocalCa> {
     let ca = platform::generate_local_ca()?;
     write_fixture(&paths.ca_certificate(), &ca.certificate_pem)?;
     write_fixture(&paths.ca_private_key(), &ca.private_key_pem)?;
     Ok(ca)
-}
-
-/// The published manifest for tests that opt into installing real resources.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "real-artifact tests require an explicit opt-in and a manifest URL"
-)]
-pub fn real_artifact_manifest_url() -> Result<Option<String>> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
-        return Ok(None);
-    }
-    std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL")
-        .context("PV_E2E_ARTIFACT_MANIFEST_URL is required")
-        .map(Some)
 }
 
 /// A fake installed at a runtime's executable path.
@@ -58,7 +98,49 @@ impl InstalledFake {
 
     /// Events the fake has recorded so far; empty until it first runs.
     pub fn events(&self) -> Result<Vec<Event>> {
-        read_events(&events_path(&self.executable))
+        read_records(&events_path(&self.executable))
+    }
+
+    pub async fn wait_for_event<T>(
+        &self,
+        timeout: Duration,
+        select: impl Fn(&Event) -> Option<T>,
+    ) -> Result<T> {
+        let deadline = real::now() + timeout;
+        loop {
+            let events = self.events()?;
+            if let Some(value) = events.iter().find_map(&select) {
+                return Ok(value);
+            }
+            if real::now() >= deadline {
+                bail!(
+                    "fake {} never recorded the expected event: {events:?}",
+                    self.executable
+                );
+            }
+            clock::poll(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub async fn wait_for_start(&self) -> Result<u32> {
+        self.wait_for_event(Duration::from_secs(10), |event| {
+            matches!(event.kind, EventKind::Started { .. }).then_some(event.pid)
+        })
+        .await
+    }
+
+    pub async fn wait_for_signal(&self, expected: &str) -> Result<()> {
+        self.wait_for_event(Duration::from_secs(10), |event| {
+            matches!(&event.kind, EventKind::Signal { signal } if signal == expected).then_some(())
+        })
+        .await
+    }
+
+    pub async fn wait_for_hold(&self, gate: &Utf8Path) -> Result<u32> {
+        self.wait_for_event(Duration::from_secs(60), |event| {
+            matches!(&event.kind, EventKind::Held { until } if until == gate).then_some(event.pid)
+        })
+        .await
     }
 }
 
@@ -73,13 +155,23 @@ pub fn install_with_settings(
     persona: Persona,
     settings: FakeSettings,
 ) -> Result<InstalledFake> {
-    let scenario = Scenario {
-        persona,
-        lifeline_fd: Some(lifeline::test_process_read_fd()?),
-        settings,
-    };
+    lifeline::shared()?.install(executable, persona, settings)
+}
 
-    install_with(&binary()?, executable, &scenario)
+impl Lifeline {
+    pub fn install(
+        &self,
+        executable: &Utf8Path,
+        persona: Persona,
+        settings: FakeSettings,
+    ) -> Result<InstalledFake> {
+        let scenario = Scenario {
+            persona,
+            lifeline_fd: Some(self.read.as_raw_fd()),
+            settings,
+        };
+        install_with(&binary()?, executable, &scenario)
+    }
 }
 
 /// Installs `binary` at `executable` and writes `scenario` next to it. An `executable` inside a PV
@@ -148,7 +240,7 @@ pub fn example_binary(name: &str) -> Result<Utf8PathBuf> {
 /// The inheritable read end of this test process's lifeline, for processes a test starts
 /// outside a fake, such as a runtime monitor.
 pub fn lifeline_fd() -> Result<i32> {
-    lifeline::test_process_read_fd()
+    Ok(lifeline::shared()?.read.as_raw_fd())
 }
 
 /// Puts the daemon's `pv-monitor` example where PV starts runtime monitors from,
@@ -167,8 +259,8 @@ pub fn install_monitor(paths: &PvPaths) -> Result<()> {
     state::fs::rename(&temporary, &active)?;
     // A test that set its own hooks keeps them.
     let hooks_path = paths.home().join("pv-monitor-hooks.json");
-    if !state::fs::path_exists(&hooks_path) {
-        let hooks = serde_json::json!({ "lifeline_fd": lifeline::test_process_read_fd()? });
+    if !hooks_path.exists() {
+        let hooks = serde_json::json!({ "lifeline_fd": lifeline_fd()? });
         write_fixture(&hooks_path, &hooks.to_string())?;
     }
 

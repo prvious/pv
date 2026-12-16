@@ -1,13 +1,11 @@
-#![cfg(unix)]
-
+use pv_fs::{file_mode, set_mode};
 #[cfg(target_os = "macos")]
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "macos")]
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
@@ -19,7 +17,7 @@ use platform::hooks::{
 #[cfg(target_os = "macos")]
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use state::{PvPaths, fs};
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn hook_capture_ignores_startup_noise_and_prompt_and_applies_overlay() -> Result<()> {
@@ -29,6 +27,8 @@ async fn hook_capture_ignores_startup_noise_and_prompt_and_applies_overlay() -> 
     let source = temporary.path().join("main checkout");
     fs::ensure_user_dir(paths.home())?;
     fs::ensure_user_dir(&project)?;
+    // Two values ending in the marker ensure one follows the other in any env order.
+    // A verbose exit hook can fill the pipe while a background job keeps it open.
     let shell = fake_shell(
         temporary.path(),
         &format!(
@@ -40,11 +40,16 @@ printf 'Startup prompt: ' >&2
 read -r answer || :
 export MULTILINE='first line
 second=line'
+export FIRST=prefix__PV_HOOK_ENV_END__
+export SECOND=retained__PV_HOOK_ENV_END__
 export OLDPWD=/stale
 export PV_SOURCE_PATH=/stale-source
 export PATH={path}
-/bin/sh -c "$4"
+/bin/sleep 150 &
+printf '%s' "$!" > "$PV_HOOK_PROJECT/pid"
+/bin/sh -c "$4" || exit 92
 printf 'Goodbye\n'
+/bin/dd if=/dev/zero bs=65536 count=4 2>/dev/null
 "#,
             path = quote(&format!(
                 "{}:/usr/bin:{}:/bin",
@@ -53,9 +58,13 @@ printf 'Goodbye\n'
             )),
         ),
     )?;
-    let (_sender, mut shutdown) = watch::channel(false);
-    let environment =
-        capture_environment(shell.as_std_path(), paths.home(), &project, &mut shutdown).await?;
+    let shutdown = CancellationToken::new();
+    let environment = real::timeout(
+        Duration::from_secs(5),
+        capture_environment(shell.as_std_path(), paths.home(), &project, &shutdown),
+    )
+    .await??;
+    assert_stopped(fs::read_to_string(&project.join("pid"))?.parse()?).await?;
     let capture_start = fs::read_to_string(&project.join("capture-start"))?;
     assert_eq!(
         fs::canonicalize(Utf8Path::new(&capture_start))?,
@@ -63,22 +72,20 @@ printf 'Goodbye\n'
     );
     let log = temporary.path().join("hook.log");
     let commands = vec![
+        r#"printf '%s\n' "$FIRST" "$SECOND""#.to_string(),
         r#"if read -r answer; then exit 91; fi; printf 'hook stderr\n' >&2"#.to_string(),
         r#"printf '%s\n' "$PATH" "$COMPOSER_HOME" "$COMPOSER_CACHE_DIR" "$PV_SOURCE_PATH" "$MULTILINE" "${OLDPWD-unset}" "${PV_HOOK_PROJECT-unset}""#.to_string(),
     ];
-    run_commands(
-        &HookCommandContext {
-            paths: &paths,
-            project_path: &project,
-            source_path: Some(&source),
-            environment: &environment,
-            output: HookOutput::Log(&log),
-        },
-        "prepare",
-        &commands,
-        &mut shutdown,
-        |_| Err(std::io::Error::other("log output must not use terminal")),
-    )
+    let mut context = HookCommandContext {
+        paths: &paths,
+        project_path: &project,
+        source_path: Some(&source),
+        environment: &environment,
+        output: HookOutput::Log(&log),
+    };
+    run_commands(&context, "prepare", &commands, &shutdown, |_| {
+        Err(std::io::Error::other("log output must not use terminal"))
+    })
     .await?;
     let content = fs::read_to_string(&log)?;
     insta::with_settings!({filters => vec![(temporary.path().as_str(), "[TEMP]")]}, {
@@ -86,21 +93,16 @@ printf 'Goodbye\n'
     });
     assert_eq!(file_mode(&log)?, 0o600);
     assert_eq!(
-        file_mode(log.parent().ok_or_else(|| anyhow!("missing log parent"))?)?,
+        file_mode(log.parent().context("missing log parent")?)?,
         0o700
     );
 
+    context.source_path = None;
     run_commands(
-        &HookCommandContext {
-            paths: &paths,
-            project_path: &project,
-            source_path: None,
-            environment: &environment,
-            output: HookOutput::Log(&log),
-        },
+        &context,
         "setup",
         &[r#"printf '%s\n' "${PV_SOURCE_PATH-unset}""#.to_string()],
-        &mut shutdown,
+        &shutdown,
         |_| Ok(()),
     )
     .await?;
@@ -112,93 +114,14 @@ printf 'Goodbye\n'
 }
 
 #[tokio::test]
-async fn hook_capture_preserves_marker_text_inside_values_and_later_entries() -> Result<()> {
-    let temporary = tempdir()?;
-    let paths = PvPaths::for_home(temporary.path());
-    let shell = fake_shell(
-        temporary.path(),
-        "printf '__PV_HOOK_ENV_START__\\0FIRST=prefix__PV_HOOK_ENV_END__\\0AFTER=retained\\0__PV_HOOK_ENV_END__\\0'",
-    )?;
-    let (_sender, mut shutdown) = watch::channel(false);
-    let environment = capture_environment(
-        shell.as_std_path(),
-        paths.home(),
-        temporary.path(),
-        &mut shutdown,
-    )
-    .await?;
-    let log = temporary.path().join("hook.log");
-    run_commands(
-        &HookCommandContext {
-            paths: &paths,
-            project_path: temporary.path(),
-            source_path: None,
-            environment: &environment,
-            output: HookOutput::Log(&log),
-        },
-        "prepare",
-        &[r#"printf '%s\n' "$FIRST" "$AFTER""#.to_string()],
-        &mut shutdown,
-        |_| Ok(()),
-    )
-    .await?;
-    assert_snapshot!(fs::read_to_string(&log)?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn hook_capture_does_not_wait_for_background_jobs_holding_output() -> Result<()> {
-    let temporary = tempdir()?;
-    let shell = fake_shell(
-        temporary.path(),
-        r#"/bin/sleep 150 & descendant=$!; printf '%s' "$descendant" > "$PV_HOOK_PROJECT/pid"; /bin/sh -c "$4""#,
-    )?;
-    let (_sender, mut shutdown) = watch::channel(false);
-    real::timeout(
-        Duration::from_secs(5),
-        capture_environment(
-            shell.as_std_path(),
-            temporary.path(),
-            temporary.path(),
-            &mut shutdown,
-        ),
-    )
-    .await??;
-    assert_stopped(fs::read_to_string(&temporary.path().join("pid"))?.parse::<u32>()?).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn hook_capture_discards_output_written_after_the_end_marker() -> Result<()> {
-    let temporary = tempdir()?;
-    // More than a pipe buffer after the marker, like a verbose exit hook.
-    let shell = fake_shell(
-        temporary.path(),
-        r#"/bin/sh -c "$4" || exit; /bin/dd if=/dev/zero bs=65536 count=4 2>/dev/null"#,
-    )?;
-    let (_sender, mut shutdown) = watch::channel(false);
-    real::timeout(
-        Duration::from_secs(5),
-        capture_environment(
-            shell.as_std_path(),
-            temporary.path(),
-            temporary.path(),
-            &mut shutdown,
-        ),
-    )
-    .await??;
-    Ok(())
-}
-
-#[tokio::test]
 async fn hook_capture_rejects_nonzero_exit_and_missing_markers() -> Result<()> {
     let temporary = tempdir()?;
-    let (_sender, mut shutdown) = watch::channel(false);
+    let shutdown = CancellationToken::new();
     let mut failures = Vec::new();
     for script in [
         "printf 'shell startup failed' >&2; exit 9",
         "printf 'banner without environment'",
-        "printf '__PV_HOOK_ENV_START__\\0PATH=/bin\\0'",
+        "printf '__PV_HOOK_ENV_START__\\0PATH=/bin\\0invalid\\0X=__PV_HOOK_ENV_END__\\0'",
         "printf '__PV_HOOK_ENV_START__\\0private-value-without-equals\\0__PV_HOOK_ENV_END__\\0'",
     ] {
         let shell = fake_shell(temporary.path(), script)?;
@@ -206,7 +129,7 @@ async fn hook_capture_rejects_nonzero_exit_and_missing_markers() -> Result<()> {
             shell.as_std_path(),
             temporary.path(),
             temporary.path(),
-            &mut shutdown,
+            &shutdown,
         )
         .await;
         let Err(HookError::Environment { reason, stderr }) = result else {
@@ -225,7 +148,7 @@ async fn hook_capture_times_out_shell_startup() -> Result<()> {
         temporary.path(),
         r#"/bin/sleep 150 & descendant=$!; printf '%s' "$descendant" > "$PV_HOOK_PROJECT/pid.tmp"; mv "$PV_HOOK_PROJECT/pid.tmp" "$PV_HOOK_PROJECT/pid"; wait "$descendant""#,
     )?;
-    let (_sender, mut shutdown) = watch::channel(false);
+    let shutdown = CancellationToken::new();
     let clock = platform::clock::install_fake_for_test();
     let (result, descendant) = tokio::try_join!(
         async {
@@ -234,7 +157,7 @@ async fn hook_capture_times_out_shell_startup() -> Result<()> {
                     shell.as_std_path(),
                     temporary.path(),
                     temporary.path(),
-                    &mut shutdown,
+                    &shutdown,
                 )
                 .await,
             )
@@ -249,16 +172,15 @@ async fn hook_capture_times_out_shell_startup() -> Result<()> {
         return Err(anyhow!("expected environment timeout"));
     };
     assert_snapshot!(error.to_string());
-    assert_stopped(descendant).await?;
-    Ok(())
+    assert_stopped(descendant).await
 }
 
 #[tokio::test]
 async fn hook_commands_fail_fast_and_announce_in_order() -> Result<()> {
     let temporary = tempdir()?;
     let paths = PvPaths::for_home(temporary.path());
-    let (_sender, mut shutdown) = watch::channel(false);
-    let environment = test_environment(temporary.path(), &mut shutdown).await?;
+    let shutdown = CancellationToken::new();
+    let environment = test_environment(temporary.path(), &shutdown).await?;
     let mut announcements = Vec::new();
     let result = run_commands(
         &HookCommandContext {
@@ -274,7 +196,7 @@ async fn hook_commands_fail_fast_and_announce_in_order() -> Result<()> {
             "printf second >> order; exit 7".to_string(),
             "printf third >> order".to_string(),
         ],
-        &mut shutdown,
+        &shutdown,
         |announcement| {
             announcements.push(announcement.to_string());
             Ok(())
@@ -303,56 +225,53 @@ fn hooks_detach_the_login_shell_and_commands_under_a_terminal() -> Result<()> {
     if let Some(home) = std::env::var_os(CHILD_HOME) {
         let home = Utf8PathBuf::from_path_buf(home.into())
             .map_err(|_| anyhow!("non-UTF-8 fixture home"))?;
-        return tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let (sender, mut shutdown) = watch::channel(false);
-                let cancel = async {
-                    let shell = wait_for_pid(&home.join("shell.pid")).await?;
-                    let descendant = wait_for_pid(&home.join("descendant.pid")).await?;
-                    sender.send(true)?;
-                    Ok::<_, anyhow::Error>((shell, descendant))
-                };
-                let (result, processes) = real::timeout(Duration::from_secs(5), async {
-                    tokio::join!(
-                        capture_environment(
-                            Utf8Path::new("/bin/zsh").as_std_path(),
-                            &home,
-                            &home,
-                            &mut shutdown
-                        ),
-                        cancel
-                    )
-                })
-                .await?;
-                assert!(matches!(result, Err(HookError::Interrupted)));
-                let (shell, descendant) = processes?;
-                assert_stopped(shell).await?;
-                assert_stopped(descendant).await?;
-                let paths = PvPaths::for_home(&home);
-                let (_sender, mut shutdown) = watch::channel(false);
-                let environment = test_environment(&home, &mut shutdown).await?;
-                let result = real::timeout(
-                    Duration::from_secs(5),
-                    run_commands(
-                        &HookCommandContext {
-                            paths: &paths,
-                            project_path: &home,
-                            source_path: None,
-                            environment: &environment,
-                            output: HookOutput::Terminal,
-                        },
-                        "setup",
-                        &["read x < /dev/tty".to_string()],
-                        &mut shutdown,
-                        |_| Ok(()),
+        return platform::current_thread_runtime()?.block_on(async {
+            let shutdown = CancellationToken::new();
+            let cancel = async {
+                let shell = wait_for_pid(&home.join("shell.pid")).await?;
+                let descendant = wait_for_pid(&home.join("descendant.pid")).await?;
+                shutdown.cancel();
+                Ok::<_, anyhow::Error>((shell, descendant))
+            };
+            let (result, processes) = real::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    capture_environment(
+                        Utf8Path::new("/bin/zsh").as_std_path(),
+                        &home,
+                        &home,
+                        &shutdown
                     ),
+                    cancel
                 )
-                .await?;
-                assert!(matches!(result, Err(HookError::CommandFailed { .. })));
-                Ok(())
-            });
+            })
+            .await?;
+            assert!(matches!(result, Err(HookError::Interrupted)));
+            let (shell, descendant) = processes?;
+            assert_stopped(shell).await?;
+            assert_stopped(descendant).await?;
+            let paths = PvPaths::for_home(&home);
+            let shutdown = CancellationToken::new();
+            let environment = test_environment(&home, &shutdown).await?;
+            let result = real::timeout(
+                Duration::from_secs(5),
+                run_commands(
+                    &HookCommandContext {
+                        paths: &paths,
+                        project_path: &home,
+                        source_path: None,
+                        environment: &environment,
+                        output: HookOutput::Terminal,
+                    },
+                    "setup",
+                    &["read x < /dev/tty".to_string()],
+                    &shutdown,
+                    |_| Ok(()),
+                ),
+            )
+            .await?;
+            assert!(matches!(result, Err(HookError::CommandFailed { .. })));
+            Ok(())
+        });
     }
 
     let temporary = tempdir()?;
@@ -410,8 +329,8 @@ fn hooks_detach_the_login_shell_and_commands_under_a_terminal() -> Result<()> {
 async fn hook_cancellation_stops_every_process_in_the_command_group() -> Result<()> {
     let temporary = tempdir()?;
     let paths = PvPaths::for_home(temporary.path());
-    let (sender, mut shutdown) = watch::channel(false);
-    let environment = test_environment(temporary.path(), &mut shutdown).await?;
+    let shutdown = CancellationToken::new();
+    let environment = test_environment(temporary.path(), &shutdown).await?;
     let log = temporary.path().join("hook.log");
     let context = HookCommandContext {
         paths: &paths,
@@ -423,24 +342,23 @@ async fn hook_cancellation_stops_every_process_in_the_command_group() -> Result<
     let commands = vec!["trap '' TERM; /bin/sleep 150 & descendant=$!; printf '%s' \"$descendant\" > pid.tmp; mv pid.tmp pid; wait \"$descendant\"".to_string()];
     let cancel = async {
         let pid = wait_for_pid(&temporary.path().join("pid")).await?;
-        sender.send(true)?;
+        shutdown.cancel();
         Ok::<_, anyhow::Error>(pid)
     };
     let (result, pid) = tokio::join!(
-        run_commands(&context, "setup", &commands, &mut shutdown, |_| Ok(())),
+        run_commands(&context, "setup", &commands, &shutdown, |_| Ok(())),
         cancel
     );
     assert!(matches!(result, Err(HookError::Interrupted)));
-    assert_stopped(pid?).await?;
-    Ok(())
+    assert_stopped(pid?).await
 }
 
 #[tokio::test]
 async fn dropping_a_hook_run_stops_its_process_group() -> Result<()> {
     let temporary = tempdir()?;
     let paths = PvPaths::for_home(temporary.path());
-    let (_sender, mut shutdown) = watch::channel(false);
-    let environment = test_environment(temporary.path(), &mut shutdown).await?;
+    let shutdown = CancellationToken::new();
+    let environment = test_environment(temporary.path(), &shutdown).await?;
     let context = HookCommandContext {
         paths: &paths,
         project_path: temporary.path(),
@@ -453,7 +371,7 @@ async fn dropping_a_hook_run_stops_its_process_group() -> Result<()> {
         &context,
         "setup",
         &commands,
-        &mut shutdown,
+        &shutdown,
         |_| Ok(()),
     ));
     let pid_path = temporary.path().join("pid");
@@ -462,8 +380,7 @@ async fn dropping_a_hook_run_stops_its_process_group() -> Result<()> {
         pid = wait_for_pid(&pid_path) => pid?,
     };
     drop(running);
-    assert_stopped(pid).await?;
-    Ok(())
+    assert_stopped(pid).await
 }
 
 async fn wait_for_pid(path: &Utf8Path) -> Result<u32> {
@@ -495,7 +412,7 @@ fn process_stopped(pid: u32) -> Result<bool> {
 
 async fn test_environment(
     directory: &Utf8Path,
-    shutdown: &mut watch::Receiver<bool>,
+    shutdown: &CancellationToken,
 ) -> Result<HookEnvironment> {
     let shell = fake_shell(directory, "exec /bin/sh -c \"$4\"")?;
     Ok(capture_environment(shell.as_std_path(), directory, directory, shutdown).await?)
@@ -505,21 +422,9 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "hook integration fixture marks a controlled fake login shell executable"
-)]
 fn fake_shell(directory: &Utf8Path, script: &str) -> Result<Utf8PathBuf> {
     let path = directory.join("shell");
     fs::write_sensitive_file(&path, &format!("#!/bin/sh\n{script}\n"))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    set_mode(&path, 0o700)?;
     Ok(path)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "hook integration test inspects private fixture log permissions"
-)]
-fn file_mode(path: &Utf8Path) -> Result<u32> {
-    Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
 }

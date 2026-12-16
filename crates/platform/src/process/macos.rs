@@ -12,18 +12,19 @@ use nix::errno::Errno;
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 use thiserror::Error;
 
-use super::{BootSessionId, ProcessIdentity, ProcessStartIdentity};
-use crate::{PlatformError, clock};
+use super::{BootSessionId, ProcessEvents, ProcessIdentity, ProcessStartIdentity};
+use crate::{PlatformError, Result, clock};
 
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
 const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
 const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(1);
 
-pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> {
+pub fn current_boot_session_id() -> Result<BootSessionId> {
     read_boot_session_id().map_err(PlatformError::BootSessionInspection)
 }
 
-pub(super) fn current_boot_time_secs() -> Result<u64, PlatformError> {
+/// Wall-clock boot time in Unix seconds, for checking records that lack a kernel boot ID.
+pub fn current_boot_time_secs() -> Result<u64> {
     let mut boot_time = libc::timeval {
         tv_sec: 0,
         tv_usec: 0,
@@ -94,65 +95,10 @@ pub struct ProcessExitWatch {
 }
 
 impl ProcessExitWatch {
-    pub fn new(pid: u32) -> Result<Self, PlatformError> {
-        if pid == 0 || i32::try_from(pid).is_err() {
-            return Err(exit_watch_error(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid process id",
-            )));
-        }
-        let queue = Kqueue::new().map_err(exit_watch_error)?;
-        let change = exit_event(pid, EvFlags::EV_ADD | EvFlags::EV_ONESHOT);
-        queue
-            .kevent(
-                &[change],
-                &mut [],
-                Some(libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                }),
-            )
-            .map_err(exit_watch_error)?;
-        Ok(Self { queue, pid })
-    }
-
-    /// Consumes the one exit event. Stop polling after this returns a status.
-    pub fn try_exit_status(&mut self) -> Result<Option<ExitStatus>, PlatformError> {
-        let mut events = [exit_event(self.pid, EvFlags::empty())];
-        let count = self
-            .queue
-            .kevent(
-                &[],
-                &mut events,
-                Some(libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                }),
-            )
-            .map_err(exit_watch_error)?;
-        if count == 0 {
-            return Ok(None);
-        }
-        let event = events[0];
-        let data = i32::try_from(event.data()).map_err(exit_watch_error)?;
-        if event.flags().contains(EvFlags::EV_ERROR) {
-            return Err(exit_watch_error(io::Error::from_raw_os_error(data)));
-        }
-        if !event
-            .fflags()
-            .contains(FilterFlag::NOTE_EXIT | FilterFlag::NOTE_EXITSTATUS)
-        {
-            return Err(exit_watch_error(io::Error::other(
-                "exit event omitted process status",
-            )));
-        }
-        Ok(Some(ExitStatus::from_raw(data)))
-    }
-
     /// Watches `pid`'s exec as well as its exit, for a child that cannot exec until the watch
     /// exists. Events accumulate until [`ProcessExitWatch::try_events`] collects them, and the
     /// watch's descriptor becomes readable while any are pending.
-    pub fn with_exec(pid: u32) -> Result<Self, PlatformError> {
+    pub fn new(pid: u32) -> Result<Self> {
         if pid == 0 || i32::try_from(pid).is_err() {
             return Err(exit_watch_error(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -171,8 +117,8 @@ impl ProcessExitWatch {
         Ok(Self { queue, pid })
     }
 
-    /// Collects the exec and exit events of a watch made by [`ProcessExitWatch::with_exec`].
-    pub fn try_events(&mut self) -> Result<super::ProcessEvents, PlatformError> {
+    /// Collects pending events without reaping the process.
+    pub fn try_events(&mut self) -> Result<ProcessEvents> {
         let mut events = [process_event(
             self.pid,
             EvFlags::empty(),
@@ -183,7 +129,7 @@ impl ProcessExitWatch {
             .kevent(&[], &mut events, Some(zero_timeout()))
             .map_err(exit_watch_error)?;
         if count == 0 {
-            return Ok(super::ProcessEvents::default());
+            return Ok(ProcessEvents::default());
         }
         let event = events[0];
         let data = i32::try_from(event.data()).map_err(exit_watch_error)?;
@@ -201,7 +147,7 @@ impl ProcessExitWatch {
         } else {
             None
         };
-        Ok(super::ProcessEvents {
+        Ok(ProcessEvents {
             exec: flags.contains(FilterFlag::NOTE_EXEC),
             exit,
         })
@@ -212,14 +158,6 @@ impl AsRawFd for ProcessExitWatch {
     fn as_raw_fd(&self) -> RawFd {
         self.queue.as_fd().as_raw_fd()
     }
-}
-
-fn exit_event(pid: u32, flags: EvFlags) -> KEvent {
-    process_event(
-        pid,
-        flags,
-        FilterFlag::NOTE_EXIT | FilterFlag::NOTE_EXITSTATUS,
-    )
 }
 
 fn process_event(pid: u32, flags: EvFlags, filter_flags: FilterFlag) -> KEvent {
@@ -246,7 +184,9 @@ fn exit_watch_error(source: impl std::error::Error + Send + Sync + 'static) -> P
     }
 }
 
-pub(super) fn process_group_has_live_members(process_group: u32) -> Result<bool, PlatformError> {
+/// Whether a process group contains a member that can still run. Inspection failures are
+/// errors, not evidence that the group has stopped. A zombie leader can still have live threads.
+pub fn process_group_has_live_members(process_group: u32) -> Result<bool> {
     inspect_group_members(process_group).map_err(|source| {
         PlatformError::ProcessIdentityInspection {
             source: Box::new(source),
@@ -254,7 +194,7 @@ pub(super) fn process_group_has_live_members(process_group: u32) -> Result<bool,
     })
 }
 
-fn inspect_group_members(process_group: u32) -> Result<bool, InspectionError> {
+fn inspect_group_members(process_group: u32) -> InspectionResult<bool> {
     let native_group = i32::try_from(process_group)
         .ok()
         .filter(|process_group| *process_group > 0)
@@ -317,15 +257,13 @@ fn inspect_group_members(process_group: u32) -> Result<bool, InspectionError> {
     Err(InspectionError::GroupSnapshotIncomplete { process_group })
 }
 
-pub(super) fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>, PlatformError> {
+pub fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
     inspect_process_identity_inner(pid).map_err(|source| PlatformError::ProcessIdentityInspection {
         source: Box::new(source),
     })
 }
 
-pub(super) fn inspect_process_start_identity(
-    pid: u32,
-) -> Result<Option<ProcessStartIdentity>, PlatformError> {
+pub fn inspect_process_start_identity(pid: u32) -> Result<Option<ProcessStartIdentity>> {
     let native_pid =
         i32::try_from(pid).map_err(|_source| PlatformError::ProcessIdentityInspection {
             source: Box::new(InspectionError::InvalidPid { pid }),
@@ -335,7 +273,7 @@ pub(super) fn inspect_process_start_identity(
     })
 }
 
-fn inspect_process_identity_inner(pid: u32) -> Result<Option<ProcessIdentity>, InspectionError> {
+fn inspect_process_identity_inner(pid: u32) -> InspectionResult<Option<ProcessIdentity>> {
     let native_pid = i32::try_from(pid).map_err(|_source| InspectionError::InvalidPid { pid })?;
 
     for _attempt in 1..=MAX_SNAPSHOT_ATTEMPTS {
@@ -365,7 +303,9 @@ fn inspect_process_identity_inner(pid: u32) -> Result<Option<ProcessIdentity>, I
     })
 }
 
-pub(super) fn process_is_zombie(pid: u32) -> Result<bool, PlatformError> {
+/// Whether the whole process exited and is waiting to be reaped, or is in Linux's dead state.
+/// Returns `false` for a live or absent process.
+pub fn process_is_zombie(pid: u32) -> Result<bool> {
     let native_pid =
         i32::try_from(pid).map_err(|_source| PlatformError::ProcessIdentityInspection {
             source: Box::new(InspectionError::InvalidPid { pid }),
@@ -380,9 +320,7 @@ pub(super) fn process_is_zombie(pid: u32) -> Result<bool, PlatformError> {
     Ok(process_info.is_some_and(|process_info| process_info.pbi_status == libc::SZOMB))
 }
 
-fn process_start_identity(
-    pid: libc::pid_t,
-) -> Result<Option<ProcessStartIdentity>, InspectionError> {
+fn process_start_identity(pid: libc::pid_t) -> InspectionResult<Option<ProcessStartIdentity>> {
     let Some(process_info) = process_bsdinfo(pid, 0)? else {
         return Ok(None);
     };
@@ -405,7 +343,7 @@ fn process_start_identity(
 fn process_bsdinfo(
     pid: libc::pid_t,
     argument: u64,
-) -> Result<Option<libc::proc_bsdinfo>, InspectionError> {
+) -> InspectionResult<Option<libc::proc_bsdinfo>> {
     let expected = mem::size_of::<libc::proc_bsdinfo>();
     let buffer_size = i32::try_from(expected)
         .map_err(|_source| InspectionError::ProcessInfoTooLarge { size: expected })?;
@@ -455,7 +393,7 @@ fn process_bsdinfo(
 
 fn process_arguments(
     pid: libc::pid_t,
-) -> Result<Option<(Utf8PathBuf, String, Vec<String>)>, InspectionError> {
+) -> InspectionResult<Option<(Utf8PathBuf, String, Vec<String>)>> {
     for attempt in 1..=MAX_SNAPSHOT_ATTEMPTS {
         let capacity = match query_process_arguments(pid, None) {
             Ok(capacity) => capacity,
@@ -523,9 +461,7 @@ fn query_process_arguments(pid: libc::pid_t, buffer: Option<&mut [u8]>) -> io::R
     }
 }
 
-fn parse_process_arguments(
-    buffer: &[u8],
-) -> Result<(Utf8PathBuf, String, Vec<String>), InspectionError> {
+fn parse_process_arguments(buffer: &[u8]) -> InspectionResult<(Utf8PathBuf, String, Vec<String>)> {
     let argument_count_size = mem::size_of::<libc::c_int>();
     let Some(argument_count_bytes) = buffer.get(..argument_count_size) else {
         return Err(InspectionError::ArgumentBufferTooShort {
@@ -617,6 +553,8 @@ mod tests {
         ));
     }
 }
+
+type InspectionResult<T> = std::result::Result<T, InspectionError>;
 
 #[derive(Debug, Error)]
 enum InspectionError {

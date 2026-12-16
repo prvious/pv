@@ -7,10 +7,22 @@ use std::process::ExitCode;
 use camino::{Utf8Path, Utf8PathBuf};
 use console::Term;
 
+use crate::HelperReleaseMetadata;
 use crate::prompt::{Answer, Prompt};
 
+/// Terminal attachments and the width available for decorated output.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Terminals {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+    pub width: Option<usize>,
+}
+
 pub trait Environment {
-    fn var_os(&self, key: &str) -> Option<OsString>;
+    fn var_os(&self, _key: &str) -> Option<OsString> {
+        None
+    }
 
     fn home_dir(&self) -> Option<PathBuf>;
 
@@ -18,22 +30,11 @@ pub trait Environment {
 
     fn current_exe(&self) -> io::Result<PathBuf>;
 
-    fn stdin_is_terminal(&self) -> bool;
-
-    fn stdout_is_terminal(&self) -> bool {
-        false
+    fn terminals(&self) -> Terminals {
+        Terminals::default()
     }
 
-    fn stderr_is_terminal(&self) -> bool {
-        false
-    }
-
-    /// The terminal width in columns, when a terminal is attached.
-    fn terminal_width(&self) -> Option<usize> {
-        None
-    }
-
-    /// Asks a keyboard prompt. Callers check `Streams::interactive` first.
+    /// Asks a keyboard prompt. Callers check `CommandContext::interactive` first.
     fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -43,57 +44,51 @@ pub trait Environment {
 
     /// Sets whether libraries that draw on the terminal by themselves, such
     /// as prompts and progress bars, may use color.
-    fn set_terminal_colors(&self, enabled: bool) {
-        let _enabled = enabled;
+    fn set_terminal_colors(&self, _enabled: bool) {}
+
+    fn open_url(&self, _url: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "opening URLs is not available in this environment",
+        ))
     }
 
-    fn open_url(&self, url: &str) -> io::Result<()>;
-
-    fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
-        let _program = program;
-        let _args = args;
-
+    fn exec(
+        &self,
+        _program: &Path,
+        _args: &[String],
+        _env: &[(OsString, OsString)],
+    ) -> io::Result<ExitCode> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "process replacement is not available in this environment",
         ))
     }
 
-    fn exec_with_env(
-        &self,
-        program: &Path,
-        args: &[String],
-        env: &[(OsString, OsString)],
-    ) -> io::Result<ExitCode> {
-        let _env = env;
-
-        self.exec(program, args)
-    }
-
     fn daemon_registration_path(&self) -> PathBuf {
         platform::daemon_registration_path(&self.home_dir().unwrap_or_default())
     }
 
-    fn enable_daemon_registration(&self, path: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn enable_daemon_registration(&self, path: &Utf8Path) -> platform::Result<()> {
         platform::enable_daemon_registration(path)
     }
 
-    fn stop_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn stop_daemon_registration(&self) -> platform::Result<()> {
         platform::stop_daemon_registration()
     }
 
-    fn remove_daemon_registration(&self, path: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn remove_daemon_registration(&self, path: &Utf8Path) -> platform::Result<()> {
         platform::remove_daemon_registration(path)
     }
 
     fn daemon_process_for_stop(
         &self,
         paths: &state::PvPaths,
-    ) -> Result<Option<daemon::DaemonProcess>, daemon::DaemonError> {
+    ) -> daemon::Result<Option<daemon::DaemonProcess>> {
         daemon::daemon_process_for_stop(paths)
     }
 
-    fn restart_daemon_registration(&self) -> Result<(), platform::PlatformError> {
+    fn restart_daemon_registration(&self) -> platform::Result<()> {
         platform::restart_daemon_registration()
     }
 
@@ -111,28 +106,26 @@ pub trait Environment {
         }
     }
 
-    fn apply_system_resolver(&self, _port: u16) -> Result<(), platform::PlatformError> {
+    fn apply_system_resolver(&self, _port: u16) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
-    fn remove_system_resolver(&self) -> Result<(), platform::PlatformError> {
+    fn remove_system_resolver(&self) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn platform_target(&self) -> Result<platform::PlatformTarget, platform::PlatformError> {
-        platform::PlatformTarget::current()
     }
 
     #[cfg(target_os = "linux")]
-    fn check_linux_setup_host(&self) -> Result<(), platform::PlatformError> {
+    fn check_linux_setup_host(&self) -> platform::Result<()> {
         platform::check_linux_setup_host()
     }
 
-    fn check_linux_resolved_stub(&self) -> Result<(), platform::PlatformError> {
+    fn check_linux_resolved_stub(&self) -> platform::Result<()> {
         Ok(())
     }
 
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError>;
+    fn inspect_low_ports(&self) -> platform::Result<platform::LowPortInspection> {
+        Err(platform::PlatformError::PrivilegedHelperUnavailable)
+    }
 
     /// Linux: PV's kernel setting for ports 80 and 443.
     #[cfg(target_os = "linux")]
@@ -143,12 +136,12 @@ pub trait Environment {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply_unprivileged_ports(&self) -> Result<(), platform::PlatformError> {
+    fn apply_unprivileged_ports(&self) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
     #[cfg(target_os = "linux")]
-    fn remove_unprivileged_ports(&self) -> Result<(), platform::PlatformError> {
+    fn remove_unprivileged_ports(&self) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
@@ -158,22 +151,15 @@ pub trait Environment {
     }
 
     #[cfg(target_os = "macos")]
-    fn has_custom_macos_ca_trust(
-        &self,
-        _certificate: &Utf8Path,
-    ) -> Result<bool, platform::PlatformError> {
+    fn has_custom_macos_ca_trust(&self, _certificate: &Utf8Path) -> platform::Result<bool> {
         Ok(false)
     }
 
-    fn trusted_ca_certificates(
-        &self,
-    ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
-        platform::SystemTrustInspector::trusted_certificates(&platform::NativeSystemTrustInspector)
+    fn trusted_ca_certificates(&self) -> platform::Result<Vec<platform::KeychainCertificate>> {
+        platform::trusted_ca_certificates()
     }
 
-    fn privileged_helper_status(
-        &self,
-    ) -> Result<platform::PrivilegedHelperStatus, platform::PlatformError> {
+    fn privileged_helper_status(&self) -> platform::Result<platform::PrivilegedHelperStatus> {
         platform::PrivilegedHelperClient.status()
     }
 
@@ -181,34 +167,29 @@ pub trait Environment {
         &self,
         candidate_path: &Utf8Path,
         prepared_directory: &Utf8Path,
-        expected_sha256: &str,
-        helper_version: &str,
-        protocol_version: u32,
-    ) -> Result<platform::PrivilegedHelperInstallOutcome, platform::PlatformError> {
+        release: &HelperReleaseMetadata,
+    ) -> platform::Result<platform::PrivilegedHelperInstallOutcome> {
         platform::install_privileged_helper(
             candidate_path,
             prepared_directory,
-            expected_sha256,
-            helper_version,
-            protocol_version,
+            &release.sha256,
+            &release.version,
+            release.protocol_version,
         )
     }
 
-    fn remove_privileged_helper(&self) -> Result<(), platform::PlatformError> {
+    fn remove_privileged_helper(&self) -> platform::Result<()> {
         platform::remove_privileged_helper()
     }
 
-    fn browser_ca_databases(
-        &self,
-        _home: &Utf8Path,
-    ) -> Result<Vec<Utf8PathBuf>, platform::PlatformError> {
+    fn browser_ca_databases(&self, _home: &Utf8Path) -> platform::Result<Vec<Utf8PathBuf>> {
         Ok(Vec::new())
     }
 
     fn inspect_browser_ca_trust(
         &self,
         database: &Utf8Path,
-        metadata: Option<&platform::LocalCaMetadata>,
+        metadata: &platform::LocalCaMetadata,
     ) -> platform::TrustDomainState {
         platform::inspect_browser_ca_trust(database, metadata)
     }
@@ -217,68 +198,39 @@ pub trait Environment {
         &self,
         database: &Utf8Path,
         certificate: &Utf8Path,
-    ) -> Result<(), platform::PlatformError> {
+    ) -> platform::Result<()> {
         platform::trust_browser_ca(database, certificate)
     }
 
-    fn untrust_browser_ca(&self, database: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn untrust_browser_ca(&self, database: &Utf8Path) -> platform::Result<()> {
         platform::untrust_browser_ca(database)
     }
 
-    fn trust_system_ca(&self, certificate_path: &Utf8Path) -> Result<(), platform::PlatformError> {
+    fn trust_system_ca(&self, certificate_path: &Utf8Path) -> platform::Result<()> {
         platform::trust_system_ca(certificate_path)
     }
 
     #[cfg(target_os = "macos")]
-    fn repair_openssl_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
+    fn repair_openssl_ca(&self, fingerprint: &str) -> platform::Result<()> {
         platform::PrivilegedHelperClient.repair_openssl_ca(fingerprint)
     }
 
     #[cfg(target_os = "macos")]
-    fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {
+    fn remove_openssl_ca(&self) -> platform::Result<()> {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
-    fn untrust_system_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
+    fn untrust_system_ca(&self, fingerprint: &str) -> platform::Result<()> {
         platform::untrust_system_ca(fingerprint)
-    }
-
-    fn artifact_manifest_url(&self) -> Option<String> {
-        None
-    }
-
-    fn app_update_manifest_url(&self) -> Option<String> {
-        None
-    }
-
-    fn app_update_platform(&self) -> Option<self_update::AppUpdatePlatform> {
-        None
     }
 
     fn resource_http_client(&self) -> Option<&dyn resources::ResourceHttpClient> {
         None
     }
 
-    fn target_platform(&self) -> Option<resources::TargetPlatform> {
-        None
+    fn target_platform(&self) -> resources::Result<resources::TargetPlatform> {
+        resources::TargetPlatform::current()
     }
-
-    fn resolve_target_platform(&self) -> resources::Result<resources::TargetPlatform> {
-        self.target_platform()
-            .map_or_else(resources::TargetPlatform::current, Ok)
-    }
-}
-
-pub(crate) fn artifact_manifest_url(environment: &impl Environment) -> String {
-    environment
-        .artifact_manifest_url()
-        .unwrap_or_else(|| resources::default_artifact_manifest_url().to_string())
-}
-
-pub(crate) fn app_update_manifest_url(environment: &impl Environment) -> String {
-    environment
-        .app_update_manifest_url()
-        .unwrap_or_else(|| self_update::default_app_update_manifest_url().to_string())
 }
 
 #[derive(Debug, Default)]
@@ -286,7 +238,7 @@ pub struct ProcessEnvironment;
 
 impl Environment for ProcessEnvironment {
     #[cfg(target_os = "macos")]
-    fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {
+    fn remove_openssl_ca(&self) -> platform::Result<()> {
         platform::PrivilegedHelperClient.remove_openssl_ca()
     }
 
@@ -296,22 +248,17 @@ impl Environment for ProcessEnvironment {
     }
 
     #[cfg(target_os = "macos")]
-    fn has_custom_macos_ca_trust(
-        &self,
-        certificate: &Utf8Path,
-    ) -> Result<bool, platform::PlatformError> {
+    fn has_custom_macos_ca_trust(&self, certificate: &Utf8Path) -> platform::Result<bool> {
         platform::has_custom_macos_ca_trust(certificate)
     }
 
     #[cfg(target_os = "linux")]
-    fn check_linux_resolved_stub(&self) -> Result<(), platform::PlatformError> {
+    fn check_linux_resolved_stub(&self) -> platform::Result<()> {
         platform::check_linux_resolved_stub()
     }
 
-    fn browser_ca_databases(
-        &self,
-        home: &Utf8Path,
-    ) -> Result<Vec<Utf8PathBuf>, platform::PlatformError> {
+    #[cfg(target_os = "linux")]
+    fn browser_ca_databases(&self, home: &Utf8Path) -> platform::Result<Vec<Utf8PathBuf>> {
         let config_home = self
             .var_os("XDG_CONFIG_HOME")
             .and_then(|path| Utf8PathBuf::from_path_buf(path.into()).ok())
@@ -320,7 +267,7 @@ impl Environment for ProcessEnvironment {
         platform::browser_ca_databases(home, &config_home)
     }
 
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
+    fn inspect_low_ports(&self) -> platform::Result<platform::LowPortInspection> {
         platform::PrivilegedHelperClient.inspect_low_ports()
     }
 
@@ -331,11 +278,11 @@ impl Environment for ProcessEnvironment {
         platform::inspect_system_resolver(expected)
     }
 
-    fn apply_system_resolver(&self, port: u16) -> Result<(), platform::PlatformError> {
+    fn apply_system_resolver(&self, port: u16) -> platform::Result<()> {
         platform::apply_system_resolver(port)
     }
 
-    fn remove_system_resolver(&self) -> Result<(), platform::PlatformError> {
+    fn remove_system_resolver(&self) -> platform::Result<()> {
         platform::remove_system_resolver()
     }
 
@@ -345,48 +292,60 @@ impl Environment for ProcessEnvironment {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply_unprivileged_ports(&self) -> Result<(), platform::PlatformError> {
+    fn apply_unprivileged_ports(&self) -> platform::Result<()> {
         platform::PrivilegedHelperClient.apply_unprivileged_ports()
     }
 
     #[cfg(target_os = "linux")]
-    fn remove_unprivileged_ports(&self) -> Result<(), platform::PlatformError> {
+    fn remove_unprivileged_ports(&self) -> platform::Result<()> {
         platform::PrivilegedHelperClient.remove_unprivileged_ports()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PV environment helper owns direct process environment reads"
+    )]
     fn var_os(&self, key: &str) -> Option<OsString> {
-        process_var_os(key)
+        std::env::var_os(key)
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
         home::home_dir()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PV environment helper owns current directory reads for testable Project resolution"
+    )]
     fn current_dir(&self) -> io::Result<PathBuf> {
-        process_current_dir()
+        std::env::current_dir()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PV environment helper owns current executable reads for testable LaunchAgent setup"
+    )]
     fn current_exe(&self) -> io::Result<PathBuf> {
-        process_current_exe()
+        std::env::current_exe()
     }
 
-    fn stdin_is_terminal(&self) -> bool {
-        io::stdin().is_terminal()
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        io::stdout().is_terminal()
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        io::stderr().is_terminal()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        Term::stdout()
-            .size_checked()
-            .or_else(|| Term::stderr().size_checked())
-            .map(|(_rows, columns)| usize::from(columns))
+    fn terminals(&self) -> Terminals {
+        let stdout = io::stdout().is_terminal();
+        let stderr = io::stderr().is_terminal();
+        let width = if stdout || stderr {
+            Term::stdout()
+                .size_checked()
+                .or_else(|| Term::stderr().size_checked())
+                .map(|(_, columns)| usize::from(columns))
+        } else {
+            None
+        };
+        Terminals {
+            stdin: io::stdin().is_terminal(),
+            stdout,
+            stderr,
+            width,
+        }
     }
 
     fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
@@ -402,105 +361,12 @@ impl Environment for ProcessEnvironment {
         platform::open_url(url).map_err(io::Error::other)
     }
 
-    fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
-        self.exec_with_env(program, args, &[])
-    }
-
-    fn exec_with_env(
+    fn exec(
         &self,
         program: &Path,
         args: &[String],
         env: &[(OsString, OsString)],
     ) -> io::Result<ExitCode> {
         platform::exec_replace_with_env(program, args, env)
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV environment helper owns direct process environment reads"
-)]
-fn process_var_os(key: &str) -> Option<OsString> {
-    std::env::var_os(key)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV environment helper owns current directory reads for testable Project resolution"
-)]
-fn process_current_dir() -> io::Result<PathBuf> {
-    std::env::current_dir()
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV environment helper owns current executable reads for testable LaunchAgent setup"
-)]
-fn process_current_exe() -> io::Result<PathBuf> {
-    std::env::current_exe()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use super::*;
-
-    #[derive(Debug, Default)]
-    struct TestEnvironment {
-        vars: BTreeMap<String, OsString>,
-        home: Option<PathBuf>,
-    }
-
-    impl TestEnvironment {
-        fn with_var(mut self, key: &str, value: &str) -> Self {
-            self.vars.insert(key.to_string(), OsString::from(value));
-            self
-        }
-    }
-
-    impl Environment for TestEnvironment {
-        fn inspect_low_ports(
-            &self,
-        ) -> Result<platform::LowPortInspection, platform::PlatformError> {
-            Err(platform::PlatformError::PrivilegedHelperUnavailable)
-        }
-
-        fn var_os(&self, key: &str) -> Option<OsString> {
-            self.vars.get(key).cloned()
-        }
-
-        fn home_dir(&self) -> Option<PathBuf> {
-            self.home.clone()
-        }
-
-        fn current_dir(&self) -> io::Result<PathBuf> {
-            Ok(PathBuf::new())
-        }
-
-        fn current_exe(&self) -> io::Result<PathBuf> {
-            Ok(PathBuf::new())
-        }
-
-        fn stdin_is_terminal(&self) -> bool {
-            false
-        }
-
-        fn open_url(&self, _url: &str) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn artifact_manifest_url_ignores_runtime_environment_variables() {
-        let environment = TestEnvironment::default().with_var(
-            resources::ARTIFACT_MANIFEST_URL_BUILD_ENV,
-            "https://runtime.example.test/manifest.json",
-        );
-
-        assert_eq!(
-            artifact_manifest_url(&environment),
-            resources::default_artifact_manifest_url()
-        );
     }
 }

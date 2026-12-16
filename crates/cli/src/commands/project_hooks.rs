@@ -1,16 +1,12 @@
-use std::slice;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::hooks::{self, HookCommandContext, HookEnvironment, HookError, HookOutput};
-use state::{
-    Database, JobDiagnosticSubject, JobStatus, ProjectRecord, PvPaths, RuntimeLifecycleLock,
-    StateError,
-};
-use tokio::sync::watch;
+use state::{Database, JobStatus, ProjectRecord, PvPaths, RuntimeLifecycleLock};
+use tokio_util::sync::CancellationToken;
 
-use crate::error::{CliError, ExecuteError};
-use crate::output::Streams;
+use crate::error::{CliError, ExecuteError, ExecuteResult};
+use crate::output::CommandContext;
 
 /// One terminal invocation captures its environment once across prepare and setup.
 pub(super) struct LinkHookRun<'a> {
@@ -19,6 +15,7 @@ pub(super) struct LinkHookRun<'a> {
     source_path: Option<Utf8PathBuf>,
     captured: Option<HookEnvironment>,
     runtime: tokio::runtime::Runtime,
+    admission: Option<RuntimeLifecycleLock>,
 }
 
 impl<'a> LinkHookRun<'a> {
@@ -26,15 +23,15 @@ impl<'a> LinkHookRun<'a> {
         paths: &'a PvPaths,
         project_path: &'a Utf8Path,
         source_path: Option<Utf8PathBuf>,
-    ) -> Result<Self, ExecuteError> {
+        admission: Option<RuntimeLifecycleLock>,
+    ) -> ExecuteResult<Self> {
         Ok(Self {
             paths,
             project_path,
             source_path,
             captured: None,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
+            admission,
+            runtime: platform::current_thread_runtime()?,
         })
     }
 
@@ -43,14 +40,17 @@ impl<'a> LinkHookRun<'a> {
         self.source_path = source_path;
     }
 
+    /// Only the inner result may be recorded. A failure to resume forbids further writes or IPC.
     pub(super) fn run(
         &mut self,
         phase: &'static str,
         commands: &[String],
-        streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
+        context: &mut CommandContext<'_>,
+    ) -> ExecuteResult<ExecuteResult<()>> {
+        // Release shared admission for the whole hook list, including environment capture.
+        let had_admission = self.admission.take().is_some();
         let result = self.runtime.block_on(async {
-            let (sender, mut shutdown) = watch::channel(false);
+            let shutdown = CancellationToken::new();
             let operation = async {
                 let captured = match self.captured.take() {
                     Some(captured) => captured,
@@ -59,24 +59,29 @@ impl<'a> LinkHookRun<'a> {
                             &hooks::login_shell()?,
                             self.paths.home(),
                             self.project_path,
-                            &mut shutdown,
+                            &shutdown,
                         )
                         .await?
                     }
                 };
-                let context = HookCommandContext {
+                let hook_context = HookCommandContext {
                     paths: self.paths,
                     project_path: self.project_path,
                     source_path: self.source_path.as_deref(),
                     environment: &captured,
                     output: HookOutput::Terminal,
                 };
-                let result =
-                    hooks::run_commands(&context, phase, commands, &mut shutdown, |announcement| {
-                        streams.out.line(announcement)?;
-                        streams.out.writer().flush()
-                    })
-                    .await;
+                let result = hooks::run_commands(
+                    &hook_context,
+                    phase,
+                    commands,
+                    &shutdown,
+                    |announcement| {
+                        context.out.line(announcement)?;
+                        context.out.writer().flush()
+                    },
+                )
+                .await;
                 self.captured = Some(captured);
                 result
             };
@@ -84,7 +89,7 @@ impl<'a> LinkHookRun<'a> {
             tokio::select! {
                 biased;
                 interrupt = tokio::signal::ctrl_c() => {
-                    sender.send_replace(true);
+                    shutdown.cancel();
                     let stopped = operation.await;
                     interrupt.map_err(HookError::from)?;
                     stopped.and(Err(HookError::Interrupted))
@@ -92,97 +97,78 @@ impl<'a> LinkHookRun<'a> {
                 result = &mut operation => result,
             }
         });
-        result.map_err(|source| ExecuteError::ProjectHook { phase, source })
+        let result = result.map_err(|source| ExecuteError::ProjectHook { phase, source });
+        if let Err(resume) = self.resume(had_admission) {
+            return Err(match result {
+                Ok(()) => resume,
+                Err(original) => ExecuteError::HookResume {
+                    original: Box::new(original),
+                    resume: Box::new(resume),
+                },
+            });
+        }
+        Ok(result)
+    }
+
+    fn resume(&mut self, had_admission: bool) -> ExecuteResult<()> {
+        if had_admission {
+            self.admission = Some(
+                RuntimeLifecycleLock::acquire_shared(self.paths)
+                    .map_err(super::coordination_lock_error)?,
+            );
+        }
+        // A concurrent uninstall may have pruned the database opened before running hooks.
+        if !state::fs::path_entry_exists(self.paths.db())? {
+            return Err(CliError::LinkDatabaseRemoved.into());
+        }
+        Ok(())
     }
 
     pub(super) fn wait_for_reconciliation(
         &self,
         job_id: &str,
-        streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
-        streams
+        context: &mut CommandContext<'_>,
+    ) -> ExecuteResult<()> {
+        context
             .out
             .line(&format!("Waiting for reconciliation {job_id} before setup"))?;
-        streams.out.writer().flush()?;
-        self.runtime.block_on(async {
-            tokio::select! {
-                biased;
-                interrupt = tokio::signal::ctrl_c() => {
-                    interrupt?;
-                    Err(ExecuteError::ProjectHook { phase: "setup", source: HookError::Interrupted })
-                }
-                result = wait_for_reconciliation_job(self.paths, job_id) => result,
-            }
-        })
+        context.out.writer().flush()?;
+        self.interruptible("setup", wait_for_reconciliation_job(self.paths, job_id))
     }
 
     pub(super) fn request_reconciliation(
         &self,
         project: &ProjectRecord,
-        streams: &mut Streams<'_>,
+        context: &mut CommandContext<'_>,
         hooks_enabled: bool,
-    ) -> Result<Option<daemon::SubmittedJob>, ExecuteError> {
-        if !hooks_enabled {
-            return self
-                .runtime
-                .block_on(super::request_project_reconciliation_async(
-                    self.paths, project, streams,
-                ));
+    ) -> ExecuteResult<Option<String>> {
+        let request = super::request_project_reconciliation(self.paths, project, context);
+        if hooks_enabled {
+            self.interruptible("reconciliation", request)
+        } else {
+            self.runtime.block_on(request)
         }
+    }
+
+    fn interruptible<T>(
+        &self,
+        phase: &'static str,
+        operation: impl Future<Output = ExecuteResult<T>>,
+    ) -> ExecuteResult<T> {
         self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 interrupt = tokio::signal::ctrl_c() => {
                     interrupt?;
-                    Err(ExecuteError::ProjectHook { phase: "reconciliation", source: HookError::Interrupted })
+                    Err(ExecuteError::ProjectHook { phase, source: HookError::Interrupted })
                 }
-                result = super::request_project_reconciliation_async(self.paths, project, streams) => result,
+                result = operation => result,
             }
         })
     }
 }
 
-/// An outer error forbids further writes and IPC; the inner hook outcome may be recorded after
-/// admission has been reacquired.
-pub(super) fn run_with_admission(
-    run: &mut LinkHookRun<'_>,
-    phase: &'static str,
-    commands: &[String],
-    streams: &mut Streams<'_>,
-    admission: &mut Option<RuntimeLifecycleLock>,
-) -> Result<Result<(), ExecuteError>, ExecuteError> {
-    let had_admission = admission.is_some();
-    drop(admission.take());
-    let result = run.run(phase, commands, streams);
-    // Reacquire even after failure. A disable/uninstall owner ends the command before any further state
-    // write or daemon request, including recording the hook outcome.
-    let resume = if had_admission {
-        RuntimeLifecycleLock::acquire_shared(run.paths)
-            .map(|guard| *admission = Some(guard))
-            .map_err(super::coordination_lock_error)
-    } else {
-        Ok(())
-    }
-    .and_then(|()| {
-        // `pv link` opened pv.db before any hook ran, so a missing file means it was pruned.
-        if !state::fs::path_entry_exists(run.paths.db())? {
-            return Err(CliError::LinkDatabaseRemoved.into());
-        }
-        Ok(())
-    });
-    if let Err(resume) = resume {
-        return Err(match result {
-            Ok(()) => resume,
-            Err(original) => ExecuteError::HookResume {
-                original: Box::new(original),
-                resume: Box::new(resume),
-            },
-        });
-    }
-    Ok(result)
-}
-
-async fn wait_for_reconciliation_job(paths: &PvPaths, job_id: &str) -> Result<(), ExecuteError> {
+async fn wait_for_reconciliation_job(paths: &PvPaths, job_id: &str) -> ExecuteResult<()> {
     let database = Database::open(paths)?;
     loop {
         let job = database
@@ -204,41 +190,23 @@ async fn wait_for_reconciliation_job(paths: &PvPaths, job_id: &str) -> Result<()
     }
 }
 
-fn record_run(
+pub(super) fn finish_run(
     paths: &PvPaths,
     project: &ProjectRecord,
-    result: &Result<(), ExecuteError>,
+    result: ExecuteResult<()>,
     verified: bool,
-) -> Result<(), StateError> {
-    let scope = format!("project:{}", project.id);
-    let subject = JobDiagnosticSubject::Other {
-        kind: "hooks".to_string(),
-        scope: scope.clone(),
-    };
-    let mut database = Database::open(paths)?;
+) -> ExecuteResult<()> {
     let error = result.as_ref().err().map(ToString::to_string);
     let outcome = match error.as_deref() {
         Some(error) => Err(error),
         None if verified => Ok("Project hooks completed"),
         None => Ok("Prepare hooks completed; setup skipped"),
     };
-    let subjects = if verified || result.is_err() {
-        slice::from_ref(&subject)
-    } else {
-        &[]
-    };
-    database.record_finished_job("hooks", &scope, outcome, subjects)?;
-    Ok(())
-}
-
-pub(super) fn finish_run(
-    paths: &PvPaths,
-    project: &ProjectRecord,
-    result: Result<(), ExecuteError>,
-    verified: bool,
-) -> Result<(), ExecuteError> {
-    match (record_run(paths, project, &result, verified), result) {
-        (Ok(()), result) => result,
+    let recording = Database::open(paths).and_then(|mut database| {
+        database.record_hook_run(&format!("project:{}", project.id), outcome, verified)
+    });
+    match (recording, result) {
+        (Ok(_), result) => result,
         (Err(recording), Ok(())) => Err(recording.into()),
         (Err(recording), Err(original)) => Err(ExecuteError::HookOutcomeRecording {
             original: Box::new(original),

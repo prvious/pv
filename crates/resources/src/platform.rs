@@ -4,10 +4,7 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ArtifactPlatform {
     Any,
-    DarwinArm64,
-    DarwinAmd64,
-    LinuxAmd64,
-    LinuxArm64,
+    Native(TargetPlatform),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -22,38 +19,19 @@ impl ArtifactPlatform {
     pub fn new(value: &str) -> Result<Self> {
         match value {
             "any" => Ok(Self::Any),
-            "darwin-arm64" => Ok(Self::DarwinArm64),
-            "darwin-amd64" => Ok(Self::DarwinAmd64),
-            "linux-amd64" => Ok(Self::LinuxAmd64),
-            "linux-arm64" => Ok(Self::LinuxArm64),
-            _ => Err(ResourcesError::UnsupportedPlatform {
-                platform: value.to_string(),
-            }),
+            _ => TargetPlatform::new(value).map(Self::Native),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Any => "any",
-            Self::DarwinArm64 => "darwin-arm64",
-            Self::DarwinAmd64 => "darwin-amd64",
-            Self::LinuxAmd64 => "linux-amd64",
-            Self::LinuxArm64 => "linux-arm64",
+            Self::Native(platform) => platform.as_str(),
         }
     }
 
     pub fn matches(self, target: TargetPlatform) -> bool {
-        match self {
-            Self::Any => true,
-            Self::DarwinArm64 => target == TargetPlatform::DarwinArm64,
-            Self::DarwinAmd64 => target == TargetPlatform::DarwinAmd64,
-            Self::LinuxAmd64 => target == TargetPlatform::LinuxAmd64,
-            Self::LinuxArm64 => target == TargetPlatform::LinuxArm64,
-        }
-    }
-
-    pub fn is_exact(self) -> bool {
-        self != Self::Any
+        self == Self::Any || self == Self::Native(target)
     }
 }
 

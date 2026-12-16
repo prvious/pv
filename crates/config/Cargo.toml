@@ -9,9 +9,11 @@ workspace = true
 
 [dependencies]
 camino = { workspace = true }
+pv-fs = { path = "../pv-fs" }
 resources = { path = "../resources" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+state = { path = "../state" }
 thiserror = { workspace = true }
 yaml_serde = { workspace = true }
 
@@ -19,7 +21,9 @@ yaml_serde = { workspace = true }
 anyhow = { workspace = true }
 camino-tempfile = { workspace = true }
 divan = { version = "4.7.0", package = "codspeed-divan-compat" }
+fs-err = { workspace = true }
 insta = { workspace = true }
+state = { path = "../state", features = ["test-support"] }
 
 [[bench]]
 name = "config"

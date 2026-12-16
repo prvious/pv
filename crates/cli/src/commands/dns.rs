@@ -1,26 +1,20 @@
 use std::io;
-use std::process::ExitCode;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use platform::{ResolverConfig, ResolverFileState};
-use state::{Database, PortOwner, PortRequest, PvPaths, StateError};
+use state::{Database, PortOwner, PortRequest};
 
-use crate::environment::Environment;
-use crate::error::ExecuteError;
-use crate::output::{Line, Mark, Output, Streams};
+use super::pv_paths;
+use crate::error::{ExecuteError, ExecuteResult};
+use crate::output::{CommandContext, Line, Mark, Output};
 
-pub(crate) fn status(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let paths = pv_paths(environment)?;
-    let dns_port = match Database::open_read_only(&paths)? {
-        Some(database) => assigned_dns_port(&database)?,
-        None => None,
-    };
-    let system_state =
-        environment.inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
-    let output = &mut streams.out;
+pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let paths = pv_paths(context.environment)?;
+    let dns_port = assigned_dns_port(Database::open_read_only(&paths)?.as_ref())?;
+    let system_state = context
+        .environment
+        .inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
+    let output = &mut context.out;
 
     output.heading("dns:status", Some("DNS resolver status"))?;
     match dns_port {
@@ -31,17 +25,15 @@ pub(crate) fn status(
         }
     }
     write_resolver_state(output, "System resolver config", &system_state)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Assigns PV's DNS port when `pv.db` has none, then points the system's `.test` lookups at it.
-pub(crate) fn configure(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+pub(crate) fn configure(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let environment = context.environment;
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
-    let assigned = assigned_dns_port(&database)?;
+    let assigned = database.dns_port()?;
     let dns_port = match assigned {
         Some(port) => port,
         None => {
@@ -51,7 +43,7 @@ pub(crate) fn configure(
         }
     };
     let system_state = environment.inspect_system_resolver(Some(&ResolverConfig::new(dns_port)));
-    let output = &mut streams.out;
+    let output = &mut context.out;
 
     match system_state {
         ResolverFileState::Current { path, port } => {
@@ -68,7 +60,7 @@ pub(crate) fn configure(
 
                 return Err(error.into());
             }
-            if output.surface().decorated() {
+            if output.surface.decorated {
                 output.success(".test domain routing configured")?;
                 output.detail(Line::default().value(path.as_str()))?;
             } else {
@@ -80,7 +72,7 @@ pub(crate) fn configure(
             release_new_dns_port(&mut database, assigned)?;
             write_resolver_conflict(output, &path)?;
 
-            return Ok(ExitCode::FAILURE);
+            return Err(ExecuteError::Reported);
         }
         ResolverFileState::Unreadable { path, message } => {
             release_new_dns_port(&mut database, assigned)?;
@@ -91,29 +83,26 @@ pub(crate) fn configure(
                 Some(&message),
             )?;
 
-            return Ok(ExitCode::FAILURE);
+            return Err(ExecuteError::Reported);
         }
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Removes PV's `.test` resolver configuration. The DNS port stays in `pv.db` until uninstall
 /// deletes PV's state.
-pub(crate) fn remove(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let output = &mut streams.out;
+pub(crate) fn remove(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let output = &mut context.out;
 
-    match environment.inspect_system_resolver(None) {
+    match context.environment.inspect_system_resolver(None) {
         ResolverFileState::Missing { path } => {
             output.note(Line::field(
                 "System resolver config already absent: ",
                 &path,
             ))?;
 
-            Ok(ExitCode::SUCCESS)
+            Ok(())
         }
         ResolverFileState::Unreadable { path, message } if !cfg!(target_os = "linux") => {
             super::write_left_in_place(
@@ -123,19 +112,19 @@ pub(crate) fn remove(
                 Some(&message),
             )?;
 
-            Ok(ExitCode::FAILURE)
+            Err(ExecuteError::Reported)
         }
         ResolverFileState::Conflict { path } if !cfg!(target_os = "linux") => {
             write_resolver_conflict(output, &path)?;
 
-            Ok(ExitCode::FAILURE)
+            Err(ExecuteError::Reported)
         }
         ResolverFileState::Current { path, .. }
         | ResolverFileState::Stale { path, .. }
         | ResolverFileState::Conflict { path }
         | ResolverFileState::Unreadable { path, .. } => {
-            environment.remove_system_resolver()?;
-            if output.surface().decorated() {
+            context.environment.remove_system_resolver()?;
+            if output.surface.decorated {
                 output.success(".test domain routing removed")?;
                 output.detail(Line::default().value(path.as_str()))?;
             } else {
@@ -145,16 +134,13 @@ pub(crate) fn remove(
                 ))?;
             }
 
-            Ok(ExitCode::SUCCESS)
+            Ok(())
         }
     }
 }
 
 /// Releases a DNS port this run assigned, so a failed setup leaves `pv.db` as it found it.
-fn release_new_dns_port(
-    database: &mut Database,
-    assigned: Option<u16>,
-) -> Result<(), ExecuteError> {
+fn release_new_dns_port(database: &mut Database, assigned: Option<u16>) -> ExecuteResult<()> {
     if assigned.is_none() {
         database.release_port(PortOwner::Dns)?;
     }
@@ -213,17 +199,6 @@ fn write_resolver_state(
 }
 
 /// The DNS port PV's resolver listens on, from `pv.db`.
-pub(crate) fn assigned_dns_port(database: &Database) -> Result<Option<u16>, StateError> {
-    Ok(database
-        .assigned_ports()?
-        .into_iter()
-        .find(|assignment| assignment.owner == PortOwner::Dns)
-        .map(|assignment| assignment.port))
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
+pub(super) fn assigned_dns_port(database: Option<&Database>) -> state::Result<Option<u16>> {
+    database.map_or(Ok(None), Database::dns_port)
 }

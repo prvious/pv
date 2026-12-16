@@ -1,0 +1,77 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: snapshot
+---
+(
+    (
+        [
+            ResourceAllocationRecord {
+                id: "allocation_000001",
+                project_id: "<project_id>",
+                resource_name: "mysql",
+                track: "8.0",
+                allocation_name: "broken",
+                generated_name: "broken_broken",
+                env: {},
+                status: Desired,
+                created_at: "<timestamp>",
+                updated_at: "<timestamp>",
+            },
+        ],
+        "EXISTING=broken\n",
+        ProjectEnvObservedStateRecord {
+            project_id: "<project_id>",
+            status: Failed,
+            message: Some(
+                "daemon protocol error: fixture rejected allocation `broken`",
+            ),
+            observed_at: "<timestamp>",
+            warnings: [],
+        },
+    ),
+    (
+        [
+            ResourceAllocationRecord {
+                id: "allocation_000002",
+                project_id: "<project_id>",
+                resource_name: "mysql",
+                track: "8.0",
+                allocation_name: "broken",
+                generated_name: "healthy_broken",
+                env: {},
+                status: Inactive,
+                created_at: "<timestamp>",
+                updated_at: "<timestamp>",
+            },
+            ResourceAllocationRecord {
+                id: "allocation_000003",
+                project_id: "<project_id>",
+                resource_name: "mysql",
+                track: "8.0",
+                allocation_name: "healthy",
+                generated_name: "healthy_healthy",
+                env: {
+                    "database": "healthy_healthy",
+                    "host": "127.0.0.1",
+                    "password": "password",
+                    "port": "<mysql_port>",
+                    "url": "mysql://root:password@127.0.0.1:<mysql_port>/healthy_healthy",
+                    "username": "root",
+                },
+                status: Ready,
+                created_at: "<timestamp>",
+                updated_at: "<timestamp>",
+            },
+        ],
+        "EXISTING=healthy\n# >>> PV MANAGED\nDATABASE_URL=mysql://root:password@127.0.0.1:<mysql_port>/healthy_healthy\n# <<< PV MANAGED\n",
+        ProjectEnvObservedStateRecord {
+            project_id: "<project_id>",
+            status: Rendered,
+            message: Some(
+                "rendered Project env",
+            ),
+            observed_at: "<timestamp>",
+            warnings: [],
+        },
+    ),
+)

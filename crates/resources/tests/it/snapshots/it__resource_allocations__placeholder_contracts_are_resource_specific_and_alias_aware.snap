@@ -3,37 +3,37 @@ source: crates/resources/tests/it/resource_allocations.rs
 expression: contracts
 ---
 [
-    PlaceholderContractSnapshot {
-        resource: "php",
-        allocation_kind: None,
-        resource_placeholders: [],
-        allocation_placeholders: [],
-    },
-    PlaceholderContractSnapshot {
-        resource: "frankenphp",
-        allocation_kind: None,
-        resource_placeholders: [],
-        allocation_placeholders: [],
-    },
-    PlaceholderContractSnapshot {
-        resource: "composer",
-        allocation_kind: None,
-        resource_placeholders: [],
-        allocation_placeholders: [],
-    },
-    PlaceholderContractSnapshot {
-        resource: "mysql",
-        allocation_kind: Some(
-            "SqlDatabase",
+    (
+        "php",
+        None,
+        [],
+        [],
+    ),
+    (
+        "frankenphp",
+        None,
+        [],
+        [],
+    ),
+    (
+        "composer",
+        None,
+        [],
+        [],
+    ),
+    (
+        "mysql",
+        Some(
+            SqlDatabase,
         ),
-        resource_placeholders: [
+        [
             "host",
             "password",
             "port",
             "url",
             "username",
         ],
-        allocation_placeholders: [
+        [
             "database",
             "host",
             "password",
@@ -41,20 +41,20 @@ expression: contracts
             "url",
             "username",
         ],
-    },
-    PlaceholderContractSnapshot {
-        resource: "postgres",
-        allocation_kind: Some(
-            "SqlDatabase",
+    ),
+    (
+        "postgres",
+        Some(
+            SqlDatabase,
         ),
-        resource_placeholders: [
+        [
             "host",
             "password",
             "port",
             "url",
             "username",
         ],
-        allocation_placeholders: [
+        [
             "database",
             "host",
             "password",
@@ -62,40 +62,40 @@ expression: contracts
             "url",
             "username",
         ],
-    },
-    PlaceholderContractSnapshot {
-        resource: "redis",
-        allocation_kind: Some(
-            "RedisPrefix",
+    ),
+    (
+        "redis",
+        Some(
+            RedisPrefix,
         ),
-        resource_placeholders: [
+        [
             "host",
             "port",
             "url",
         ],
-        allocation_placeholders: [
+        [
             "host",
             "port",
             "prefix",
             "url",
         ],
-    },
-    PlaceholderContractSnapshot {
-        resource: "mailpit",
-        allocation_kind: None,
-        resource_placeholders: [
+    ),
+    (
+        "mailpit",
+        None,
+        [
             "dashboard_url",
             "smtp_host",
             "smtp_port",
         ],
-        allocation_placeholders: [],
-    },
-    PlaceholderContractSnapshot {
-        resource: "rustfs",
-        allocation_kind: Some(
-            "RustfsBucket",
+        [],
+    ),
+    (
+        "rustfs",
+        Some(
+            RustfsBucket,
         ),
-        resource_placeholders: [
+        [
             "access_key",
             "endpoint",
             "host",
@@ -103,7 +103,7 @@ expression: contracts
             "secret_key",
             "url",
         ],
-        allocation_placeholders: [
+        [
             "access_key",
             "bucket",
             "endpoint",
@@ -112,5 +112,5 @@ expression: contracts
             "secret_key",
             "url",
         ],
-    },
+    ),
 ]

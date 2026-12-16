@@ -1,29 +1,22 @@
-use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(any(test, feature = "test-support"))]
-use std::sync::{Mutex, mpsc::Sender};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use camino::{Utf8Path, Utf8PathBuf};
+pub(crate) use pv_fs::create_dir_all;
+pub use pv_fs::{
+    delete_dir_all, path_entry_exists, path_is_file, read_bytes, read_optional_to_string,
+    read_to_string, remove_dir_all_if_exists, remove_file, remove_file_if_exists, rename,
+    symlink as symlink_file,
+};
+use pv_fs::{file_mode, metadata, optional, set_mode};
 
-#[cfg(not(unix))]
-use crate::StateCapability;
-use crate::{PvPaths, StateError, backup};
+use crate::{PvPaths, Result, StateError, backup};
 
 const USER_ONLY_DIR_MODE: u32 = 0o700;
 const SENSITIVE_FILE_MODE: u32 = 0o600;
 const EXECUTABLE_FILE_MODE: u32 = 0o700;
-static TEMPORARY_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(any(test, feature = "test-support"))]
-struct DatabaseAuxiliaryHardeningTestHook {
-    path: Utf8PathBuf,
-    sender: Sender<()>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-static DATABASE_AUXILIARY_HARDENING_TEST_HOOK: Mutex<Option<DatabaseAuxiliaryHardeningTestHook>> =
-    Mutex::new(None);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LayoutInspection {
@@ -33,15 +26,7 @@ pub struct LayoutInspection {
     pub owned_by_current_user: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DatabaseFileInspection {
-    pub name: &'static str,
-    pub path: String,
-    pub mode: String,
-    pub owned_by_current_user: bool,
-}
-
-pub fn ensure_layout(paths: &PvPaths) -> Result<(), StateError> {
+pub fn ensure_layout(paths: &PvPaths) -> Result<()> {
     for (_, directory) in paths.layout_directories() {
         ensure_user_dir(directory)?;
     }
@@ -49,100 +34,71 @@ pub fn ensure_layout(paths: &PvPaths) -> Result<(), StateError> {
     Ok(())
 }
 
-pub fn inspect_layout(paths: &PvPaths) -> Result<Vec<LayoutInspection>, StateError> {
-    require_owner_only_filesystem()?;
+pub fn inspect_layout(paths: &PvPaths) -> Result<Vec<LayoutInspection>> {
     let mut entries = Vec::new();
 
     for (name, directory) in paths.layout_directories() {
-        let mode = mode(directory)?;
+        let entry = metadata(directory)?;
         entries.push(LayoutInspection {
             name,
             path: display_path(paths, directory),
-            mode: format!("{mode:o}"),
-            owned_by_current_user: is_owned_by_current_user(directory)?,
+            mode: format!("{:o}", entry.mode() & 0o777),
+            owned_by_current_user: entry.uid() == current_uid(),
         });
     }
 
     Ok(entries)
 }
 
-pub fn migration_backups(paths: &PvPaths) -> Result<Vec<String>, StateError> {
-    backup::migration_backups(paths)
+pub fn migration_backups(paths: &PvPaths) -> Result<Vec<String>> {
+    Ok(backup::migration_backups(paths)?.into_values().collect())
 }
 
-pub fn remove_daemon_socket(paths: &PvPaths) -> Result<(), StateError> {
+pub fn remove_daemon_socket(paths: &PvPaths) -> Result<()> {
     let path = paths.daemon_socket();
 
-    if !path_exists(&path) {
+    if !path.exists() {
         return Ok(());
     }
 
-    remove_file(&path)
+    Ok(remove_file(&path)?)
 }
 
-pub fn write_sensitive_file(path: &Utf8Path, content: &str) -> Result<(), StateError> {
+pub fn write_sensitive_file(path: &Utf8Path, content: &str) -> Result<()> {
     ensure_parent_dir(path)?;
-    write_atomically(path, content)?;
+    pv_fs::replace_atomically(path, |file| {
+        secure_sensitive_file(file.path())?;
+        file.write_all(content.as_bytes())
+            .map_err(|source| StateError::filesystem(file.path(), source))
+    })?;
     secure_sensitive_file(path)
 }
 
-pub fn copy_file_atomically(source: &Utf8Path, target: &Utf8Path) -> Result<(), StateError> {
+pub fn copy_file_atomically(source: &Utf8Path, target: &Utf8Path) -> Result<()> {
     ensure_parent_dir(target)?;
-    let temporary_path = temporary_path_for(target);
-    let result =
-        copy_file(source, &temporary_path).and_then(|_bytes| rename(&temporary_path, target));
-
-    match result {
-        Ok(()) => {
-            sync_parent_directory(target)?;
-            Ok(())
-        }
-        Err(error) => {
-            if let Err(_cleanup_error) = remove_file_if_exists(&temporary_path) {}
-
-            Err(error)
-        }
-    }
-}
-
-/// Opens `path` for reading, or returns `None` when nothing exists there.
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV filesystem helper owns direct file handles"
-)]
-pub fn open_read_file(path: &Utf8Path) -> Result<Option<std::fs::File>, StateError> {
-    match std::fs::File::open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(StateError::filesystem(path.to_path_buf(), source)),
-    }
+    Ok(pv_fs::replace_atomically(target, |file| {
+        pv_fs::copy_file(source, file.path())
+    })?)
 }
 
 #[expect(
     clippy::disallowed_types,
     reason = "PV filesystem helper owns direct file handles"
 )]
-pub fn open_append_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    ensure_parent_dir(path)?;
-    let file = open_append_file_handle(path)?;
-    secure_sensitive_file(path)?;
-
-    Ok(file)
+pub fn open_read_file(path: &Utf8Path) -> Result<Option<std::fs::File>> {
+    Ok(optional(pv_fs::open_file(path))?)
 }
 
-/// Opens a runtime log for reading and appending without following a symlink at `path`, then
+/// Opens a file for reading and appending without following a symlink at `path`, then
 /// proves through the open descriptor that it is a regular file with one link that this user owns.
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_types,
     reason = "PV filesystem helper owns direct file handles"
 )]
-pub fn open_private_log_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
+pub fn open_private_append_file(path: &Utf8Path) -> Result<std::fs::File> {
     ensure_parent_dir(path)?;
     let no_follow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
-        .map_err(|error| StateError::filesystem(path.to_path_buf(), io::Error::other(error)))?;
+        .map_err(|error| StateError::filesystem(path, io::Error::other(error)))?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -150,12 +106,11 @@ pub fn open_private_log_file(path: &Utf8Path) -> Result<std::fs::File, StateErro
         .mode(SENSITIVE_FILE_MODE)
         .custom_flags(no_follow)
         .open(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
+        .map_err(|source| StateError::filesystem(path, source))?;
     let metadata = file
         .metadata()
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
-    if !metadata.file_type().is_file() || metadata.nlink() != 1 || metadata.uid() != current_uid()?
-    {
+        .map_err(|source| StateError::filesystem(path, source))?;
+    if !metadata.file_type().is_file() || metadata.nlink() != 1 || metadata.uid() != current_uid() {
         return Err(StateError::filesystem(
             path.to_path_buf(),
             io::Error::new(
@@ -165,15 +120,14 @@ pub fn open_private_log_file(path: &Utf8Path) -> Result<std::fs::File, StateErro
         ));
     }
     file.set_permissions(std::fs::Permissions::from_mode(SENSITIVE_FILE_MODE))
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
+        .map_err(|source| StateError::filesystem(path, source))?;
 
     Ok(file)
 }
 
 /// Opens the inherited pipe `fd` through `/dev/fd/<fd>`, which duplicates it, so the caller never
 /// owns a raw descriptor. Fails unless `fd` is a pipe.
-#[cfg(unix)]
-pub fn open_inherited_pipe(fd: i32) -> Result<io::PipeReader, StateError> {
+pub fn open_inherited_pipe(fd: i32) -> Result<io::PipeReader> {
     use rustix::fs::{FileType, Mode, OFlags};
 
     let path = Utf8PathBuf::from(format!("/dev/fd/{fd}"));
@@ -203,9 +157,13 @@ pub fn open_inherited_pipe(fd: i32) -> Result<io::PipeReader, StateError> {
     clippy::disallowed_types,
     reason = "PV filesystem helper owns direct file handles"
 )]
-pub fn create_new_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
+pub fn create_new_file(path: &Utf8Path) -> Result<std::fs::File> {
     ensure_parent_dir(path)?;
-    create_new_file_handle(path)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| StateError::filesystem(path, source))
 }
 
 /// Writes a new owner-only file in a directory PV doesn't own, such as a user's `.git` directory or
@@ -216,214 +174,84 @@ pub fn create_new_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns no-replace file publication"
 )]
-pub fn write_new_file(path: &Utf8Path, content: &str) -> Result<(), StateError> {
-    let temporary_path = temporary_path_for(path);
-    // Creating the temporary file exclusively refuses an existing file or symlink, so this never
-    // writes through or removes a path it didn't just create.
-    // It's owner-only from creation, so no other user can open it before the content arrives, and
-    // the hard link shares it, so the published file is owner-only too.
-    let mut temporary_file = create_new_private_file_handle(&temporary_path)?;
-    let published = io::Write::write_all(&mut temporary_file, content.as_bytes())
-        .map_err(|source| StateError::filesystem(temporary_path.clone(), source))
-        .and_then(|()| {
-            std::fs::hard_link(&temporary_path, path)
-                .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-        });
-    drop(temporary_file);
-    let removed = std::fs::remove_file(&temporary_path)
-        .map_err(|source| StateError::filesystem(temporary_path.clone(), source));
-
-    published.and(removed)
-}
-
-pub fn read_to_string(path: &Utf8Path) -> Result<String, StateError> {
-    read_utf8_file(path)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub fn read_bytes(path: &Utf8Path) -> Result<Vec<u8>, StateError> {
-    std::fs::read(path).map_err(|source| StateError::filesystem(path.to_path_buf(), source))
+pub fn write_new_file(path: &Utf8Path, content: &str) -> Result<()> {
+    let mut file = pv_fs::temporary_file(path)?;
+    file.write_all(content.as_bytes())
+        .map_err(|source| StateError::filesystem(file.path(), source))?;
+    std::fs::hard_link(file.path(), path).map_err(|source| StateError::filesystem(path, source))?;
+    let temporary = file.path().to_owned();
+    file.close()
+        .map_err(|source| StateError::filesystem(temporary, source))
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns path canonicalization"
 )]
-pub fn canonicalize(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
+pub fn canonicalize(path: &Utf8Path) -> Result<Utf8PathBuf> {
+    let canonical =
+        std::fs::canonicalize(path).map_err(|source| StateError::filesystem(path, source))?;
 
-    Utf8PathBuf::from_path_buf(canonical).map_err(|canonical| {
+    utf8_path(canonical, "path is not valid UTF-8")
+}
+
+fn utf8_path(path: PathBuf, message: &'static str) -> Result<Utf8PathBuf> {
+    Utf8PathBuf::from_path_buf(path).map_err(|path| {
         StateError::filesystem(
-            canonical.to_string_lossy().as_ref(),
-            io::Error::new(io::ErrorKind::InvalidData, "path is not valid UTF-8"),
+            path.to_string_lossy().as_ref(),
+            io::Error::new(io::ErrorKind::InvalidData, message),
         )
     })
 }
 
-pub fn read_dir_paths(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, StateError> {
-    read_dir_utf8_paths(path)
+/// The device and inode of the file at path, following symlinks.
+pub fn file_identity(path: &Utf8Path) -> Result<Option<(u64, u64)>> {
+    Ok(optional(metadata(path))?.map(|entry| (entry.dev(), entry.ino())))
 }
 
-/// The device and inode of the file at `path`, following symlinks.
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct file metadata reads"
-)]
-pub fn file_identity(path: &Utf8Path) -> Result<Option<(u64, u64)>, StateError> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(StateError::filesystem(path.to_path_buf(), source)),
-    }
+pub fn modified_at(path: &Utf8Path) -> Result<Option<SystemTime>> {
+    let modified = metadata(path).and_then(|entry| {
+        entry
+            .modified()
+            .map_err(|source| pv_fs::Error::new(path, source))
+    });
+    Ok(optional(modified)?)
 }
 
-pub fn modified_at(path: &Utf8Path) -> Result<Option<SystemTime>, StateError> {
-    match file_modified_at(path) {
-        Ok(modified_at) => Ok(Some(modified_at)),
-        Err(StateError::Filesystem { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub fn inspect_database_files(paths: &PvPaths) -> Result<Vec<DatabaseFileInspection>, StateError> {
-    require_owner_only_filesystem()?;
-    let mut entries = Vec::new();
-
-    for (name, path) in database_files(paths) {
-        if !path_exists(&path) {
-            continue;
-        }
-
-        let mode = mode(&path)?;
-        entries.push(DatabaseFileInspection {
-            name,
-            path: display_path(paths, &path),
-            mode: format!("{mode:o}"),
-            owned_by_current_user: is_owned_by_current_user(&path)?,
-        });
-    }
-
-    Ok(entries)
-}
-
-pub(crate) fn database_exists(paths: &PvPaths) -> bool {
-    path_exists(paths.db())
-}
-
-pub(crate) fn secure_database_files(paths: &PvPaths) -> Result<(), StateError> {
+pub(crate) fn secure_database_files(paths: &PvPaths) -> Result<()> {
     secure_sensitive_file(paths.db())?;
 
-    for path in database_auxiliary_files(paths) {
-        secure_database_auxiliary_file(&path)?;
+    // SQLite can remove either sidecar while another connection closes.
+    for name in ["pv.db-wal", "pv.db-shm"] {
+        match secure_sensitive_file(&paths.root().join(name)) {
+            Ok(()) => {}
+            Err(StateError::Filesystem { source, .. })
+                if source.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
-
     Ok(())
 }
 
-fn secure_database_auxiliary_file(path: &Utf8Path) -> Result<(), StateError> {
-    #[cfg(any(test, feature = "test-support"))]
-    run_database_auxiliary_hardening_test_hook(path)?;
-
-    match secure_sensitive_file(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn remove_database_auxiliary_file_before_hardening(
-    path: Utf8PathBuf,
-    sender: Sender<()>,
-) {
-    let mut hook = match DATABASE_AUXILIARY_HARDENING_TEST_HOOK.lock() {
-        Ok(hook) => hook,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    *hook = Some(DatabaseAuxiliaryHardeningTestHook { path, sender });
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn run_database_auxiliary_hardening_test_hook(path: &Utf8Path) -> Result<(), StateError> {
-    let hook = {
-        let mut hook = match DATABASE_AUXILIARY_HARDENING_TEST_HOOK.lock() {
-            Ok(hook) => hook,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if hook.as_ref().is_some_and(|hook| hook.path == path) {
-            hook.take()
-        } else {
-            None
-        }
-    };
-
-    if let Some(hook) = hook {
-        remove_file(path)?;
-        let _notification = hook.sender.send(());
-    }
-
-    Ok(())
-}
-
-pub fn secure_sensitive_file(path: &Utf8Path) -> Result<(), StateError> {
-    require_owner_only_filesystem()?;
+pub fn secure_sensitive_file(path: &Utf8Path) -> Result<()> {
     validate_owner(path)?;
-    if mode(path)? != SENSITIVE_FILE_MODE {
-        set_file_mode(path, SENSITIVE_FILE_MODE)?;
-    }
-    validate_mode(path, SENSITIVE_FILE_MODE)
+    ensure_mode(path, SENSITIVE_FILE_MODE)
 }
 
-pub(crate) fn secure_executable_file(path: &Utf8Path) -> Result<(), StateError> {
-    require_owner_only_filesystem()?;
-    if mode(path)? != EXECUTABLE_FILE_MODE {
-        set_file_mode(path, EXECUTABLE_FILE_MODE)?;
-    }
-    validate_mode(path, EXECUTABLE_FILE_MODE)?;
+pub(crate) fn secure_executable_file(path: &Utf8Path) -> Result<()> {
+    ensure_mode(path, EXECUTABLE_FILE_MODE)?;
     validate_owner(path)
-}
-
-fn database_files(paths: &PvPaths) -> [(&'static str, Utf8PathBuf); 3] {
-    [
-        ("database", paths.db().to_path_buf()),
-        ("wal", paths.root().join("pv.db-wal")),
-        ("shared_memory", paths.root().join("pv.db-shm")),
-    ]
-}
-
-fn database_auxiliary_files(paths: &PvPaths) -> [Utf8PathBuf; 2] {
-    [
-        paths.root().join("pv.db-wal"),
-        paths.root().join("pv.db-shm"),
-    ]
 }
 
 /// Creates `path` if needed and makes it private to the current user. A directory that already
 /// has the right mode is left untouched, so a command over existing state writes nothing.
-pub fn ensure_user_dir(path: &Utf8Path) -> Result<(), StateError> {
-    require_owner_only_filesystem()?;
+pub fn ensure_user_dir(path: &Utf8Path) -> Result<()> {
     create_dir_all(path)?;
     validate_owner(path)?;
-    if mode(path)? != USER_ONLY_DIR_MODE {
-        set_dir_mode(path, USER_ONLY_DIR_MODE)?;
-    }
-    validate_mode(path, USER_ONLY_DIR_MODE)
+    ensure_mode(path, USER_ONLY_DIR_MODE)
 }
 
-fn ensure_parent_dir(path: &Utf8Path) -> Result<(), StateError> {
-    require_owner_only_filesystem()?;
-
+fn ensure_parent_dir(path: &Utf8Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_user_dir(parent)?;
     }
@@ -431,196 +259,11 @@ fn ensure_parent_dir(path: &Utf8Path) -> Result<(), StateError> {
     Ok(())
 }
 
-fn write_atomically(path: &Utf8Path, content: &str) -> Result<(), StateError> {
-    let temporary_path = temporary_path_for(path);
-    let mut temporary_file = create_new_private_file_handle(&temporary_path)?;
-    let result = secure_sensitive_file(&temporary_path)
-        .and_then(|()| {
-            io::Write::write_all(&mut temporary_file, content.as_bytes())
-                .and_then(|()| temporary_file.sync_all())
-                .map_err(|source| StateError::filesystem(&temporary_path, source))
-        })
-        .and_then(|()| rename(&temporary_path, path));
-
-    if let Err(error) = result {
-        if let Err(_cleanup_error) = remove_file_if_exists(&temporary_path) {}
-        return Err(error);
+fn ensure_mode(path: &Utf8Path, expected: u32) -> Result<()> {
+    if file_mode(path)? != expected {
+        set_mode(path, expected)?;
     }
-
-    sync_parent_directory(path)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns atomic file copies"
-)]
-fn copy_file(source: &Utf8Path, target: &Utf8Path) -> Result<u64, StateError> {
-    std::fs::copy(source, target).map_err(|source| StateError::filesystem(target, source))
-}
-
-fn temporary_path_for(path: &Utf8Path) -> Utf8PathBuf {
-    let file_name = path.file_name().unwrap_or("pv");
-    let process_id = std::process::id();
-    let counter = TEMPORARY_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    path.with_file_name(format!("{file_name}.{process_id}.{counter}.tmp"))
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV filesystem helper owns direct file handles"
-)]
-fn open_append_file_handle(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV filesystem helper owns direct file handles"
-)]
-fn create_new_file_handle(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV filesystem helper owns direct file handles"
-)]
-fn create_new_private_file_handle(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(SENSITIVE_FILE_MODE)
-        .open(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV filesystem helper owns direct file handles"
-)]
-fn create_new_private_file_handle(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    create_new_file_handle(path)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct file reads"
-)]
-fn read_utf8_file(path: &Utf8Path) -> Result<String, StateError> {
-    std::fs::read_to_string(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct file metadata reads"
-)]
-fn file_modified_at(path: &Utf8Path) -> Result<SystemTime, StateError> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
-
-    metadata
-        .modified()
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub(crate) fn create_dir_all(path: &Utf8Path) -> Result<(), StateError> {
-    std::fs::create_dir_all(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub fn rename(from: &Utf8Path, to: &Utf8Path) -> Result<(), StateError> {
-    std::fs::rename(from, to).map_err(|source| StateError::filesystem(to.to_path_buf(), source))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub fn remove_file(path: &Utf8Path) -> Result<(), StateError> {
-    std::fs::remove_file(path).map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-pub fn remove_file_if_exists(path: &Utf8Path) -> Result<(), StateError> {
-    match remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub fn delete_file(path: &Utf8Path) -> Result<(), StateError> {
-    remove_file(path)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub fn delete_dir_all(path: &Utf8Path) -> Result<(), StateError> {
-    std::fs::remove_dir_all(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-fn set_dir_mode(path: &Utf8Path, mode: u32) -> Result<(), StateError> {
-    let permissions = std::fs::Permissions::from_mode(mode);
-    std::fs::set_permissions(path, permissions)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(not(unix))]
-fn set_dir_mode(_path: &Utf8Path, _mode: u32) -> Result<(), StateError> {
-    require_owner_only_filesystem()
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<(), StateError> {
-    let permissions = std::fs::Permissions::from_mode(mode);
-    std::fs::set_permissions(path, permissions)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(not(unix))]
-fn set_file_mode(_path: &Utf8Path, _mode: u32) -> Result<(), StateError> {
-    require_owner_only_filesystem()
-}
-
-fn validate_mode(path: &Utf8Path, expected: u32) -> Result<(), StateError> {
-    let actual = mode(path)?;
+    let actual = file_mode(path)?;
 
     if actual == expected {
         return Ok(());
@@ -633,9 +276,9 @@ fn validate_mode(path: &Utf8Path, expected: u32) -> Result<(), StateError> {
     })
 }
 
-fn validate_owner(path: &Utf8Path) -> Result<(), StateError> {
-    let expected = current_uid()?;
-    let actual = owner_uid(path)?;
+fn validate_owner(path: &Utf8Path) -> Result<()> {
+    let expected = current_uid();
+    let actual = metadata(path)?.uid();
 
     if actual == expected {
         return Ok(());
@@ -648,68 +291,10 @@ fn validate_owner(path: &Utf8Path) -> Result<(), StateError> {
     })
 }
 
-fn is_owned_by_current_user(path: &Utf8Path) -> Result<bool, StateError> {
-    Ok(owner_uid(path)? == current_uid()?)
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-fn mode(path: &Utf8Path) -> Result<u32, StateError> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
-
-    Ok(metadata.permissions().mode() & 0o777)
-}
-
-#[cfg(not(unix))]
-fn mode(_path: &Utf8Path) -> Result<u32, StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::OwnerOnlyFilesystem,
-    ))
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-fn owner_uid(path: &Utf8Path) -> Result<u32, StateError> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
-
-    Ok(metadata.uid())
-}
-
-#[cfg(not(unix))]
-fn owner_uid(_path: &Utf8Path) -> Result<u32, StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::OwnerOnlyFilesystem,
-    ))
-}
-
-pub fn path_exists(path: &Utf8Path) -> bool {
-    path.exists()
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub fn path_entry_exists(path: &Utf8Path) -> Result<bool, StateError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_metadata) => Ok(true),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(StateError::filesystem(path.to_path_buf(), source)),
-    }
-}
-
 /// The root of the Git checkout holding `path`: the nearest directory, `path` included, with a
 /// `.git` entry. A main checkout's `.git` is a directory; a linked worktree's or a submodule's is a
 /// file.
-pub fn git_checkout_root(path: &Utf8Path) -> Result<Option<&Utf8Path>, StateError> {
+pub fn git_checkout_root(path: &Utf8Path) -> Result<Option<&Utf8Path>> {
     for ancestor in path.ancestors() {
         if path_entry_exists(&ancestor.join(".git"))? {
             return Ok(Some(ancestor));
@@ -719,111 +304,21 @@ pub fn git_checkout_root(path: &Utf8Path) -> Result<Option<&Utf8Path>, StateErro
     Ok(None)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub fn path_is_file(path: &Utf8Path) -> Result<bool, StateError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file()),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(StateError::filesystem(path.to_path_buf(), source)),
-    }
+pub fn path_is_directory(path: &Utf8Path) -> Result<bool> {
+    Ok(optional(pv_fs::symlink_metadata(path))?.is_some_and(|entry| entry.is_dir()))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub fn path_is_directory(path: &Utf8Path) -> Result<bool, StateError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.is_dir()),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(StateError::filesystem(path.to_path_buf(), source)),
-    }
+pub fn read_link(path: &Utf8Path) -> Result<Utf8PathBuf> {
+    utf8_path(pv_fs::read_link(path)?, "symlink target is not valid UTF-8")
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-pub fn read_link(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {
-    let target = std::fs::read_link(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
-
-    Utf8PathBuf::from_path_buf(target).map_err(|path| {
-        StateError::filesystem(
-            path.to_string_lossy().as_ref(),
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "symlink target is not valid UTF-8",
-            ),
-        )
-    })
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct symlink updates"
-)]
-pub fn symlink_file(target: &Utf8Path, link: &Utf8Path) -> Result<(), StateError> {
-    std::os::unix::fs::symlink(target, link)
-        .map_err(|source| StateError::filesystem(link.to_path_buf(), source))
-}
-
-#[cfg(not(unix))]
-pub fn symlink_file(_target: &Utf8Path, _link: &Utf8Path) -> Result<(), StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::SymbolicLinks,
-    ))
-}
-
-pub fn sync_parent_directory(path: &Utf8Path) -> Result<(), StateError> {
-    if let Some(parent) = path.parent() {
-        sync_directory(parent)?;
-    }
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV filesystem helper owns direct file handles"
-)]
-pub fn sync_directory(path: &Utf8Path) -> Result<(), StateError> {
-    let directory = std::fs::File::open(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
-    directory
-        .sync_all()
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct directory reads"
-)]
-fn read_dir_utf8_paths(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, StateError> {
-    let entries = match std::fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(StateError::filesystem(path.to_path_buf(), source)),
+pub fn read_dir_paths(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+    let Some(entries) = optional(pv_fs::read_dir(path))? else {
+        return Ok(Vec::new());
     };
-    let mut paths = Vec::new();
-
-    for entry in entries {
-        let entry = entry.map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
-        let path = entry.path();
-        let path = Utf8PathBuf::from_path_buf(path).map_err(|path| {
-            StateError::filesystem(
-                path.to_string_lossy().as_ref(),
-                io::Error::new(io::ErrorKind::InvalidData, "path is not valid UTF-8"),
-            )
-        })?;
-        paths.push(path);
-    }
-
-    Ok(paths)
+    entries
+        .map(|entry| utf8_path(entry?.path(), "path is not valid UTF-8"))
+        .collect()
 }
 
 fn display_path(paths: &PvPaths, path: &Utf8Path) -> String {
@@ -837,120 +332,40 @@ fn display_path(paths: &PvPaths, path: &Utf8Path) -> String {
     }
 }
 
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-#[cfg(unix)]
-fn current_uid() -> Result<u32, StateError> {
-    Ok(rustix::process::getuid().as_raw())
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> Result<u32, StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::OwnerOnlyFilesystem,
-    ))
-}
-
-#[cfg(unix)]
-const fn require_owner_only_filesystem() -> Result<(), StateError> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn require_owner_only_filesystem() -> Result<(), StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::OwnerOnlyFilesystem,
-    ))
+fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
 }
 
 #[cfg(test)]
 mod tests {
-    use camino::Utf8Path;
-    use camino_tempfile::tempdir;
+    use std::io::ErrorKind;
 
-    use super::temporary_path_for;
-    #[cfg(windows)]
-    use super::{ensure_user_dir, path_exists};
-    #[cfg(unix)]
-    use super::{path_exists, secure_database_files, write_sensitive_file};
-    #[cfg(unix)]
-    use crate::PvPaths;
-    #[cfg(windows)]
-    use crate::StateCapability;
     use crate::StateError;
+    use crate::testing::test_home;
 
-    #[cfg(unix)]
+    use super::{secure_database_files, symlink_file, write_sensitive_file};
+
     #[test]
-    fn missing_persistent_database_file_is_not_ignored() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-
-        let result = secure_database_files(&paths);
-
+    fn database_hardening_ignores_only_missing_sidecars() -> anyhow::Result<()> {
+        let (_tempdir, paths) = test_home()?;
         assert!(matches!(
-            result,
+            secure_database_files(&paths),
             Err(StateError::Filesystem { path, source })
-                if path == paths.db() && source.kind() == std::io::ErrorKind::NotFound
+                if path == paths.db() && source.kind() == ErrorKind::NotFound
         ));
 
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn disappearing_database_auxiliary_file_is_ignored() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        let auxiliary_path = paths.root().join("pv.db-wal");
         write_sensitive_file(paths.db(), "")?;
-        write_sensitive_file(&auxiliary_path, "")?;
-        let removal =
-            crate::testing::remove_database_auxiliary_file_before_hardening(auxiliary_path.clone());
-
         secure_database_files(&paths)?;
+        let wal = paths.root().join("pv.db-wal");
+        assert!(!wal.exists());
 
-        removal.try_recv()?;
-        assert!(!path_exists(&auxiliary_path));
-        Ok(())
-    }
-
-    #[test]
-    fn temporary_paths_keep_the_target_extension_in_the_derived_name() {
-        let pid_temporary_path = temporary_path_for(Utf8Path::new("/tmp/pv/runtime.pid"));
-        let metadata_temporary_path = temporary_path_for(Utf8Path::new("/tmp/pv/runtime.json"));
-
-        assert_ne!(pid_temporary_path, metadata_temporary_path);
-        assert!(
-            pid_temporary_path
-                .file_name()
-                .is_some_and(|name| name.starts_with("runtime.pid."))
-        );
-        assert!(
-            metadata_temporary_path
-                .file_name()
-                .is_some_and(|name| name.starts_with("runtime.json."))
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn unsupported_owner_only_directory_does_not_create_path() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let requested_path = tempdir.path().join("owner-only");
-
-        assert!(!path_exists(&requested_path));
-        let result = ensure_user_dir(&requested_path);
-
+        // A symlink loop is a real I/O error, not an absent WAL.
+        symlink_file(&wal, &wal)?;
         assert!(matches!(
-            result,
-            Err(StateError::UnsupportedPlatform {
-                capability: StateCapability::OwnerOnlyFilesystem,
-                target: "windows",
-            })
+            secure_database_files(&paths),
+            Err(StateError::Filesystem { path, source })
+                if path == wal && source.kind() != ErrorKind::NotFound
         ));
-        assert!(!path_exists(&requested_path));
-
         Ok(())
     }
 }

@@ -24,7 +24,7 @@ Per-project versions are supported too — add a pv.yml file with php: "8.4" in 
 
 ## Platform Scope
 
-PV v1 supports macOS 14 and newer and Linux. Stabilizing the macOS application remains the immediate product priority.
+PV v1 targets macOS 14 and newer and Linux only. Windows builds are out of scope. Stabilizing the macOS application remains the immediate product priority.
 
 The Linux acceptance run covers these distribution/CPU pairs:
 
@@ -50,15 +50,11 @@ macOS 13 may continue to run PV when the application and Managed Resource binari
 
 The full macOS CI quality and behavior suite covers the available hosted macOS major versions and both supported architectures across a representative matrix rather than every version/architecture combination. The matrix is macOS 15 on Apple Silicon and Intel, macOS 26 on Apple Silicon, and macOS 27 on Apple Silicon. Every push to `main` runs the full matrix; pull requests run only the oldest and newest hosted lanes, macOS 15 on Apple Silicon and macOS 27, so a failure in another lane shows up after merge. macOS 14 remains supported, but is no longer exercised by hosted CI after GitHub retires its macOS 14 images on November 2, 2026. This coverage gap does not raise PV or Managed Resource binary deployment targets. Every use of an undocumented or private macOS interface fails closed: a result that cannot prove it saw other processes is an error, never an empty success. Acceptance tests for OS behavior PV relies on, such as bind conflict rules and process identity, observe a separate process and run in every matrix lane. Behavior that depends on root is tested as root. New supported macOS major versions must be added to the matrix before PV relies on behavior there.
 
-Windows is a committed subsequent platform. The installed application and runtime crates compile natively on macOS, Linux, and Windows so new system boundaries do not create unnecessary portability blockers.
-
-Native Windows compile support and explicit unsupported behavior do not make Windows supported or authorize publishing Windows binaries.
-
 Tolerant PV releases log and skip entries with unfamiliar Managed Resources, platforms, or values so other entries remain usable. Before publishing any of these additions, update every machine to a tolerant PV release because earlier readers can reject the entire manifest.
 
 The design may use macOS-specific primitives where they materially improve the v1 experience, including launch agents for daemon startup and the macOS System keychain for local CA trust.
 
-PV uses a host platform boundary in the Rust workspace. Application crates such as `cli`, `daemon`, `state`, `config`, and `resources` should not depend directly on macOS implementation APIs. The concrete host implementations are macOS and Linux; unfinished Windows integrations return explicit unsupported results. App-facing code calls the `platform` crate for host integration concerns. Composite setup and uninstall commands check every required host integration before accessing PV paths or changing installation state.
+PV uses a host platform boundary in the Rust workspace. Application crates such as `cli`, `daemon`, `state`, `config`, and `resources` should not depend directly on macOS implementation APIs. The concrete host implementations are macOS and Linux. App-facing code calls the `platform` crate for host integration concerns. Composite setup and uninstall commands check every required host integration before accessing PV paths or changing installation state.
 
 ## Implementation Language
 
@@ -284,7 +280,7 @@ PV starts the Gateway, each Project-serving worker, and each Managed Resource tr
 
 Linux inspects processes through `procfs`, with birth tokens scoped to the kernel boot UUID. It preserves the kernel's executable path and argument boundaries and reports unreadable process state. A process group is gone only when no live members remain. Linux exit watches use pidfd and non-reaping `waitid`; callers retain the leader until cleanup is proven.
 
-macOS and Linux share the Unix monitor, process-group stop policy, and daemon socket. macOS confirms a runtime's exec through kqueue; Linux confirms it when the runtime's command name replaces the gate's, so a runtime with the gate's name fails to start. Windows keeps explicit unsupported results.
+macOS and Linux share the Unix monitor, process-group stop policy, and daemon socket. macOS confirms a runtime's exec through kqueue; Linux confirms it when the runtime's command name replaces the gate's, so a runtime with the gate's name fails to start.
 
 PV writes a small JSON runtime record under `~/.pv/run/` for each runtime with its binary path, arguments, config path, resource name, track, start time, monitor instance, and config proofs. The record supports ownership checks, config proofs, and diagnostics, while `pv.db` remains the source of truth. A runtime is PV's only while its monitor and runtime both still run with their recorded identities and the record names that monitor's instance. Config proofs outlive the runtime, so after a runtime dies PV can still tell whether it had applied its config or was marked for replacement.
 
@@ -1493,7 +1489,7 @@ Project hostnames are normalized to lowercase and validated as DNS-safe `.test` 
 
 PV identifies a Project by its canonical absolute path. Project slugs, generated names, and Project hostnames are unique attributes, but they are not Project identity. Discovered worktree Projects are the exception: Git Worktrees describes their identity. Running `pv link` more than once for the same canonical path updates the existing Project record.
 
-PV stores both the original linked path string and the canonical absolute path. The canonical path is used for identity, routing, and equality; the original path is display/debug metadata.
+PV stores both the original linked path string and the canonical absolute path. The canonical path is used for identity, routing, and equality; the original path is display/debug metadata. If `pv link` updates a Project during reconciliation, that reconciliation preserves the newly linked hostname and original path.
 
 PV also assigns each Project a random stable Project ID at first link and stores it in `pv.db`. The Project ID is PV's stable internal reference for the Project and does not change when the Project hostname changes. Project IDs should be short random URL-safe IDs, roughly 8-12 characters, to avoid local collisions while keeping diagnostics readable.
 

@@ -1,18 +1,17 @@
 //! Keyboard prompts behind a PV-owned adapter.
 //!
 //! Commands call the typed helpers here; [`Prompt`] and [`Answer`] are the
-//! [`Environment::prompt`] seam that tests script. Only this module knows
+//! [`crate::environment::Environment::prompt`] seam that tests script. Only this module knows
 //! about Cliclack. Prompts render on stderr and require
 //! stdin and stderr to be terminals, which callers check through
-//! `Streams::interactive` before prompting, because each command documents
+//! `CommandContext::interactive` before prompting, because each command documents
 //! its own non-interactive behavior.
 
 use std::io;
 use std::sync::Arc;
 
-use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
-use crate::output::{Output, Streams};
+use crate::error::{CliError, ExecuteError, ExecuteResult};
+use crate::output::CommandContext;
 
 mod theme;
 
@@ -33,7 +32,6 @@ pub enum PromptKind<'a> {
     },
     Select {
         choices: &'a [Choice<'a>],
-        initial: usize,
     },
     MultiSelect {
         choices: &'a [Choice<'a>],
@@ -41,7 +39,7 @@ pub enum PromptKind<'a> {
     },
     Text {
         default: &'a str,
-        validator: Option<Validator>,
+        validator: Validator,
     },
 }
 
@@ -68,53 +66,37 @@ pub enum Answer {
 }
 
 pub(crate) fn confirm(
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
     message: &str,
     default: bool,
-) -> Result<bool, ExecuteError> {
-    match ask(
-        environment,
-        output,
-        message,
-        PromptKind::Confirm { default },
-    )? {
+) -> ExecuteResult<bool> {
+    let kind = PromptKind::Confirm { default };
+    match ask(context, message, kind)? {
         Answer::Confirmed(confirmed) => Ok(confirmed),
         answer => Err(unexpected(&answer)),
     }
 }
 
 pub(crate) fn select(
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
     message: &str,
     choices: &[Choice<'_>],
-    initial: usize,
-) -> Result<usize, ExecuteError> {
-    match ask(
-        environment,
-        output,
-        message,
-        PromptKind::Select { choices, initial },
-    )? {
+) -> ExecuteResult<usize> {
+    let kind = PromptKind::Select { choices };
+    match ask(context, message, kind)? {
         Answer::Selected(index) if index < choices.len() => Ok(index),
         answer => Err(unexpected(&answer)),
     }
 }
 
 pub(crate) fn multiselect(
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
     message: &str,
     choices: &[Choice<'_>],
     selected: &[usize],
-) -> Result<Vec<usize>, ExecuteError> {
-    match ask(
-        environment,
-        output,
-        message,
-        PromptKind::MultiSelect { choices, selected },
-    )? {
+) -> ExecuteResult<Vec<usize>> {
+    let kind = PromptKind::MultiSelect { choices, selected };
+    match ask(context, message, kind)? {
         Answer::SelectedMany(indexes) if indexes.iter().all(|index| *index < choices.len()) => {
             Ok(indexes)
         }
@@ -124,54 +106,53 @@ pub(crate) fn multiselect(
 
 /// Asks for text. The answer is trimmed, and a blank one returns `default`.
 pub(crate) fn text(
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
     message: &str,
     default: &str,
-    validator: Option<Validator>,
-) -> Result<String, ExecuteError> {
-    match ask(
-        environment,
-        output,
-        message,
-        PromptKind::Text { default, validator },
-    )? {
-        // Cliclack fills in the default only for an empty answer, not a
-        // blank one.
-        Answer::Text(text) if text.trim().is_empty() => Ok(default.to_string()),
-        Answer::Text(text) => Ok(text.trim().to_string()),
+    validate: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+) -> ExecuteResult<String> {
+    let fallback = default.to_owned();
+    let kind = PromptKind::Text {
+        default,
+        validator: Arc::new(move |answer| validate(text_value(answer, &fallback))),
+    };
+    match ask(context, message, kind)? {
+        Answer::Text(text) => Ok(text_value(&text, default).to_owned()),
         answer => Err(unexpected(&answer)),
+    }
+}
+
+// Cliclack fills in the default for an empty answer only. Whitespace-only
+// answers must use that same default for validation and for the returned value.
+fn text_value<'a>(text: &'a str, default: &'a str) -> &'a str {
+    match text.trim() {
+        "" => default,
+        value => value,
     }
 }
 
 /// Asks a confirmation, or fails with `refusal` when stdin and stderr are not
 /// both terminals. Each command chooses a refusal that names its rerun flag.
 pub(crate) fn confirm_or(
-    environment: &impl Environment,
-    streams: &Streams<'_>,
+    context: &CommandContext<'_>,
     refusal: CliError,
     message: &str,
     default: bool,
-) -> Result<bool, ExecuteError> {
-    if !streams.interactive {
+) -> ExecuteResult<bool> {
+    if !context.interactive {
         return Err(refusal.into());
     }
 
-    confirm(environment, &streams.out, message, default)
+    confirm(context, message, default)
 }
 
-fn ask(
-    environment: &impl Environment,
-    output: &Output<'_>,
-    message: &str,
-    kind: PromptKind<'_>,
-) -> Result<Answer, ExecuteError> {
+fn ask(context: &CommandContext<'_>, message: &str, kind: PromptKind<'_>) -> ExecuteResult<Answer> {
     let prompt = Prompt {
         message,
-        joined: output.in_flow(),
+        joined: context.out.in_flow(),
         kind,
     };
-    match environment.prompt(&prompt)? {
+    match context.environment.prompt(&prompt)? {
         Answer::Cancelled => Err(CliError::PromptCancelled.into()),
         answer => Ok(answer),
     }
@@ -194,8 +175,8 @@ pub(crate) fn interact(prompt: &Prompt<'_>) -> io::Result<Answer> {
             .initial_value(*default)
             .interact()
             .map(Answer::Confirmed),
-        PromptKind::Select { choices, initial } => {
-            let mut select = cliclack::select(message).initial_value(*initial);
+        PromptKind::Select { choices } => {
+            let mut select = cliclack::select(message).initial_value(0);
             for (index, choice) in choices.iter().enumerate() {
                 select = select.item(index, choice.label, choice.hint);
             }
@@ -211,25 +192,17 @@ pub(crate) fn interact(prompt: &Prompt<'_>) -> io::Result<Answer> {
             multiselect.interact().map(Answer::SelectedMany)
         }
         PromptKind::Text { default, validator } => {
-            let mut input = cliclack::input(message);
-            input = if default.is_empty() {
+            let input = cliclack::input(message);
+            let input = if default.is_empty() {
                 input.required(false)
             } else {
                 input.default_input(default)
             };
-            if let Some(validator) = validator {
-                // The answer is trimmed, so validate what will be used.
-                let validator = Arc::clone(validator);
-                let default = default.to_string();
-                input = input.validate(move |value: &String| {
-                    validator(if value.trim().is_empty() {
-                        &default
-                    } else {
-                        value.trim()
-                    })
-                });
-            }
-            input.interact::<String>().map(Answer::Text)
+            let validator = Arc::clone(validator);
+            input
+                .validate(move |value: &String| validator(value))
+                .interact()
+                .map(Answer::Text)
         }
     };
 

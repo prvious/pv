@@ -8,23 +8,26 @@ publish.workspace = true
 workspace = true
 
 [features]
-test-support = []
+test-support = ["dep:camino-tempfile"]
 
 [dependencies]
 camino = { workspace = true }
+camino-tempfile = { workspace = true, optional = true }
 fastrand = { workspace = true }
 home = { workspace = true }
+indexmap = { workspace = true }
+pv-fs = { path = "../pv-fs" }
 rusqlite = { workspace = true }
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
-
 [dev-dependencies]
 anyhow = { workspace = true }
 camino-tempfile = { workspace = true }
+fs-err = { workspace = true }
 insta = { workspace = true }
+state = { path = ".", features = ["test-support"] }

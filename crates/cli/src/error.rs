@@ -80,9 +80,6 @@ pub enum CliError {
     )]
     UnsupportedDetectedShell { shell: String },
 
-    #[error("{command} is routed, but Managed Resource installs start after PV-023")]
-    DeferredCommand { command: &'static str },
-
     #[error("path is not valid UTF-8: {path:?}")]
     NonUtf8Path { path: std::path::PathBuf },
 
@@ -118,11 +115,6 @@ pub enum CliError {
     ResourceOnlyProjectCannotOpen { project: String },
 
     #[error(
-        "artifact manifest cache is unavailable at `{path}`; setup cannot plan default Managed Resources"
-    )]
-    MissingSetupArtifactManifest { path: String },
-
-    #[error(
         "PHP track `{track}` has {usage_count} active Project/global default selection(s); use --force to remove it anyway"
     )]
     PhpTrackInUse { track: String, usage_count: i64 },
@@ -151,7 +143,9 @@ pub enum CliError {
     #[error("invalid privileged-helper release metadata at {path}: {reason}")]
     InvalidPrivilegedHelperReleaseMetadata { path: String, reason: String },
 
-    #[error("privileged-helper rollback preflight failed: {reason}")]
+    #[error(
+        "privileged-helper rollback preflight failed: {reason}; run `pv setup` before updating"
+    )]
     PrivilegedHelperRollbackPreflight { reason: String },
 
     #[error(
@@ -171,13 +165,13 @@ pub enum CliError {
         "PV application update requires the PV {} at {path}; run `pv setup` or `pv daemon:enable`",
         platform::DAEMON_REGISTRATION_NAME
     )]
-    AppUpdateDaemonRegistrationMissing { path: String },
+    AppUpdateDaemonRegistrationMissing { path: Utf8PathBuf },
 
     #[error(
         "PV {} file is not PV-owned; leaving it unchanged at {path}",
         platform::DAEMON_REGISTRATION_NAME
     )]
-    AppUpdateDaemonRegistrationConflict { path: String },
+    AppUpdateDaemonRegistrationConflict { path: Utf8PathBuf },
 
     #[error(
         "PV {} file is unreadable; leaving it unchanged: {message}",
@@ -241,6 +235,10 @@ pub enum CliError {
 
 #[derive(Debug, Error)]
 pub(crate) enum ExecuteError {
+    /// The command already wrote its diagnosis. Stop the flow without printing it twice.
+    #[error("command failed")]
+    Reported,
+
     #[error("{original}; cannot resume after hooks: {resume}")]
     HookResume {
         original: Box<ExecuteError>,
@@ -288,8 +286,16 @@ pub(crate) enum ExecuteError {
     ManagedResourceCommand(#[from] resources::ManagedResourceCommandError),
 
     #[error(transparent)]
-    SelfUpdate(#[from] self_update::AppUpdateManifestError),
+    SelfUpdate(#[from] resources::app_update::AppUpdateManifestError),
 
     #[error("file watcher error: {0}")]
     Watch(#[from] notify::Error),
 }
+
+impl From<pv_fs::Error> for ExecuteError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::State(error.into())
+    }
+}
+
+pub(crate) type ExecuteResult<T> = std::result::Result<T, ExecuteError>;

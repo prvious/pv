@@ -1,0 +1,27 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: listed_before_check
+---
+[
+    ManagedResourceTrack {
+        resource_name: ResourceName("frankenphp"),
+        track: TrackName("8.4"),
+        installed_version: ArtifactVersion("8.4.8-pv1"),
+        current_artifact_path: "<tempdir>/home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+        usage_count: 0,
+    },
+    ManagedResourceTrack {
+        resource_name: ResourceName("php"),
+        track: TrackName("8.4"),
+        installed_version: ArtifactVersion("8.4.8-pv1"),
+        current_artifact_path: "<tempdir>/home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+        usage_count: 0,
+    },
+    ManagedResourceTrack {
+        resource_name: ResourceName("redis"),
+        track: TrackName("7.2"),
+        installed_version: ArtifactVersion("7.2.5-pv1"),
+        current_artifact_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+        usage_count: 0,
+    },
+]

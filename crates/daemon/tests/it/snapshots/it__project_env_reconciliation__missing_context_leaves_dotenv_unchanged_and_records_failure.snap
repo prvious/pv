@@ -58,7 +58,16 @@ expression: snapshot
             "type": String("job_failed"),
         },
     ],
-    "USER_VALUE=kept\n",
+    Some(
+        "USER_VALUE=kept\n",
+    ),
+    [
+        ResourceTrack {
+            resource_name: "postgres",
+            track: "8.0",
+        },
+    ],
+    [],
     Some(
         ProjectEnvObservedStateRecord {
             project_id: "<project_id>",

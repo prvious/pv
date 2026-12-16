@@ -1,62 +1,44 @@
-use std::io::{self, Write};
 use std::process::ExitCode;
-#[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
 use anyhow::{Context, ensure};
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
+use camino_tempfile::{Utf8TempDir, tempdir};
 use cli::run_with_environment;
 use config::ProjectConfigFile;
 use insta::{assert_debug_snapshot, assert_snapshot};
-#[cfg(unix)]
 use platform::clock::{self, real};
-use pv_fake::write_fixture;
+use pv_fake::{acme_project, write_fixture};
 use resources::TargetPlatform;
+use resources::testing::{
+    manifest_resource, manifest_track, manifest_with_resources, single_track,
+};
+use state::testing::test_home;
 use state::{
-    Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, ProjectMode, ProjectRecord,
+    Database, JobRecord, JobStatus, JobsLock, ProjectRecord, PvPaths, RuntimeLifecycleLock,
+    StateError, fs, php_runtime_input,
 };
-#[cfg(unix)]
-use state::{JobRecord, JobStatus, JobsLock, PvPaths, RuntimeLifecycleLock, StateError, fs};
 
-#[cfg(unix)]
-use crate::file_events;
-use crate::support::php_cli::{
-    ExecCall, PhpPairArtifacts, TestEnvironment, manifest_resource, manifest_track,
-    manifest_with_resources, php_pair_artifacts, php_pair_artifacts_for_platform,
-    prepare_existing_php_pair_releases, record_installed_php, record_installed_php_pair,
-    record_installed_php_with_extensions, register_project, register_project_with_mode,
-    release_path, revoked_artifact, runtime_fixture_artifact, with_tempdir_filters,
-    write_extension_catalog,
-};
-use crate::support::resource_cli::{
-    ScriptedClient, create_dir, pv_paths, resource_record_snapshots,
-};
-use crate::support::run_pv;
-#[cfg(unix)]
-use crate::support::test_host;
+use crate::support::php_cli::{PhpPair, php83, php84, write_extension_catalog};
+use crate::support::resource_cli::{ClosedStderr, ScriptedClient, release_path, resource_records};
+use crate::support::start_offline_daemon;
+use crate::support::{ExecCall, TestEnvironment, prompts::Step};
+use crate::support::{register_project, run_pv, tempdir_settings};
 
-struct ClosedStderr;
-
-impl Write for ClosedStderr {
-    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-        Err(io::ErrorKind::BrokenPipe.into())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+fn linked_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
+    let (directory, paths, root) = acme_project(config)?;
+    let project = register_project(paths.home(), &root, Some("acme.test"))?;
+    Ok((directory, paths, project))
 }
 
 fn php_exec_env(home: &Utf8Path, track: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let defaults = resources::php_track_defaults(&pv_paths(home), track)?;
+    let defaults = resources::php_track_defaults(&PvPaths::for_home(home), track)?;
 
     Ok(vec![
-        ("PHPRC".to_string(), defaults.etc_dir().to_string()),
+        ("PHPRC".to_string(), defaults.etc_dir.into_string()),
         (
             "PHP_INI_SCAN_DIR".to_string(),
-            defaults.conf_dir().to_string(),
+            defaults.conf_dir.into_string(),
         ),
     ])
 }
@@ -64,446 +46,243 @@ fn php_exec_env(home: &Utf8Path, track: &str) -> anyhow::Result<Vec<(String, Str
 #[test]
 #[cfg(target_os = "macos")]
 fn php_shim_does_not_create_state_during_exclusive_shutdown() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    create_dir(&home)?;
-    let paths = pv_paths(&home);
+    let (tempdir, paths) = test_home()?;
+    fs_err::create_dir_all(paths.home())?;
     let _exclusive = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
-    let environment = TestEnvironment::new(&home, &home, ScriptedClient::new());
+    let environment = TestEnvironment::offline(paths.home(), paths.home());
 
     let output = run_pv(&["shim:php", "-v"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(!fs::path_entry_exists(paths.root())?);
     assert!(environment.exec_calls().is_empty());
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!(output);
-        Ok(())
-    })?;
-    Ok(())
-}
-
-#[test]
-fn php_shim_fails_clearly_when_resolved_project_track_is_missing() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(&project.join("pv.yml"), "php: 8.4\n")?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    select_project_php_track(&home, &project_record, "8.4")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
-
-    let output = run_pv(&["shim:php", "-v"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
-    assert!(environment.exec_calls().is_empty());
-    assert_eq!(environment.text_request_count(), 0);
-    assert_eq!(environment.byte_request_count(), 0);
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
     assert_debug_snapshot!(output);
-
     Ok(())
 }
 
 #[test]
-fn php_shim_execs_resolved_project_track() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(&project.join("pv.yml"), "php: 8.4\n")?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    select_project_php_track(&home, &project_record, "8.4")?;
-    let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+fn php_shim_uses_the_installed_project_track_without_network_access() -> anyhow::Result<()> {
+    let (tempdir, paths, project) = linked_project("php: 8.4\n")?;
+    select_project_php_track(paths.home(), &project, "8.4")?;
+    let environment = TestEnvironment::offline(paths.home(), &project.path);
 
     let output = run_pv(&["shim:php", "-v"], &environment)?;
-    let exec_calls = environment.exec_calls();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        exec_calls,
-        vec![ExecCall {
-            program: release.join("bin/php").as_std_path().to_path_buf(),
-            args: vec!["-v".to_string()],
-            env: php_exec_env(&home, "8.4")?,
-        }]
+    assert!(environment.exec_calls().is_empty());
+    assert_debug_snapshot!(
+        "php_shim_fails_clearly_when_resolved_project_track_is_missing",
+        output
     );
-    assert_eq!(environment.text_request_count(), 0);
-    assert_eq!(environment.byte_request_count(), 0);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((output, exec_calls));
-        Ok(())
-    })?;
 
+    php84().record_cli_only(paths.home())?;
+    let output = run_pv(&["shim:php", "-v"], &environment)?;
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(
+        "php_shim_execs_resolved_project_track",
+        (output, environment.exec_calls())
+    );
+    environment.assert_offline();
     Ok(())
 }
 
 #[test]
 fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
-    let cases = [
-        (
-            "php:\n  version: 8.4\n  extensions: [redis]\n",
-            ["redis"].as_slice(),
-            ["redis"].as_slice(),
-            "8.4+redis",
-        ),
-        (
-            "php:\n  version: 8.4\n  extensions: [redis]\n",
-            [].as_slice(),
-            [].as_slice(),
-            "8.4+redis",
-        ),
-        (
-            "php:\n  version: 8.4\n",
-            ["redis"].as_slice(),
-            ["redis"].as_slice(),
-            "8.4",
-        ),
-        (
-            "php:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n",
-            ["redis"].as_slice(),
-            ["redis"].as_slice(),
-            "8.4+redis",
-        ),
-        (
-            "php:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n",
-            ["redis", "pdo_sqlsrv"].as_slice(),
-            ["redis", "pdo_sqlsrv"].as_slice(),
-            "8.4+redis",
-        ),
-        (
-            "serve: false\nphp:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n",
-            ["redis", "pdo_sqlsrv"].as_slice(),
-            ["redis"].as_slice(),
-            "8.4+pdo_sqlsrv+redis",
-        ),
-    ];
-
-    for (config, applied_request, applied_loaded, runtime_key) in cases {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
-        let project = tempdir.path().join("acme");
-        create_dir(&project)?;
-        write_fixture(&project.join("pv.yml"), config)?;
-        let project_record = register_project(&home, &project, "acme.test")?;
-        let release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
+    let redis = ["redis"].as_slice();
+    let both = ["redis", "pdo_sqlsrv"].as_slice();
+    let redis_config = "php:\n  version: 8.4\n  extensions: [redis]\n";
+    let both_config = "php:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n";
+    let cli_only = format!("serve: false\n{both_config}");
+    for (config, requested, loaded, runtime_key) in [
+        (redis_config, redis, redis, "8.4+redis"),
+        (redis_config, &[], &[], "8.4+redis"),
+        ("php:\n  version: 8.4\n", redis, redis, "8.4"),
+        (both_config, redis, redis, "8.4+redis"),
+        (both_config, both, both, "8.4+redis"),
+        (cli_only.as_str(), both, redis, "8.4+pdo_sqlsrv+redis"),
+    ] {
+        let (_tempdir, paths, project) = linked_project(config)?;
+        let release = php84().record_with_extensions(paths.home(), &["redis"])?;
         write_extension_catalog(&release, &["redis", "pdo_sqlsrv"])?;
-        if !applied_request.is_empty() {
-            let mut database = Database::open(&pv_paths(&home))?;
-            database.replace_project_php_runtime(
-                &project_record.id,
-                Some(&state::ProjectPhpRuntimeInput {
-                    track: "8.4".to_string(),
-                    requested_extensions: applied_request
-                        .iter()
-                        .map(|name| name.to_string())
-                        .collect(),
-                    loaded_extensions: applied_loaded.iter().map(|name| name.to_string()).collect(),
-                    ignored_extensions: applied_request
-                        .iter()
-                        .filter(|name| !applied_loaded.contains(name))
-                        .map(|name| name.to_string())
-                        .collect(),
-                }),
-            )?;
-        } else {
-            select_project_php_track(&home, &project_record, "8.4")?;
-        }
-        let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
-
-        let output = run_pv(&["shim:php", "-m"], &environment)?;
-        let exec_calls = environment.exec_calls();
-
-        let paths = pv_paths(&home);
-        if ProjectConfigFile::read_from_root(&project)?
+        let mut runtime = php_runtime_input("8.4", requested);
+        (runtime.loaded_extensions, runtime.ignored_extensions) = runtime
+            .requested_extensions
+            .iter()
+            .cloned()
+            .partition(|extension| loaded.contains(&extension.as_str()));
+        Database::open(&paths)?.replace_project_php_runtime(&project.id, &runtime)?;
+        assert_php_shim_runtime(paths.home(), &project, &release, runtime_key)?;
+        if ProjectConfigFile::read_from_root(&project.path)?
             .config
             .serves_php()
         {
             let plan = daemon::gateway::build_runtime_plan(&paths)?;
-            let [worker] = plan.workers.as_slice() else {
-                anyhow::bail!("expected a single worker for {config}");
-            };
+            assert_eq!(plan.workers.len(), 1, "{config}");
+            let worker = &plan.workers[runtime_key];
             assert_eq!(worker.runtime_key, runtime_key, "{config}");
         }
-        let mut expected_env = php_exec_env(&home, "8.4")?;
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{config}");
-        if runtime_key != "8.4" {
-            let (_, scan_dir) = &exec_calls[0].env[1];
-            let Some((_, overlay)) = scan_dir.rsplit_once(':') else {
-                anyhow::bail!("expected an extension overlay for {config}");
-            };
-            let runtime_dir = paths.config().join("php-runtimes").join(runtime_key);
-            let Ok(relative_overlay) = Utf8Path::new(overlay).strip_prefix(&runtime_dir) else {
-                anyhow::bail!(
-                    "expected an overlay under {runtime_dir} for {config}, got {overlay}"
-                );
-            };
-            let components = relative_overlay.iter().collect::<Vec<_>>();
-            let [digest, "conf.d"] = components.as_slice() else {
-                anyhow::bail!("expected a digest directory for {config}: {overlay}");
-            };
-            assert_eq!(digest.len(), 64, "{overlay}");
-            assert!(
-                digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                "{overlay}"
-            );
-            expected_env[1].1.push_str(&format!(":{overlay}"));
-        }
-        assert_eq!(exec_calls[0].env, expected_env, "{config}");
     }
+    Ok(())
+}
 
+fn assert_php_shim_runtime(
+    home: &Utf8Path,
+    project: &ProjectRecord,
+    release: &Utf8Path,
+    runtime_key: &str,
+) -> anyhow::Result<()> {
+    let environment = TestEnvironment::offline(home, &project.path);
+    let output = run_pv(&["shim:php", "-m"], &environment)?;
+    let exec_calls = environment.exec_calls();
+    let [call] = exec_calls.as_slice() else {
+        anyhow::bail!("expected one PHP invocation, got {exec_calls:?}");
+    };
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert_eq!(call.program, release.join("bin/php").as_std_path());
+    assert_eq!(call.args, ["-m"]);
+    environment.assert_offline();
+    let (track, extensions) = runtime_key.split_once('+').unwrap_or((runtime_key, ""));
+    let mut expected = php_exec_env(home, track)?;
+    if !extensions.is_empty() {
+        let (_, overlay) = call.env[1]
+            .1
+            .rsplit_once(':')
+            .context("missing extension overlay")?;
+        let runtime = PvPaths::for_home(home)
+            .config()
+            .join("php-runtimes")
+            .join(runtime_key);
+        let relative = Utf8Path::new(overlay).strip_prefix(runtime)?;
+        let digest = relative.parent().unwrap().as_str();
+        assert_eq!(relative.file_name(), Some("conf.d"));
+        assert_eq!(digest.len(), 64, "{overlay}");
+        assert!(
+            digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{overlay}"
+        );
+        expected[1].1.push_str(&format!(":{overlay}"));
+    }
+    assert_eq!(call.env, expected, "{runtime_key}");
     Ok(())
 }
 
 #[test]
 fn php_shim_uses_persisted_runtime_when_project_config_is_invalid() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(
-        &project.join("pv.yml"),
-        "php:\n  version: 8.4\n  extensions: [redis]\n",
-    )?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
+    let (_tempdir, paths, project) =
+        linked_project("php:\n  version: 8.4\n  extensions: [redis]\n")?;
+    let release = php84().record_cli_only(paths.home())?;
     write_extension_catalog(&release, &["redis"])?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.replace_project_php_runtime(
-            &project_record.id,
-            Some(&state::ProjectPhpRuntimeInput {
-                track: "8.4".to_string(),
-                requested_extensions: vec!["redis".to_string()],
-                loaded_extensions: vec!["redis".to_string()],
-                ignored_extensions: Vec::new(),
-            }),
-        )?;
-    }
-    write_fixture(&project.join("pv.yml"), "php:\n  version: [\n")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
-
-    let output = run_pv(&["shim:php", "-m"], &environment)?;
-    let exec_calls = environment.exec_calls();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(
-        exec_calls[0].program,
-        release.join("bin/php").as_std_path().to_path_buf(),
-    );
-    assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR"
-            && value.contains("php-runtimes/8.4+redis/")
-            && value.ends_with("/conf.d")
-    }));
-
-    Ok(())
+    Database::open(&paths)?
+        .replace_project_php_runtime(&project.id, &php_runtime_input("8.4", &["redis"]))?;
+    write_fixture(&project.path.join("pv.yml"), "php:\n  version: [\n")?;
+    assert_php_shim_runtime(paths.home(), &project, &release, "8.4+redis")
 }
 
 #[test]
-fn php_shim_resolves_config_track_when_recomputing_extensions() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(
-        &project.join("pv.yml"),
-        "php:\n  version: 8.4\n  extensions: [xdebug]\n",
-    )?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let old_release = record_installed_php(&home, "8.3", "8.3.25-pv1")?;
-    write_extension_catalog(&old_release, &["redis"])?;
-    let new_release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["xdebug"])?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.replace_project_php_runtime(
-            &project_record.id,
-            Some(&state::ProjectPhpRuntimeInput {
-                track: "8.3".to_string(),
-                requested_extensions: vec!["redis".to_string()],
-                loaded_extensions: vec!["redis".to_string()],
-                ignored_extensions: Vec::new(),
-            }),
+fn php_shim_resolves_explicit_or_global_track_when_recomputing_extensions() -> anyhow::Result<()> {
+    for (config, global, extension) in [
+        (
+            "php:\n  version: 8.4\n  extensions: [xdebug]\n",
+            "8.3",
+            "xdebug",
+        ),
+        ("php:\n  extensions: [redis]\n", "8.4", "redis"),
+    ] {
+        let (_tempdir, paths, project) = linked_project(config)?;
+        let old = PhpPair::new("8.3", "8.3.25-pv1").record_cli_only(paths.home())?;
+        write_extension_catalog(&old, &["redis"])?;
+        let release = php84().record_with_extensions(paths.home(), &[extension])?;
+        let mut database = Database::open(&paths)?;
+        database.record_global_php_default_track(global)?;
+        database.replace_project_php_runtime(&project.id, &php_runtime_input("8.3", &["redis"]))?;
+        assert_php_shim_runtime(
+            paths.home(),
+            &project,
+            &release,
+            &format!("8.4+{extension}"),
         )?;
     }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
-
-    let output = run_pv(&["shim:php", "-m"], &environment)?;
-    let exec_calls = environment.exec_calls();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(
-        exec_calls[0].program,
-        new_release.join("bin/php").as_std_path().to_path_buf(),
-    );
-    assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR"
-            && value.contains("php-runtimes/8.4+xdebug/")
-            && value.ends_with("/conf.d")
-    }));
-
     Ok(())
 }
 
 #[test]
 fn php_shim_recomputes_latest_extensions_against_persisted_track() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(
-        &project.join("pv.yml"),
-        "php:\n  version: latest\n  extensions: [redis]\n",
-    )?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let old_release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
-    let new_release = record_installed_php(&home, "8.5", "8.5.0-pv1")?;
+    let (_tempdir, paths, project) =
+        linked_project("php:\n  version: latest\n  extensions: [redis]\n")?;
+    let old = php84();
+    let new = PhpPair::new("8.5", "8.5.0-pv1");
+    let old_release = old.record_with_extensions(paths.home(), &["redis"])?;
+    let new_release = new.record_cli_only(paths.home())?;
     write_extension_catalog(&new_release, &["redis"])?;
-    let old_artifact =
-        runtime_fixture_artifact("php", "8.4.8-pv1", "bin/php", TargetPlatform::DarwinArm64);
-    let new_artifact =
-        runtime_fixture_artifact("php", "8.5.0-pv1", "bin/php", TargetPlatform::DarwinArm64);
     cache_manifest(
-        &home,
+        paths.home(),
         &manifest_with_resources(&[manifest_resource(
             "php",
             "8.5",
             vec![
-                manifest_track("8.4", &[&old_artifact]),
-                manifest_track("8.5", &[&new_artifact]),
+                manifest_track("8.4", &[&old.php]),
+                manifest_track("8.5", &[&new.php]),
             ],
         )]),
     )?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.replace_project_php_runtime(
-            &project_record.id,
-            Some(&state::ProjectPhpRuntimeInput {
-                track: "8.4".to_string(),
-                requested_extensions: Vec::new(),
-                loaded_extensions: Vec::new(),
-                ignored_extensions: Vec::new(),
-            }),
-        )?;
-    }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
-
-    let output = run_pv(&["shim:php", "-m"], &environment)?;
-    let exec_calls = environment.exec_calls();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(
-        exec_calls[0].program,
-        old_release.join("bin/php").as_std_path().to_path_buf(),
-    );
-    assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR"
-            && value.contains("php-runtimes/8.4+redis/")
-            && value.ends_with("/conf.d")
-    }));
-
-    Ok(())
+    Database::open(&paths)?
+        .replace_project_php_runtime(&project.id, &php_runtime_input("8.4", &[]))?;
+    assert_php_shim_runtime(paths.home(), &project, &old_release, "8.4+redis")
 }
 
 #[test]
-fn php_shim_resolves_global_default_track_for_extension_only_config() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(&project.join("pv.yml"), "php:\n  extensions: [redis]\n")?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let old_release = record_installed_php(&home, "8.3", "8.3.25-pv1")?;
-    write_extension_catalog(&old_release, &["redis"])?;
-    let new_release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.record_global_php_default_track("8.4")?;
-        database.replace_project_php_runtime(
-            &project_record.id,
-            Some(&state::ProjectPhpRuntimeInput {
-                track: "8.3".to_string(),
-                requested_extensions: vec!["redis".to_string()],
-                loaded_extensions: vec!["redis".to_string()],
-                ignored_extensions: Vec::new(),
-            }),
-        )?;
-    }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+fn php_shim_prefers_the_global_track_to_the_cached_default_outside_projects() -> anyhow::Result<()>
+{
+    let (tempdir, paths) = test_home()?;
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    let artifacts = php84();
+    cache_manifest(paths.home(), &artifacts.manifest())?;
+    artifacts.record_cli_only(paths.home())?;
+    let offline = || TestEnvironment::offline(paths.home(), tempdir.path());
 
-    let output = run_pv(&["shim:php", "-m"], &environment)?;
-    let exec_calls = environment.exec_calls();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(
-        exec_calls[0].program,
-        new_release.join("bin/php").as_std_path().to_path_buf(),
+    let environment = offline();
+    let output = run_pv(&["shim:php", "--ini"], &environment)?;
+    assert_debug_snapshot!(
+        "php_shim_uses_cached_manifest_default_without_network",
+        (output, environment.exec_calls())
     );
-    assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR"
-            && value.contains("php-runtimes/8.4+redis/")
-            && value.ends_with("/conf.d")
-    }));
+    environment.assert_offline();
 
-    Ok(())
-}
-
-#[test]
-fn php_shim_execs_global_default_track_outside_project() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let release = record_installed_php(&home, "8.3", "8.3.12-pv1")?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.record_global_php_default_track("8.3")?;
-    }
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
-
+    PhpPair::new("8.3", "8.3.12-pv1").record_cli_only(paths.home())?;
+    let mut database = Database::open(&paths)?;
+    database.record_global_php_default_track("8.3")?;
+    let environment = offline();
     let output = run_pv(&["shim:php", "-r", "echo 1;"], &environment)?;
-    let exec_calls = environment.exec_calls();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        exec_calls,
-        vec![ExecCall {
-            program: release.join("bin/php").as_std_path().to_path_buf(),
-            args: vec!["-r".to_string(), "echo 1;".to_string()],
-            env: php_exec_env(&home, "8.3")?,
-        }]
+    assert_debug_snapshot!(
+        "php_shim_execs_global_default_track_outside_project",
+        (output, environment.exec_calls())
     );
-    assert_eq!(environment.text_request_count(), 0);
-    assert_eq!(environment.byte_request_count(), 0);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((output, exec_calls));
-        Ok(())
-    })?;
+    environment.assert_offline();
 
+    database.record_global_php_default_track("8.4")?;
+    let environment = offline();
+    let outputs = ["--help", "-h", "--version", "-V"]
+        .into_iter()
+        .map(|flag| run_pv(&["shim:php", flag], &environment))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_debug_snapshot!(
+        "php_shim_forwards_help_and_version_flags",
+        (outputs, environment.exec_calls())
+    );
+    environment.assert_offline();
     Ok(())
 }
 
 #[test]
 fn php_shim_uses_global_fallback_for_resource_only_project_without_php() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project = tempdir.path().join("resources");
-    create_dir(&project)?;
     write_fixture(&project.join("pv.yml"), "serve: false\n")?;
-    let project_record =
-        register_project_with_mode(&home, &project, "ignored.test", ProjectMode::ResourceOnly)?;
-    let release = record_installed_php(&home, "8.3", "8.3.12-pv1")?;
+    let project_record = register_project(paths.home(), &project, None)?;
+    let release = PhpPair::new("8.3", "8.3.12-pv1").record_cli_only(paths.home())?;
     {
-        let mut database = Database::open(&pv_paths(&home))?;
+        let mut database = Database::open(&paths)?;
         database.record_global_php_default_track("8.3")?;
     }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::offline(paths.home(), &project_record.path);
 
     let output = run_pv(&["shim:php", "-v"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -514,7 +293,7 @@ fn php_shim_uses_global_fallback_for_resource_only_project_without_php() -> anyh
         vec![ExecCall {
             program: release.join("bin/php").as_std_path().to_path_buf(),
             args: vec!["-v".to_string()],
-            env: php_exec_env(&home, "8.3")?,
+            env: php_exec_env(paths.home(), "8.3")?,
         }]
     );
 
@@ -522,177 +301,82 @@ fn php_shim_uses_global_fallback_for_resource_only_project_without_php() -> anyh
 }
 
 #[test]
-fn php_shim_forwards_help_and_version_flags() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.record_global_php_default_track("8.4")?;
+fn php_use_preserves_the_selector_and_records_the_resolved_track() -> anyhow::Result<()> {
+    for (selector, config, snapshot) in [
+        (
+            "8.4",
+            "root: .\nhooks:\n  prepare:\n    - cp template.env .env\n  setup:\n    - composer install\n    - pnpm build\n",
+            "php_use_updates_project_config_state_and_reports_missing_daemon",
+        ),
+        (
+            "latest",
+            "root: .\n",
+            "php_use_latest_preserves_alias_in_config_and_records_resolved_track",
+        ),
+    ] {
+        let (tempdir, paths, project) = linked_project(config)?;
+        let environment = php84_environment(paths.home(), &project.path)?;
+
+        let output = run_pv(&["php:use", selector], &environment)?;
+        let config_file = ProjectConfigFile::read_from_root(&project.path)?;
+        let database = Database::open(&paths)?;
+        let project_after = project_record_for_snapshot(&database, &project.id)?;
+        let records = resource_records(&database, tempdir.path())?;
+
+        assert_eq!(
+            config_file
+                .config
+                .php
+                .as_ref()
+                .and_then(|php| php.version_selector()),
+            Some(selector)
+        );
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(
+            snapshot,
+            (
+                output,
+                fs_err::read_to_string(project.path.join("pv.yml"))?,
+                config_file.config,
+                project_after,
+                records,
+                environment.client.text_request_count(),
+                environment.client.byte_request_count(),
+            )
+        );
+
+        if selector == "8.4" {
+            let environment = environment.on_terminal(120).interactive([]);
+            let terminal = run_pv(&["php:use", "8.4", "--no-color"], &environment)?;
+            assert_eq!(terminal.exit_code, ExitCode::SUCCESS);
+            assert_snapshot!("php_use_project_on_a_terminal", terminal.stdout);
+        }
     }
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
-
-    let outputs = [
-        run_pv(&["shim:php", "--help"], &environment)?,
-        run_pv(&["shim:php", "-h"], &environment)?,
-        run_pv(&["shim:php", "--version"], &environment)?,
-        run_pv(&["shim:php", "-V"], &environment)?,
-    ];
-    let exec_calls = environment.exec_calls();
-    let env = php_exec_env(&home, "8.4")?;
-
-    assert!(
-        outputs
-            .iter()
-            .all(|output| output.exit_code == ExitCode::SUCCESS)
-    );
-    assert!(outputs.iter().all(|output| output.stdout.is_empty()));
-    assert!(outputs.iter().all(|output| output.stderr.is_empty()));
-    assert_eq!(
-        exec_calls,
-        ["--help", "-h", "--version", "-V"]
-            .into_iter()
-            .map(|arg| ExecCall {
-                program: release.join("bin/php").as_std_path().to_path_buf(),
-                args: vec![arg.to_string()],
-                env: env.clone(),
-            })
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(environment.text_request_count(), 0);
-    assert_eq!(environment.byte_request_count(), 0);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((outputs, exec_calls));
-        Ok(())
-    })?;
-
     Ok(())
 }
 
-#[test]
-fn php_shim_uses_cached_manifest_default_without_network() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    cache_manifest(&home, &php_pair_manifest("8.4", &artifacts))?;
-    let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
-
-    let output = run_pv(&["shim:php", "--ini"], &environment)?;
-    let exec_calls = environment.exec_calls();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        exec_calls,
-        vec![ExecCall {
-            program: release.join("bin/php").as_std_path().to_path_buf(),
-            args: vec!["--ini".to_string()],
-            env: php_exec_env(&home, "8.4")?,
-        }]
-    );
-    assert_eq!(environment.text_request_count(), 0);
-    assert_eq!(environment.byte_request_count(), 0);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((output, exec_calls));
-        Ok(())
-    })?;
-
-    Ok(())
-}
-
-#[test]
-fn php_use_updates_project_config_state_and_reports_missing_daemon() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(
-        &project.join("pv.yml"),
-        "root: .\nhooks:\n  prepare:\n    - cp template.env .env\n  setup:\n    - composer install\n    - pnpm build\n",
-    )?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &project_record.path,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
-
-    let output = run_pv(&["php:use", "8.4"], &environment)?;
-    let config_file = ProjectConfigFile::read_from_root(&project)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let project_after = database
-        .project_by_id(&project_record.id)?
-        .ok_or_else(|| anyhow::anyhow!("missing linked project"))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert_eq!(
-        config_file
-            .config
-            .php
-            .as_ref()
-            .and_then(|php| php.version_selector()),
-        Some("8.4")
-    );
-    assert_eq!(project_after.desired_php_track.as_deref(), Some("8.4"));
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            config_file.config,
-            project_snapshot(&project_after, tempdir.path())?,
-            resource_record_snapshots(&records, tempdir.path())?,
-            environment.text_request_count(),
-            environment.byte_request_count(),
-        ));
-        Ok(())
-    })?;
-
-    environment.terminal_width.set(Some(120));
-    let terminal = run_pv(&["php:use", "8.4", "--no-color"], &environment)?;
-    assert_eq!(terminal.exit_code, ExitCode::SUCCESS);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_snapshot!("php_use_project_on_a_terminal", terminal.stdout);
-        Ok(())
-    })?;
-
-    Ok(())
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let root = tempdir.path();
     let home = root.to_path_buf();
-    let paths = pv_paths(&home);
+    let paths = PvPaths::for_home(&home);
     let project = root.join("project");
     let other = root.join("other");
-    create_dir(&project)?;
-    create_dir(&other)?;
     write_fixture(&project.join("pv.yml"), "serve: false\nphp: '8.4'\n")?;
     write_fixture(
         &other.join("pv.yml"),
         "serve: false\nphp:\n  version: '8.4'\n  extensions: [redis]\n",
     )?;
-    let project_record =
-        register_project_with_mode(&home, &project, "project.test", ProjectMode::ResourceOnly)?;
-    register_project_with_mode(&home, &other, "other.test", ProjectMode::ResourceOnly)?;
+    let project_record = register_project(&home, &project, None)?;
+    register_project(&home, &other, None)?;
 
     let target = TargetPlatform::current()?;
-    let old = php_pair_artifacts_for_platform("8.4.7-pv1", target);
-    let new = php_pair_artifacts_for_platform("8.4.8-pv1", target);
-    record_installed_php_pair(&home, "8.4", &old)?;
-    prepare_existing_php_pair_releases(&home, "8.4", &new)?;
-    cache_manifest(&home, &php_pair_manifest("8.4", &old))?;
+    let old = PhpPair::for_target("8.4", "8.4.7-pv1", target);
+    let new = PhpPair::for_target("8.4", "8.4.8-pv1", target);
+    old.record(&home)?;
+    new.prepare(&home)?;
+    cache_manifest(&home, &old.manifest())?;
     let module = "lib/php/extensions/redis.so";
     for artifact in [&old.php, &new.php] {
         let release = release_path(&home, "8.4", artifact);
@@ -704,11 +388,7 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
     Database::open(&paths)?
         .record_managed_resource_track_installed("caddy", "2", "test-pv1", &caddy)?;
 
-    let host = test_host()?;
-    pv_fake::seed_dns_port(&paths)?;
-    file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_offline_daemon(&paths).await?;
     let outcome = async {
         let overlay_ini = || -> anyhow::Result<Vec<String>> {
             fs::read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?
@@ -727,14 +407,14 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
         );
         ensure!(overlay_ini()?.contains(&format!("extension={old_module}\n")));
 
-        let manifest = php_pair_manifest("8.4", &new);
+        let manifest = new.manifest();
         let output = tokio::task::spawn_blocking(move || {
-            let mut environment = TestEnvironment::new(
+            let mut environment = TestEnvironment::for_resources(
                 &home,
                 &project_record.path,
-                ScriptedClient::new().with_text(&manifest),
+                ScriptedClient::default().with_text(&manifest),
             );
-            environment.target_platform = Some(target);
+            environment.resource_target = Some(target);
             run_pv(&["php:use", "8.4"], &environment)
         })
         .await??;
@@ -758,20 +438,16 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
     let shutdown = daemon.shutdown().await;
     let stop_runtimes = async {
         let _lifecycle_lock = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
-        daemon::stop_recorded_runtimes(paths).await
+        daemon::stop_recorded_runtimes(&paths).await
     }
     .await;
-    let cleanup = shutdown.and(stop_runtimes);
-    match (outcome, cleanup) {
-        (outcome, Ok(())) => outcome,
-        (Ok(()), Err(error)) => Err(error.into()),
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("daemon cleanup also failed: {cleanup:#}")))
-        }
-    }
+    let cleanup = pv_fake::propagate_after_cleanup(
+        shutdown.map_err(Into::into),
+        stop_runtimes.map_err(Into::into),
+    );
+    pv_fake::propagate_after_cleanup(outcome, cleanup)
 }
 
-#[cfg(unix)]
 async fn wait_for_php_reconciliation(paths: &PvPaths, id: &str) -> anyhow::Result<JobRecord> {
     real::timeout(Duration::from_secs(20), async {
         loop {
@@ -793,329 +469,139 @@ async fn wait_for_php_reconciliation(paths: &PvPaths, id: &str) -> anyhow::Resul
 }
 
 #[test]
-fn php_use_latest_preserves_alias_in_config_and_records_resolved_track() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(&project.join("pv.yml"), "root: .\n")?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &project_record.path,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
-
-    let output = run_pv(&["php:use", "latest"], &environment)?;
-    let config_file = ProjectConfigFile::read_from_root(&project)?;
-    let config_after = read_file(&project.join("pv.yml"))?;
-    let database = Database::open(&pv_paths(&home))?;
-    let project_after = database
-        .project_by_id(&project_record.id)?
-        .ok_or_else(|| anyhow::anyhow!("missing linked project"))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert_eq!(
-        config_file
-            .config
-            .php
-            .as_ref()
-            .and_then(|php| php.version_selector()),
-        Some("latest")
-    );
-    assert_eq!(project_after.desired_php_track.as_deref(), Some("8.4"));
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            config_after,
-            config_file.config,
-            project_snapshot(&project_after, tempdir.path())?,
-            resource_record_snapshots(&records, tempdir.path())?,
-            environment.text_request_count(),
-            environment.byte_request_count(),
-        ));
-        Ok(())
-    })?;
-
-    Ok(())
-}
-
-#[test]
-fn php_use_global_records_default_and_reports_missing_daemon() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
-
-    let output = run_pv(&["php:use", "8.4", "--global"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let default_track = database.global_php_default_track()?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert_eq!(default_track.as_deref(), Some("8.4"));
-    assert_debug_snapshot!((
-        output,
-        default_track,
-        resource_record_snapshots(&records, tempdir.path())?,
-        environment.text_request_count(),
-        environment.byte_request_count(),
-    ));
-
-    environment.terminal_width.set(Some(120));
-    let terminal = run_pv(&["php:use", "8.4", "--global", "--no-color"], &environment)?;
-    assert_eq!(terminal.exit_code, ExitCode::SUCCESS);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_snapshot!("php_use_global_on_a_terminal", terminal.stdout);
-        Ok(())
-    })?;
-
-    Ok(())
-}
-
-#[test]
-fn php_use_global_install_failure_leaves_default_and_state_unchanged() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let existing_artifacts = php_pair_artifacts("8.3.24-pv1");
-    let target_artifacts = php_pair_artifacts("8.4.8-pv1");
-    record_installed_php_pair(&home, "8.3", &existing_artifacts)?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.record_global_php_default_track("8.3")?;
+fn php_use_global_changes_the_default_only_after_a_successful_install() -> anyhow::Result<()> {
+    for (installed, snapshot) in [
+        (
+            true,
+            "php_use_global_records_default_and_reports_missing_daemon",
+        ),
+        (
+            false,
+            "php_use_global_install_failure_leaves_default_and_state_unchanged",
+        ),
+    ] {
+        let (tempdir, paths) = test_home()?;
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        let artifacts = php84();
+        if installed {
+            artifacts.prepare(paths.home())?;
+        } else {
+            php83().record(paths.home())?;
+            Database::open(&paths)?.record_global_php_default_track("8.3")?;
+        }
+        let environment = TestEnvironment::for_resources(
+            paths.home(),
+            tempdir.path(),
+            ScriptedClient::default().with_text(&artifacts.manifest()),
+        );
+        let output = run_pv(&["php:use", "8.4", "--global"], &environment)?;
+        let database = Database::open(&paths)?;
+        assert_debug_snapshot!(
+            snapshot,
+            (
+                output,
+                database.global_php_default_track()?,
+                resource_records(&database, tempdir.path())?,
+                environment.client.text_request_count(),
+                environment.client.byte_request_count(),
+            )
+        );
+        if installed {
+            let environment = environment.on_terminal(120).interactive([]);
+            let terminal = run_pv(&["php:use", "8.4", "--global", "--no-color"], &environment)?;
+            assert_eq!(terminal.exit_code, ExitCode::SUCCESS);
+            assert_snapshot!("php_use_global_on_a_terminal", terminal.stdout);
+        }
     }
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &target_artifacts)),
-    );
-
-    let output = run_pv(&["php:use", "8.4", "--global"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let default_track = database.global_php_default_track()?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
-    assert_eq!(default_track.as_deref(), Some("8.3"));
-    assert_eq!(environment.text_request_count(), 1);
-    assert_eq!(environment.byte_request_count(), 2);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            default_track,
-            resource_record_snapshots(&records, tempdir.path())?,
-            environment.text_request_count(),
-            environment.byte_request_count(),
-        ));
-        Ok(())
-    })?;
-
     Ok(())
 }
 
 #[test]
-fn php_use_install_failure_leaves_project_config_and_state_unchanged() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    let original_config = "php: '8.3'\nroot: .\n";
-    write_fixture(&project.join("pv.yml"), original_config)?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    select_project_php_track(&home, &project_record, "8.3")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+fn failed_php_use_keeps_the_project_config_and_state() -> anyhow::Result<()> {
+    for conflict in [false, true] {
+        let config = "php: '8.3'\nroot: .\n";
+        let (tempdir, paths, project) = linked_project(config)?;
+        select_project_php_track(paths.home(), &project, "8.3")?;
+        let alternate = project.path.join("pv.yaml");
+        let environment = if conflict {
+            write_fixture(&alternate, "php: '8.2'\n")?;
+            php84_environment(paths.home(), &project.path)?
+        } else {
+            TestEnvironment::for_resources(paths.home(), &project.path, ScriptedClient::default())
+                .with_var(
+                    resources::ARTIFACT_MANIFEST_URL_BUILD_ENV,
+                    "https://runtime.example.test/manifest.json",
+                )
+        };
 
-    let output = run_pv(&["php:use", "8.4"], &environment)?;
-    let config_after = read_file(&project.join("pv.yml"))?;
-    let database = Database::open(&pv_paths(&home))?;
-    let project_after = database
-        .project_by_id(&project_record.id)?
-        .ok_or_else(|| anyhow::anyhow!("missing linked project"))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
-    assert_eq!(config_after, original_config);
-    assert_eq!(project_after.desired_php_track.as_deref(), Some("8.3"));
-    assert!(records.is_empty());
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            config_after,
-            project_snapshot(&project_after, tempdir.path())?,
-            resource_record_snapshots(&records, tempdir.path())?,
-            environment.text_request_count(),
-            environment.byte_request_count(),
-        ));
-        Ok(())
-    })?;
-
-    Ok(())
-}
-
-#[test]
-fn php_use_config_conflict_leaves_project_config_and_state_unchanged() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    let preferred_config = "php: '8.3'\nroot: .\n";
-    let alternate_config = "php: '8.2'\n";
-    write_fixture(&project.join("pv.yml"), preferred_config)?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    select_project_php_track(&home, &project_record, "8.3")?;
-    write_fixture(&project.join("pv.yaml"), alternate_config)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &project_record.path,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
-
-    let output = run_pv(&["php:use", "8.4"], &environment)?;
-    let preferred_after = read_file(&project.join("pv.yml"))?;
-    let alternate_after = read_file(&project.join("pv.yaml"))?;
-    let database = Database::open(&pv_paths(&home))?;
-    let project_after = database
-        .project_by_id(&project_record.id)?
-        .ok_or_else(|| anyhow::anyhow!("missing linked project"))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
-    assert_eq!(preferred_after, preferred_config);
-    assert_eq!(alternate_after, alternate_config);
-    assert_eq!(project_after.desired_php_track.as_deref(), Some("8.3"));
-    assert!(records.is_empty());
-    assert_eq!(environment.text_request_count(), 0);
-    assert_eq!(environment.byte_request_count(), 0);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            preferred_after,
-            alternate_after,
-            project_snapshot(&project_after, tempdir.path())?,
-            resource_record_snapshots(&records, tempdir.path())?,
-            environment.text_request_count(),
-            environment.byte_request_count(),
-        ));
-        Ok(())
-    })?;
-
+        let mut output = run_pv(&["php:use", "8.4"], &environment)?;
+        let database = Database::open(&paths)?;
+        let after = project_record_for_snapshot(&database, &project.id)?;
+        let records = resource_records(&database, tempdir.path())?;
+        assert_eq!(fs_err::read_to_string(project.path.join("pv.yml"))?, config);
+        let texts = environment.client.text_request_count();
+        let downloads = environment.client.byte_request_count();
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        if conflict {
+            environment.assert_offline();
+            let other = fs_err::read_to_string(alternate)?;
+            assert_debug_snapshot!(
+                "php_use_config_conflict_leaves_project_config_and_state_unchanged",
+                (output, config, other, after, records, texts, downloads)
+            );
+        } else {
+            let url = resources::default_artifact_manifest_url();
+            assert_eq!(environment.client.text_requests(), [url]);
+            output.stderr = output.stderr.replace(url, "<artifact-manifest>");
+            assert_debug_snapshot!(
+                "php_use_install_failure_leaves_project_config_and_state_unchanged",
+                (output, config, after, records, texts, downloads)
+            );
+        }
+    }
     Ok(())
 }
 
 #[test]
 fn php_install_uses_manifest_default_and_installs_pair_without_network() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
+    let (tempdir, paths) = test_home()?;
+    let environment = php84_environment(paths.home(), tempdir.path())?;
 
-    let output = run_pv(&["php:install"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert_debug_snapshot!((
-        output,
-        resource_record_snapshots(&records, tempdir.path())?,
-        environment.text_request_count(),
-        environment.byte_request_count(),
-    ));
+    assert_debug_snapshot!(environment.run_resource(&["php:install"], tempdir.path())?);
 
     Ok(())
 }
 
 #[test]
 fn php_install_warns_when_newest_artifact_is_revoked() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let fallback_artifacts = php_pair_artifacts("8.4.8-pv1");
-    let revoked_artifacts = PhpPairArtifacts {
-        php: revoked_artifact(
-            runtime_fixture_artifact("php", "8.4.9-pv1", "bin/php", TargetPlatform::DarwinArm64),
-            "failed smoke test",
-        ),
-        frankenphp: revoked_artifact(
-            runtime_fixture_artifact(
-                "frankenphp",
-                "8.4.9-pv1",
-                "bin/frankenphp",
-                TargetPlatform::DarwinArm64,
-            ),
-            "failed smoke test",
-        ),
-    };
+    let (tempdir, paths) = test_home()?;
+    let fallback = php84();
+    let newer = PhpPair::new("8.4", "8.4.9-pv1");
     let manifest = manifest_with_resources(&[
-        manifest_resource(
+        single_track(
             "php",
             "8.4",
-            vec![manifest_track(
-                "8.4",
-                &[&fallback_artifacts.php, &revoked_artifacts.php],
-            )],
+            &[&fallback.php, &newer.php.revoked("failed smoke test")],
         ),
-        manifest_resource(
+        single_track(
             "frankenphp",
             "8.4",
-            vec![manifest_track(
-                "8.4",
-                &[
-                    &fallback_artifacts.frankenphp,
-                    &revoked_artifacts.frankenphp,
-                ],
-            )],
+            &[
+                &fallback.frankenphp,
+                &newer.frankenphp.revoked("failed smoke test"),
+            ],
         ),
     ]);
-    prepare_existing_php_pair_releases(&home, "8.4", &fallback_artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new()
+    fallback.prepare(paths.home())?;
+    let environment = TestEnvironment::for_resources(
+        paths.home(),
+        tempdir.path(),
+        ScriptedClient::default()
             .with_text(&manifest)
             .with_text(&manifest),
     );
 
-    let output = run_pv(&["php:install", "8.4"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert_eq!(environment.byte_request_count(), 0);
-    assert_debug_snapshot!((
-        output,
-        resource_record_snapshots(&records, tempdir.path())?,
-        environment.text_request_count(),
-        environment.byte_request_count(),
-    ));
+    assert_debug_snapshot!(environment.run_resource(&["php:install", "8.4"], tempdir.path())?);
 
     let mut stdout = Vec::new();
     let exit_code = run_with_environment(
@@ -1131,292 +617,134 @@ fn php_install_warns_when_newest_artifact_is_revoked() -> anyhow::Result<()> {
 
 #[test]
 fn php_update_reports_missing_daemon_after_resource_update() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let old_artifacts = php_pair_artifacts("8.4.7-pv1");
-    let new_artifacts = php_pair_artifacts("8.4.8-pv1");
-    record_installed_php_pair(&home, "8.4", &old_artifacts)?;
-    prepare_existing_php_pair_releases(&home, "8.4", &new_artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &new_artifacts)),
-    );
+    let (tempdir, paths) = test_home()?;
+    PhpPair::new("8.4", "8.4.7-pv1").record(paths.home())?;
+    let environment = php84_environment(paths.home(), tempdir.path())?;
 
-    let output = run_pv(&["php:update"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert_debug_snapshot!((
-        output,
-        resource_record_snapshots(&records, tempdir.path())?,
-        environment.text_request_count(),
-        environment.byte_request_count(),
-    ));
+    assert_debug_snapshot!(environment.run_resource(&["php:update"], tempdir.path())?);
 
     Ok(())
 }
 
 #[test]
-fn php_uninstall_refuses_project_selected_track_without_force() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &project,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
-    let install = run_pv(&["php:install", "8.4"], &environment)?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    select_project_php_track(&home, &project_record, "8.4")?;
-
-    let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(install.exit_code, ExitCode::SUCCESS);
-    assert_eq!(uninstall.exit_code, ExitCode::FAILURE);
-    assert!(uninstall.stdout.is_empty());
-    assert!(
-        records
-            .iter()
-            .all(|record| record.desired_state == ManagedResourceDesiredState::Installed)
-    );
-    assert_debug_snapshot!((
-        uninstall,
-        resource_record_snapshots(&records, tempdir.path())?,
-    ));
-
-    Ok(())
-}
-
-#[test]
-fn php_uninstall_refuses_global_default_track_without_force() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
-    let install = run_pv(&["php:install", "8.4"], &environment)?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.record_global_php_default_track("8.4")?;
-    }
-
-    let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(install.exit_code, ExitCode::SUCCESS);
-    assert_eq!(uninstall.exit_code, ExitCode::FAILURE);
-    assert!(uninstall.stdout.is_empty());
-    assert!(
-        records
-            .iter()
-            .all(|record| record.desired_state == ManagedResourceDesiredState::Installed)
-    );
-    assert_debug_snapshot!((
-        uninstall,
-        resource_record_snapshots(&records, tempdir.path())?,
-    ));
-
-    Ok(())
-}
-
-#[test]
-fn php_uninstall_refuses_manifest_default_track_inherited_by_project_without_force()
--> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(&project.join("pv.yml"), "root: .\n")?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    cache_manifest(&home, &php_pair_manifest("8.4", &artifacts))?;
-    record_installed_php_pair(&home, "8.4", &artifacts)?;
-    let _project_record = register_project(&home, &project, "acme.test")?;
-    let environment = TestEnvironment::new(&home, &project, ScriptedClient::new());
-
-    let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(uninstall.exit_code, ExitCode::FAILURE);
-    assert!(uninstall.stdout.is_empty());
-    assert!(
-        records
-            .iter()
-            .all(|record| record.desired_state == ManagedResourceDesiredState::Installed)
-    );
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((
-            uninstall,
-            resource_record_snapshots(&records, tempdir.path())?,
-        ));
-        Ok(())
-    })?;
-
-    Ok(())
-}
-
-#[test]
-fn php_uninstall_force_prune_queues_both_removal_intents_for_a_project_track() -> anyhow::Result<()>
+fn php_uninstall_requires_force_for_a_project_track_and_queues_both_removals() -> anyhow::Result<()>
 {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &project,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
+    fs_err::create_dir_all(&project)?;
+    let environment = php84_environment(paths.home(), &project)?;
     let install = run_pv(&["php:install", "8.4"], &environment)?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    select_project_php_track(&home, &project_record, "8.4")?;
+    assert_eq!(install.exit_code, ExitCode::SUCCESS);
+    let project_record = register_project(paths.home(), &project, Some("acme.test"))?;
+    select_project_php_track(paths.home(), &project_record, "8.4")?;
 
-    environment.terminal_width.set(Some(120));
+    let database = Database::open(&paths)?;
+    let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
+    let records = resource_records(&database, tempdir.path())?;
+    assert_debug_snapshot!(
+        "php_uninstall_refuses_a_project_track_without_force",
+        (uninstall, records)
+    );
+
+    let environment = environment.on_terminal(120).interactive([]);
     let uninstall = run_pv(
         &["php:uninstall", "8.4", "--force", "--prune", "--no-color"],
         &environment,
     )?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(install.exit_code, ExitCode::SUCCESS);
-    assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
-    assert!(!uninstall.stderr.contains("error:"));
-    assert!(records.iter().all(|record| {
-        record.desired_state == ManagedResourceDesiredState::Removed
-            && record.removal_force
-            && record.removal_prune
-    }));
-    assert_debug_snapshot!((
-        uninstall,
-        resource_record_snapshots(&records, tempdir.path())?,
-    ));
-
+    let records = resource_records(&database, tempdir.path())?;
+    assert_debug_snapshot!(
+        "php_uninstall_force_prune_queues_both_removal_intents_for_a_project_track",
+        (uninstall, records)
+    );
     Ok(())
 }
 
 #[test]
-fn php_uninstall_prune_refuses_without_terminal() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    record_installed_php_pair(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
-
-    let output = run_pv(&["php:uninstall", "8.4", "--prune"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
-    assert!(records.iter().all(|record| {
-        record.desired_state == ManagedResourceDesiredState::Installed
-            && !record.removal_prune
-            && !record.removal_force
-    }));
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((output, resource_record_snapshots(&records, tempdir.path())?,));
-        Ok(())
-    })?;
-
+fn php_uninstall_protects_global_and_inherited_defaults() -> anyhow::Result<()> {
+    for global in [true, false] {
+        let (tempdir, paths) = test_home()?;
+        let project = tempdir.path().join("acme");
+        let artifacts = php84();
+        artifacts.record(paths.home())?;
+        let mut database = Database::open(&paths)?;
+        if global {
+            fs_err::create_dir_all(&project)?;
+            database.record_global_php_default_track("8.4")?;
+        } else {
+            write_fixture(&project.join("pv.yml"), "root: .\n")?;
+            cache_manifest(paths.home(), &artifacts.manifest())?;
+            register_project(paths.home(), &project, Some("acme.test"))?;
+        }
+        let environment = TestEnvironment::offline(paths.home(), &project);
+        let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
+        let records = resource_records(&database, tempdir.path())?;
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        let snapshot = if global {
+            "php_uninstall_refuses_global_default_track_without_force"
+        } else {
+            "php_uninstall_refuses_a_project_track_without_force"
+        };
+        assert_debug_snapshot!(snapshot, (uninstall, records));
+    }
     Ok(())
 }
 
 #[test]
-fn php_uninstall_prune_defaults_to_no_on_a_terminal() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    record_installed_php_pair(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
-    environment.terminal_width.set(Some(100));
+fn php_uninstall_prune_requires_confirmation_and_defaults_to_no() -> anyhow::Result<()> {
+    let (tempdir, paths) = test_home()?;
+    php84().record(paths.home())?;
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
+    let database = Database::open(&paths)?;
+    let command = &["php:uninstall", "8.4", "--prune"];
+    let output = run_pv(command, &environment)?;
+    let records = resource_records(&database, tempdir.path())?;
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(
+        "php_uninstall_prune_refuses_without_terminal",
+        (output, &records)
+    );
 
-    let output = run_pv(&["php:uninstall", "8.4", "--prune"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
+    let output = run_pv(
+        command,
+        &environment.on_terminal(100).interactive([Step::Accept]),
+    )?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stdout.contains("Prune cancelled."));
-    assert!(records.iter().all(|record| {
-        record.desired_state == ManagedResourceDesiredState::Installed
-            && !record.removal_prune
-            && !record.removal_force
-    }));
-
+    assert_eq!(resource_records(&database, tempdir.path())?, records);
     Ok(())
 }
 
 #[test]
 fn php_list_marks_global_default_track() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let explicit_project = tempdir.path().join("explicit");
     let default_project = tempdir.path().join("default");
-    create_dir(&explicit_project)?;
-    create_dir(&default_project)?;
     write_fixture(&explicit_project.join("pv.yml"), "root: .\n")?;
     write_fixture(&default_project.join("pv.yml"), "root: .\n")?;
-    let artifacts = php_pair_artifacts("8.4.8-pv1");
-    prepare_existing_php_pair_releases(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(
-        &home,
-        &explicit_project,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
-    );
+    let environment = php84_environment(paths.home(), &explicit_project)?;
     let install = run_pv(&["php:install", "8.4"], &environment)?;
-    let explicit_project_record = register_project(&home, &explicit_project, "explicit.test")?;
-    let _default_project_record = register_project(&home, &default_project, "default.test")?;
-    select_project_php_track(&home, &explicit_project_record, "8.4")?;
+    let explicit_project_record =
+        register_project(paths.home(), &explicit_project, Some("explicit.test"))?;
+    let _default_project_record =
+        register_project(paths.home(), &default_project, Some("default.test"))?;
+    select_project_php_track(paths.home(), &explicit_project_record, "8.4")?;
     // Without a global default, inherited Projects use the manifest default.
     let inherited = run_pv(&["php:list"], &environment)?;
     {
-        let mut database = Database::open(&pv_paths(&home))?;
+        let mut database = Database::open(&paths)?;
         database.record_global_php_default_track("8.4")?;
     }
 
     let list = run_pv(&["php:list"], &environment)?;
-    environment.terminal_width.set(Some(200));
+    let environment = environment.on_terminal(200).interactive([]);
     let decorated = run_pv(&["php:list", "--no-color"], &environment)?;
 
     assert_eq!(install.exit_code, ExitCode::SUCCESS);
-    assert_eq!(inherited.exit_code, ExitCode::SUCCESS);
-    assert!(inherited.stderr.is_empty());
-    assert_eq!(list.exit_code, ExitCode::SUCCESS);
-    assert!(list.stderr.is_empty());
     assert_eq!(decorated.exit_code, ExitCode::SUCCESS);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!(
-            "php_list_marks_manifest_default_track_for_inherited_projects",
-            inherited
-        );
-        assert_debug_snapshot!(list);
-        assert_snapshot!("php_list_on_a_terminal", decorated.stdout);
-        Ok(())
-    })?;
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_eq!(inherited, list);
+    assert_debug_snapshot!(list);
+    assert_snapshot!("php_list_on_a_terminal", decorated.stdout);
 
     Ok(())
 }
@@ -1426,85 +754,31 @@ fn select_project_php_track(
     project: &ProjectRecord,
     track: &str,
 ) -> anyhow::Result<()> {
-    let mut database = Database::open(&pv_paths(home))?;
-    database.replace_project_desired_php_track(&project.id, Some(track))?;
+    let mut database = Database::open(&PvPaths::for_home(home))?;
+    database.replace_project_php_runtime(&project.id, &php_runtime_input(track, &[]))?;
 
     Ok(())
 }
 
-fn managed_resource_records(
-    database: &Database,
-) -> anyhow::Result<Vec<ManagedResourceTrackRecord>> {
-    Ok(database
-        .managed_resource_tracks()?
-        .into_iter()
-        .filter(|record| record.resource_name == "php" || record.resource_name == "frankenphp")
-        .collect())
+fn project_record_for_snapshot(database: &Database, id: &str) -> anyhow::Result<ProjectRecord> {
+    let mut project = database.require_project(id)?;
+    project.id.clear();
+    project.created_at.clear();
+    project.updated_at.clear();
+    Ok(project)
 }
 
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct ProjectSnapshot {
-    primary_hostname: String,
-    path: String,
-    config_path: String,
-    desired_php_track: Option<String>,
-}
-
-fn project_snapshot(project: &ProjectRecord, root: &Utf8Path) -> anyhow::Result<ProjectSnapshot> {
-    Ok(ProjectSnapshot {
-        primary_hostname: project
-            .primary_hostname
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("expected served Project hostname"))?,
-        path: normalize_path(&project.path, root),
-        config_path: normalize_path(&project.config_path, root),
-        desired_php_track: project.desired_php_track.clone(),
-    })
-}
-
-fn normalize_path(path: &Utf8Path, root: &Utf8Path) -> String {
-    let path = path.as_str();
-    let root = root.as_str();
-    let private_root = format!("/private{root}");
-
-    if let Some(stripped) = path.strip_prefix(root) {
-        return stripped.trim_start_matches('/').to_string();
-    }
-    if let Some(stripped) = path.strip_prefix(&private_root) {
-        return stripped.trim_start_matches('/').to_string();
-    }
-
-    path.to_string()
-}
-
-fn php_pair_manifest(default_track: &str, artifacts: &PhpPairArtifacts) -> String {
-    manifest_with_resources(&[
-        manifest_resource(
-            "php",
-            default_track,
-            vec![manifest_track(default_track, &[&artifacts.php])],
-        ),
-        manifest_resource(
-            "frankenphp",
-            default_track,
-            vec![manifest_track(default_track, &[&artifacts.frankenphp])],
-        ),
-    ])
+fn php84_environment(home: &Utf8Path, current_dir: &Utf8Path) -> anyhow::Result<TestEnvironment> {
+    let artifacts = php84();
+    artifacts.prepare(home)?;
+    Ok(TestEnvironment::for_resources(
+        home,
+        current_dir,
+        ScriptedClient::default().with_text(&artifacts.manifest()),
+    ))
 }
 
 fn cache_manifest(home: &Utf8Path, manifest: &str) -> anyhow::Result<()> {
-    let paths = pv_paths(home);
+    let paths = PvPaths::for_home(home);
     write_fixture(&paths.downloads().join("manifest.json"), manifest)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI PHP tests read fixture files"
-)]
-fn read_file(path: &Utf8Path) -> anyhow::Result<String> {
-    Ok(std::fs::read_to_string(path)?)
 }

@@ -4,7 +4,6 @@ expression: "(missing_target, missing_replacement, self_replacement,\nwrong_plat
 ---
 (
     RevocationTargetMissing {
-        revocation: "redis:7.2:7.2.5-pv1:darwin-arm64",
         identity: "redis:7.2:7.2.5-pv1:darwin-arm64",
     },
     RevocationReplacementInvalid {

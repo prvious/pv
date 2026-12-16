@@ -150,23 +150,8 @@ pub(crate) enum Command {
     #[command(name = "php:use", about = "Set the PHP track")]
     PhpUse(PhpUseArgs),
 
-    #[command(name = "php:install", about = "Install a PHP track")]
-    PhpInstall(PhpInstallArgs),
-
-    #[command(name = "php:update", about = "Update installed PHP tracks")]
-    PhpUpdate,
-
-    #[command(
-        name = "php:restart",
-        about = "Restart the Project-serving workers for a PHP track"
-    )]
-    PhpRestart(RestartTrackArgs),
-
-    #[command(name = "php:uninstall", about = "Uninstall a PHP track")]
-    PhpUninstall(PhpUninstallArgs),
-
-    #[command(name = "php:list", about = "List installed PHP tracks")]
-    PhpList(ListArgs),
+    #[command(flatten)]
+    Php(Php),
 
     #[command(name = "composer:install", about = "Install Composer track 2")]
     ComposerInstall,
@@ -177,149 +162,30 @@ pub(crate) enum Command {
     #[command(name = "composer:uninstall", about = "Uninstall Composer")]
     ComposerUninstall(ComposerUninstallArgs),
 
-    #[command(name = "mailpit:install", about = "Install a Mailpit track")]
-    MailpitInstall(MailpitInstallArgs),
-
-    #[command(name = "mailpit:update", about = "Update installed Mailpit tracks")]
-    MailpitUpdate,
-
-    #[command(name = "mailpit:restart", about = "Restart a running Mailpit track")]
-    MailpitRestart(RestartTrackArgs),
-
-    #[command(name = "mailpit:uninstall", about = "Uninstall a Mailpit track")]
-    MailpitUninstall(MailpitUninstallArgs),
-
-    #[command(name = "mailpit:list", about = "List installed Mailpit tracks")]
-    MailpitList(ListArgs),
-
+    #[command(flatten)]
+    Mailpit(Mailpit),
     #[command(name = "mailpit:open", about = "Open the running Mailpit dashboard")]
     MailpitOpen,
-
-    #[command(name = "mail:install", about = "Install a Mailpit track")]
-    MailInstall(MailpitInstallArgs),
-
-    #[command(name = "mail:update", about = "Update installed Mailpit tracks")]
-    MailUpdate,
-
-    #[command(name = "mail:restart", about = "Restart a running Mailpit track")]
-    MailRestart(RestartTrackArgs),
-
-    #[command(name = "mail:uninstall", about = "Uninstall a Mailpit track")]
-    MailUninstall(MailpitUninstallArgs),
-
-    #[command(name = "mail:list", about = "List installed Mailpit tracks")]
-    MailList(ListArgs),
-
+    #[command(flatten)]
+    Mail(Mail),
     #[command(name = "mail:open", about = "Open the running Mailpit dashboard")]
     MailOpen,
-
-    #[command(name = "redis:install", about = "Install a Redis track")]
-    RedisInstall(RedisInstallArgs),
-
-    #[command(name = "redis:update", about = "Update installed Redis tracks")]
-    RedisUpdate,
-
-    #[command(name = "redis:restart", about = "Restart a running Redis track")]
-    RedisRestart(RestartTrackArgs),
-
-    #[command(name = "redis:uninstall", about = "Uninstall a Redis track")]
-    RedisUninstall(RedisUninstallArgs),
-
-    #[command(name = "redis:list", about = "List installed Redis tracks")]
-    RedisList(ListArgs),
-
-    #[command(name = "rustfs:install", about = "Install a RustFS track")]
-    RustfsInstall(RustfsInstallArgs),
-
-    #[command(name = "rustfs:update", about = "Update installed RustFS tracks")]
-    RustfsUpdate,
-
-    #[command(name = "rustfs:restart", about = "Restart a running RustFS track")]
-    RustfsRestart(RestartTrackArgs),
-
-    #[command(name = "rustfs:uninstall", about = "Uninstall a RustFS track")]
-    RustfsUninstall(RustfsUninstallArgs),
-
-    #[command(name = "rustfs:list", about = "List installed RustFS tracks")]
-    RustfsList(ListArgs),
-
+    #[command(flatten)]
+    Redis(Redis),
+    #[command(flatten)]
+    Rustfs(Rustfs),
     #[command(name = "rustfs:open", about = "Open the running RustFS console")]
     RustfsOpen,
-
-    #[command(name = "s3:install", about = "Install a RustFS track (S3 alias)")]
-    S3Install(RustfsInstallArgs),
-
-    #[command(
-        name = "s3:update",
-        about = "Update installed RustFS tracks (S3 alias)"
-    )]
-    S3Update,
-
-    #[command(
-        name = "s3:restart",
-        about = "Restart a running RustFS track (S3 alias)"
-    )]
-    S3Restart(RestartTrackArgs),
-
-    #[command(name = "s3:uninstall", about = "Uninstall a RustFS track (S3 alias)")]
-    S3Uninstall(RustfsUninstallArgs),
-
-    #[command(name = "s3:list", about = "List installed RustFS tracks (S3 alias)")]
-    S3List(ListArgs),
-
+    #[command(flatten)]
+    S3(S3),
     #[command(name = "s3:open", about = "Open the running RustFS console (S3 alias)")]
     S3Open,
-
-    #[command(name = "mysql:install", about = "Install a MySQL track")]
-    MysqlInstall(MysqlInstallArgs),
-
-    #[command(name = "mysql:update", about = "Update installed MySQL tracks")]
-    MysqlUpdate,
-
-    #[command(name = "mysql:restart", about = "Restart a running MySQL track")]
-    MysqlRestart(RestartTrackArgs),
-
-    #[command(name = "mysql:uninstall", about = "Uninstall a MySQL track")]
-    MysqlUninstall(MysqlUninstallArgs),
-
-    #[command(name = "mysql:list", about = "List installed MySQL tracks")]
-    MysqlList(ListArgs),
-
-    #[command(name = "postgres:install", about = "Install a Postgres track")]
-    PostgresInstall(PostgresInstallArgs),
-
-    #[command(name = "postgres:update", about = "Update installed Postgres tracks")]
-    PostgresUpdate,
-
-    #[command(
-        name = "postgres:restart",
-        about = "Restart a Postgres track and apply its settings"
-    )]
-    PostgresRestart(RestartTrackArgs),
-
-    #[command(name = "postgres:uninstall", about = "Uninstall a Postgres track")]
-    PostgresUninstall(PostgresUninstallArgs),
-
-    #[command(name = "postgres:list", about = "List installed Postgres tracks")]
-    PostgresList(ListArgs),
-
-    #[command(name = "pg:install", about = "Install a Postgres track")]
-    PgInstall(PostgresInstallArgs),
-
-    #[command(name = "pg:update", about = "Update installed Postgres tracks")]
-    PgUpdate,
-
-    #[command(
-        name = "pg:restart",
-        about = "Restart a Postgres track and apply its settings"
-    )]
-    PgRestart(RestartTrackArgs),
-
-    #[command(name = "pg:uninstall", about = "Uninstall a Postgres track")]
-    PgUninstall(PostgresUninstallArgs),
-
-    #[command(name = "pg:list", about = "List installed Postgres tracks")]
-    PgList(ListArgs),
+    #[command(flatten)]
+    Mysql(Mysql),
+    #[command(flatten)]
+    Postgres(Postgres),
+    #[command(flatten)]
+    Pg(Pg),
 }
 
 #[derive(Debug, clap::Args)]
@@ -375,30 +241,12 @@ pub(crate) struct ShimArgs {
 }
 
 #[derive(Debug, clap::Args)]
-pub(crate) struct PhpInstallArgs {
-    #[arg(value_name = "track", help = "PHP track to install")]
-    pub(crate) track: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
 pub(crate) struct PhpUseArgs {
     #[arg(value_name = "track", help = "PHP track to use")]
     pub(crate) track: String,
 
     #[arg(short = 'g', long, help = "Set the global PHP default")]
     pub(crate) global: bool,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct PhpUninstallArgs {
-    #[arg(value_name = "track", help = "PHP track to uninstall")]
-    pub(crate) track: String,
-
-    #[arg(long, help = "Remove PV-owned runtime data for the track")]
-    pub(crate) prune: bool,
-
-    #[arg(long, help = "Remove the track even if Projects use it")]
-    pub(crate) force: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -411,100 +259,105 @@ pub(crate) struct ComposerUninstallArgs {
 }
 
 #[derive(Debug, clap::Args)]
-pub(crate) struct MailpitInstallArgs {
-    #[arg(value_name = "track", help = "Mailpit track to install")]
-    pub(crate) track: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct MailpitUninstallArgs {
-    #[arg(value_name = "track", help = "Mailpit track to uninstall")]
-    pub(crate) track: String,
-
-    #[arg(long, help = "Remove PV-owned runtime data for the track")]
-    pub(crate) prune: bool,
-
-    #[arg(long, help = "Remove the track even if Projects use it")]
-    pub(crate) force: bool,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct RedisInstallArgs {
-    #[arg(value_name = "track", help = "Redis track to install")]
-    pub(crate) track: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct RedisUninstallArgs {
-    #[arg(value_name = "track", help = "Redis track to uninstall")]
-    pub(crate) track: String,
-
-    #[arg(long, help = "Remove PV-owned runtime data for the track")]
-    pub(crate) prune: bool,
-
-    #[arg(long, help = "Remove the track even if Projects use it")]
-    pub(crate) force: bool,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct RustfsInstallArgs {
-    #[arg(value_name = "track", help = "RustFS track to install")]
-    pub(crate) track: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct RustfsUninstallArgs {
-    #[arg(value_name = "track", help = "RustFS track to uninstall")]
-    pub(crate) track: String,
-
-    #[arg(long, help = "Remove PV-owned runtime data for the track")]
-    pub(crate) prune: bool,
-
-    #[arg(long, help = "Remove the track even if Projects use it")]
-    pub(crate) force: bool,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct MysqlInstallArgs {
-    #[arg(value_name = "track", help = "MySQL track to install")]
-    pub(crate) track: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct MysqlUninstallArgs {
-    #[arg(value_name = "track", help = "MySQL track to uninstall")]
-    pub(crate) track: String,
-
-    #[arg(long, help = "Remove PV-owned runtime data for the track")]
-    pub(crate) prune: bool,
-
-    #[arg(long, help = "Remove the track even if Projects use it")]
-    pub(crate) force: bool,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct PostgresInstallArgs {
-    #[arg(value_name = "track", help = "Postgres track to install")]
-    pub(crate) track: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
 pub(crate) struct RestartTrackArgs {
     #[arg(value_name = "track", help = "Track to restart")]
     pub(crate) track: String,
 }
 
-#[derive(Debug, clap::Args)]
-pub(crate) struct PostgresUninstallArgs {
-    #[arg(value_name = "track", help = "Postgres track to uninstall")]
-    pub(crate) track: String,
-
-    #[arg(long, help = "Remove PV-owned runtime data for the track")]
-    pub(crate) prune: bool,
-
-    #[arg(long, help = "Remove the track even if Projects use it")]
-    pub(crate) force: bool,
+pub(crate) enum ServiceAction {
+    Install(Option<String>),
+    Update,
+    Restart(String),
+    Uninstall {
+        track: String,
+        prune: bool,
+        force: bool,
+    },
+    List(ListArgs),
 }
+
+// Keep aliases as first-class commands in help, validation errors and completions.
+macro_rules! service_commands {
+    ($name:ident, $prefix:literal, $label:literal, $restart:literal $(, $suffix:literal)?) => {
+        #[derive(Debug, Subcommand)]
+        pub(crate) enum $name {
+            #[command(name = concat!($prefix, ":install"), about = concat!("Install a ", $label, " track" $(, $suffix)?))]
+            Install {
+                #[arg(value_name = "track", help = concat!($label, " track to install"))]
+                track: Option<String>,
+            },
+            #[command(name = concat!($prefix, ":update"), about = concat!("Update installed ", $label, " tracks" $(, $suffix)?))]
+            Update,
+            #[command(name = concat!($prefix, ":restart"), about = concat!($restart $(, $suffix)?))]
+            Restart(RestartTrackArgs),
+            #[command(name = concat!($prefix, ":uninstall"), about = concat!("Uninstall a ", $label, " track" $(, $suffix)?))]
+            Uninstall {
+                #[arg(value_name = "track", help = concat!($label, " track to uninstall"))]
+                track: String,
+                #[arg(long, help = "Remove PV-owned runtime data for the track")]
+                prune: bool,
+                #[arg(long, help = "Remove the track even if Projects use it")]
+                force: bool,
+            },
+            #[command(name = concat!($prefix, ":list"), about = concat!("List installed ", $label, " tracks" $(, $suffix)?))]
+            List(ListArgs),
+        }
+
+        impl $name {
+            pub(crate) fn blocks_update(&self) -> bool {
+                !matches!(self, Self::List(_))
+            }
+        }
+
+        impl From<$name> for ServiceAction {
+            fn from(command: $name) -> Self {
+                match command {
+                    $name::Install { track } => Self::Install(track),
+                    $name::Update => Self::Update,
+                    $name::Restart(args) => Self::Restart(args.track),
+                    $name::Uninstall { track, prune, force } => Self::Uninstall { track, prune, force },
+                    $name::List(args) => Self::List(args),
+                }
+            }
+        }
+    };
+}
+
+service_commands!(
+    Php,
+    "php",
+    "PHP",
+    "Restart the Project-serving workers for a PHP track"
+);
+service_commands!(
+    Mailpit,
+    "mailpit",
+    "Mailpit",
+    "Restart a running Mailpit track"
+);
+service_commands!(Mail, "mail", "Mailpit", "Restart a running Mailpit track");
+service_commands!(Redis, "redis", "Redis", "Restart a running Redis track");
+service_commands!(Rustfs, "rustfs", "RustFS", "Restart a running RustFS track");
+service_commands!(
+    S3,
+    "s3",
+    "RustFS",
+    "Restart a running RustFS track",
+    " (S3 alias)"
+);
+service_commands!(Mysql, "mysql", "MySQL", "Restart a running MySQL track");
+service_commands!(
+    Postgres,
+    "postgres",
+    "Postgres",
+    "Restart a Postgres track and apply its settings"
+);
+service_commands!(
+    Pg,
+    "pg",
+    "Postgres",
+    "Restart a Postgres track and apply its settings"
+);
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct LinkArgs {

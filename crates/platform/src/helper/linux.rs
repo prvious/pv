@@ -1,6 +1,7 @@
 use std::fs::DirBuilder;
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixListener;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -10,19 +11,22 @@ use rustix::thread::set_thread_res_uid;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use zbus::Proxy;
-use zbus::zvariant::OwnedObjectPath;
 
 use super::{
-    HELPER_EXECUTABLE_PATH, HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_METADATA_PATH,
-    HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH, MAX_MESSAGE_BYTES, PRIVILEGED_HELPER_VERSION,
-    PrivilegedHelperInstallOutcome, PrivilegedHelperMetadata, PrivilegedHelperStatus,
-    parse_helper_lifecycle_response, require_matching_helper_owner, run_sudo, run_sudo_output,
-    sha256_file, validate_fingerprint, validate_helper_identity, validate_regular_file_owned_by,
-    validate_root_owned_regular_file,
+    HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_PROTOCOL_VERSION, MAX_MESSAGE_BYTES,
+    PRIVILEGED_HELPER_VERSION, PrivilegedHelperInstallOutcome, PrivilegedHelperMetadata,
+    PrivilegedHelperStatus, installation_error, parse_helper_lifecycle_response, record_failure,
+    require_identity, require_matching_helper_owner, run_sudo, run_sudo_output, stage_helper_file,
+    validate_fingerprint, validate_helper_identity, validate_regular_file_owned_by,
+    validate_staged_executable,
 };
-use crate::PlatformError;
 use crate::clock::{self, Limit};
-use crate::systemd::{self, is_method_error, native_proxy, within};
+use crate::systemd::{self, within};
+use crate::{PlatformError, Result, current_thread_runtime};
+
+pub const HELPER_EXECUTABLE_PATH: &str = "/usr/local/libexec/pv/pv-helper";
+pub const HELPER_METADATA_PATH: &str = "/var/lib/pv/helper.json";
+pub const HELPER_SOCKET_PATH: &str = "/run/pv-helper.sock";
 
 const HELPER_SYSTEMD_TIMEOUT: Limit =
     Limit::new("helper systemd operation", Duration::from_secs(10));
@@ -48,41 +52,37 @@ const SERVICE: &str = "# Managed by PV\n[Unit]\nDescription=PV privileged helper
 )]
 pub(crate) type RootFile = std::fs::File;
 
-#[derive(Clone, Copy)]
-struct Artifact {
-    path: &'static str,
-    mode: u32,
-}
-
-const ARTIFACTS: [Artifact; 4] = [
-    Artifact {
-        path: HELPER_EXECUTABLE_PATH,
-        mode: 0o755,
-    },
-    Artifact {
-        path: HELPER_METADATA_PATH,
-        mode: 0o600,
-    },
-    Artifact {
-        path: SOCKET_UNIT_PATH,
-        mode: 0o644,
-    },
-    Artifact {
-        path: SERVICE_UNIT_PATH,
-        mode: 0o644,
-    },
+const ARTIFACTS: [(&str, u32); 4] = [
+    (HELPER_EXECUTABLE_PATH, 0o755),
+    (HELPER_METADATA_PATH, 0o600),
+    (SOCKET_UNIT_PATH, 0o644),
+    (SERVICE_UNIT_PATH, 0o644),
+];
+const UNITS: [(&str, &str); 2] = [
+    (SOCKET_UNIT, SOCKET_UNIT_PATH),
+    (SERVICE_UNIT, SERVICE_UNIT_PATH),
 ];
 
 struct PreviousState {
-    /// Which of [`ARTIFACTS`] existed before the transaction.
-    existed: [bool; 4],
+    /// Existing paths in backup order.
+    files: Vec<&'static str>,
     metadata: Option<PrivilegedHelperMetadata>,
     active: bool,
     enabled: bool,
 }
 
-fn installation_error(message: impl Into<String>) -> PlatformError {
-    PlatformError::PrivilegedHelperInstallation(message.into())
+pub(super) fn helper_listener() -> Result<UnixListener> {
+    let mut descriptors = listenfd::ListenFd::from_env();
+    if descriptors.len() != 1 {
+        return Err(installation_error(format!(
+            "systemd provided {} helper sockets, expected exactly one",
+            descriptors.len()
+        )));
+    }
+    descriptors
+        .take_unix_listener(0)
+        .map_err(PlatformError::PrivilegedHelperIo)?
+        .ok_or_else(|| installation_error("systemd did not provide a listening socket".to_owned()))
 }
 
 fn bus_error(source: zbus::Error) -> PlatformError {
@@ -95,21 +95,22 @@ fn socket_unit(owner_uid: u32) -> String {
     )
 }
 
-fn sibling(path: &str, suffix: &str) -> Utf8PathBuf {
-    Utf8PathBuf::from(format!("{path}.{suffix}"))
+fn rollback_path(path: &str) -> Utf8PathBuf {
+    Utf8PathBuf::from(format!("{path}.rollback"))
 }
 
-fn exists(path: &str) -> Result<bool, PlatformError> {
+fn exists(path: &str) -> Result<bool> {
     state::fs::path_entry_exists(Utf8Path::new(path))
         .map_err(|error| installation_error(error.to_string()))
 }
 
-pub(super) fn install(
+pub fn install_privileged_helper(
     candidate: &Utf8Path,
+    _prepared_directory: &Utf8Path,
     expected_sha256: &str,
     helper_version: &str,
     protocol_version: u32,
-) -> Result<PrivilegedHelperInstallOutcome, PlatformError> {
+) -> Result<PrivilegedHelperInstallOutcome> {
     let owner_uid = non_root_caller()?;
     validate_regular_file_owned_by(candidate, owner_uid)?;
     validate_helper_identity(helper_version, protocol_version)?;
@@ -125,25 +126,8 @@ pub(super) fn install(
     if create_directories.len() > 4 {
         run_sudo(&create_directories)?;
     }
-    run_sudo(&[
-        "/usr/bin/install",
-        "-o",
-        "root",
-        "-g",
-        "root",
-        "-m",
-        "0755",
-        candidate.as_str(),
-        CANDIDATE_PATH,
-    ])?;
-    let staged = Utf8Path::new(CANDIDATE_PATH);
-    validate_root_owned_regular_file(staged, 0o755)?;
-    let actual_sha256 = sha256_file(staged)?;
-    if actual_sha256 != expected_sha256 {
-        return Err(installation_error(format!(
-            "root-staged helper checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
-        )));
-    }
+    stage_helper_file(candidate, CANDIDATE_PATH, "0755")?;
+    validate_staged_executable(Utf8Path::new(CANDIDATE_PATH), expected_sha256)?;
     let response = run_sudo_output(&[
         CANDIDATE_PATH,
         "helper-lifecycle",
@@ -156,7 +140,7 @@ pub(super) fn install(
 }
 
 /// Reports whether any of the fixed Linux helper installation paths remains.
-fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
+fn installed_helper_artifacts_present() -> Result<bool> {
     for path in [
         EXECUTABLE_DIRECTORY,
         WORK_DIRECTORY,
@@ -173,7 +157,7 @@ fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
 
 /// Stops the helper and deletes every file it left, transaction leftovers included, the way
 /// macOS boots out the LaunchDaemon and removes its files.
-pub(super) fn remove() -> Result<(), PlatformError> {
+pub fn remove_privileged_helper() -> Result<()> {
     let owner_uid = non_root_caller()?;
     if !installed_helper_artifacts_present()? {
         return Ok(());
@@ -185,7 +169,7 @@ pub(super) fn remove() -> Result<(), PlatformError> {
     if exists(SERVICE_UNIT_PATH)? {
         run_sudo(&[SYSTEMCTL, "stop", SERVICE_UNIT])?;
     }
-    let rollback_paths = ARTIFACTS.map(|artifact| sibling(artifact.path, "rollback"));
+    let rollback_paths = ARTIFACTS.map(|(path, _)| rollback_path(path));
     let mut files = vec![
         "/usr/bin/rm",
         "-f",
@@ -208,7 +192,7 @@ pub(super) fn remove() -> Result<(), PlatformError> {
 }
 
 /// Checks the installed helper belongs to `owner_uid`, from the socket unit anyone can read.
-fn require_socket_owner(owner_uid: u32) -> Result<(), PlatformError> {
+fn require_socket_owner(owner_uid: u32) -> Result<()> {
     let Some(unit) = read_root_file(Utf8Path::new(SOCKET_UNIT_PATH), 0o644)? else {
         return if exists(HELPER_EXECUTABLE_PATH)? {
             Err(installation_error(
@@ -223,21 +207,14 @@ fn require_socket_owner(owner_uid: u32) -> Result<(), PlatformError> {
         .find_map(|line| line.strip_prefix("SocketUser="))
         .and_then(|value| value.parse::<u32>().ok());
     match socket_user {
-        Some(uid) => require_matching_helper_owner(
-            &PrivilegedHelperMetadata {
-                owner_uid: uid,
-                helper_version: PRIVILEGED_HELPER_VERSION.to_owned(),
-                protocol_version: HELPER_PROTOCOL_VERSION,
-            },
-            owner_uid,
-        ),
+        Some(uid) => require_matching_helper_owner(uid, owner_uid),
         None => Err(installation_error(
             "existing helper ownership cannot be determined: its socket unit names no SocketUser",
         )),
     }
 }
 
-fn non_root_caller() -> Result<u32, PlatformError> {
+fn non_root_caller() -> Result<u32> {
     let uid = getuid();
     if uid.is_root() {
         Err(installation_error(
@@ -249,9 +226,7 @@ fn non_root_caller() -> Result<u32, PlatformError> {
 }
 
 /// Installs the root-staged candidate as root. A committed install may return a cleanup warning.
-pub fn run_privileged_helper_lifecycle(
-    owner_uid: u32,
-) -> Result<PrivilegedHelperInstallOutcome, PlatformError> {
+pub fn run_privileged_helper_lifecycle(owner_uid: u32) -> Result<PrivilegedHelperInstallOutcome> {
     if !getuid().is_root() || !geteuid().is_root() {
         return Err(PlatformError::PrivilegedHelperAuthentication(
             "helper lifecycle must run as root".to_owned(),
@@ -268,20 +243,16 @@ pub fn run_privileged_helper_lifecycle(
     require_socket_owner(owner_uid)?;
     let metadata = read_root_file(Utf8Path::new(HELPER_METADATA_PATH), 0o600)?
         .and_then(|content| serde_json::from_slice::<PrivilegedHelperMetadata>(&content).ok());
-    for artifact in ARTIFACTS {
-        if exists(sibling(artifact.path, "rollback").as_str())? {
+    for (path, _) in ARTIFACTS {
+        if exists(rollback_path(path).as_str())? {
             return Err(installation_error(format!(
-                "retained helper rollback requires administrator recovery: {}",
-                artifact.path
+                "retained helper rollback requires administrator recovery: {path}"
             )));
         }
     }
     ensure_root_directory(Utf8Path::new(EXECUTABLE_DIRECTORY), 0o755)?;
     ensure_root_directory(Utf8Path::new(WORK_DIRECTORY), 0o700)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(PlatformError::PrivilegedHelperIo)?;
+    let runtime = current_thread_runtime().map_err(PlatformError::PrivilegedHelperIo)?;
     runtime.block_on(async {
         let manager = manager().await?;
         let previous = inspect_previous(&manager, metadata).await?;
@@ -316,42 +287,34 @@ async fn transact(
     candidate: &[u8],
     previous: &PreviousState,
     enablement_attempted: &mut bool,
-) -> Result<PrivilegedHelperStatus, PlatformError> {
-    for unit in [SOCKET_UNIT, SERVICE_UNIT] {
+) -> Result<PrivilegedHelperStatus> {
+    for (unit, _) in UNITS {
         job(manager, "StopUnit", unit).await?;
     }
-    for (unit, path) in [
-        (SOCKET_UNIT, SOCKET_UNIT_PATH),
-        (SERVICE_UNIT, SERVICE_UNIT_PATH),
-    ] {
+    for (unit, path) in UNITS {
         reset_stopped_unit(manager, unit, path).await?;
     }
-    for (artifact, existed) in ARTIFACTS.into_iter().zip(previous.existed) {
-        if existed {
-            rename(
-                Utf8Path::new(artifact.path),
-                &sibling(artifact.path, "rollback"),
-            )?;
-        }
+    for path in &previous.files {
+        rename(Utf8Path::new(path), &rollback_path(path))?;
     }
     let metadata = PrivilegedHelperMetadata {
         owner_uid,
         helper_version: PRIVILEGED_HELPER_VERSION.to_owned(),
         protocol_version: HELPER_PROTOCOL_VERSION,
     };
-    for (artifact, content) in ARTIFACTS.into_iter().zip([
-        candidate.to_vec(),
-        serde_json::to_vec_pretty(&metadata)?,
-        socket_unit(owner_uid).into_bytes(),
-        SERVICE.as_bytes().to_vec(),
+    for ((path, mode), content) in ARTIFACTS.into_iter().zip([
+        candidate,
+        &serde_json::to_vec_pretty(&metadata)?,
+        socket_unit(owner_uid).as_bytes(),
+        SERVICE.as_bytes(),
     ]) {
-        write_root_file(Utf8Path::new(artifact.path), &content, artifact.mode)?;
+        write_root_file(Utf8Path::new(path), content, mode)?;
     }
     reload(manager).await?;
     *enablement_attempted = true;
     enable(manager).await?;
     job(manager, "StartUnit", SOCKET_UNIT).await?;
-    wait_for_ready(Utf8Path::new(HELPER_SOCKET_PATH), owner_uid).await
+    wait_for_ready(owner_uid).await
 }
 
 async fn rollback(
@@ -361,75 +324,56 @@ async fn rollback(
     original: PlatformError,
 ) -> PlatformError {
     let mut errors = Vec::new();
-    let fresh_install = !previous.existed.contains(&true);
-    for unit in [SOCKET_UNIT, SERVICE_UNIT] {
-        if let Err(error) = job(manager, "StopUnit", unit).await {
-            errors.push(error.to_string());
-        }
+    for (unit, _) in UNITS {
+        record_failure(&mut errors, job(manager, "StopUnit", unit).await);
     }
     // Disable while the installed unit file still exists; systemd rejects missing files even
     // when there are no enablement links. Earlier failures never enabled a new unit.
-    if enablement_attempted && let Err(error) = disable(manager).await {
-        errors.push(error.to_string());
+    if enablement_attempted {
+        record_failure(&mut errors, disable(manager).await);
     }
     // Failed units survive file removal and Reload. Clear stopped units while
     // their marked files and selected fragments still prove ownership.
     if enablement_attempted && errors.is_empty() {
-        for (unit, path) in [
-            (SOCKET_UNIT, SOCKET_UNIT_PATH),
-            (SERVICE_UNIT, SERVICE_UNIT_PATH),
-        ] {
-            if let Err(error) = reset_stopped_unit(manager, unit, path).await {
-                errors.push(error.to_string());
-            }
+        for (unit, path) in UNITS {
+            record_failure(&mut errors, reset_stopped_unit(manager, unit, path).await);
         }
     }
-    for (artifact, existed) in ARTIFACTS.into_iter().zip(previous.existed) {
-        if let Err(error) = restore_file(Utf8Path::new(artifact.path), artifact.mode, existed) {
-            errors.push(error.to_string());
-        }
+    for (path, mode) in ARTIFACTS {
+        let existed = previous.files.contains(&path);
+        record_failure(
+            &mut errors,
+            restore_file(Utf8Path::new(path), mode, existed),
+        );
     }
-    if let Err(error) = reload(manager).await {
-        errors.push(error.to_string());
-    }
-    if previous.enabled
-        && let Err(error) = enable(manager).await
-    {
-        errors.push(error.to_string());
+    record_failure(&mut errors, reload(manager).await);
+    if previous.enabled {
+        record_failure(&mut errors, enable(manager).await);
     }
     // Restore activity through socket activation.
-    if previous.active
-        && let Err(error) = job(manager, "StartUnit", SOCKET_UNIT).await
-    {
-        errors.push(error.to_string());
-    }
-    if previous.active
-        && let Some(metadata) = &previous.metadata
-    {
-        let result =
-            match wait_for_ready(Utf8Path::new(HELPER_SOCKET_PATH), metadata.owner_uid).await {
-                Ok(status) => require_identity(
+    if previous.active {
+        record_failure(&mut errors, job(manager, "StartUnit", SOCKET_UNIT).await);
+        if let Some(metadata) = &previous.metadata {
+            let result = wait_for_ready(metadata.owner_uid).await.and_then(|status| {
+                require_identity(
                     &status,
                     metadata.owner_uid,
                     &metadata.helper_version,
                     metadata.protocol_version,
-                ),
-                Err(error) => Err(error),
-            };
-        if let Err(error) = result {
-            errors.push(error.to_string());
+                )
+            });
+            record_failure(&mut errors, result);
         }
     }
-    if errors.is_empty()
-        && let Err(error) = clear_transaction_files()
-    {
-        errors.push(error.to_string());
+    if errors.is_empty() {
+        record_failure(&mut errors, clear_transaction_files());
     }
-    if errors.is_empty() && fresh_install {
+    if errors.is_empty() && previous.files.is_empty() {
         for path in [WORK_DIRECTORY, EXECUTABLE_DIRECTORY] {
-            if let Err(error) = remove_empty_root_directory(Utf8Path::new(path)) {
-                errors.push(error.to_string());
-            }
+            record_failure(
+                &mut errors,
+                remove_empty_root_directory(Utf8Path::new(path)),
+            );
         }
     }
     if errors.is_empty() {
@@ -444,29 +388,16 @@ async fn rollback(
     }
 }
 
-async fn reset_stopped_unit(
-    manager: &Proxy<'_>,
-    unit: &str,
-    path: &str,
-) -> Result<(), PlatformError> {
+async fn reset_stopped_unit(manager: &Proxy<'_>, unit: &str, path: &str) -> Result<()> {
     if unit_active(manager, unit, path).await? {
         return Err(installation_error(format!(
             "helper unit {unit} is still active during cleanup"
         )));
     }
-    match within(
-        &HELPER_SYSTEMD_TIMEOUT,
-        manager.call::<_, _, ()>("ResetFailedUnit", &(unit,)),
-    )
-    .await
-    .ok_or_else(|| installation_error("systemd ResetFailedUnit timed out"))?
-    {
-        Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => Ok(()),
-        result => result.map_err(bus_error),
-    }
+    bounded_call("ResetFailedUnit", systemd::reset_failed_unit(manager, unit)).await
 }
 
-async fn manager() -> Result<Proxy<'static>, PlatformError> {
+async fn manager() -> Result<Proxy<'static>> {
     within(&HELPER_SYSTEMD_TIMEOUT, systemd::system_manager())
         .await
         .ok_or_else(|| installation_error("systemd system manager connection timed out"))?
@@ -476,52 +407,46 @@ async fn manager() -> Result<Proxy<'static>, PlatformError> {
 async fn inspect_previous(
     manager: &Proxy<'_>,
     metadata: Option<PrivilegedHelperMetadata>,
-) -> Result<PreviousState, PlatformError> {
-    let mut existed = [false; 4];
-    for (index, artifact) in ARTIFACTS.into_iter().enumerate() {
-        let content = read_root_file(Utf8Path::new(artifact.path), artifact.mode)?;
-        if index >= 2
-            && let Some(content) = &content
+) -> Result<PreviousState> {
+    let mut files = Vec::new();
+    for (path, mode) in ARTIFACTS {
+        let Some(content) = read_root_file(Utf8Path::new(path), mode)? else {
+            continue;
+        };
+        if matches!(path, SOCKET_UNIT_PATH | SERVICE_UNIT_PATH)
             && !content.starts_with(MARKER.as_bytes())
         {
             return Err(installation_error(format!(
-                "refusing foreign helper unit {}",
-                artifact.path
+                "refusing foreign helper unit {path}"
             )));
         }
-        existed[index] = content.is_some();
+        files.push(path);
     }
     let socket_active = unit_active(manager, SOCKET_UNIT, SOCKET_UNIT_PATH).await?;
     let service_active = unit_active(manager, SERVICE_UNIT, SERVICE_UNIT_PATH).await?;
-    let enabled = if existed[2] {
-        bounded_call::<String>(manager, "GetUnitFileState", &(SOCKET_UNIT,)).await? == "enabled"
+    let enabled = if files.contains(&SOCKET_UNIT_PATH) {
+        bounded_call::<String>(
+            "GetUnitFileState",
+            manager.call("GetUnitFileState", &(SOCKET_UNIT,)),
+        )
+        .await?
+            == "enabled"
     } else {
         false
     };
     Ok(PreviousState {
-        existed,
+        files,
         metadata,
         active: socket_active || service_active,
         enabled,
     })
 }
 
-async fn unit_active(
-    manager: &Proxy<'_>,
-    name: &str,
-    expected_path: &str,
-) -> Result<bool, PlatformError> {
+async fn unit_active(manager: &Proxy<'_>, name: &str, expected_path: &str) -> Result<bool> {
     within(&HELPER_SYSTEMD_TIMEOUT, async {
-        let path: OwnedObjectPath = match manager.call("LoadUnit", &(name,)).await {
-            Ok(path) => path,
-            Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {
-                return Ok(false);
-            }
-            Err(error) => return Err(bus_error(error)),
+        let Some(unit) = systemd::load_unit(manager, name).await.map_err(bus_error)? else {
+            return Ok(false);
         };
-        let unit = native_proxy(manager.connection(), path, "org.freedesktop.systemd1.Unit")
-            .await
-            .map_err(bus_error)?;
         let fragment: String = unit.get_property("FragmentPath").await.map_err(bus_error)?;
         let active: String = unit.get_property("ActiveState").await.map_err(bus_error)?;
         let load: String = unit.get_property("LoadState").await.map_err(bus_error)?;
@@ -550,45 +475,37 @@ async fn unit_active(
     .ok_or_else(|| installation_error("helper unit inspection timed out"))?
 }
 
-async fn bounded_call<R>(
-    manager: &Proxy<'_>,
-    method: &str,
-    body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
-) -> Result<R, PlatformError>
-where
-    R: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type,
-{
-    within(&HELPER_SYSTEMD_TIMEOUT, manager.call(method, body))
+async fn bounded_call<R>(method: &str, call: impl Future<Output = zbus::Result<R>>) -> Result<R> {
+    within(&HELPER_SYSTEMD_TIMEOUT, call)
         .await
         .ok_or_else(|| installation_error(format!("systemd {method} timed out")))?
         .map_err(bus_error)
 }
 
-async fn reload(manager: &Proxy<'_>) -> Result<(), PlatformError> {
-    bounded_call(manager, "Reload", &()).await
+async fn reload(manager: &Proxy<'_>) -> Result<()> {
+    bounded_call("Reload", manager.call("Reload", &())).await
 }
-async fn enable(manager: &Proxy<'_>) -> Result<(), PlatformError> {
-    let _: (bool, Vec<(String, String, String)>) = bounded_call(
-        manager,
+
+async fn enable(manager: &Proxy<'_>) -> Result<()> {
+    bounded_call(
         "EnableUnitFiles",
-        &([SOCKET_UNIT].as_slice(), false, false),
+        systemd::enable_unit(manager, SOCKET_UNIT),
     )
-    .await?;
-    Ok(())
+    .await
 }
-async fn disable(manager: &Proxy<'_>) -> Result<(), PlatformError> {
+
+async fn disable(manager: &Proxy<'_>) -> Result<()> {
     if exists(SOCKET_UNIT_PATH)? {
-        let _: Vec<(String, String, String)> = bounded_call(
-            manager,
+        bounded_call(
             "DisableUnitFiles",
-            &([SOCKET_UNIT].as_slice(), false),
+            systemd::disable_unit(manager, SOCKET_UNIT),
         )
         .await?;
     }
     Ok(())
 }
 
-async fn job(manager: &Proxy<'_>, operation: &str, unit: &str) -> Result<(), PlatformError> {
+async fn job(manager: &Proxy<'_>, operation: &str, unit: &str) -> Result<()> {
     let result = within(
         &HELPER_JOB_TIMEOUT,
         systemd::unit_job(manager, operation, unit),
@@ -605,10 +522,7 @@ async fn job(manager: &Proxy<'_>, operation: &str, unit: &str) -> Result<(), Pla
     }
 }
 
-pub(super) async fn wait_for_ready(
-    socket: &Utf8Path,
-    owner_uid: u32,
-) -> Result<PrivilegedHelperStatus, PlatformError> {
+async fn wait_for_ready(owner_uid: u32) -> Result<PrivilegedHelperStatus> {
     let original_uid = geteuid();
     if original_uid.as_raw() != owner_uid {
         set_thread_res_uid(None, Some(Uid::from_raw(owner_uid)), None)
@@ -618,7 +532,7 @@ pub(super) async fn wait_for_ready(
     // no root filesystem operation happens until the effective UID has been restored below.
     let result = within(&HELPER_READINESS_TIMEOUT, async {
         loop {
-            match UnixStream::connect(socket).await {
+            match UnixStream::connect(HELPER_SOCKET_PATH).await {
                 Ok(mut stream) => {
                     stream
                         .write_all(HELPER_LIFECYCLE_PROBE)
@@ -664,27 +578,10 @@ pub(super) async fn wait_for_ready(
     result
 }
 
-fn require_identity(
-    status: &PrivilegedHelperStatus,
-    owner_uid: u32,
-    version: &str,
-    protocol: u32,
-) -> Result<(), PlatformError> {
-    if status.owner_uid != owner_uid
-        || status.version != version
-        || status.protocol_version != protocol
-    {
-        return Err(installation_error(format!(
-            "helper lifecycle identity did not match expected {version}, protocol {protocol}, owner UID {owner_uid}: {status:?}"
-        )));
-    }
-    Ok(())
-}
-
 /// Puts back a file the transaction moved aside, or removes one it created. A file that existed
 /// but has no rollback copy was never moved, because an early step failed.
-pub(crate) fn restore_file(path: &Utf8Path, mode: u32, existed: bool) -> Result<(), PlatformError> {
-    let backup = sibling(path.as_str(), "rollback");
+pub(crate) fn restore_file(path: &Utf8Path, mode: u32, existed: bool) -> Result<()> {
+    let backup = rollback_path(path.as_str());
     if exists(backup.as_str())? {
         read_root_file(&backup, mode)?;
         return rename(&backup, path);
@@ -695,7 +592,7 @@ pub(crate) fn restore_file(path: &Utf8Path, mode: u32, existed: bool) -> Result<
     remove_file(path)
 }
 
-pub(crate) fn read_root_file(path: &Utf8Path, mode: u32) -> Result<Option<Vec<u8>>, PlatformError> {
+pub(crate) fn read_root_file(path: &Utf8Path, mode: u32) -> Result<Option<Vec<u8>>> {
     let descriptor = match open(
         path.as_std_path(),
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
@@ -723,7 +620,7 @@ pub(crate) fn read_root_file(path: &Utf8Path, mode: u32) -> Result<Option<Vec<u8
     clippy::disallowed_methods,
     reason = "root helper sets fixed installation directory modes"
 )]
-fn ensure_root_directory(path: &Utf8Path, mode: u32) -> Result<(), PlatformError> {
+fn ensure_root_directory(path: &Utf8Path, mode: u32) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(mode)
@@ -733,7 +630,7 @@ fn ensure_root_directory(path: &Utf8Path, mode: u32) -> Result<(), PlatformError
         .map_err(PlatformError::PrivilegedHelperIo)
 }
 
-pub(crate) fn acquire_lock(path: &Utf8Path) -> Result<RootFile, PlatformError> {
+pub(crate) fn acquire_lock(path: &Utf8Path) -> Result<RootFile> {
     let descriptor = open(
         path.as_std_path(),
         OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -756,11 +653,7 @@ pub(crate) fn acquire_lock(path: &Utf8Path) -> Result<RootFile, PlatformError> {
     Ok(file)
 }
 
-pub(crate) fn write_root_file(
-    path: &Utf8Path,
-    content: &[u8],
-    mode: u32,
-) -> Result<(), PlatformError> {
+pub(crate) fn write_root_file(path: &Utf8Path, content: &[u8], mode: u32) -> Result<()> {
     // Create exclusively from pinned bytes instead of promoting a shared staging candidate,
     // which another foreground caller may replace.
     let descriptor = open(
@@ -773,30 +666,28 @@ pub(crate) fn write_root_file(
     file.write_all(content)
         .map_err(PlatformError::PrivilegedHelperIo)?;
     file.set_permissions(std::fs::Permissions::from_mode(mode))
-        .map_err(PlatformError::PrivilegedHelperIo)?;
-    Ok(())
+        .map_err(PlatformError::PrivilegedHelperIo)
 }
 
-pub(crate) fn rename(source: &Utf8Path, destination: &Utf8Path) -> Result<(), PlatformError> {
+pub(crate) fn rename(source: &Utf8Path, destination: &Utf8Path) -> Result<()> {
     state::fs::rename(source, destination).map_err(|error| installation_error(error.to_string()))
 }
-fn remove_file(path: &Utf8Path) -> Result<(), PlatformError> {
+fn remove_file(path: &Utf8Path) -> Result<()> {
     state::fs::remove_file_if_exists(path).map_err(|error| installation_error(error.to_string()))
 }
-fn clear_transaction_files() -> Result<(), PlatformError> {
+fn clear_transaction_files() -> Result<()> {
     remove_file(Utf8Path::new(CANDIDATE_PATH))?;
-    for artifact in ARTIFACTS {
-        remove_file(&sibling(artifact.path, "rollback"))?;
+    for (path, _) in ARTIFACTS {
+        remove_file(&rollback_path(path))?;
     }
     Ok(())
 }
-fn remove_empty_root_directory(path: &Utf8Path) -> Result<(), PlatformError> {
+fn remove_empty_root_directory(path: &Utf8Path) -> Result<()> {
     unlinkat(CWD, path.as_std_path(), AtFlags::REMOVEDIR).map_err(|error| {
         installation_error(format!(
             "could not remove empty helper directory {path}: {error}"
         ))
-    })?;
-    Ok(())
+    })
 }
 
 #[cfg(test)]

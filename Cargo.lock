@@ -972,6 +972,7 @@ dependencies = [
  "config",
  "console",
  "daemon",
+ "fs-err",
  "home",
  "indicatif",
  "insta",
@@ -979,8 +980,8 @@ dependencies = [
  "platform",
  "protocol",
  "pv-fake",
+ "pv-fs",
  "resources",
- "self-update",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -988,7 +989,7 @@ dependencies = [
  "textwrap",
  "thiserror 2.0.18",
  "tokio",
- "yaml_serde",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1148,10 +1149,13 @@ dependencies = [
  "camino",
  "camino-tempfile",
  "codspeed-divan-compat",
+ "fs-err",
  "insta",
+ "pv-fs",
  "resources",
  "serde",
  "serde_json",
+ "state",
  "thiserror 2.0.18",
  "yaml_serde",
 ]
@@ -1337,6 +1341,7 @@ name = "daemon"
 version = "0.3.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "aws-sdk-s3",
  "aws-smithy-http-client",
  "bytes",
@@ -1345,6 +1350,7 @@ dependencies = [
  "command-fds",
  "config",
  "flate2",
+ "fs-err",
  "futures-util",
  "getrandom 0.4.2",
  "hickory-proto",
@@ -1356,8 +1362,10 @@ dependencies = [
  "platform",
  "protocol",
  "pv-fake",
+ "pv-fs",
  "rcgen",
  "redis",
+ "regex",
  "resources",
  "rusqlite",
  "rustix",
@@ -1711,6 +1719,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fs-err"
+version = "3.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5c95b673b8f6f7235229ae11c5642d81b04c2e64c1e2fb417bc0cf73ca45f29"
+dependencies = [
+ "autocfg",
 ]
 
 [[package]]
@@ -3124,17 +3141,19 @@ dependencies = [
  "camino",
  "camino-tempfile",
  "core-foundation",
- "data-encoding",
+ "fs-err",
  "futures-util",
  "insta",
  "libc",
  "listenfd",
  "nix 0.31.3",
+ "pem",
  "platform",
  "plist",
  "portable-pty",
  "procfs",
  "pv-fake",
+ "pv-fs",
  "raunch",
  "rcgen",
  "rtnetlink",
@@ -3151,6 +3170,7 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
  "tokio",
+ "tokio-util",
  "wait-timeout",
  "webbrowser",
  "x509-parser",
@@ -3367,9 +3387,11 @@ dependencies = [
  "cli",
  "config",
  "daemon",
+ "fs-err",
  "insta",
  "platform",
  "portable-pty",
+ "protocol",
  "pv-fake",
  "resources",
  "serde_json",
@@ -3410,6 +3432,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pv-fs"
+version = "0.3.1"
+dependencies = [
+ "camino",
+ "camino-tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "pv-privileged-helper"
 version = "5.0.0"
 dependencies = [
@@ -3429,17 +3460,18 @@ dependencies = [
  "clap",
  "data-encoding",
  "flate2",
+ "fs-err",
+ "indexmap",
  "insta",
  "platform",
+ "pv-fs",
  "resources",
- "self-update",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
  "thiserror 2.0.18",
  "toml",
- "url",
 ]
 
 [[package]]
@@ -3612,8 +3644,11 @@ dependencies = [
  "camino",
  "camino-tempfile",
  "flate2",
+ "fs-err",
  "insta",
  "platform",
+ "pv-fs",
+ "resources",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -3976,20 +4011,6 @@ checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
 dependencies = [
  "core-foundation-sys",
  "libc",
-]
-
-[[package]]
-name = "self-update"
-version = "0.3.1"
-dependencies = [
- "anyhow",
- "insta",
- "serde",
- "serde_ignored",
- "serde_json",
- "thiserror 2.0.18",
- "time",
- "url",
 ]
 
 [[package]]
@@ -4441,13 +4462,17 @@ dependencies = [
  "camino",
  "camino-tempfile",
  "fastrand",
+ "fs-err",
  "home",
+ "indexmap",
  "insta",
+ "pv-fs",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "state",
  "thiserror 2.0.18",
  "time",
 ]

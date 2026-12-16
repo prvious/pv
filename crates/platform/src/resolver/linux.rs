@@ -10,26 +10,26 @@ use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage, Address
 use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage};
 use rtnetlink::{Handle, LinkDummy, LinkUnspec};
 use rustix::net::AddressFamily;
-use tokio::runtime::Builder;
 use zbus::fdo::{DBusProxy, Error as DBusError};
 use zbus::names::BusName;
-use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, Proxy, proxy};
+use zbus::{Connection, Proxy};
 
 use super::{
     DNS_LISTEN_ADDRESS, PV_MARKER, ResolverConfig, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
 };
-use crate::PlatformError;
 use crate::clock::{self, Limit};
+use crate::error::integration_error;
 use crate::systemd::{
-    is_method_error, native_proxy, read_owned_unit, remove_leftover_candidate, system_manager,
-    unit_job, within, write_owned_unit,
+    self, is_method_error, read_owned_unit, remove_leftover_candidate, system_manager,
+    uncached_proxy, unit_job, within, write_owned_unit,
 };
+use crate::{PlatformError, Result, current_thread_runtime};
 
 const LINK_NAME: &str = "pv0";
 const LINK_ALIAS: &str = "Managed by PV";
 const UNIT_NAME: &str = "pv-dns.service";
+const RESOLVED: &str = "org.freedesktop.resolve1";
 const DNS_SCOPE_MASK: u64 = 1 << 0;
 pub(crate) const DNS_INSPECTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DNS_MUTATION_TIMEOUT: Duration = Duration::from_secs(45);
@@ -109,7 +109,7 @@ struct Observation {
 }
 
 impl Observation {
-    fn require_owned(&self) -> Result<(), PlatformError> {
+    fn require_owned(&self) -> Result<()> {
         if self.ownership_conflict() {
             Err(conflict())
         } else {
@@ -117,7 +117,7 @@ impl Observation {
         }
     }
 
-    fn require_apply(&self) -> Result<(), PlatformError> {
+    fn require_apply(&self) -> Result<()> {
         self.require_owned()?;
         if self.domain_conflict() {
             Err(conflict())
@@ -241,14 +241,8 @@ pub(super) fn inspect(expected: Option<&ResolverConfig>) -> ResolverFileState {
     }
 }
 
-fn run_native<T>(
-    limit: &Limit,
-    future: impl Future<Output = Result<T, PlatformError>>,
-) -> Result<T, PlatformError> {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(io_error)?;
+fn run_native<T>(limit: &Limit, future: impl Future<Output = Result<T>>) -> Result<T> {
+    let runtime = current_thread_runtime().map_err(io_error)?;
     runtime.block_on(async {
         within(limit, future).await.ok_or_else(|| {
             PlatformError::SystemIntegration(format!(
@@ -260,7 +254,7 @@ fn run_native<T>(
     })
 }
 
-async fn query_network(handle: &Handle) -> Result<Observation, PlatformError> {
+async fn query_network(handle: &Handle) -> Result<Observation> {
     Ok(Observation {
         links: query_links(handle).await?,
         addresses: handle
@@ -274,7 +268,7 @@ async fn query_network(handle: &Handle) -> Result<Observation, PlatformError> {
     })
 }
 
-async fn query_links(handle: &Handle) -> Result<Vec<LinkMessage>, PlatformError> {
+async fn query_links(handle: &Handle) -> Result<Vec<LinkMessage>> {
     handle
         .link()
         .get()
@@ -284,9 +278,9 @@ async fn query_links(handle: &Handle) -> Result<Vec<LinkMessage>, PlatformError>
         .map_err(netlink_error)
 }
 
-async fn with_netlink<T, F: Future<Output = Result<T, PlatformError>>>(
+async fn with_netlink<T, F: Future<Output = Result<T>>>(
     operation: impl FnOnce(Handle) -> F,
-) -> Result<T, PlatformError> {
+) -> Result<T> {
     let (connection, handle, _) = rtnetlink::new_connection().map_err(io_error)?;
     // Keep the original handle alive until the request has finished, so the driver
     // cannot finish normally merely because the operation dropped its own clone.
@@ -302,38 +296,31 @@ async fn with_netlink<T, F: Future<Output = Result<T, PlatformError>>>(
     }
 }
 
-async fn observe(
-    allow_resolved_activation: bool,
-) -> Result<(Connection, Observation), PlatformError> {
+async fn observe(allow_resolved_activation: bool) -> Result<(Connection, Observation)> {
     let (connection, mut observation) = observe_owned().await?;
-    let resolved = resolved_manager(&connection, allow_resolved_activation).await?;
+    let resolved = resolved_manager(&connection, allow_resolved_activation)
+        .await
+        .map_err(bus_error)?;
     observation.routing_domains = resolved.get_property("Domains").await.map_err(bus_error)?;
     if let Some(link) = pv_link(&observation.links) {
-        let index = i32::try_from(link.header.index)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-        if let Some((settings, scopes_mask)) = read_link_settings(&resolved, index).await? {
-            observation.link_settings = Some(settings);
-            observation.scopes_mask = scopes_mask;
-        }
+        let index = i32::try_from(link.header.index).map_err(integration_error)?;
+        read_link_settings(&resolved, index, &mut observation)
+            .await
+            .map_err(bus_error)?;
     }
     Ok((connection, observation))
 }
 
-async fn observe_owned() -> Result<(Connection, Observation), PlatformError> {
-    let unit_content = match state::fs::read_to_string(Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH)) {
-        Ok(content) => Some(content),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            None
-        }
-        Err(error) => return Err(PlatformError::SystemIntegration(error.to_string())),
-    };
+async fn observe_owned() -> Result<(Connection, Observation)> {
+    let unit_content =
+        state::fs::read_optional_to_string(Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH))?;
     let mut observation =
         with_netlink(|handle| async move { query_network(&handle).await }).await?;
     let systemd = system_manager().await.map_err(bus_error)?;
     let connection = systemd.connection().clone();
-    let unit_status = read_unit_status(&systemd, unit_content.is_some()).await?;
+    let unit_status = read_unit_status(&systemd, unit_content.is_some())
+        .await
+        .map_err(bus_error)?;
     observation.unit_content = unit_content;
     observation.unit_status = unit_status;
     Ok((connection, observation))
@@ -342,30 +329,22 @@ async fn observe_owned() -> Result<(Connection, Observation), PlatformError> {
 async fn resolved_manager(
     connection: &Connection,
     allow_activation: bool,
-) -> Result<Proxy<'static>, PlatformError> {
-    let name = BusName::try_from("org.freedesktop.resolve1")
-        .map_err(zbus::Error::from)
-        .map_err(bus_error)?;
+) -> zbus::Result<Proxy<'static>> {
+    let name = BusName::try_from(RESOLVED)?;
     let destination = if allow_activation {
         name
     } else {
         // A unique destination cannot activate a stopped service or follow a new owner.
         DBusProxy::new(connection)
-            .await
-            .map_err(bus_error)?
+            .await?
             .get_name_owner(name)
-            .await
-            .map_err(zbus::Error::from)
-            .map_err(bus_error)?
+            .await?
             .into()
     };
-    resolved_proxy(
+    uncached_proxy(
         connection,
         destination,
-        "/org/freedesktop/resolve1"
-            .try_into()
-            .map_err(zbus::Error::from)
-            .map_err(bus_error)?,
+        "/org/freedesktop/resolve1".try_into()?,
         "org.freedesktop.resolve1.Manager",
     )
     .await
@@ -374,20 +353,13 @@ async fn resolved_manager(
 async fn read_unit_status(
     manager: &Proxy<'_>,
     has_unit_file: bool,
-) -> Result<Option<UnitStatus>, PlatformError> {
-    let path: OwnedObjectPath = match manager.call("LoadUnit", &(UNIT_NAME,)).await {
-        Ok(path) => path,
-        Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {
-            return Ok(None);
-        }
-        Err(error) => return Err(bus_error(error)),
+) -> zbus::Result<Option<UnitStatus>> {
+    let Some(unit) = systemd::load_unit(manager, UNIT_NAME).await? else {
+        return Ok(None);
     };
-    let unit = native_proxy(manager.connection(), path, "org.freedesktop.systemd1.Unit")
-        .await
-        .map_err(bus_error)?;
-    let load_state: String = unit.get_property("LoadState").await.map_err(bus_error)?;
-    let fragment_path: String = unit.get_property("FragmentPath").await.map_err(bus_error)?;
-    let active_state: String = unit.get_property("ActiveState").await.map_err(bus_error)?;
+    let load_state: String = unit.get_property("LoadState").await?;
+    let fragment_path: String = unit.get_property("FragmentPath").await?;
+    let active_state: String = unit.get_property("ActiveState").await?;
     // PV's unit name with no file anywhere is a leftover that removal stops and resets.
     if load_state == "not-found" && fragment_path.is_empty() {
         return Ok(None);
@@ -395,10 +367,7 @@ async fn read_unit_status(
     Ok(Some(UnitStatus {
         active_state,
         unit_file_state: if has_unit_file {
-            manager
-                .call("GetUnitFileState", &(UNIT_NAME,))
-                .await
-                .map_err(bus_error)?
+            manager.call("GetUnitFileState", &(UNIT_NAME,)).await?
         } else {
             String::new()
         },
@@ -406,85 +375,52 @@ async fn read_unit_status(
     }))
 }
 
-async fn resolved_proxy(
-    connection: &Connection,
-    destination: BusName<'static>,
-    path: OwnedObjectPath,
-    interface: &'static str,
-) -> Result<Proxy<'static>, PlatformError> {
-    proxy::Builder::new(connection)
-        .destination(destination)
-        .map_err(bus_error)?
-        .path(path)
-        .map_err(bus_error)?
-        .interface(interface)
-        .map_err(bus_error)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await
-        .map_err(bus_error)
-}
-
 async fn read_link_settings(
     manager: &Proxy<'_>,
     index: i32,
-) -> Result<Option<(LinkSettings, u64)>, PlatformError> {
+    observation: &mut Observation,
+) -> zbus::Result<()> {
     let Some(path) = resolved_link_path(manager, index).await? else {
-        return Ok(None);
+        return Ok(());
     };
-    let link = resolved_proxy(
+    let link = uncached_proxy(
         manager.connection(),
         manager.destination().to_owned(),
         path,
         "org.freedesktop.resolve1.Link",
     )
     .await?;
-    let scopes_mask = link.get_property("ScopesMask").await.map_err(bus_error)?;
-    Ok(Some((
-        LinkSettings {
-            dns: link.get_property("DNSEx").await.map_err(bus_error)?,
-            domains: link.get_property("Domains").await.map_err(bus_error)?,
-            default_route: link.get_property("DefaultRoute").await.map_err(bus_error)?,
-        },
-        scopes_mask,
-    )))
+    observation.scopes_mask = link.get_property("ScopesMask").await?;
+    observation.link_settings = Some(LinkSettings {
+        dns: link.get_property("DNSEx").await?,
+        domains: link.get_property("Domains").await?,
+        default_route: link.get_property("DefaultRoute").await?,
+    });
+    Ok(())
 }
 
 async fn resolved_link_path(
     manager: &Proxy<'_>,
     index: i32,
-) -> Result<Option<OwnedObjectPath>, PlatformError> {
+) -> zbus::Result<Option<OwnedObjectPath>> {
     match manager.call("GetLink", &(index,)).await {
         Ok(path) => Ok(Some(path)),
         Err(error) if is_method_error(&error, "org.freedesktop.resolve1.NoSuchLink") => Ok(None),
-        Err(error) => Err(bus_error(error)),
+        Err(error) => Err(error),
     }
 }
 
-async fn wait_for_networkd_initialization(
-    connection: &Connection,
-    index: i32,
-) -> Result<(), PlatformError> {
-    let name = BusName::try_from("org.freedesktop.network1")
-        .map_err(zbus::Error::from)
-        .map_err(bus_error)?;
-    let destination = match DBusProxy::new(connection)
-        .await
-        .map_err(bus_error)?
-        .get_name_owner(name)
-        .await
-    {
+async fn wait_for_networkd_initialization(connection: &Connection, index: i32) -> zbus::Result<()> {
+    let name = BusName::try_from("org.freedesktop.network1")?;
+    let destination = match DBusProxy::new(connection).await?.get_name_owner(name).await {
         Ok(owner) => owner.into(),
         Err(DBusError::NameHasNoOwner(_)) => return Ok(()),
-        Err(error) => return Err(bus_error(error.into())),
+        Err(error) => return Err(error.into()),
     };
-    let manager = resolved_proxy(
+    let manager = uncached_proxy(
         connection,
         destination,
-        "/org/freedesktop/network1"
-            .try_into()
-            .map_err(zbus::Error::from)
-            .map_err(bus_error)?,
+        "/org/freedesktop/network1".try_into()?,
         "org.freedesktop.network1.Manager",
     )
     .await?;
@@ -496,19 +432,16 @@ async fn wait_for_networkd_initialization(
                     clock::poll(Duration::from_millis(25)).await;
                     continue;
                 }
-                Err(error) => return Err(bus_error(error)),
+                Err(error) => return Err(error),
             };
-        let link = resolved_proxy(
+        let link = uncached_proxy(
             connection,
             manager.destination().to_owned(),
             path,
             "org.freedesktop.network1.Link",
         )
         .await?;
-        let state: String = link
-            .get_property("AdministrativeState")
-            .await
-            .map_err(bus_error)?;
+        let state: String = link.get_property("AdministrativeState").await?;
         if !matches!(state.as_str(), "pending" | "initialized") {
             return Ok(());
         }
@@ -517,14 +450,16 @@ async fn wait_for_networkd_initialization(
 }
 
 /// Configures the fixed PV dummy link and its per-link resolved routing. Requires root.
-pub fn start_resolver_link(port: u16) -> Result<(), PlatformError> {
+pub fn start_resolver_link(port: u16) -> Result<()> {
     run_native(&LINK_LIMIT, async {
         let (connection, before) = observe(true).await?;
         before.require_apply()?;
         // A failed ExecStart does not run ExecStop. Recreate retained owned state
         // because replacing an address does not repair its scope or missing route.
         stop_link(&connection).await?;
-        let resolved = resolved_manager(&connection, true).await?;
+        let resolved = resolved_manager(&connection, true)
+            .await
+            .map_err(bus_error)?;
         with_netlink(|handle| async move {
             handle
                 .link()
@@ -555,14 +490,16 @@ pub fn start_resolver_link(port: u16) -> Result<(), PlatformError> {
                 .execute()
                 .await
                 .map_err(netlink_error)?;
-            let resolved_index = i32::try_from(index)
-                .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+            let resolved_index = i32::try_from(index).map_err(integration_error)?;
             // Older resolved treats networkd's temporary initialized state as managed,
             // then clears bus settings when the link becomes unmanaged.
-            wait_for_networkd_initialization(resolved.connection(), resolved_index).await?;
+            wait_for_networkd_initialization(resolved.connection(), resolved_index)
+                .await
+                .map_err(bus_error)?;
             // resolved handles kernel notifications independently of netlink ACKs.
             while resolved_link_path(&resolved, resolved_index)
-                .await?
+                .await
+                .map_err(bus_error)?
                 .is_none()
             {
                 clock::poll(Duration::from_millis(25)).await;
@@ -572,14 +509,13 @@ pub fn start_resolver_link(port: u16) -> Result<(), PlatformError> {
             loop {
                 // Older resolved can also clear these settings when networkd finishes with the
                 // link, so send them again until they hold.
-                send_link_settings(&resolved, resolved_index, &settings).await?;
+                send_link_settings(&resolved, resolved_index, &settings)
+                    .await
+                    .map_err(bus_error)?;
                 let mut after = query_network(&handle).await?;
-                if let Some((actual, scopes_mask)) =
-                    read_link_settings(&resolved, resolved_index).await?
-                {
-                    after.link_settings = Some(actual);
-                    after.scopes_mask = scopes_mask;
-                }
+                read_link_settings(&resolved, resolved_index, &mut after)
+                    .await
+                    .map_err(bus_error)?;
                 // ExecStart cannot require its own unit to have become active yet.
                 if after.link_current(&config) {
                     return Ok(());
@@ -595,35 +531,29 @@ async fn send_link_settings(
     resolved: &Proxy<'_>,
     index: i32,
     settings: &LinkSettings,
-) -> Result<(), PlatformError> {
+) -> zbus::Result<()> {
     resolved
         .call::<_, _, ()>("SetLinkDefaultRoute", &(index, settings.default_route))
-        .await
-        .map_err(bus_error)?;
-    for (method, mode) in [
-        ("SetLinkDNSSEC", "no"),
-        ("SetLinkDNSOverTLS", "no"),
-        ("SetLinkLLMNR", "no"),
-        ("SetLinkMulticastDNS", "no"),
+        .await?;
+    for method in [
+        "SetLinkDNSSEC",
+        "SetLinkDNSOverTLS",
+        "SetLinkLLMNR",
+        "SetLinkMulticastDNS",
     ] {
-        resolved
-            .call::<_, _, ()>(method, &(index, mode))
-            .await
-            .map_err(bus_error)?;
+        resolved.call::<_, _, ()>(method, &(index, "no")).await?;
     }
     resolved
         .call::<_, _, ()>("SetLinkDNSEx", &(index, &settings.dns))
-        .await
-        .map_err(bus_error)?;
+        .await?;
     resolved
         .call::<_, _, ()>("SetLinkDomains", &(index, &settings.domains))
         .await
-        .map_err(bus_error)
 }
 
 /// Reverts resolved settings when available and deletes only the fixed PV-owned dummy link.
 /// Requires root.
-pub fn stop_resolver_link() -> Result<(), PlatformError> {
+pub fn stop_resolver_link() -> Result<()> {
     run_native(&LINK_LIMIT, async {
         let (connection, before) = observe_owned().await?;
         before.require_owned()?;
@@ -631,37 +561,17 @@ pub fn stop_resolver_link() -> Result<(), PlatformError> {
     })
 }
 
-async fn stop_link(connection: &Connection) -> Result<(), PlatformError> {
+async fn stop_link(connection: &Connection) -> Result<()> {
     with_netlink(|handle| async move {
         let current = query_network(&handle).await?;
         let Some(link) = pv_link(&current.links) else {
             return Ok(());
         };
         let index = link.header.index;
-        let resolved_index = i32::try_from(index)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-        let bus = DBusProxy::new(connection).await.map_err(bus_error)?;
-        if bus
-            .name_has_owner(
-                "org.freedesktop.resolve1"
-                    .try_into()
-                    .map_err(zbus::Error::from)
-                    .map_err(bus_error)?,
-            )
+        let resolved_index = i32::try_from(index).map_err(integration_error)?;
+        revert_link(connection, resolved_index)
             .await
-            .map_err(zbus::Error::from)
-            .map_err(bus_error)?
-        {
-            let resolved = resolved_manager(connection, false).await?;
-            match resolved
-                .call::<_, _, ()>("RevertLink", &(resolved_index,))
-                .await
-            {
-                Ok(()) => {}
-                Err(error) if is_method_error(&error, "org.freedesktop.resolve1.NoSuchLink") => {}
-                Err(error) => return Err(bus_error(error)),
-            }
-        }
+            .map_err(bus_error)?;
         handle
             .link()
             .del(index)
@@ -672,36 +582,36 @@ async fn stop_link(connection: &Connection) -> Result<(), PlatformError> {
     .await
 }
 
-pub(crate) fn apply_resolver_config_privileged(
-    config: &ResolverConfig,
-) -> Result<(), PlatformError> {
+async fn revert_link(connection: &Connection, index: i32) -> zbus::Result<()> {
+    let bus = DBusProxy::new(connection).await?;
+    if !bus.name_has_owner(RESOLVED.try_into()?).await? {
+        return Ok(());
+    }
+    let resolved = resolved_manager(connection, false).await?;
+    match resolved.call("RevertLink", &(index,)).await {
+        Err(error) if is_method_error(&error, "org.freedesktop.resolve1.NoSuchLink") => Ok(()),
+        result => result,
+    }
+}
+
+pub(crate) fn apply_resolver_config_privileged(config: &ResolverConfig) -> Result<()> {
     run_native(&MUTATION_LIMIT, async {
         let path = Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH);
         let (_, before) = observe(true).await?;
         before.require_apply()?;
         let manager = system_manager().await.map_err(bus_error)?;
-        write_unit(path, config)?;
-        manager
-            .call::<_, _, ()>("Reload", &())
+        write_owned_unit(path, &render_unit(config))?;
+        reload_units(&manager).await?;
+        systemd::enable_unit(&manager, UNIT_NAME)
             .await
             .map_err(bus_error)?;
-        manager
-            .call::<_, _, (bool, Vec<(String, String, String)>)>(
-                "EnableUnitFiles",
-                &([UNIT_NAME].as_slice(), false, false),
-            )
-            .await
-            .map_err(bus_error)?;
-        manager
-            .call::<_, _, ()>("Reload", &())
-            .await
-            .map_err(bus_error)?;
+        reload_units(&manager).await?;
         // ExecStart returns only once the link and its resolved settings are current.
         dns_unit_job(&manager, "RestartUnit").await
     })
 }
 
-pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
+pub(crate) fn remove_resolver_config_privileged() -> Result<()> {
     run_native(&MUTATION_LIMIT, async {
         let path = Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH);
         let content = read_owned_unit(path)?;
@@ -709,47 +619,25 @@ pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
         let (connection, before) = observe_owned().await?;
         before.require_owned()?;
         let manager = system_manager().await.map_err(bus_error)?;
-        {
-            match manager
-                .call::<_, _, Vec<(String, String, String)>>(
-                    "DisableUnitFiles",
-                    &([UNIT_NAME].as_slice(), false),
-                )
-                .await
-            {
-                Ok(_) => {}
-                Err(error)
-                    if content.is_none()
-                        && is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {}
-                Err(error) => return Err(bus_error(error)),
-            }
-        }
-        manager
-            .call::<_, _, ()>("Reload", &())
-            .await
-            .map_err(bus_error)?;
-        dns_unit_job(&manager, "StopUnit").await?;
-        match manager
-            .call::<_, _, ()>("ResetFailedUnit", &(UNIT_NAME,))
-            .await
-        {
+        match systemd::disable_unit(&manager, UNIT_NAME).await {
             Ok(()) => {}
-            Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {}
+            Err(error) if content.is_none() && systemd::no_such_unit(&error) => {}
             Err(error) => return Err(bus_error(error)),
         }
+        reload_units(&manager).await?;
+        dns_unit_job(&manager, "StopUnit").await?;
+        systemd::reset_failed_unit(&manager, UNIT_NAME)
+            .await
+            .map_err(bus_error)?;
         // Stopping an inactive or missing unit does not execute ExecStop. Clean up
         // a retained owned link through the same native path as dns-link down.
         stop_link(&connection).await?;
-        state::fs::remove_file_if_exists(path)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-        manager
-            .call::<_, _, ()>("Reload", &())
-            .await
-            .map_err(bus_error)
+        state::fs::remove_file_if_exists(path)?;
+        reload_units(&manager).await
     })
 }
 
-async fn dns_unit_job(manager: &Proxy<'_>, operation: &str) -> Result<(), PlatformError> {
+async fn dns_unit_job(manager: &Proxy<'_>, operation: &str) -> Result<()> {
     let result = within(&JOB_LIMIT, unit_job(manager, operation, UNIT_NAME))
         .await
         .ok_or_else(|| {
@@ -765,8 +653,11 @@ async fn dns_unit_job(manager: &Proxy<'_>, operation: &str) -> Result<(), Platfo
     }
 }
 
-fn write_unit(path: &Utf8Path, config: &ResolverConfig) -> Result<(), PlatformError> {
-    write_owned_unit(path, &render_unit(config))
+async fn reload_units(manager: &Proxy<'_>) -> Result<()> {
+    manager
+        .call::<_, _, ()>("Reload", &())
+        .await
+        .map_err(bus_error)
 }
 
 fn conflict() -> PlatformError {

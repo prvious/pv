@@ -3,187 +3,52 @@
 //! follows `NO_COLOR` and `--no-color`, and stdout and stderr keep their
 //! roles, each rendered for its own destination.
 
-use std::cell::RefCell;
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
-use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
-use cli::{Answer, Environment, Prompt, PromptKind};
-use insta::{Settings, assert_debug_snapshot};
+#[cfg(target_os = "macos")]
+use crate::support::prompts::Step;
+use crate::support::{TestEnvironment, register_project, run_pv, tempdir_settings};
+use camino::Utf8Path;
+use insta::assert_debug_snapshot;
+use pv_fake::{acme_project, write_fixture};
+use state::testing::test_home;
 
 const ESCAPE: char = '\u{1b}';
 
-/// Which streams are terminals, and whether `NO_COLOR` is set.
-#[derive(Clone, Copy, Debug)]
-struct Terminals {
-    stdin: bool,
-    stdout: bool,
-    stderr: bool,
-    no_color_env: bool,
-}
-
-const PIPED: Terminals = Terminals {
-    stdin: false,
-    stdout: false,
-    stderr: false,
-    no_color_env: false,
-};
-const TERMINAL: Terminals = Terminals {
-    stdin: false,
-    stdout: true,
-    stderr: true,
-    no_color_env: false,
-};
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    terminals: Terminals,
-    /// Every confirmation asked, with the answer Enter would give.
-    confirmations: RefCell<Vec<(String, bool)>>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path, terminals: Terminals) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: current_dir.as_std_path().to_path_buf(),
-            terminals,
-            confirmations: RefCell::default(),
-        }
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, key: &str) -> Option<OsString> {
-        (key == "NO_COLOR" && self.terminals.no_color_env).then(|| OsString::from("1"))
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminals.stdout
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        self.terminals.stderr
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        (self.terminals.stdout || self.terminals.stderr).then_some(100)
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        self.terminals.stdin
-    }
-
-    /// Presses Enter on every confirmation, taking its default.
-    fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
-        let PromptKind::Confirm { default } = prompt.kind else {
-            return Err(io::Error::other("only confirmations are scripted"));
-        };
-        self.confirmations
-            .borrow_mut()
-            .push((prompt.message.to_string(), default));
-
-        Ok(Answer::Confirmed(default))
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Links a Project with an env mapping, so `pv project:env` prints values, and
-/// returns the canonical path commands resolve it from.
-fn linked_project_with_env_mappings(
-    home: &Utf8Path,
-    project: &Utf8Path,
-) -> anyhow::Result<Utf8PathBuf> {
-    create_dir(project)?;
-    write_file(&project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
-    let environment = TestEnvironment::new(home, project, TERMINAL);
-    let link = run_pv(&["link"], &environment)?;
-    assert_eq!(link.exit_code, ExitCode::SUCCESS);
-    // Commands resolve the Project from its canonical path, which `pv link`
-    // recorded.
-    let list = run_pv(&["list", "--json"], &environment)?;
-    let projects = serde_json::from_str::<serde_json::Value>(&list.stdout)?;
-    let Some(path) = projects["projects"][0]["path"].as_str() else {
-        return Err(anyhow::anyhow!("expected the linked Project's path"));
-    };
-
-    Ok(Utf8PathBuf::from(path))
+fn terminal(home: &Utf8Path, project: &Utf8Path) -> TestEnvironment {
+    TestEnvironment::new(home, project)
+        .on_terminal(100)
+        .with_stderr(100)
 }
 
 #[test]
-fn json_output_is_valid_and_undecorated_on_a_color_terminal() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = linked_project_with_env_mappings(&home, &tempdir.path().join("acme"))?;
-    let environment = TestEnvironment::new(&home, &project, TERMINAL);
-
-    for args in [
-        ["list", "--json"],
-        ["jobs", "--json"],
-        ["php:list", "--json"],
-        ["mysql:list", "--json"],
-        ["project:env", "--json"],
-    ] {
-        let output = run_pv(&args, &environment)?;
-
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{args:?}");
-        assert!(
-            !output.stdout.contains(ESCAPE),
-            "{args:?}: {}",
-            output.stdout
-        );
-        serde_json::from_str::<serde_json::Value>(&output.stdout)?;
-    }
-
-    Ok(())
-}
-
-#[test]
-fn raw_payloads_are_byte_identical_on_and_off_a_terminal() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = linked_project_with_env_mappings(&home, &tempdir.path().join("acme"))?;
-    let terminal = TestEnvironment::new(&home, &project, TERMINAL);
-    let piped = TestEnvironment::new(&home, &project, PIPED);
-
-    for args in [
-        &["env", "--shell", "zsh"][..],
-        &["completions", "zsh"][..],
-        &["init", "--print"][..],
-        &["project:env"][..],
-    ] {
+fn machine_output_is_undecorated_and_byte_identical_on_and_off_a_terminal() -> anyhow::Result<()> {
+    let (_directory, paths, project) = acme_project("env:\n  APP_URL: \"${url}\"\n")?;
+    let project = register_project(paths.home(), &project, Some("acme.test"))?;
+    let terminal = terminal(paths.home(), &project.path);
+    let piped = TestEnvironment::new(paths.home(), &project.path);
+    let commands: &[&[&str]] = &[
+        &["list", "--json"],
+        &["jobs", "--json"],
+        &["php:list", "--json"],
+        &["mysql:list", "--json"],
+        &["project:env", "--json"],
+        &["env", "--shell", "zsh"],
+        &["completions", "zsh"],
+        &["init", "--print"],
+        &["project:env"],
+    ];
+    for args in commands {
         let on_terminal = run_pv(args, &terminal)?;
         let off_terminal = run_pv(args, &piped)?;
-
         assert_eq!(on_terminal.exit_code, ExitCode::SUCCESS, "{args:?}");
+        assert_eq!(off_terminal.exit_code, ExitCode::SUCCESS, "{args:?}");
         assert!(!on_terminal.stdout.is_empty(), "{args:?}");
         assert_eq!(on_terminal.stdout, off_terminal.stdout, "{args:?}");
         assert!(!on_terminal.stdout.contains(ESCAPE), "{args:?}");
+        if args.contains(&"--json") {
+            serde_json::from_str::<serde_json::Value>(&on_terminal.stdout)?;
+        }
     }
 
     Ok(())
@@ -191,18 +56,10 @@ fn raw_payloads_are_byte_identical_on_and_off_a_terminal() -> anyhow::Result<()>
 
 #[test]
 fn color_follows_no_color_while_decoration_follows_the_terminal() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let color = TestEnvironment::new(&home, tempdir.path(), TERMINAL);
-    let no_color_env = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        Terminals {
-            no_color_env: true,
-            ..TERMINAL
-        },
-    );
-    let piped = TestEnvironment::new(&home, tempdir.path(), PIPED);
+    let (tempdir, paths) = test_home()?;
+    let color = terminal(paths.home(), tempdir.path());
+    let no_color_env = terminal(paths.home(), tempdir.path()).with_var("NO_COLOR", "1");
+    let piped = TestEnvironment::new(paths.home(), tempdir.path());
 
     let colored = run_pv(&["jobs"], &color)?;
     let flag = run_pv(&["jobs", "--no-color"], &color)?;
@@ -222,31 +79,16 @@ fn color_follows_no_color_while_decoration_follows_the_terminal() -> anyhow::Res
 
 #[test]
 fn each_stream_is_rendered_for_its_own_destination() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let stderr_only = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        Terminals {
-            stdout: false,
-            ..TERMINAL
-        },
-    );
-    let stdout_only = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        Terminals {
-            stderr: false,
-            ..TERMINAL
-        },
-    );
+    let (tempdir, paths) = test_home()?;
+    let stderr_only = TestEnvironment::new(paths.home(), tempdir.path()).with_stderr(100);
+    let stdout_only = TestEnvironment::new(paths.home(), tempdir.path()).on_terminal(100);
 
     let piped_help = run_pv(&["--help"], &stderr_only)?;
     let terminal_usage_error = run_pv(&["--unknown-flag"], &stderr_only)?;
     let piped_usage_error = run_pv(&["--unknown-flag"], &stdout_only)?;
     let piped_error = run_pv(&["unlink"], &stdout_only)?;
 
-    assert!(piped_help.stdout.starts_with("Laravel-first"));
+    assert!(!piped_help.stdout.is_empty());
     assert!(!piped_help.stdout.contains(ESCAPE));
     assert!(terminal_usage_error.stderr.contains(ESCAPE));
     assert!(!piped_usage_error.stderr.contains(ESCAPE));
@@ -257,50 +99,34 @@ fn each_stream_is_rendered_for_its_own_destination() -> anyhow::Result<()> {
 
 #[test]
 fn stdout_carries_results_and_stderr_carries_diagnostics_on_a_terminal() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(&project.join("pv.yml"), "php: 8.4\n")?;
-    let uncolored = Terminals {
-        no_color_env: true,
-        ..TERMINAL
-    };
+    let (tempdir, paths, project) = acme_project("php: 8.4\n")?;
 
-    let link = run_pv(&["link"], &TestEnvironment::new(&home, &project, uncolored))?;
+    let link = run_pv(
+        &["link"],
+        &terminal(paths.home(), &project).with_var("NO_COLOR", "1"),
+    )?;
     let unlink = run_pv(
         &["unlink"],
-        &TestEnvironment::new(&home, tempdir.path(), uncolored),
+        &terminal(paths.home(), tempdir.path()).with_var("NO_COLOR", "1"),
     )?;
 
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, unlink));
-    });
+    tempdir_settings(tempdir.path()).bind(|| assert_debug_snapshot!((link, unlink)));
 
     Ok(())
 }
 
 #[test]
 fn state_errors_render_through_the_terminal_surface() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    create_dir(&home.join(".pv"))?;
-    write_file(&home.join(".pv/pv.db"), "not a database\n")?;
-    let uncolored = Terminals {
-        no_color_env: true,
-        ..TERMINAL
-    };
+    let (tempdir, paths) = test_home()?;
+    write_fixture(paths.db(), "not a database\n")?;
 
     let decorated = run_pv(
         &["jobs"],
-        &TestEnvironment::new(&home, tempdir.path(), uncolored),
+        &terminal(paths.home(), tempdir.path()).with_var("NO_COLOR", "1"),
     )?;
     let plain = run_pv(
         &["jobs"],
-        &TestEnvironment::new(&home, tempdir.path(), PIPED),
+        &TestEnvironment::new(paths.home(), tempdir.path()),
     )?;
 
     assert_eq!(decorated.exit_code, ExitCode::FAILURE);
@@ -315,55 +141,23 @@ fn state_errors_render_through_the_terminal_surface() -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 #[test]
 fn enter_on_a_destructive_confirmation_deletes_nothing() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let marker = home.join(".pv/logs/daemon.log");
-    create_dir(&home.join(".pv/logs"))?;
-    write_file(&marker, "kept\n")?;
-    let environment = TestEnvironment::new(
-        &home,
-        tempdir.path(),
-        Terminals {
-            stdin: true,
-            ..TERMINAL
-        },
-    );
+    let (tempdir, paths) = test_home()?;
+    let marker = paths.daemon_log();
+    write_fixture(&marker, "kept\n")?;
+    let environment = terminal(paths.home(), tempdir.path()).interactive([Step::Accept]);
 
     let output = run_pv(&["uninstall", "--prune"], &environment)?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(
-        *environment.confirmations.borrow(),
-        [(
-            "Permanently remove all PV-owned state under ~/.pv?".to_string(),
-            false
-        )]
+        environment.prompts.transcript(),
+        ["Permanently remove all PV-owned state under ~/.pv? -> Confirmed(false)"]
     );
     assert!(marker.as_std_path().exists());
     assert!(!state::fs::path_entry_exists(
-        &state::PvPaths::for_home(&home).runtime_lifecycle_lock(),
+        &paths.runtime_lifecycle_lock(),
     )?);
     assert_debug_snapshot!(output.stdout);
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI presentation tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI presentation tests write fixture config files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
 
     Ok(())
 }

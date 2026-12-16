@@ -1,0 +1,64 @@
+---
+source: crates/daemon/src/structured_log.rs
+expression: "serde_json::to_string_pretty(&events)?"
+---
+[
+  {
+    "artifact_count": 3,
+    "elapsed_ms": 12,
+    "event": "reconciliation_phase_completed",
+    "job_id": "job_1",
+    "kind": "reconcile",
+    "level": "info",
+    "message": "reconciliation phase completed",
+    "outcome": "succeeded",
+    "phase": "manifest",
+    "scope": "system",
+    "subject": "artifact_manifest",
+    "target": "reconciliation",
+    "timestamp": "<timestamp>"
+  },
+  {
+    "artifact_count": 1,
+    "elapsed_ms": 0,
+    "event": "reconciliation_phase_completed",
+    "job_id": "job_1",
+    "kind": "reconcile",
+    "level": "info",
+    "message": "reconciliation phase completed",
+    "outcome": "succeeded",
+    "phase": "download",
+    "scope": "system",
+    "subject": "php:8.5",
+    "target": "reconciliation",
+    "timestamp": "<timestamp>"
+  },
+  {
+    "elapsed_ms": 0,
+    "event": "reconciliation_phase_completed",
+    "job_id": "job_1",
+    "kind": "reconcile",
+    "level": "info",
+    "message": "reconciliation phase completed",
+    "outcome": "failed",
+    "phase": "install",
+    "scope": "system",
+    "subject": "php:8.5",
+    "target": "reconciliation",
+    "timestamp": "<timestamp>"
+  },
+  {
+    "elapsed_ms": 3,
+    "event": "reconciliation_phase_completed",
+    "job_id": "job_2",
+    "kind": "update",
+    "level": "info",
+    "message": "reconciliation phase completed",
+    "outcome": "succeeded",
+    "phase": "finalization",
+    "scope": "system",
+    "subject": "job",
+    "target": "reconciliation",
+    "timestamp": "<timestamp>"
+  }
+]

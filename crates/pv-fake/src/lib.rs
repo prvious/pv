@@ -5,71 +5,147 @@
 //! `<executable>.pv-fake.events.jsonl`, and exits when the test process that installed it dies.
 
 use std::io::{self, Write};
-use std::net::SocketAddr;
-use std::process::ExitCode;
-#[cfg(unix)]
+use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::time::Duration;
 
-#[cfg(unix)]
-use camino::Utf8Path;
-use camino::Utf8PathBuf;
-#[cfg(unix)]
-use platform::clock;
+use bytes::Bytes;
+use camino::{Utf8Path, Utf8PathBuf};
+use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::{Response, StatusCode};
+use platform::clock::{self, real};
+use rustix::process::{Pid, kill_process};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 use tokio::net::{TcpListener, TcpStream};
 
-#[cfg(unix)]
 mod events;
-#[cfg(unix)]
 mod fake;
-#[cfg(unix)]
 pub mod file_events;
-#[cfg(unix)]
 mod gateway;
-#[cfg(unix)]
 mod install;
-#[cfg(unix)]
 mod lifeline;
-#[cfg(unix)]
 mod mailpit;
-#[cfg(unix)]
 mod mysql;
 mod port;
-#[cfg(unix)]
 mod postgres;
-#[cfg(unix)]
 mod redis;
-#[cfg(unix)]
 mod rustfs;
-#[cfg(unix)]
 mod tcp_holder;
 
-#[cfg(unix)]
 pub use events::{Event, EventKind};
-#[cfg(unix)]
-pub use gateway::write_gateway_control;
-#[cfg(unix)]
+pub use gateway::{GatewayRequest, gateway_requests, write_gateway_control};
 pub use install::{
-    InstalledFake, binary, example_binary, install, install_monitor, install_with,
-    install_with_settings, lifeline_fd, real_artifact_manifest_url, seed_local_ca, write_fixture,
+    InstalledFake, acme_project, binary, example_binary, install, install_monitor, install_with,
+    install_with_settings, laravel_project, lifeline_fd, register_worktree, seed_local_ca,
+    write_fixture,
 };
-pub use port::{port, ports, seed_dns_port};
+pub use lifeline::Lifeline;
+pub use port::{port, ports, seed_dns_port, seed_resource_port};
+pub use rustix::process::Signal;
+pub use tcp_holder::{TcpHolder, TcpHolderConfig};
+
+/// Return the fixture result after cleanup, keeping both errors if both failed.
+pub fn propagate_after_cleanup<T>(
+    result: anyhow::Result<T>,
+    cleanup: anyhow::Result<()>,
+) -> anyhow::Result<T> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("fixture cleanup also failed: {cleanup:#}")))
+        }
+    }
+}
+
+/// A direct child of a test. Kill and reap it even when the test returns early.
+pub struct ChildGuard(pub Child);
+
+impl ChildGuard {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the guard owns this test child until it is reaped"
+    )]
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        command.spawn().map(Self)
+    }
+
+    pub fn signal(&mut self, signal: Signal) -> anyhow::Result<()> {
+        // The PID can be reused as soon as this child is reaped.
+        anyhow::ensure!(self.0.try_wait()?.is_none(), "child already exited");
+        kill_process(Pid::from_child(&self.0), signal)?;
+        Ok(())
+    }
+
+    pub fn wait_for_exit(&mut self, timeout: Duration) -> anyhow::Result<ExitStatus> {
+        let deadline = real::now() + timeout;
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            anyhow::ensure!(
+                real::now() < deadline,
+                "child {} did not exit in {timeout:?}",
+                self.0.id()
+            );
+            clock::poll_blocking(Duration::from_millis(10));
+        }
+    }
+
+    /// Check for exit before reading events so we still see the child's final write.
+    pub fn wait_for_event<T>(
+        &mut self,
+        fake: &InstalledFake,
+        mut find: impl FnMut(&EventKind) -> Option<T>,
+    ) -> anyhow::Result<T> {
+        let deadline = real::now() + Duration::from_secs(5);
+        loop {
+            let status = self.0.try_wait()?;
+            let events = fake.events()?;
+            if let Some(found) = events.iter().find_map(|event| find(&event.kind)) {
+                return Ok(found);
+            }
+            anyhow::ensure!(
+                status.is_none() && real::now() < deadline,
+                "fake {} did not record the expected event; status {status:?}, events {events:?}",
+                fake.executable()
+            );
+            clock::poll_blocking(Duration::from_millis(10));
+        }
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        if self.0.try_wait()?.is_none() {
+            self.0.kill()?;
+            self.0.wait()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            let _write_result = writeln!(
+                io::stderr(),
+                "child {} cleanup failed: {error}",
+                self.0.id()
+            );
+            let _kill_result = self.0.kill();
+            let _wait_result = self.0.wait();
+        }
+    }
+}
 
 /// The argument a fake starts its descendant with, followed by the descendant's parent pipe.
-#[cfg(unix)]
 const DESCENDANT_FLAG: &str = "--pv-fake-descendant";
 
 /// Identifies this pv-fake build; see `build.rs`.
-#[cfg(unix)]
 const BUILD_ID: &str = env!("PV_FAKE_BUILD_ID");
 
-#[cfg(unix)]
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Accepts a service listener's next connection. A failed accept, such as `EMFILE` under load, is
 /// retried after a short delay, so the listener keeps serving.
-#[cfg(unix)]
 async fn accept(listener: &TcpListener) -> TcpStream {
     loop {
         if let Ok((stream, _address)) = listener.accept().await {
@@ -79,8 +155,22 @@ async fn accept(listener: &TcpListener) -> TcpStream {
     }
 }
 
+fn response<B: From<Bytes>>(
+    status: StatusCode,
+    content_type: Option<&'static str>,
+    body: impl Into<Bytes>,
+) -> Response<B> {
+    let mut response = Response::new(B::from(body.into()));
+    *response.status_mut() = status;
+    if let Some(content_type) = content_type {
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    }
+    response
+}
+
 /// A scenario file: the scenario plus the pv-fake build that wrote it.
-#[cfg(unix)]
 #[derive(Deserialize, Serialize)]
 struct ScenarioFile<S> {
     build_id: String,
@@ -98,29 +188,33 @@ pub struct Scenario {
     pub settings: FakeSettings,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MailpitAfterResponse {
+    #[default]
+    Serve,
+    Unavailable,
+    Exit,
+}
+
 /// Behavior a test chooses on top of its persona. The default is the recorded behavior.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FakeSettings {
     /// Pauses the fake before starting its persona, including before it binds any ports.
-    pub start_pause: Option<Pause>,
+    pub start_hold_until: Option<Utf8PathBuf>,
     /// Which listeners a Gateway persona's `run` opens.
     pub gateway_listeners: GatewayListeners,
     /// Pauses a Gateway persona's `validate` before it checks the config.
-    pub validate_pause: Option<Pause>,
+    pub validate_hold_until: Option<Utf8PathBuf>,
     /// Makes a Gateway persona's `validate` exit with this code instead of checking the config.
     pub validate_exit_code: Option<u8>,
-    /// Pauses a Gateway persona's `run` after its HTTP and HTTPS ports open and before its admin
-    /// socket does.
-    pub run_pause: Option<Pause>,
     /// Starts one child process in the fake's process group, as runtimes start workers. It exits
     /// when the fake does.
     pub descendant: bool,
     /// Makes the descendant hold this much resident memory, so its exit takes long enough to
     /// overlap a stop that starts once the fake itself has exited.
     pub descendant_resident_mib: u32,
-    /// Makes a `pv_fake_mailpit` persona exit 0 once it has answered its first HTTP request, for
-    /// tests of runtimes that exit after becoming ready.
-    pub exit_after_first_http_response: bool,
+    /// Changes how Mailpit behaves after its first dashboard probe.
+    pub mailpit_after_response: MailpitAfterResponse,
     /// Makes a `rustfs` persona expect a different secret key than the one it was started with,
     /// so every signed request fails with `SignatureDoesNotMatch`, as a real key mismatch does.
     pub rustfs_reject_credentials: bool,
@@ -132,22 +226,6 @@ pub struct FakeSettings {
     pub postgres_ignore_sigquit: bool,
     /// Socket options and address for the TCP holder persona.
     pub tcp_holder: Option<TcpHolderConfig>,
-}
-
-/// A TCP socket held by a separate process for port-availability acceptance tests.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TcpHolderConfig {
-    pub address: SocketAddr,
-    pub reuse_address: bool,
-    pub reuse_port: bool,
-    pub ipv6_only: bool,
-    pub listen: bool,
-}
-
-/// Holds a fake at a known point, recording a `held` event, until a test creates `until`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Pause {
-    pub until: Utf8PathBuf,
 }
 
 /// The listeners a Gateway persona opens, for tests of runtimes that never become ready.
@@ -180,9 +258,6 @@ pub enum Persona {
     RedisServer,
     /// Mailpit's real command line: the SMTP greeting and the dashboard routes.
     Mailpit,
-    /// `pv-fake-mailpit <smtp port> <dashboard port>`, the program PV's test-only fake Mailpit
-    /// adapter starts: the SMTP greeting and `GET /ready`.
-    PvFakeMailpit,
     /// `rustfs --address <address> --console-address <address> <data dir>`: `/health` and the S3
     /// operations PV uses, signed with the keys from the environment.
     Rustfs,
@@ -200,12 +275,7 @@ pub enum Persona {
 
 /// Entry point shared by the `pv-fake` binary and the daemon's `pv-fake` example.
 pub fn main() -> ExitCode {
-    #[cfg(unix)]
-    let result = fake::run();
-    #[cfg(not(unix))]
-    let result: anyhow::Result<ExitCode> = Err(anyhow::anyhow!("pv-fake only runs on Unix"));
-
-    match result {
+    match fake::run() {
         Ok(code) => code,
         Err(error) => {
             let _write_result = writeln!(io::stderr(), "pv-fake: {error:#}");
@@ -214,12 +284,10 @@ pub fn main() -> ExitCode {
     }
 }
 
-#[cfg(unix)]
 fn scenario_path(executable: &Utf8Path) -> Utf8PathBuf {
     Utf8PathBuf::from(format!("{executable}.pv-fake.json"))
 }
 
-#[cfg(unix)]
 fn events_path(executable: &Utf8Path) -> Utf8PathBuf {
     Utf8PathBuf::from(format!("{executable}.pv-fake.events.jsonl"))
 }

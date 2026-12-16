@@ -5,19 +5,20 @@ use std::time::{Duration, Instant};
 use camino::Utf8Path;
 use config::ProjectConfigFile;
 use futures_util::{StreamExt, stream};
-use platform::clock::{self, Elapsed, Limit};
+use platform::clock::{self, Limit};
 use state::{
-    Database, ManagedResourceDesiredState, PortOwner, ProjectMode, PvPaths, RuntimeObservedStatus,
-    RuntimeSubject,
+    Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PortAssignment, ProjectMode,
+    ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
 };
 
-use crate::DaemonError;
+use crate::ReadinessCheck;
+use crate::Result;
 use crate::gateway::{gateway_readiness_check, worker_readiness_check};
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::{ManagedResourceReadiness, ManagedResourceRuntimeCatalog};
+use crate::managed_resources::RuntimeCatalog;
 use crate::project_env::{project_tls_artifact_exists, project_tls_files_are_current};
 use crate::reconciliation::ReconciliationScope;
-use crate::supervisor::{ProcessSupervisor, ReadinessCheck, probe_readiness_once};
+use crate::supervisor;
 
 pub(crate) const RUNTIME_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 /// The daemon's wait until its next health scan: the 30 s interval, or a sooner recovery retry
@@ -37,10 +38,18 @@ const RUNTIME_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(15),
 ];
 
+#[derive(Default)]
 pub(crate) struct RuntimeHealthScan {
+    /// Sorted by subject so recovery can drop obsolete entries without building a second index.
     observations: Vec<RuntimeHealthObservation>,
     pub(crate) maintenance_scopes: Vec<ReconciliationScope>,
     pub(crate) errors: Vec<RuntimeHealthScanError>,
+}
+
+impl RuntimeHealthScan {
+    fn unhealthy(&self) -> impl Iterator<Item = &RuntimeHealthObservation> {
+        self.observations.iter().filter(|entry| !entry.healthy)
+    }
 }
 
 struct RuntimeHealthObservation {
@@ -58,15 +67,7 @@ pub(crate) struct RuntimeHealthScanError {
 struct DesiredRuntimeProbe {
     subject: RuntimeSubject,
     scopes: BTreeSet<ReconciliationScope>,
-    current: bool,
-    error: Option<String>,
-    readiness: Option<RuntimeReadinessProbe>,
-}
-
-enum RuntimeReadinessProbe {
-    Gateway { http_port: u16, https_port: u16 },
-    Worker(Box<ReadinessCheck>),
-    Resource(Box<ManagedResourceReadiness>),
+    readiness: std::result::Result<Option<Box<ReadinessCheck>>, String>,
 }
 
 /// Schedules three quick recovery attempts before returning to the periodic scan cadence.
@@ -87,35 +88,27 @@ impl RuntimeRecoveryBackoff {
         now: Instant,
         scan: &RuntimeHealthScan,
     ) -> BTreeSet<ReconciliationScope> {
-        let desired_subjects = scan
-            .observations
-            .iter()
-            .map(|observation| observation.subject.clone())
-            .collect::<BTreeSet<_>>();
-        self.entries
-            .retain(|subject, _entry| desired_subjects.contains(subject));
-
+        self.entries.retain(|subject, _| {
+            scan.observations
+                .binary_search_by(|current| current.subject.cmp(subject))
+                .is_ok()
+        });
         let mut scopes = BTreeSet::new();
-        for observation in &scan.observations {
-            if observation.healthy {
-                if let Some(entry) = self.entries.get_mut(&observation.subject) {
-                    entry.healthy_since.get_or_insert(now);
-                }
-                continue;
-            }
-
+        for observation in scan.unhealthy() {
             let entry = self
                 .entries
                 .entry(observation.subject.clone())
-                .or_insert_with(|| RuntimeRecoveryEntry::after_failure(now, 0));
+                .or_insert_with(|| RuntimeRecoveryEntry {
+                    attempts: 0,
+                    next_attempt: now + runtime_retry_delay(0),
+                    healthy_since: None,
+                });
             if entry.healthy_since.take().is_some() {
                 entry.next_attempt = now + runtime_retry_delay(entry.attempts);
             }
-            if now < entry.next_attempt {
-                continue;
-            }
-
-            if let Some(scope) = observation.scopes.iter().next() {
+            if entry.next_attempt <= now
+                && let Some(scope) = observation.scopes.first()
+            {
                 scopes.insert(scope.clone());
             }
         }
@@ -133,18 +126,15 @@ impl RuntimeRecoveryBackoff {
         paths: &PvPaths,
         scan: &RuntimeHealthScan,
         now: Instant,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let mut reset_subjects = Vec::new();
         for observation in &scan.observations {
-            if !observation.healthy {
-                continue;
-            }
-            let Some(entry) = self.entries.get_mut(&observation.subject) else {
-                continue;
-            };
-            let healthy_since = *entry.healthy_since.get_or_insert(now);
-            if now.duration_since(healthy_since) >= HEALTHY_RESET_INTERVAL {
-                reset_subjects.push(observation.subject.clone());
+            if observation.healthy
+                && let Some(entry) = self.entries.get_mut(&observation.subject)
+                && now.duration_since(*entry.healthy_since.get_or_insert(now))
+                    >= HEALTHY_RESET_INTERVAL
+            {
+                reset_subjects.push(&observation.subject);
             }
         }
         if reset_subjects.is_empty() {
@@ -153,13 +143,8 @@ impl RuntimeRecoveryBackoff {
 
         let mut database = Database::open(paths)?;
         let observed_states = database.runtime_observed_states()?;
-        for subject in &reset_subjects {
-            let exhausted = observed_states.iter().any(|observed| {
-                observed.subject == *subject
-                    && observed.status == RuntimeObservedStatus::Failed
-                    && observed.message.as_deref() == Some(RUNTIME_RECOVERY_EXHAUSTED)
-            });
-            if exhausted {
+        for &subject in &reset_subjects {
+            if subject.failure_message(&observed_states) == Some(RUNTIME_RECOVERY_EXHAUSTED) {
                 database.record_runtime_observed_snapshot(
                     subject.clone(),
                     RuntimeObservedStatus::Running,
@@ -168,7 +153,7 @@ impl RuntimeRecoveryBackoff {
             }
         }
         for subject in reset_subjects {
-            self.entries.remove(&subject);
+            self.entries.remove(subject);
         }
 
         Ok(())
@@ -180,17 +165,12 @@ impl RuntimeRecoveryBackoff {
         scan: &RuntimeHealthScan,
         scope: &ReconciliationScope,
     ) {
-        for observation in &scan.observations {
-            if observation.healthy || !observation.scopes.contains(scope) {
-                continue;
-            }
-            if let Some(entry) = self.entries.get_mut(&observation.subject)
+        for observation in scan.unhealthy() {
+            if observation.scopes.contains(scope)
+                && let Some(entry) = self.entries.get_mut(&observation.subject)
                 && entry.next_attempt <= now
             {
-                entry.attempts = entry
-                    .attempts
-                    .saturating_add(1)
-                    .min(RUNTIME_RETRY_DELAYS.len());
+                entry.attempts = (entry.attempts + 1).min(RUNTIME_RETRY_DELAYS.len());
                 entry.next_attempt = now + runtime_retry_delay(entry.attempts);
             }
         }
@@ -200,37 +180,31 @@ impl RuntimeRecoveryBackoff {
         &self,
         paths: &PvPaths,
         scan: &RuntimeHealthScan,
-    ) -> Result<(), DaemonError> {
-        let subjects = scan
-            .observations
-            .iter()
-            .filter(|observation| !observation.healthy)
-            .filter_map(|observation| {
+    ) -> Result<()> {
+        let mut subjects = scan
+            .unhealthy()
+            .map(|observation| &observation.subject)
+            .filter(|subject| {
                 self.entries
-                    .get(&observation.subject)
-                    .filter(|entry| entry.attempts >= RUNTIME_RETRY_DELAYS.len())
-                    .map(|_entry| observation.subject.clone())
+                    .get(*subject)
+                    .is_some_and(|entry| entry.attempts >= RUNTIME_RETRY_DELAYS.len())
             })
-            .collect::<Vec<_>>();
-        if subjects.is_empty() {
+            .peekable();
+        if subjects.peek().is_none() {
             return Ok(());
         }
 
         let mut database = Database::open(paths)?;
         let observed_states = database.runtime_observed_states()?;
         for subject in subjects {
-            if observed_states.iter().any(|observed| {
-                observed.subject == subject
-                    && observed.status == RuntimeObservedStatus::Failed
-                    && observed
-                        .message
-                        .as_ref()
-                        .is_some_and(|message| !message.is_empty())
-            }) {
+            if subject
+                .failure_message(&observed_states)
+                .is_some_and(|message| !message.is_empty())
+            {
                 continue;
             }
             database.record_runtime_observed_snapshot(
-                subject,
+                subject.clone(),
                 RuntimeObservedStatus::Failed,
                 Some(RUNTIME_RECOVERY_EXHAUSTED),
             )?;
@@ -255,16 +229,6 @@ impl RuntimeRecoveryBackoff {
     }
 }
 
-impl RuntimeRecoveryEntry {
-    fn after_failure(now: Instant, attempts: usize) -> Self {
-        Self {
-            attempts,
-            next_attempt: now + runtime_retry_delay(attempts),
-            healthy_since: None,
-        }
-    }
-}
-
 fn runtime_retry_delay(attempts: usize) -> Duration {
     RUNTIME_RETRY_DELAYS
         .get(attempts)
@@ -276,113 +240,75 @@ fn runtime_retry_delay(attempts: usize) -> Duration {
 /// listeners.
 pub(crate) async fn scan_runtime_health(
     paths: PvPaths,
-    runtime_catalog: Option<Arc<ManagedResourceRuntimeCatalog>>,
-    hooks: Option<DaemonHooks>,
+    runtime_catalog: Arc<RuntimeCatalog>,
+    hooks: Option<Arc<DaemonHooks>>,
     gateway_ports: (u16, u16),
-) -> Result<RuntimeHealthScan, DaemonError> {
-    let runtime_catalog = match runtime_catalog {
-        Some(runtime_catalog) => runtime_catalog,
-        None => Arc::new(ManagedResourceRuntimeCatalog::production()?),
-    };
-    let collect_paths = paths.clone();
-    let collect_catalog = Arc::clone(&runtime_catalog);
-    let collected = tokio::task::spawn_blocking(move || {
-        collect_runtime_health_probes(
-            &collect_paths,
-            &collect_catalog,
-            hooks.as_ref(),
-            gateway_ports,
-        )
+) -> Result<RuntimeHealthScan> {
+    let (probes, mut scan) = tokio::task::spawn_blocking(move || {
+        collect_runtime_health_probes(&paths, &runtime_catalog, hooks.as_deref(), gateway_ports)
     })
     .await??;
-    let inspected = stream::iter(collected.probes)
-        .map(|probe| inspect_runtime_probe(paths.clone(), probe))
-        .buffer_unordered(RUNTIME_HEALTH_PROBE_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-    let mut errors = collected.errors;
-    let mut observations = Vec::with_capacity(inspected.len());
-    for (observation, error) in inspected {
-        if let Some(error) = error {
-            errors.push(error);
-        }
-        observations.push(observation);
+    scan.observations.reserve(probes.len());
+    let mut inspected = stream::iter(probes)
+        .map(inspect_runtime_probe)
+        .buffer_unordered(RUNTIME_HEALTH_PROBE_CONCURRENCY);
+    while let Some((observation, error)) = inspected.next().await {
+        scan.errors.extend(error);
+        scan.observations.push(observation);
     }
-    observations.sort_by(|left, right| left.subject.cmp(&right.subject));
-
-    Ok(RuntimeHealthScan {
-        observations,
-        maintenance_scopes: collected.maintenance_scopes,
-        errors,
-    })
-}
-
-struct CollectedRuntimeHealth {
-    probes: Vec<DesiredRuntimeProbe>,
-    maintenance_scopes: Vec<ReconciliationScope>,
-    errors: Vec<RuntimeHealthScanError>,
+    scan.observations
+        .sort_by(|left, right| left.subject.cmp(&right.subject));
+    Ok(scan)
 }
 
 fn collect_runtime_health_probes(
     paths: &PvPaths,
-    runtime_catalog: &ManagedResourceRuntimeCatalog,
+    runtime_catalog: &RuntimeCatalog,
     hooks: Option<&DaemonHooks>,
     (gateway_http_port, gateway_https_port): (u16, u16),
-) -> Result<CollectedRuntimeHealth, DaemonError> {
+) -> Result<(Vec<DesiredRuntimeProbe>, RuntimeHealthScan)> {
     let Some(database) = Database::open_read_only(paths)? else {
-        return Ok(CollectedRuntimeHealth {
-            probes: Vec::new(),
-            maintenance_scopes: Vec::new(),
-            errors: Vec::new(),
-        });
+        return Ok(Default::default());
     };
     let assignments = database.assigned_ports()?;
     let tracks = database.managed_resource_tracks()?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let mut probes = Vec::new();
 
-    if let Some(caddy) = tracks.iter().find(|track| {
-        track.resource_name == "caddy"
-            && track.track == "2"
-            && track.desired_state == ManagedResourceDesiredState::Installed
-            && track.installed_version.is_some()
-            && track.current_artifact_path.is_some()
-    }) {
-        let readiness = Some(RuntimeReadinessProbe::Gateway {
-            http_port: gateway_http_port,
-            https_port: gateway_https_port,
-        });
-        let scope = ReconciliationScope::resource("caddy", "2")?;
-        let (current, error) = recorded_runtime_is_current(
-            &supervisor,
-            &paths.gateway_runtime_metadata(),
-            caddy.current_artifact_path.as_deref(),
-            true,
+    if let Some(caddy) = ManagedResourceTrackRecord::installed(&tracks, "caddy", "2") {
+        let readiness = gateway_readiness_check(
+            gateway_http_port,
+            gateway_https_port,
+            &paths.ca_certificate(),
         );
+        let scope = ReconciliationScope::resource("caddy", "2")?;
         probes.push(DesiredRuntimeProbe {
             subject: RuntimeSubject::Gateway,
-            scopes: [scope].into_iter().collect(),
-            current,
-            error,
-            readiness,
+            scopes: BTreeSet::from([scope]),
+            readiness: recorded_readiness(
+                paths,
+                &paths.gateway_runtime_metadata(),
+                caddy.current_artifact_path.as_deref(),
+                true,
+                Ok(Some(readiness)),
+            ),
         });
     }
 
-    let mut projects_by_runtime = BTreeMap::<String, (String, BTreeSet<_>)>::new();
-    let held_project_ids = database.held_project_ids()?;
-    for project in database.projects()? {
+    let mut projects_by_runtime = BTreeMap::<String, (&str, BTreeSet<_>)>::new();
+    let projects = database.projects()?;
+    for project in &projects {
         if project.mode == ProjectMode::Served
             && project.proxy_port.is_none()
-            && !held_project_ids.contains(&project.id)
+            && !project.is_held()
             && let Some(track) = &project.php_runtime.track
         {
             let runtime_key =
                 state::php_runtime_key(track, &project.php_runtime.loaded_extensions)?;
             projects_by_runtime
                 .entry(runtime_key)
-                .or_insert_with(|| (track.clone(), BTreeSet::new()))
+                .or_insert_with(|| (track, BTreeSet::new()))
                 .1
-                .insert(ReconciliationScope::project(project.id)?);
+                .insert(ReconciliationScope::project(&project.id)?);
         }
     }
     for (runtime_key, (php_track, scopes)) in projects_by_runtime {
@@ -390,38 +316,24 @@ fn collect_runtime_health_probes(
         // targeted Project reconciliation, so health recovery must not keep retrying it.
         // Existing installation failure diagnostics stay authoritative until an explicit
         // installing path records the artifact.
-        let Some(artifact_root) = tracks
-            .iter()
-            .find(|track| {
-                track.resource_name == "frankenphp"
-                    && track.track == php_track
-                    && track.desired_state == ManagedResourceDesiredState::Installed
-            })
-            .and_then(|track| track.current_artifact_path.as_deref())
+        let Some(artifact_root) =
+            ManagedResourceTrackRecord::find(&tracks, "frankenphp", php_track)
+                .filter(|track| track.desired_state == ManagedResourceDesiredState::Installed)
+                .and_then(|track| track.current_artifact_path.as_deref())
         else {
             continue;
         };
-        let port = assignments
-            .iter()
-            .find_map(|assignment| match &assignment.owner {
-                PortOwner::PhpWorker { php_runtime_key } if php_runtime_key == &runtime_key => {
-                    Some(assignment.port)
-                }
-                _ => None,
-            });
-        let (current, error) = recorded_runtime_is_current(
-            &supervisor,
-            &paths.worker_runtime_metadata(&runtime_key),
-            Some(artifact_root),
-            true,
-        );
+        let port = PortAssignment::worker_port(&assignments, &runtime_key);
         probes.push(DesiredRuntimeProbe {
-            subject: php_runtime_subject(&runtime_key),
+            subject: RuntimeSubject::php_worker(&runtime_key),
             scopes,
-            current,
-            error,
-            readiness: port
-                .map(|port| RuntimeReadinessProbe::Worker(Box::new(worker_readiness_check(port)))),
+            readiness: recorded_readiness(
+                paths,
+                &paths.worker_runtime_metadata(&runtime_key),
+                Some(artifact_root),
+                true,
+                Ok(port.map(worker_readiness_check)),
+            ),
         });
     }
 
@@ -432,185 +344,131 @@ fn collect_runtime_health_probes(
         {
             continue;
         }
-        let health_probe = runtime_catalog.persisted_health_probe(paths, &track, &assignments);
-        let (readiness, readiness_error) = match health_probe {
-            Ok(Some(health_probe)) => (
-                Some(RuntimeReadinessProbe::Resource(Box::new(health_probe))),
-                None,
-            ),
-            Ok(None) => (None, None),
-            Err(error) => (None, Some(error.to_string())),
-        };
-        let (current, ownership_error) = recorded_runtime_is_current(
-            &supervisor,
+        let readiness = recorded_readiness(
+            paths,
             &paths.resource_runtime_metadata(&track.resource_name, &track.track),
             track.current_artifact_path.as_deref(),
             false,
+            runtime_catalog.persisted_health_probe(paths, &track, &assignments),
         );
         let scope = ReconciliationScope::resource(&track.resource_name, &track.track)?;
         probes.push(DesiredRuntimeProbe {
-            subject: RuntimeSubject::Resource {
-                name: track.resource_name.clone(),
-                track: track.track.clone(),
-            },
-            scopes: [scope].into_iter().collect(),
-            current,
-            error: ownership_error.or(readiness_error),
+            subject: RuntimeSubject::resource(track.resource_name, track.track),
+            scopes: BTreeSet::from([scope]),
             readiness,
         });
     }
     probes.sort_by(|left, right| left.subject.cmp(&right.subject));
 
-    let (mut maintenance_scopes, mut errors) = match collect_project_tls_health(paths, &database) {
-        Ok(health) => (health.scopes, health.errors),
-        Err(error) => (
-            Vec::new(),
-            vec![RuntimeHealthScanError {
+    let mut scan =
+        collect_project_tls_health(paths, &projects).unwrap_or_else(|error| RuntimeHealthScan {
+            errors: vec![RuntimeHealthScanError {
                 subject: "project_tls".to_owned(),
                 scope: "projects".to_owned(),
                 error: error.to_string(),
             }],
-        ),
-    };
+            ..Default::default()
+        });
     // System reconciliation writes discovery observations and applies changes. A change that failed
     // in the last discovery run waits for something it depends on to change, or for another run.
-    match crate::worktrees::plan_worktree_changes_with_hooks(&database, hooks) {
+    match crate::worktrees::plan_worktree_changes(&database, &projects, hooks) {
         Ok(plan) => {
             if !plan.discovery_updates.is_empty()
-                || plan.changes.iter().any(|change| {
-                    !hooks.is_some_and(|hooks| {
-                        hooks.worktree_change_failed(&crate::worktrees::change_attempt(change))
-                    })
-                })
+                || plan
+                    .changes
+                    .iter()
+                    .any(|change| hooks.is_none_or(|hooks| !hooks.worktree_change_failed(change)))
             {
-                maintenance_scopes.push(ReconciliationScope::System);
+                scan.maintenance_scopes.push(ReconciliationScope::System);
             }
-            errors.extend(plan.source_errors.into_iter().map(|(project_id, error)| {
-                RuntimeHealthScanError {
-                    subject: "worktrees".to_owned(),
-                    scope: format!("project:{project_id}"),
-                    error: error.to_string(),
-                }
-            }));
+            scan.errors
+                .extend(plan.source_errors.into_iter().map(|(project_id, error)| {
+                    RuntimeHealthScanError {
+                        subject: "worktrees".to_owned(),
+                        scope: format!("project:{project_id}"),
+                        error: error.to_string(),
+                    }
+                }));
         }
-        Err(error) => errors.push(RuntimeHealthScanError {
+        Err(error) => scan.errors.push(RuntimeHealthScanError {
             subject: "worktrees".to_owned(),
             scope: "system".to_owned(),
             error: error.to_string(),
         }),
     }
 
-    Ok(CollectedRuntimeHealth {
-        probes,
-        maintenance_scopes,
-        errors,
-    })
+    Ok((probes, scan))
 }
 
-struct ProjectTlsHealth {
-    scopes: Vec<ReconciliationScope>,
-    errors: Vec<RuntimeHealthScanError>,
-}
-
-#[cfg(test)]
-pub(crate) fn collect_project_tls_health_scopes(
+pub(crate) fn collect_project_tls_health(
     paths: &PvPaths,
-    database: &Database,
-) -> Result<Vec<ReconciliationScope>, DaemonError> {
-    Ok(collect_project_tls_health(paths, database)?.scopes)
-}
-
-fn collect_project_tls_health(
-    paths: &PvPaths,
-    database: &Database,
-) -> Result<ProjectTlsHealth, DaemonError> {
+    projects: &[ProjectRecord],
+) -> Result<RuntimeHealthScan> {
     let ca_certificate_pem = state::fs::read_to_string(&paths.ca_certificate())?;
     // Do not enqueue renewal work that cannot read the signing key.
     state::fs::read_to_string(&paths.ca_private_key())?;
-    let mut scopes = Vec::new();
-    let mut errors = Vec::new();
-
-    for project in database.projects()? {
+    let mut scan = RuntimeHealthScan::default();
+    for project in projects {
         if project.mode == ProjectMode::ResourceOnly {
             continue;
         }
         let scope = ReconciliationScope::project(&project.id)?;
-        let assessment = match ProjectConfigFile::read_from_root(&project.path) {
-            Ok(config_file) if !config_file.config.uses_tls_placeholders() => Ok(None),
-            Ok(_config_file) => project_tls_files_are_current(paths, &project, &ca_certificate_pem)
-                .map(|is_current| (!is_current).then_some(scope.clone())),
-            Err(_error) => project_tls_artifact_exists(paths, &project).and_then(|exists| {
-                if !exists {
-                    return Ok(None);
-                }
-                project_tls_files_are_current(paths, &project, &ca_certificate_pem)
-                    .map(|is_current| (!is_current).then_some(scope.clone()))
-            }),
+        let uses_tls = match ProjectConfigFile::read_from_root(&project.path) {
+            Ok(file) => Ok(file.config.uses_tls_placeholders()),
+            Err(_) => project_tls_artifact_exists(paths, project),
         };
-        match assessment {
-            Ok(Some(scope)) => scopes.push(scope),
-            Ok(None) => {}
-            Err(error) => errors.push(RuntimeHealthScanError {
+        match uses_tls.and_then(|used| {
+            Ok(used && !project_tls_files_are_current(paths, project, &ca_certificate_pem)?)
+        }) {
+            Ok(true) => scan.maintenance_scopes.push(scope),
+            Ok(false) => {}
+            Err(error) => scan.errors.push(RuntimeHealthScanError {
                 subject: format!("project_tls:{}", project.id),
                 scope: scope.to_string(),
                 error: error.to_string(),
             }),
         }
     }
-    scopes.sort();
-    scopes.dedup();
-
-    Ok(ProjectTlsHealth { scopes, errors })
+    scan.maintenance_scopes.sort();
+    scan.maintenance_scopes.dedup();
+    Ok(scan)
 }
 
-fn recorded_runtime_is_current(
-    supervisor: &ProcessSupervisor,
+/// Keep ownership errors ahead of readiness errors. A stale runtime still
+/// needs reconciliation, but probing it cannot establish readiness.
+fn recorded_readiness(
+    paths: &PvPaths,
     metadata_path: &Utf8Path,
     artifact_root: Option<&Utf8Path>,
     requires_applied_config: bool,
-) -> (bool, Option<String>) {
-    let Some(artifact_root) = artifact_root else {
-        return (false, None);
+    readiness: Result<Option<ReadinessCheck>>,
+) -> std::result::Result<Option<Box<ReadinessCheck>>, String> {
+    let current = if let Some(root) = artifact_root
+        && let Some(runtime) =
+            supervisor::adopt_recorded(paths, metadata_path).map_err(|error| error.to_string())?
+    {
+        runtime.uses_current_artifact(root)
+            && (!requires_applied_config || runtime.has_applied_desired_config())
+    } else {
+        false
     };
-    match supervisor.adopt_recorded(metadata_path) {
-        Ok(Some(runtime)) => (
-            runtime.uses_current_artifact(artifact_root)
-                && (!requires_applied_config || runtime.has_applied_desired_config()),
-            None,
-        ),
-        Ok(None) => (false, None),
-        Err(error) => (false, Some(error.to_string())),
-    }
+    readiness
+        .map(|check| check.filter(|_| current).map(Box::new))
+        .map_err(|error| error.to_string())
 }
 
 async fn inspect_runtime_probe(
-    paths: PvPaths,
     probe: DesiredRuntimeProbe,
 ) -> (RuntimeHealthObservation, Option<RuntimeHealthScanError>) {
-    let (healthy, probe_error) = if !probe.current {
-        (false, probe.error)
-    } else {
-        match probe.readiness {
-            Some(RuntimeReadinessProbe::Gateway {
-                http_port,
-                https_port,
-            }) => {
-                let check = gateway_readiness_check(http_port, https_port, &paths.ca_certificate());
-                readiness_probe_outcome(
-                    clock::timeout(&RUNTIME_HEALTH_PROBE_TIMEOUT, probe_readiness_once(&check))
-                        .await,
-                    probe.error,
-                )
+    let (healthy, probe_error) = match probe.readiness {
+        Err(error) => (false, Some(error)),
+        Ok(None) => (false, None),
+        Ok(Some(readiness)) => {
+            match clock::timeout(&RUNTIME_HEALTH_PROBE_TIMEOUT, readiness.probe_once()).await {
+                Ok(Ok(())) => (true, None),
+                Ok(Err(error)) => (false, Some(error.to_string())),
+                Err(error) => (false, Some(error.to_string())),
             }
-            Some(RuntimeReadinessProbe::Worker(check)) => readiness_probe_outcome(
-                clock::timeout(&RUNTIME_HEALTH_PROBE_TIMEOUT, probe_readiness_once(&check)).await,
-                probe.error,
-            ),
-            Some(RuntimeReadinessProbe::Resource(readiness)) => readiness_probe_outcome(
-                clock::timeout(&RUNTIME_HEALTH_PROBE_TIMEOUT, readiness.probe_once()).await,
-                probe.error,
-            ),
-            None => (false, probe.error),
         }
     };
     let error = probe_error.map(|error| RuntimeHealthScanError {
@@ -634,102 +492,58 @@ async fn inspect_runtime_probe(
     )
 }
 
-fn readiness_probe_outcome(
-    result: Result<Result<(), DaemonError>, Elapsed>,
-    existing_error: Option<String>,
-) -> (bool, Option<String>) {
-    match result {
-        Ok(Ok(())) => (true, existing_error),
-        Ok(Err(error)) => (false, Some(error.to_string())),
-        Err(error) => (false, Some(error.to_string())),
-    }
-}
-
-fn php_runtime_subject(runtime_key: &str) -> RuntimeSubject {
-    if runtime_key.contains('+') {
-        RuntimeSubject::PhpRuntimeWorker {
-            php_runtime_key: runtime_key.to_owned(),
-        }
-    } else {
-        RuntimeSubject::PhpWorker {
-            php_track: runtime_key.to_owned(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    /// Two test ports for the Gateway, shared by every reconciliation in a test, as the daemon
-    /// shares its listeners.
-    fn test_gateway_listeners() -> anyhow::Result<crate::GatewayListenerHolder> {
-        let [http_port, https_port] = pv_fake::ports()?;
-
-        Ok(crate::GatewayListenerHolder::new(
-            platform::GatewayListenerSource::Bind {
-                http_port,
-                https_port,
-            },
-        ))
-    }
-
     use std::collections::BTreeSet;
     use std::io;
-    #[cfg(unix)]
     use std::net::TcpListener as StdTcpListener;
-    #[cfg(unix)]
     use std::sync::Arc;
-
-    #[cfg(unix)]
-    use anyhow::anyhow;
-    #[cfg(unix)]
-    use camino::{Utf8Path, Utf8PathBuf};
-    use camino_tempfile::tempdir;
-    use platform::clock;
-    #[cfg(unix)]
-    use platform::clock::real;
-    #[cfg(unix)]
-    use pv_fake::Persona;
-    #[cfg(unix)]
-    use state::{
-        Database, LinkProjectInput, ManagedResourceDesiredState, PortRequest,
-        ProjectManagedResourceInput,
-    };
-    use state::{PvPaths, RuntimeSubject};
     use std::time::{Duration, Instant};
-    #[cfg(unix)]
+
+    use anyhow::Context;
+    use camino::Utf8Path;
+    use camino_tempfile::Utf8TempDir;
+    use platform::clock;
+    use pv_fake::Persona;
+    use state::testing::{project_input, test_database, test_home};
+    use state::{Database, PortRequest, ResourceTrack};
+    use state::{
+        PvPaths,
+        RuntimeObservedStatus::{Failed, Running},
+        RuntimeSubject,
+    };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::{
         DesiredRuntimeProbe, HEALTHY_RESET_INTERVAL, RUNTIME_HEALTH_INTERVAL,
         RUNTIME_HEALTH_PROBE_TIMEOUT, RUNTIME_RETRY_DELAYS, RuntimeHealthObservation,
-        RuntimeHealthScan, RuntimeReadinessProbe, RuntimeRecoveryBackoff, RuntimeRecoveryEntry,
-        inspect_runtime_probe,
+        RuntimeHealthScan, RuntimeRecoveryBackoff, inspect_runtime_probe,
     };
-    #[cfg(unix)]
     use super::{RUNTIME_RECOVERY_EXHAUSTED, RUNTIME_RECOVERY_RESTORED, scan_runtime_health};
+    use crate::ReadinessCheck;
     use crate::ReconciliationScope;
-    #[cfg(unix)]
     use crate::gateway_config::worker_health_response;
-    use crate::managed_resources::ManagedResourceReadiness;
-    #[cfg(unix)]
-    use crate::managed_resources::ManagedResourceRuntimeCatalog;
-    #[cfg(unix)]
-    use crate::{ProcessSpec, ProcessSupervisor};
+    use crate::managed_resources::RuntimeCatalog;
+    use crate::supervisor::ConfigUpdate::{Applied, Pending, Restored};
+    use crate::test_host::{RuntimeGuard, test_gateway_listeners, wait_until};
+    use crate::{ProcessSpec, supervisor};
 
     fn scan(healthy: bool) -> anyhow::Result<RuntimeHealthScan> {
         Ok(RuntimeHealthScan {
             observations: vec![RuntimeHealthObservation {
-                subject: RuntimeSubject::Resource {
-                    name: "redis".to_owned(),
-                    track: "8.2".to_owned(),
-                },
-                scopes: [ReconciliationScope::resource("redis", "8.2")?]
-                    .into_iter()
-                    .collect(),
+                subject: RuntimeSubject::resource("redis", "8.2"),
+                scopes: BTreeSet::from([ReconciliationScope::resource("redis", "8.2")?]),
                 healthy,
             }],
-            maintenance_scopes: Vec::new(),
-            errors: Vec::new(),
+            ..Default::default()
+        })
+    }
+
+    fn unhealthy_gateway() -> anyhow::Result<RuntimeHealthObservation> {
+        Ok(RuntimeHealthObservation {
+            subject: RuntimeSubject::Gateway,
+            scopes: BTreeSet::from([ReconciliationScope::resource("caddy", "2")?]),
+            healthy: false,
         })
     }
 
@@ -746,115 +560,72 @@ mod tests {
         scopes
     }
 
+    fn after_retries(
+        failed: &RuntimeHealthScan,
+        attempts: usize,
+    ) -> (RuntimeRecoveryBackoff, Instant) {
+        let mut backoff = RuntimeRecoveryBackoff::default();
+        let mut now = clock::now();
+        assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
+        assert!(backoff.scopes_due(now, failed).is_empty());
+        assert_eq!(backoff.next_scan_at(now), now + Duration::from_secs(1));
+
+        for delay in [1, 5, 15].into_iter().take(attempts) {
+            now += Duration::from_secs(delay) - Duration::from_millis(1);
+            assert!(backoff.scopes_due(now, failed).is_empty());
+            now += Duration::from_millis(1);
+            assert_eq!(accept_due(&mut backoff, now, failed).len(), 1);
+        }
+        (backoff, now)
+    }
+
     #[test]
     fn backoff_retries_at_one_five_and_fifteen_seconds_then_waits_for_later_tick()
     -> anyhow::Result<()> {
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let mut now = clock::now();
-        assert!(backoff.scopes_due(now, &scan(false)?).is_empty());
-        assert_eq!(backoff.next_scan_at(now), now + Duration::from_secs(1));
-
-        for delay in [1, 5, 15] {
-            now += Duration::from_secs(delay) - Duration::from_millis(1);
-            assert!(backoff.scopes_due(now, &scan(false)?).is_empty());
-            now += Duration::from_millis(1);
-            assert_eq!(accept_due(&mut backoff, now, &scan(false)?).len(), 1);
-        }
+        let failed = scan(false)?;
+        let (mut backoff, mut now) = after_retries(&failed, 3);
         assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
-
         now += RUNTIME_HEALTH_INTERVAL;
-        assert_eq!(accept_due(&mut backoff, now, &scan(false)?).len(), 1);
+        assert_eq!(accept_due(&mut backoff, now, &failed).len(), 1);
         assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
 
         Ok(())
     }
 
     #[test]
-    fn backoff_resets_after_sixty_continuously_healthy_seconds() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let mut now = clock::now();
-        accept_due(&mut backoff, now, &scan(false)?);
-        now += Duration::from_secs(1);
-        accept_due(&mut backoff, now, &scan(false)?);
-        backoff.scopes_due(now, &scan(true)?);
-
-        now += HEALTHY_RESET_INTERVAL;
-        backoff.record_healthy_resets(&paths, &scan(true)?, now)?;
-        assert!(backoff.scopes_due(now, &scan(false)?).is_empty());
-        assert_eq!(backoff.next_scan_at(now), now + Duration::from_secs(1));
-
-        Ok(())
-    }
-
-    #[test]
-    fn brief_healthy_period_preserves_the_retry_attempt() -> anyhow::Result<()> {
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let mut now = clock::now();
-        accept_due(&mut backoff, now, &scan(false)?);
-        now += Duration::from_secs(1);
-        accept_due(&mut backoff, now, &scan(false)?);
-        backoff.scopes_due(now, &scan(true)?);
-
-        now += HEALTHY_RESET_INTERVAL - Duration::from_secs(1);
-        assert!(backoff.scopes_due(now, &scan(false)?).is_empty());
-        assert_eq!(backoff.next_scan_at(now), now + Duration::from_secs(5));
-
-        Ok(())
-    }
-
-    #[test]
-    fn exhausted_backoff_survives_a_brief_healthy_period() -> anyhow::Result<()> {
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let mut now = clock::now();
-        for delay in [1, 5, 15] {
-            backoff.scopes_due(now, &scan(false)?);
-            now += Duration::from_secs(delay);
-            accept_due(&mut backoff, now, &scan(false)?);
+    fn backoff_resets_only_after_sixty_continuously_healthy_seconds() -> anyhow::Result<()> {
+        let (_tempdir, paths) = test_home()?;
+        let failed = scan(false)?;
+        let healthy = scan(true)?;
+        for (attempts, healthy_for, next_delay) in [(1, 59, 5), (1, 60, 1), (3, 30, 30), (3, 60, 1)]
+        {
+            let (mut backoff, mut now) = after_retries(&failed, attempts);
+            backoff.record_healthy_resets(&paths, &healthy, now)?;
+            assert!(backoff.scopes_due(now, &healthy).is_empty());
+            now += Duration::from_secs(healthy_for);
+            backoff.record_healthy_resets(&paths, &healthy, now)?;
+            assert!(backoff.scopes_due(now, &failed).is_empty());
+            assert_eq!(
+                backoff.next_scan_at(now),
+                now + Duration::from_secs(next_delay)
+            );
         }
-        backoff.scopes_due(now, &scan(true)?);
-
-        now += RUNTIME_HEALTH_INTERVAL;
-        assert!(backoff.scopes_due(now, &scan(false)?).is_empty());
-        assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
-
         Ok(())
     }
 
     #[test]
     fn another_runtime_retry_does_not_rearm_exhausted_backoff() -> anyhow::Result<()> {
-        let redis_subject = RuntimeSubject::Resource {
-            name: "redis".to_owned(),
-            track: "8.2".to_owned(),
-        };
+        let redis_subject = RuntimeSubject::resource("redis", "8.2");
         let mut scan = scan(false)?;
-        scan.observations.push(RuntimeHealthObservation {
-            subject: RuntimeSubject::Gateway,
-            scopes: [ReconciliationScope::resource("caddy", "2")?]
-                .into_iter()
-                .collect(),
-            healthy: false,
-        });
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let detected_at = clock::now();
-        backoff.entries.insert(
-            redis_subject.clone(),
-            RuntimeRecoveryEntry::after_failure(detected_at, RUNTIME_RETRY_DELAYS.len()),
-        );
-        backoff.entries.insert(
-            RuntimeSubject::Gateway,
-            RuntimeRecoveryEntry::after_failure(detected_at, 0),
-        );
-
+        let (mut backoff, detected_at) = after_retries(&scan, 3);
+        scan.observations.insert(0, unhealthy_gateway()?);
+        assert!(backoff.scopes_due(detected_at, &scan).is_empty());
         let now = detected_at + Duration::from_secs(1);
         let scopes = accept_due(&mut backoff, now, &scan);
 
         assert_eq!(
             scopes,
-            [ReconciliationScope::resource("caddy", "2")?]
-                .into_iter()
-                .collect()
+            BTreeSet::from([ReconciliationScope::resource("caddy", "2")?])
         );
         let exhausted = &backoff.entries[&redis_subject];
         assert_eq!(exhausted.attempts, RUNTIME_RETRY_DELAYS.len());
@@ -866,434 +637,233 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
-    fn exhausted_recovery_records_runtime_failure() -> anyhow::Result<()> {
+    fn recovery_records_and_retracts_only_its_own_failure() -> anyhow::Result<()> {
         let diagnostic =
             "Cannot prove Postgres stopped. Restart your computer, then run `pv setup`.";
-        for (previous_status, previous_message, expected) in [
-            (
-                state::RuntimeObservedStatus::Running,
-                "runtime was ready",
-                RUNTIME_RECOVERY_EXHAUSTED,
-            ),
-            (state::RuntimeObservedStatus::Failed, diagnostic, diagnostic),
+        let failed = scan(false)?;
+        let healthy = scan(true)?;
+        let subject = &failed.observations[0].subject;
+        for (status, message, expected) in [
+            (Running, "runtime was ready", RUNTIME_RECOVERY_EXHAUSTED),
+            (Failed, "", RUNTIME_RECOVERY_EXHAUSTED),
+            (Failed, diagnostic, diagnostic),
         ] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
-            let scan = scan(false)?;
-            let subject = scan.observations[0].subject.clone();
-            Database::open(&paths)?.record_runtime_observed_snapshot(
-                subject.clone(),
-                previous_status,
-                Some(previous_message),
-            )?;
-            let mut backoff = RuntimeRecoveryBackoff::default();
-            let mut now = clock::now();
-            for delay in RUNTIME_RETRY_DELAYS {
-                backoff.scopes_due(now, &scan);
-                now += delay;
-                accept_due(&mut backoff, now, &scan);
+            let (_tempdir, paths, mut database) = test_database()?;
+            database.record_runtime_observed_snapshot(subject.clone(), status, Some(message))?;
+            let (mut backoff, mut now) = after_retries(&failed, 3);
+            for _ in 0..2 {
+                backoff.record_exhausted_failures(&paths, &failed)?;
+                let observed = database.runtime_observed_states()?;
+                assert_eq!(observed.len(), 1);
+                assert_eq!(&observed[0].subject, subject);
+                assert_eq!(observed[0].status, Failed);
+                assert_eq!(observed[0].message.as_deref(), Some(expected));
             }
-            backoff.record_exhausted_failures(&paths, &scan)?;
-            backoff.record_exhausted_failures(&paths, &scan)?;
-
-            let observed = Database::open(&paths)?
-                .runtime_observed_states()?
-                .into_iter()
-                .find(|observed| observed.subject == subject)
-                .ok_or_else(|| anyhow!("missing exhausted runtime observation"))?;
-            assert_eq!(observed.status, state::RuntimeObservedStatus::Failed);
-            assert_eq!(observed.message.as_deref(), Some(expected));
+            backoff.record_healthy_resets(&paths, &healthy, now)?;
+            now += HEALTHY_RESET_INTERVAL;
+            backoff.record_healthy_resets(&paths, &healthy, now)?;
+            let observed = database.runtime_observed_states()?;
+            let (status, message) = if expected == diagnostic {
+                (Failed, diagnostic)
+            } else {
+                (Running, RUNTIME_RECOVERY_RESTORED)
+            };
+            assert_eq!(observed[0].status, status);
+            assert_eq!(observed[0].message.as_deref(), Some(message));
+            assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
         }
-
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn healthy_reset_retracts_exhausted_runtime_failure() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        Database::open(&paths)?;
-        let failed_scan = scan(false)?;
-        let subject = failed_scan.observations[0].subject.clone();
-        let mut database = Database::open(&paths)?;
-        database.record_runtime_observed_snapshot(
-            subject.clone(),
-            state::RuntimeObservedStatus::Failed,
-            Some(RUNTIME_RECOVERY_EXHAUSTED),
-        )?;
-        drop(database);
-
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let mut now = clock::now();
-        backoff.entries.insert(
-            subject.clone(),
-            RuntimeRecoveryEntry::after_failure(now, RUNTIME_RETRY_DELAYS.len()),
-        );
-        backoff.record_healthy_resets(&paths, &scan(true)?, now)?;
-
-        now += HEALTHY_RESET_INTERVAL;
-        backoff.record_healthy_resets(&paths, &scan(true)?, now)?;
-
-        let observed = Database::open(&paths)?
-            .runtime_observed_states()?
-            .into_iter()
-            .find(|observed| observed.subject == subject)
-            .ok_or_else(|| anyhow!("missing reset runtime observation"))?;
-        assert_eq!(observed.status, state::RuntimeObservedStatus::Running);
-        assert_eq!(observed.message.as_deref(), Some(RUNTIME_RECOVERY_RESTORED));
-        assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
-
         Ok(())
     }
 
     #[test]
-    fn scan_errors_preserve_retry_deadlines_without_consuming_attempts() -> anyhow::Result<()> {
+    fn scan_errors_and_unaccepted_dispatch_preserve_retry_attempts() -> anyhow::Result<()> {
         let mut backoff = RuntimeRecoveryBackoff::default();
-        let detected_at = clock::now();
-        backoff.scopes_due(detected_at, &scan(false)?);
+        let mut scan = scan(false)?;
+        let start = clock::now();
+        let second = Duration::from_secs(1);
+        let half = Duration::from_millis(500);
+        assert!(backoff.scopes_due(start, &scan).is_empty());
+        let due = start + second;
+        assert_eq!(backoff.next_scan_at(start + half), due);
+        let pending = backoff.scopes_due(due, &scan);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(backoff.scopes_due(due, &scan), pending);
+        assert_eq!(backoff.next_scan_at(due), due + second);
 
-        let before_deadline = detected_at + Duration::from_millis(500);
-        assert_eq!(
-            backoff.next_scan_at(before_deadline),
-            detected_at + Duration::from_secs(1)
-        );
-
-        let after_deadline = detected_at + Duration::from_secs(2);
-        let retry_at = after_deadline + Duration::from_secs(1);
-        assert_eq!(backoff.next_scan_at(after_deadline), retry_at);
-        backoff.entries.insert(
-            RuntimeSubject::Gateway,
-            RuntimeRecoveryEntry::after_failure(after_deadline - Duration::from_millis(500), 0),
-        );
-        assert_eq!(
-            backoff.next_scan_at(after_deadline),
-            after_deadline + Duration::from_millis(500)
-        );
-        assert_eq!(accept_due(&mut backoff, retry_at, &scan(false)?).len(), 1);
-        assert_eq!(
-            backoff.next_scan_at(retry_at),
-            retry_at + Duration::from_secs(5)
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn retry_attempt_advances_only_after_accepted_dispatch() -> anyhow::Result<()> {
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let scan = scan(false)?;
-        let detected_at = clock::now();
-        assert!(backoff.scopes_due(detected_at, &scan).is_empty());
-
-        let due_at = detected_at + Duration::from_secs(1);
-        let due_scopes = backoff.scopes_due(due_at, &scan);
-        assert_eq!(due_scopes.len(), 1);
-        assert_eq!(backoff.scopes_due(due_at, &scan), due_scopes);
-        assert_eq!(
-            backoff.next_scan_at(due_at),
-            due_at + Duration::from_secs(1)
-        );
-
-        let accepted_at = due_at + Duration::from_secs(1);
-        let accepted_scopes = backoff.scopes_due(accepted_at, &scan);
-        assert_eq!(accepted_scopes, due_scopes);
-        for scope in &accepted_scopes {
-            backoff.record_accepted_recovery(accepted_at, &scan, scope);
-        }
-        assert!(backoff.scopes_due(accepted_at, &scan).is_empty());
-        assert_eq!(
-            backoff.next_scan_at(accepted_at),
-            accepted_at + Duration::from_secs(5)
-        );
-
+        // A failed scan leaves overdue work pending. Earlier deadlines still win.
+        let overdue = due + second;
+        let retry = overdue + second;
+        assert_eq!(backoff.next_scan_at(overdue), retry);
+        scan.observations.insert(0, unhealthy_gateway()?);
+        assert_eq!(backoff.scopes_due(overdue - half, &scan), pending);
+        assert_eq!(backoff.next_scan_at(overdue), overdue + half);
+        scan.observations.remove(0);
+        assert_eq!(accept_due(&mut backoff, retry, &scan), pending);
+        assert!(backoff.scopes_due(retry, &scan).is_empty());
+        assert_eq!(backoff.next_scan_at(retry), retry + Duration::from_secs(5));
         Ok(())
     }
 
     #[tokio::test]
     async fn runtime_probe_preserves_readiness_errors_and_timeouts() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let failed_readiness = ManagedResourceReadiness::async_check("failure", || {
+        let failed_readiness = ReadinessCheck::admin("failure", || {
             Box::pin(async {
                 Err(crate::DaemonError::Io(io::Error::other(
                     "readiness probe failed",
                 )))
             })
         });
-        let (_observation, failure) = inspect_runtime_probe(
-            PvPaths::for_home("/unused"),
-            DesiredRuntimeProbe {
-                subject: RuntimeSubject::Resource {
-                    name: "redis".to_owned(),
-                    track: "8.2".to_owned(),
-                },
-                scopes: [ReconciliationScope::resource("redis", "8.2")?]
-                    .into_iter()
-                    .collect(),
-                current: true,
-                error: None,
-                readiness: Some(RuntimeReadinessProbe::Resource(Box::new(failed_readiness))),
-            },
-        )
+        let (observation, failure) = inspect_runtime_probe(DesiredRuntimeProbe {
+            subject: RuntimeSubject::resource("redis", "8.2"),
+            scopes: BTreeSet::from([ReconciliationScope::resource("redis", "8.2")?]),
+            readiness: Ok(Some(Box::new(failed_readiness))),
+        })
         .await;
-        assert_eq!(
-            failure.map(|failure| failure.error),
-            Some("I/O error: readiness probe failed".to_owned())
-        );
+        assert!(!observation.healthy);
+        let failure = failure.unwrap();
+        assert_eq!(failure.scope, "resource:redis:8.2");
+        assert_eq!(failure.error, "I/O error: readiness probe failed");
 
         let stalled_readiness =
-            ManagedResourceReadiness::async_check("stalled", || Box::pin(std::future::pending()));
+            ReadinessCheck::admin("stalled", || Box::pin(std::future::pending()));
         let stalled_probe = DesiredRuntimeProbe {
-            subject: RuntimeSubject::Resource {
-                name: "postgres".to_owned(),
-                track: "18".to_owned(),
-            },
-            scopes: [ReconciliationScope::resource("postgres", "18")?]
-                .into_iter()
-                .collect(),
-            current: true,
-            error: None,
-            readiness: Some(RuntimeReadinessProbe::Resource(Box::new(stalled_readiness))),
+            subject: RuntimeSubject::resource("postgres", "18"),
+            scopes: BTreeSet::from([ReconciliationScope::resource("postgres", "18")?]),
+            readiness: Ok(Some(Box::new(stalled_readiness))),
         };
-        let ((_observation, timeout_error), ()) = tokio::try_join!(
-            async {
-                Ok::<_, anyhow::Error>(
-                    inspect_runtime_probe(PvPaths::for_home("/unused"), stalled_probe).await,
-                )
-            },
-            async {
-                clock
-                    .advance_when_waiting(&RUNTIME_HEALTH_PROBE_TIMEOUT)
-                    .await?;
-                Ok(())
-            },
-        )?;
-        assert_eq!(
-            timeout_error.map(|timeout_error| timeout_error.error),
-            Some("deadline has elapsed".to_owned())
+        let ((observation, timeout), advanced) = tokio::join!(
+            inspect_runtime_probe(stalled_probe),
+            clock.advance_when_waiting(&RUNTIME_HEALTH_PROBE_TIMEOUT),
         );
-
+        advanced?;
+        assert!(!observation.healthy);
+        let timeout = timeout.unwrap();
+        assert_eq!(timeout.scope, "resource:postgres:18");
+        assert_eq!(timeout.error, "deadline has elapsed");
         Ok(())
     }
 
-    #[test]
-    fn first_periodic_scan_is_not_immediate() {
-        let now = clock::now();
-        assert_eq!(
-            RuntimeRecoveryBackoff::default().next_scan_at(now),
-            now + RUNTIME_HEALTH_INTERVAL
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn scanner_excludes_incomplete_caddy_and_frankenphp_installations() -> anyhow::Result<()>
-    {
-        let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+    fn health_database() -> anyhow::Result<(Utf8TempDir, PvPaths, Database)> {
+        let (tempdir, paths, database) = test_database()?;
         state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let project_path = tempdir.path().join("project");
-        let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
-        let mut database = Database::open(&paths)?;
-        database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "health.test".to_owned(),
-            config_path,
-            desired_php_track: Some("8.4".to_owned()),
-        })?;
-        for (resource, track) in [("caddy", "2"), ("frankenphp", "8.4")] {
-            database.record_managed_resource_track_desired(
-                resource,
-                track,
-                ManagedResourceDesiredState::Installed,
-            )?;
-        }
-        drop(database);
-
-        let scan = scan_runtime_health(
-            paths,
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
-            None,
-            gateway_listeners.source().ports(),
-        )
-        .await?;
-
-        assert!(scan.observations.is_empty());
-
-        Ok(())
+        Ok((tempdir, paths, database))
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn scanner_selects_only_gateway_caddy_track_two() -> anyhow::Result<()> {
+    async fn scan_read_only(paths: &PvPaths) -> anyhow::Result<RuntimeHealthScan> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        let mut database = Database::open(&paths)?;
-        for track in ["1", "2"] {
-            database.record_managed_resource_track_desired(
-                "caddy",
-                track,
-                ManagedResourceDesiredState::Installed,
-            )?;
-            database.record_managed_resource_track_installed(
-                "caddy",
-                track,
-                &format!("{track}.0.0-pv1"),
-                &paths.resources().join(format!("caddy/{track}")),
-            )?;
-        }
-        drop(database);
+        let database = Database::open(paths)?;
+        let projects = database.projects()?;
+        let tracks = database.managed_resource_tracks()?;
+        let ports = database.assigned_ports()?;
+        let states = database.runtime_observed_states()?;
+        let jobs = database.recent_jobs()?;
 
         let scan = scan_runtime_health(
-            paths,
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            paths.clone(),
+            Arc::new(RuntimeCatalog::production()?),
             None,
             gateway_listeners.source().ports(),
         )
         .await?;
+        assert_eq!(database.projects()?, projects);
+        assert_eq!(database.managed_resource_tracks()?, tracks);
+        assert_eq!(database.assigned_ports()?, ports);
+        assert_eq!(database.runtime_observed_states()?, states);
+        assert_eq!(database.recent_jobs()?, jobs);
+        Ok(scan)
+    }
 
+    fn assert_unhealthy(
+        scan: &RuntimeHealthScan,
+        subject: RuntimeSubject,
+        scope: ReconciliationScope,
+    ) {
         assert_eq!(scan.observations.len(), 1);
-        assert_eq!(scan.observations[0].subject, RuntimeSubject::Gateway);
-        assert_eq!(
-            scan.observations[0].scopes,
-            [ReconciliationScope::resource("caddy", "2")?]
-                .into_iter()
-                .collect()
-        );
+        let observation = &scan.observations[0];
+        assert_eq!(observation.subject, subject);
+        assert_eq!(observation.scopes, BTreeSet::from([scope]));
+        assert!(!observation.healthy);
+    }
 
+    #[tokio::test]
+    async fn scanner_requires_complete_artifacts_and_only_probes_caddy_two() -> anyhow::Result<()> {
+        let (tempdir, paths, mut database) = health_database()?;
+        link_runtime_project(&mut database, tempdir.path(), "health", "8.4")?;
+        for (resource, track) in [("caddy", "1"), ("caddy", "2"), ("frankenphp", "8.4")] {
+            database.request_managed_resource_install(resource, track)?;
+        }
+        // Having the wrong track installed can't make an incomplete gateway ready.
+        database.record_managed_resource_track_installed(
+            "caddy",
+            "1",
+            "1.0.0-pv1",
+            &paths.resources().join("caddy/1"),
+        )?;
+        assert!(scan_read_only(&paths).await?.observations.is_empty());
+        database.record_managed_resource_track_installed(
+            "caddy",
+            "2",
+            "2.0.0-pv1",
+            &paths.resources().join("caddy/2"),
+        )?;
+        let scan = scan_read_only(&paths).await?;
+        assert_unhealthy(
+            &scan,
+            RuntimeSubject::Gateway,
+            ReconciliationScope::resource("caddy", "2")?,
+        );
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn scanner_uses_persisted_runtime_state_without_writing_or_assigning_ports()
-    -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        let project_path = tempdir.path().join("project");
-        let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let mut database = Database::open(&paths)?;
-        let project = database
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "health.test".to_owned(),
-                config_path,
-                desired_php_track: Some("8.4".to_owned()),
-            })?
-            .project;
+    async fn scanner_reports_workers_without_assigning_missing_ports() -> anyhow::Result<()> {
+        let (tempdir, paths, mut database) = test_database()?;
+        let id = link_runtime_project(&mut database, tempdir.path(), "health", "8.4")?;
         database.record_managed_resource_track_installed(
             "frankenphp",
             "8.4",
             "8.4.0-pv1",
             &tempdir.path().join("frankenphp-8.4"),
         )?;
-        let projects_before = database.projects()?;
-        let tracks_before = database.managed_resource_tracks()?;
-        let observed_before = database.runtime_observed_states()?;
-        let jobs_before = database.recent_jobs()?;
-        drop(database);
-
-        let scan = scan_runtime_health(
-            paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
-            None,
-            gateway_listeners.source().ports(),
-        )
-        .await?;
-
-        assert_eq!(scan.observations.len(), 1);
-        assert_eq!(
-            scan.observations[0].subject,
-            RuntimeSubject::PhpWorker {
-                php_track: "8.4".to_owned()
-            }
-        );
-        assert_eq!(
-            scan.observations[0].scopes,
-            [ReconciliationScope::project(project.id)?]
-                .into_iter()
-                .collect()
-        );
-        assert!(!scan.observations[0].healthy);
-        let database = Database::open(&paths)?;
-        assert_eq!(database.projects()?, projects_before);
-        assert_eq!(database.managed_resource_tracks()?, tracks_before);
-        assert_eq!(database.runtime_observed_states()?, observed_before);
-        assert_eq!(database.recent_jobs()?, jobs_before);
         assert!(database.assigned_ports()?.is_empty());
-
+        let scan = scan_read_only(&paths).await?;
+        assert_unhealthy(
+            &scan,
+            RuntimeSubject::php_worker("8.4"),
+            ReconciliationScope::project(id)?,
+        );
+        // A missing CA must not prevent worker inspection.
+        assert_eq!(scan.errors.len(), 1);
+        assert_eq!(scan.errors[0].subject, "project_tls");
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn killed_shared_worker_selects_one_project_scope() -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let mut database = Database::open(&paths)?;
-        let killed_project_id = link_runtime_project(
-            &mut database,
-            tempdir.path(),
-            "killed",
-            "killed.test",
-            "8.3",
-        )?;
+        let (tempdir, paths, mut database) = health_database()?;
+        let killed_project_id =
+            link_runtime_project(&mut database, tempdir.path(), "killed", "8.3")?;
         let shared_project_path = tempdir.path().join("shared-invalid");
-        let shared_project_id = link_runtime_project(
-            &mut database,
-            tempdir.path(),
-            "shared-invalid",
-            "shared-invalid.test",
-            "8.3",
-        )?;
+        let shared_project_id =
+            link_runtime_project(&mut database, tempdir.path(), "shared-invalid", "8.3")?;
         state::fs::write_sensitive_file(&shared_project_path.join("pv.yml"), "php: [\n")?;
-        let healthy_project_id = link_runtime_project(
-            &mut database,
-            tempdir.path(),
-            "healthy",
-            "healthy.test",
-            "8.4",
-        )?;
-        let killed_runtime = prepare_worker_artifact(&mut database, tempdir.path(), "8.3")?;
-        let healthy_runtime = prepare_worker_artifact(&mut database, tempdir.path(), "8.4")?;
-        let _killed_listener = assign_php_worker_listener(&mut database, "8.3")?;
-        let _healthy_listener = assign_php_worker_listener(&mut database, "8.4")?;
+        let healthy_project_id =
+            link_runtime_project(&mut database, tempdir.path(), "healthy", "8.4")?;
+        let killed_spec = prepare_worker(&paths, &mut database, tempdir.path(), "8.3")?;
+        let healthy_spec = prepare_worker(&paths, &mut database, tempdir.path(), "8.4")?;
         drop(database);
-        pv_fake::install_monitor(&paths)?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
-        let killed_spec = worker_process_spec(&paths, &killed_runtime, "8.3");
-        let healthy_spec = worker_process_spec(&paths, &healthy_runtime, "8.4");
-        let killed_process = supervisor.start(killed_spec.clone()).await?;
-        let healthy_process = supervisor.start(healthy_spec.clone()).await?;
-        record_applied_fixture_config(&supervisor, &killed_spec, "sha256:v1:killed").await?;
-        record_applied_fixture_config(&supervisor, &healthy_spec, "sha256:v1:healthy").await?;
+        let mut runtimes = RuntimeGuard::new(&paths)?;
+        let killed_process = supervisor::start(&paths, &killed_spec).await?;
+        supervisor::start(&paths, &healthy_spec).await?;
+        record_applied_fixture_config(&paths, &killed_spec, "sha256:v1:killed").await?;
+        record_applied_fixture_config(&paths, &healthy_spec, "sha256:v1:healthy").await?;
         killed_process.stop(Duration::from_secs(1)).await?;
 
-        let scan_result = scan_runtime_health(
-            paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
-            None,
-            gateway_listeners.source().ports(),
-        )
-        .await;
-        let cleanup_result = healthy_process.stop(Duration::from_secs(1)).await;
-        let scan = scan_result?;
-        cleanup_result?;
+        let scan = scan_read_only(&paths).await?;
+        runtimes.cleanup().await?;
         let mut backoff = RuntimeRecoveryBackoff::default();
         let detected_at = clock::now();
         assert!(backoff.scopes_due(detected_at, &scan).is_empty());
@@ -1309,56 +879,23 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn scanner_rejects_replacement_required_and_stale_worker_artifacts() -> anyhow::Result<()>
     {
-        let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let mut database = Database::open(&paths)?;
-        link_runtime_project(
-            &mut database,
-            tempdir.path(),
-            "project",
-            "project.test",
-            "8.4",
-        )?;
-        let runtime = prepare_worker_artifact(&mut database, tempdir.path(), "8.4")?;
-        let _listener = assign_php_worker_listener(&mut database, "8.4")?;
+        let (tempdir, paths, mut database) = health_database()?;
+        let id = link_runtime_project(&mut database, tempdir.path(), "project", "8.4")?;
+        let spec = prepare_worker(&paths, &mut database, tempdir.path(), "8.4")?;
         drop(database);
-        pv_fake::install_monitor(&paths)?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
-        let spec = worker_process_spec(&paths, &runtime, "8.4");
-        let process = supervisor.start(spec.clone()).await?;
-        let unrecorded_scan = scan_runtime_health(
-            paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
-            None,
-            gateway_listeners.source().ports(),
-        )
-        .await?;
-        record_applied_fixture_config(&supervisor, &spec, "sha256:v1:applied").await?;
-        supervisor.mark_replacement_required(&spec, "sha256:v1:staged")?;
+        let mut runtimes = RuntimeGuard::new(&paths)?;
+        supervisor::start(&paths, &spec).await?;
+        let unrecorded_scan = scan_read_only(&paths).await?;
+        record_applied_fixture_config(&paths, &spec, "sha256:v1:applied").await?;
+        Pending("sha256:v1:staged").record(&paths, &spec)?;
 
-        let replacement_scan = scan_runtime_health(
-            paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
-            None,
-            gateway_listeners.source().ports(),
-        )
-        .await?;
-        supervisor.record_restored_config(&spec, "sha256:v1:applied")?;
-        let unapplied_scan = scan_runtime_health(
-            paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
-            None,
-            gateway_listeners.source().ports(),
-        )
-        .await?;
-        record_applied_fixture_config(&supervisor, &spec, "sha256:v1:staged").await?;
+        let replacement_scan = scan_read_only(&paths).await?;
+        Restored(Some("sha256:v1:applied")).record(&paths, &spec)?;
+        let unapplied_scan = scan_read_only(&paths).await?;
+        record_applied_fixture_config(&paths, &spec, "sha256:v1:staged").await?;
         let mut database = Database::open(&paths)?;
         let new_artifact_root = tempdir.path().join("frankenphp-8.4-new");
         database.record_managed_resource_track_installed(
@@ -1368,16 +905,8 @@ mod tests {
             &new_artifact_root,
         )?;
         drop(database);
-        let stale_scan_result = scan_runtime_health(
-            paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
-            None,
-            gateway_listeners.source().ports(),
-        )
-        .await;
-        let cleanup_result = process.stop(Duration::from_secs(1)).await;
-        let stale_scan = stale_scan_result?;
-        cleanup_result?;
+        let stale_scan = scan_read_only(&paths).await?;
+        runtimes.cleanup().await?;
 
         for scan in [
             unrecorded_scan,
@@ -1385,41 +914,24 @@ mod tests {
             unapplied_scan,
             stale_scan,
         ] {
-            assert_eq!(scan.observations.len(), 1);
-            assert_eq!(
-                scan.observations[0].subject,
-                RuntimeSubject::PhpWorker {
-                    php_track: "8.4".to_owned()
-                }
+            assert_unhealthy(
+                &scan,
+                RuntimeSubject::php_worker("8.4"),
+                ReconciliationScope::project(&id)?,
             );
-            assert!(!scan.observations[0].healthy);
         }
 
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn managed_resource_scan_does_not_prepare_or_write_runtime_files() -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let mut database = Database::open(&paths)?;
-        let project_id = link_runtime_project(
-            &mut database,
-            tempdir.path(),
-            "redis-project",
-            "redis.test",
-            "8.4",
-        )?;
+        let (tempdir, paths, mut database) = health_database()?;
+        let project_id =
+            link_runtime_project(&mut database, tempdir.path(), "redis-project", "8.4")?;
         database.replace_project_managed_resources(
             &project_id,
-            &[ProjectManagedResourceInput {
-                resource_name: "redis".to_owned(),
-                track: "8.2".to_owned(),
-            }],
+            &[ResourceTrack::new("redis", "8.2")],
         )?;
         database.record_managed_resource_track_installed(
             "redis",
@@ -1428,90 +940,60 @@ mod tests {
             &paths.resources().join("redis/8.2/releases/8.2.0-pv1"),
         )?;
         database.assign_port(
-            PortRequest::resource("redis", "8.2", 45_000, 45_000, 48_999),
+            PortRequest::resource("redis", "8.2", "default", 45_000).with_fallback(45_000..=48_999),
             loopback_port_available,
         )?;
-        let tracks_before = database.managed_resource_tracks()?;
-        let assignments_before = database.assigned_ports()?;
-        let observed_before = database.runtime_observed_states()?;
-        let jobs_before = database.recent_jobs()?;
-        drop(database);
         let config_path = paths.resource_runtime_config("redis", "8.2");
         let data_dir = paths.resource_data_dir("redis", "8.2");
 
-        let scan = scan_runtime_health(
-            paths.clone(),
-            None,
-            None,
-            gateway_listeners.source().ports(),
-        )
-        .await?;
+        let scan = scan_read_only(&paths).await?;
 
-        assert!(scan.observations.iter().any(|observation| {
-            observation.subject
-                == RuntimeSubject::Resource {
-                    name: "redis".to_owned(),
-                    track: "8.2".to_owned(),
-                }
-                && !observation.healthy
-        }));
+        assert_unhealthy(
+            &scan,
+            RuntimeSubject::resource("redis", "8.2"),
+            ReconciliationScope::resource("redis", "8.2")?,
+        );
         assert!(!state::fs::path_entry_exists(&config_path)?);
         assert!(!state::fs::path_entry_exists(&data_dir)?);
-        let database = Database::open(&paths)?;
-        assert_eq!(database.managed_resource_tracks()?, tracks_before);
-        assert_eq!(database.assigned_ports()?, assignments_before);
-        assert_eq!(database.runtime_observed_states()?, observed_before);
-        assert_eq!(database.recent_jobs()?, jobs_before);
-
         Ok(())
     }
 
-    #[cfg(unix)]
     fn link_runtime_project(
         database: &mut Database,
         root: &Utf8Path,
         directory: &str,
-        hostname: &str,
         php_track: &str,
     ) -> anyhow::Result<String> {
         let project_path = root.join(directory);
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(&config_path, &format!("php: \"{php_track}\"\n"))?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: hostname.to_owned(),
-                config_path,
-                desired_php_track: Some(php_track.to_owned()),
-            })?
+            .link_project(project_input(
+                &project_path,
+                &format!("{directory}.test"),
+                Some(php_track),
+            ))?
             .project;
 
         Ok(project.id)
     }
 
-    #[cfg(unix)]
     fn loopback_port_available(port: u16) -> bool {
         StdTcpListener::bind(("127.0.0.1", port)).is_ok()
     }
 
     /// Holds the assigned PHP worker port and answers its health route, as a running worker does.
-    #[cfg(unix)]
-    fn assign_php_worker_listener(
-        database: &mut Database,
-        php_track: &str,
-    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    fn assign_php_worker_listener(database: &mut Database, php_track: &str) -> anyhow::Result<()> {
         let port = pv_fake::port()?;
-        let assignment = database.assign_port(
-            PortRequest::php_worker(php_track, port, port, port),
-            |_port| true,
-        )?;
+        let assignment =
+            database.assign_port(PortRequest::php_worker(php_track, port), |_port| true)?;
         let listener = StdTcpListener::bind(("127.0.0.1", assignment.port))?;
         let body = worker_health_response(listener.local_addr()?.port());
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
 
-        Ok(tokio::spawn(async move {
+        // Keep answering even after a worker dies. Its port alone cannot prove ownership.
+        tokio::spawn(async move {
             while let Ok((mut stream, _address)) = listener.accept().await {
                 let mut request = [0_u8; 1024];
                 let _read = stream.read(&mut request).await;
@@ -1521,36 +1003,28 @@ mod tests {
                 );
                 let _write = stream.write_all(response.as_bytes()).await;
             }
-        }))
+        });
+        Ok(())
     }
 
-    #[cfg(unix)]
     async fn record_applied_fixture_config(
-        supervisor: &ProcessSupervisor,
+        paths: &PvPaths,
         spec: &ProcessSpec,
         fingerprint: &str,
     ) -> anyhow::Result<()> {
-        let deadline = real::now() + Duration::from_secs(5);
-        loop {
-            if supervisor.record_applied_config(spec, fingerprint)? {
-                return Ok(());
-            }
-            if real::now() >= deadline {
-                return Err(anyhow!(
-                    "runtime {} did not remain owned while recording applied config",
-                    spec.name
-                ));
-            }
-            clock::poll(Duration::from_millis(10)).await;
-        }
+        wait_until(Duration::from_secs(5), async || {
+            Ok(Applied(fingerprint).record(paths, spec)?)
+        })
+        .await
+        .with_context(|| format!("lost ownership of {} while recording config", spec.name))
     }
 
-    #[cfg(unix)]
-    fn prepare_worker_artifact(
+    fn prepare_worker(
+        paths: &PvPaths,
         database: &mut Database,
         root: &Utf8Path,
         php_track: &str,
-    ) -> anyhow::Result<Utf8PathBuf> {
+    ) -> anyhow::Result<ProcessSpec> {
         let artifact_root = root.join(format!("frankenphp-{php_track}"));
         let runtime = artifact_root.join("bin/frankenphp");
         pv_fake::install(&runtime, Persona::LongRunning)?;
@@ -1561,14 +1035,10 @@ mod tests {
             &artifact_root,
         )?;
 
-        Ok(runtime)
-    }
-
-    #[cfg(unix)]
-    fn worker_process_spec(paths: &PvPaths, runtime: &Utf8Path, php_track: &str) -> ProcessSpec {
-        ProcessSpec {
+        assign_php_worker_listener(database, php_track)?;
+        Ok(ProcessSpec {
             name: format!("php-worker-{php_track}"),
-            command: Utf8PathBuf::from(runtime),
+            command: runtime,
             arguments: vec!["300".to_owned()],
             private_environment: Default::default(),
             config_path: paths.worker_root_config(php_track),
@@ -1577,6 +1047,6 @@ mod tests {
             metadata_path: paths.worker_runtime_metadata(php_track),
             resource_name: "frankenphp".to_owned(),
             track: php_track.to_owned(),
-        }
+        })
     }
 }

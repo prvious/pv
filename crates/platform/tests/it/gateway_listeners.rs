@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 
 use anyhow::Result;

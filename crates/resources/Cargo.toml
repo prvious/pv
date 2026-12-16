@@ -7,7 +7,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = ["dep:anyhow", "state/test-support"]
+
 [dependencies]
+anyhow = { workspace = true, optional = true }
 camino = { workspace = true }
 camino-tempfile = { workspace = true }
 serde = { workspace = true }
@@ -16,14 +20,17 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
 flate2 = "1.1.9"
 platform = { path = "../platform" }
+pv-fs = { path = "../pv-fs" }
 state = { path = "../state" }
 tar = "0.4.45"
 thiserror = { workspace = true }
 time = { workspace = true, features = ["parsing"] }
 ureq = { workspace = true }
-url = "2"
+url = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
+fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }
+resources = { path = ".", features = ["test-support"] }
+state = { path = "../state", features = ["test-support"] }

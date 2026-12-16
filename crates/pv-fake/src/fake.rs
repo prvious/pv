@@ -1,27 +1,20 @@
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::process::{Child, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::clock;
 use rustix::fs::FileType;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use rustix::fs::{Mode, OFlags};
-use rustix::io::{FdFlags, fcntl_setfd};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::events::{EventKind, EventLog};
 use crate::{
-    BUILD_ID, DESCENDANT_FLAG, Pause, Persona, Scenario, ScenarioFile, events_path, gateway,
+    BUILD_ID, DESCENDANT_FLAG, Lifeline, Persona, Scenario, ScenarioFile, events_path, gateway,
     lifeline, mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
 };
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "pv-fake starts its own descendant, as a runtime starts a worker process"
-)]
-type DescendantCommand = std::process::Command;
 
 pub(crate) fn run() -> Result<ExitCode> {
     let argv = std::env::args_os()
@@ -63,9 +56,7 @@ pub(crate) fn run() -> Result<ExitCode> {
         _ => gateway::InheritedListeners::default(),
     };
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = platform::current_thread_runtime()?;
     let result = match argv.as_slice() {
         [_executable, flag, parent_fd] if flag == DESCENDANT_FLAG => {
             let parent_fd = parent_fd
@@ -114,13 +105,13 @@ async fn run_persona(
 
     // Signals end a fake even while it is paused during startup.
     let started = tokio::select! {
-        started = start_persona(&scenario, &argv, &events, inherited) => Ok(started?),
-        received = signals.next() => Err(received),
+        started = start_persona(&scenario, &argv, &events, inherited) => started?,
+        received = signals.next() => Started::Exited(record_signal(received, &events)?),
     };
     let code = match started {
-        Ok(Started::Exited(code)) => code,
-        Ok(Started::Serving) => record_signal(signals.next().await, &events)?,
-        Ok(Started::ServingPostgres(clients)) => {
+        Started::Exited(code) => code,
+        Started::Serving => record_signal(signals.next().await, &events)?,
+        Started::ServingPostgres(clients) => {
             events.record(EventKind::TcpReady {
                 address: clients.address,
             })?;
@@ -146,14 +137,13 @@ async fn run_persona(
                 break code;
             }
         }
-        Ok(Started::ServingUntilSigterm) => loop {
+        Started::ServingUntilSigterm => loop {
             let received = signals.next().await;
             let code = record_signal(received, &events)?;
             if received == "SIGTERM" {
                 break code;
             }
         },
-        Err(received) => record_signal(received, &events)?,
     };
     if let Some(descendant) = descendant {
         descendant.stop()?;
@@ -164,7 +154,7 @@ async fn run_persona(
 }
 
 /// What a persona does once it has started.
-enum Started {
+pub(crate) enum Started {
     /// Exit now with this code.
     Exited(u8),
     /// Serve until SIGTERM or SIGINT.
@@ -175,12 +165,16 @@ enum Started {
     ServingUntilSigterm,
 }
 
-pub(crate) async fn hold(pause: &Pause, events: &EventLog) -> Result<()> {
-    events.record(EventKind::Held {
-        until: pause.until.clone(),
-    })?;
-    while !state::fs::path_entry_exists(&pause.until)? {
-        clock::poll(Duration::from_millis(10)).await;
+pub(crate) async fn hold(until: Option<&Utf8Path>, events: &EventLog) -> Result<()> {
+    if let Some(until) = until
+        && !state::fs::path_entry_exists(until)?
+    {
+        events.record(EventKind::Held {
+            until: until.to_owned(),
+        })?;
+        while !state::fs::path_entry_exists(until)? {
+            clock::poll(Duration::from_millis(10)).await;
+        }
     }
     Ok(())
 }
@@ -191,38 +185,21 @@ async fn start_persona(
     events: &EventLog,
     inherited: gateway::InheritedListeners,
 ) -> Result<Started> {
-    if let Some(pause) = &scenario.settings.start_pause {
-        hold(pause, events).await?;
-    }
-    let exit_code = match scenario.persona {
-        Persona::LongRunning => None,
-        Persona::TcpHolder => {
-            tcp_holder::start(&scenario.settings, events).await?;
-            None
-        }
+    let settings = &scenario.settings;
+    hold(settings.start_hold_until.as_deref(), events).await?;
+    match scenario.persona {
+        Persona::LongRunning => Ok(Started::Serving),
+        Persona::TcpHolder => tcp_holder::start(settings, events).await,
         Persona::Caddy | Persona::FrankenPhp => {
-            gateway::start(argv, &scenario.settings, events, inherited).await?
+            gateway::start(argv, settings, events, inherited).await
         }
-        Persona::RedisServer => redis::start(argv).await?,
-        Persona::Mailpit => mailpit::start(argv).await?,
-        Persona::PvFakeMailpit => mailpit::start_pv_fake(argv, &scenario.settings, events).await?,
-        Persona::Rustfs => rustfs::start(argv, &scenario.settings).await?,
-        Persona::Initdb => Some(postgres::initdb(argv)?),
-        Persona::Postgres => {
-            return Ok(match postgres::start(argv, &scenario.settings).await? {
-                postgres::Postgres::Exited(code) => Started::Exited(code),
-                postgres::Postgres::Serving(clients) => Started::ServingPostgres(clients),
-            });
-        }
-        Persona::Mysqld => {
-            return Ok(match mysql::start(argv).await? {
-                mysql::Mysqld::Initialized(code) => Started::Exited(code),
-                mysql::Mysqld::Serving => Started::ServingUntilSigterm,
-            });
-        }
-    };
-
-    Ok(exit_code.map_or(Started::Serving, Started::Exited))
+        Persona::RedisServer => redis::start(argv).await,
+        Persona::Mailpit => mailpit::start(argv, settings.mailpit_after_response, events).await,
+        Persona::Rustfs => rustfs::start(argv, settings).await,
+        Persona::Initdb => postgres::initdb(argv).map(Started::Exited),
+        Persona::Postgres => postgres::start(argv, settings).await,
+        Persona::Mysqld => mysql::start(argv).await,
+    }
 }
 
 fn record_signal(received: &str, events: &EventLog) -> Result<u8> {
@@ -252,21 +229,22 @@ impl Descendant {
 
 /// Starts this fake again as a descendant in its process group. The descendant watches the read
 /// end of a pipe whose write end only this process holds, so it exits when this process does.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fake closes its descendant pipe and waits for the child on shutdown"
+)]
 fn spawn_descendant(argv: &[String], events: &EventLog) -> Result<Descendant> {
     let Some(executable) = argv.first() else {
         bail!("started without an argv[0]");
     };
-    let (read, write) = rustix::pipe::pipe()?;
-    // ponytail: close-on-exec lands one syscall late, as for the lifeline; nothing else in this
-    // process spawns, so no other child can inherit the write end in between.
-    fcntl_setfd(&write, FdFlags::CLOEXEC)?;
-    let process = DescendantCommand::new(executable)
+    let Lifeline { read, write } = Lifeline::new()?;
+    let process = Command::new(executable)
         .args([DESCENDANT_FLAG, &read.as_raw_fd().to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()?;
     events.record(EventKind::DescendantSpawned {
-        descendant_pid: i32::try_from(process.id())?,
+        descendant_pid: process.id(),
     })?;
 
     Ok(Descendant {
@@ -348,12 +326,12 @@ fn is_socket(path: &Utf8Path) -> bool {
         .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Socket)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 const DESCRIPTOR_DIRECTORY: &str = "/dev/fd";
 
 /// Opening `/dev/fd/<fd>` duplicates the descriptor. Check the duplicate, never the path: macOS
 /// shares the vnode behind `/dev/fd/<fd>` between processes, so stat on it races.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn is_socket(path: &Utf8Path) -> bool {
     rustix::fs::open(
         path.as_std_path(),

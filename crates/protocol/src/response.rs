@@ -8,16 +8,16 @@ const RESPONSE_LINE_TYPE: &str = "response";
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaemonResponse {
     #[serde(rename = "type")]
-    line_type: String,
-    protocol_version: u16,
-    status: ResponseStatus,
-    message: String,
+    pub line_type: String,
+    pub protocol_version: u16,
+    pub status: ResponseStatus,
+    pub message: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    job_id: Option<String>,
+    pub job_id: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    update_check: Option<ManagedResourceUpdateCheck>,
+    pub update_check: Option<ManagedResourceUpdateCheck>,
 }
 
 impl DaemonResponse {
@@ -38,30 +38,6 @@ impl DaemonResponse {
         update_check: ManagedResourceUpdateCheck,
     ) -> Self {
         Self::new(ResponseStatus::Ok, message, None, Some(update_check))
-    }
-
-    pub fn line_type(&self) -> &str {
-        &self.line_type
-    }
-
-    pub fn protocol_version(&self) -> u16 {
-        self.protocol_version
-    }
-
-    pub fn status(&self) -> ResponseStatus {
-        self.status
-    }
-
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    pub fn job_id(&self) -> Option<&str> {
-        self.job_id.as_deref()
-    }
-
-    pub fn update_check(&self) -> Option<&ManagedResourceUpdateCheck> {
-        self.update_check.as_ref()
     }
 
     fn new(

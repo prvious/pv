@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+use crate::PlatformError;
 #[cfg(target_os = "macos")]
 use crate::command::run_system_command_output_with_timeout;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::{PlatformError, loopback_tcp_port_available};
+use crate::{Result, loopback_tcp_port_available};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -30,6 +31,14 @@ pub struct PortOwner {
 }
 
 impl LowPortState {
+    pub fn new(port: u16, available: bool) -> Self {
+        Self {
+            port,
+            available,
+            owners: Vec::new(),
+        }
+    }
+
     pub fn conflict_message(&self) -> String {
         if self.owners.is_empty() {
             return format!(
@@ -51,16 +60,11 @@ impl LowPortState {
 }
 
 /// Root decides availability with a bind probe; listener inspection supplies diagnostics only.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn inspect_loopback_ports(ports: &[u16]) -> Result<LowPortInspection, PlatformError> {
+pub(crate) fn inspect_loopback_ports(ports: &[u16]) -> Result<LowPortInspection> {
     let mut inspection = LowPortInspection {
         ports: ports
             .iter()
-            .map(|&port| LowPortState {
-                port,
-                available: loopback_tcp_port_available(port),
-                owners: Vec::new(),
-            })
+            .map(|&port| LowPortState::new(port, loopback_tcp_port_available(port)))
             .collect(),
     };
     if inspection.ports.iter().all(|port| port.available) {
@@ -111,7 +115,6 @@ fn parse_lsof_owners(output: &str, ports: &mut [LowPortState]) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn record_owner(ports: &mut [LowPortState], port: u16, pid: u32, command: &str) {
     if let Some(state) = ports
         .iter_mut()
@@ -129,12 +132,10 @@ fn record_owner(ports: &mut [LowPortState], port: u16, pid: u32, command: &str) 
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::net::TcpListener;
 
     use insta::assert_debug_snapshot;
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use super::inspect_loopback_ports;
     use super::{LowPortInspection, LowPortState, parse_lsof_owners};
 
@@ -150,28 +151,20 @@ mod tests {
                 "nginx_master_workers",
                 "p412\ncnginx\nn*:80\nn*:80\nn*:443\np413\ncnginx\nn*:80\nn*:443\np414\ncnginx\nn*:80\n",
             ),
-            ("empty_output", ""),
+            ("no_matching_owners", ""),
             (
                 "mixed_ipv4_and_ipv6_wildcard",
                 "p412\ncnginx\nn127.0.0.1:80\np501\ncPython\nn*:80\n",
             ),
             (
-                "unrelated_or_incomplete_fields",
+                "no_matching_owners",
                 "p412\ncnginx\nn192.168.1.10:80\nn[::1]:443\nn*:48080\npinvalid\ncPython\nn*:80\np501\nn*:443\n",
             ),
         ] {
             let mut inspection = LowPortInspection {
-                ports: [80, 443]
-                    .into_iter()
-                    .map(|port| LowPortState {
-                        port,
-                        available: false,
-                        owners: Vec::new(),
-                    })
-                    .collect(),
+                ports: vec![LowPortState::new(80, false), LowPortState::new(443, false)],
             };
             parse_lsof_owners(fields, &mut inspection.ports);
-            assert!(inspection.ports.iter().all(|port| !port.available));
             let messages = inspection
                 .ports
                 .iter()
@@ -186,25 +179,11 @@ mod tests {
         let fields = (1..=10)
             .map(|pid| format!("p{pid}\ncnginx\nn*:80\nn*:443\n"))
             .collect::<String>();
-        let mut states = vec![
-            LowPortState {
-                port: 80,
-                available: false,
-                owners: Vec::new(),
-            },
-            LowPortState {
-                port: 443,
-                available: true,
-                owners: Vec::new(),
-            },
-        ];
+        let mut states = vec![LowPortState::new(80, false), LowPortState::new(443, true)];
         parse_lsof_owners(&fields, &mut states);
-        assert_eq!(states[0].owners.len(), 8);
-        assert!(states[1].owners.is_empty());
         assert_debug_snapshot!(states);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn inspection_finds_one_held_port_when_the_other_is_free() -> anyhow::Result<()> {
         let port = pv_fake::port()?;

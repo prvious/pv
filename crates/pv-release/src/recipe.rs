@@ -1,152 +1,128 @@
+use crate::validation::{non_empty, validate_file_list, validate_https_url, validate_legal_files};
 use camino::{Utf8Path, Utf8PathBuf};
+use resources::php_extensions::valid_extension_name;
 use resources::{
-    ArtifactPlatform, PvVersion, ResourceName, ResourcesError, Sha256Digest, TrackName,
+    ArtifactPlatform, BUILT_IN_PHP_EXTENSIONS, PvVersion, ResourceName, ResourcesError,
+    Sha256Digest, TargetPlatform, TrackName,
 };
 use serde::Deserialize;
-use std::collections::BTreeSet;
-use url::Url;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 
-const REQUIRED_PHP_EXTENSIONS: &[&str] = &[
-    "bcmath",
-    "ctype",
-    "curl",
-    "dom",
-    "exif",
-    "fileinfo",
-    "filter",
-    "ftp",
-    "gd",
-    "hash",
-    "iconv",
-    "intl",
-    "json",
-    "libxml",
-    "mbstring",
-    "mysqli",
-    "opcache",
-    "openssl",
-    "pcntl",
-    "pcre",
-    "pdo",
-    "pdo_mysql",
-    "pdo_pgsql",
-    "pdo_sqlite",
-    "phar",
-    "posix",
-    "session",
-    "simplexml",
-    "sockets",
-    "sodium",
-    "sqlite3",
-    "tokenizer",
-    "xml",
-    "xmlreader",
-    "xmlwriter",
-    "zip",
-    "zlib",
-];
+const NATIVE_PLATFORMS: &[&str] = &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"];
 
 const PHP_DEPLOYMENT_TARGET: &str = "13.0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BackingRecipeKind {
-    Redis,
-    Mysql,
-    Postgres,
-    Mailpit,
-    Rustfs,
-    Caddy,
+pub struct BackingRecipeKind {
+    resource: &'static str,
+    pub(crate) label: &'static str,
+}
+
+// The flag name is also the resource key in the recipe. Fixture generation and
+// single-recipe selection must use the same keys in the same order.
+macro_rules! backing_recipes {
+    ($($kind:ident: $name:ident => $label:literal),+ $(,)?) => {
+        impl BackingRecipeKind {
+            $(pub const $kind: Self = Self { resource: stringify!($name), label: $label };)+
+        }
+
+        #[derive(Debug, clap::Args)]
+        pub(crate) struct BackingRecipes {
+            $(#[arg(long)] $name: Option<Utf8PathBuf>,)+
+        }
+
+        impl BackingRecipes {
+            pub(crate) fn paths(&self) -> impl Iterator<Item = (BackingRecipeKind, &Utf8Path)> {
+                [$( (BackingRecipeKind::$kind, self.$name.as_deref()), )+]
+                    .into_iter()
+                    .filter_map(|(kind, path)| path.map(|path| (kind, path)))
+            }
+        }
+    };
+}
+
+backing_recipes! {
+    REDIS: redis => "Redis recipe",
+    MYSQL: mysql => "MySQL recipe",
+    POSTGRES: postgres => "Postgres recipe",
+    MAILPIT: mailpit => "Mailpit recipe",
+    CADDY: caddy => "Caddy recipe",
+    RUSTFS: rustfs => "RustFS recipe",
 }
 
 #[derive(Clone, Debug)]
 pub struct BackingRecipe {
-    path: Utf8PathBuf,
-    kind: BackingRecipeKind,
-    resource: ResourceName,
-    header: RecipeHeader,
-    artifact: BackingArtifact,
-    tracks: Vec<BackingTrack>,
+    resource: &'static str,
+    pub(crate) header: RecipeHeader,
+    pub(crate) payload_paths: Vec<String>,
+    pub(crate) tracks: Vec<BackingTrack>,
 }
 
 #[derive(Clone, Debug)]
-pub struct BackingArtifact {
-    payload_paths: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct BackingTrack {
+pub(crate) struct BackingTrack {
     name: TrackName,
     upstream_version: String,
-    sources: Vec<BackingSource>,
+    sources: BTreeMap<ArtifactPlatform, RecipeSource>,
 }
 
 #[derive(Clone, Debug)]
-pub struct BackingSource {
-    platform: Option<ArtifactPlatform>,
-    source_url: String,
-    source_sha256: Sha256Digest,
+pub(crate) struct RecipeSource {
+    pub url: String,
+    pub sha256: Sha256Digest,
+}
+
+impl RecipeSource {
+    fn parse(path: &Utf8Path, prefix: &str, url: String, sha256: String) -> crate::Result<Self> {
+        validate_https_url(&format!("{prefix}source_url"), &url)
+            .map_err(|reason| invalid(path, reason))?;
+        let sha256 = Sha256Digest::new(sha256)
+            .map_err(|error| invalid_identity(path, &format!("{prefix}source_sha256"), error))?;
+        Ok(Self { url, sha256 })
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct PhpRecipe {
-    path: Utf8PathBuf,
-    header: RecipeHeader,
+    pub(crate) header: RecipeHeader,
     php: PhpSettings,
-    frankenphp: FrankenphpSettings,
-    tracks: Vec<PhpTrack>,
+    frankenphp_version: String,
+    frankenphp: RecipeSource,
+    pub(crate) tracks: Vec<RecipeTrack>,
 }
 
 #[derive(Clone, Debug)]
-pub struct RecipeHeader {
-    resources: Vec<ResourceName>,
+pub(crate) struct RecipeHeader {
+    pub path: Utf8PathBuf,
+    kind: &'static str,
     default_track: TrackName,
-    platforms: Vec<ArtifactPlatform>,
-    minimum_pv_version: PvVersion,
-    pv_build_revision: String,
-    license_files: Vec<String>,
-    notice_files: Vec<String>,
+    pub platforms: Vec<ArtifactPlatform>,
+    pub minimum_pv_version: PvVersion,
+    pub pv_build_revision: String,
+    pub license_files: Vec<String>,
+    pub notice_files: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
-pub struct PhpSettings {
-    deployment_target: String,
+struct PhpSettings {
     default_extensions: Vec<String>,
     optional_extensions: Vec<String>,
     expected_extensions: Vec<String>,
     rar_source_revision: String,
-    rar_source_url: String,
-    rar_source_sha256: Sha256Digest,
+    rar: RecipeSource,
 }
 
 #[derive(Clone, Debug)]
-pub struct FrankenphpSettings {
-    version: String,
-    source_url: String,
-    source_sha256: Sha256Digest,
-}
-
-#[derive(Clone, Debug)]
-pub struct PhpTrack {
+pub(crate) struct RecipeTrack {
     name: TrackName,
-    php_version: String,
-    php_source_url: String,
-    php_source_sha256: Sha256Digest,
+    upstream_version: String,
+    source: RecipeSource,
 }
 
 #[derive(Clone, Debug)]
 pub struct ComposerRecipe {
-    path: Utf8PathBuf,
-    header: RecipeHeader,
-    track: ComposerTrack,
-    platform: ArtifactPlatform,
-}
-
-#[derive(Clone, Debug)]
-pub struct ComposerTrack {
-    name: TrackName,
-    upstream_version: String,
-    source_url: String,
-    source_sha256: Sha256Digest,
+    pub(crate) header: RecipeHeader,
+    track: RecipeTrack,
 }
 
 #[derive(Debug, Deserialize)]
@@ -258,31 +234,11 @@ struct RawBackingSource {
     source_sha256: String,
 }
 
-impl BackingRecipeKind {
-    pub fn resource_name(self) -> &'static str {
-        match self {
-            Self::Redis => "redis",
-            Self::Mysql => "mysql",
-            Self::Postgres => "postgres",
-            Self::Mailpit => "mailpit",
-            Self::Rustfs => "rustfs",
-            Self::Caddy => "caddy",
-        }
-    }
-
-    fn recipe_kind(self) -> &'static str {
-        match self {
-            Self::Redis => "Redis recipe",
-            Self::Mysql => "MySQL recipe",
-            Self::Postgres => "Postgres recipe",
-            Self::Mailpit => "Mailpit recipe",
-            Self::Rustfs => "RustFS recipe",
-            Self::Caddy => "Caddy recipe",
-        }
-    }
-}
-
 impl BackingRecipe {
+    pub fn load(path: &Utf8Path, kind: BackingRecipeKind) -> crate::Result<Self> {
+        Self::from_toml(path, kind, &read_to_string(path)?)
+    }
+
     pub fn from_toml(
         path: &Utf8Path,
         kind: BackingRecipeKind,
@@ -290,152 +246,99 @@ impl BackingRecipe {
     ) -> crate::Result<Self> {
         let raw: RawBackingRecipe =
             toml::from_str(content).map_err(|error| invalid(path, error))?;
-        Self::from_raw(path, kind, raw)
-    }
-
-    pub fn load(path: &Utf8Path, kind: BackingRecipeKind) -> crate::Result<Self> {
-        let content = read_to_string(path)?;
-        Self::from_toml(path, kind, &content)
-    }
-
-    pub fn kind(&self) -> BackingRecipeKind {
-        self.kind
-    }
-
-    pub fn resource(&self) -> &ResourceName {
-        &self.resource
-    }
-
-    pub fn tracks(&self) -> &[BackingTrack] {
-        &self.tracks
-    }
-
-    pub fn path(&self) -> &Utf8Path {
-        &self.path
-    }
-
-    pub fn platforms(&self) -> &[ArtifactPlatform] {
-        &self.header.platforms
-    }
-
-    pub fn default_track(&self) -> &TrackName {
-        &self.header.default_track
-    }
-
-    pub fn minimum_pv_version(&self) -> &PvVersion {
-        &self.header.minimum_pv_version
-    }
-
-    pub fn pv_build_revision(&self) -> &str {
-        &self.header.pv_build_revision
-    }
-
-    pub fn license_files(&self) -> &[String] {
-        &self.header.license_files
-    }
-
-    pub fn notice_files(&self) -> &[String] {
-        &self.header.notice_files
-    }
-
-    pub fn payload_paths(&self) -> &[String] {
-        &self.artifact.payload_paths
-    }
-
-    fn from_raw(
-        path: &Utf8Path,
-        kind: BackingRecipeKind,
-        raw: RawBackingRecipe,
-    ) -> crate::Result<Self> {
-        let header =
-            RecipeHeader::from_raw(path, raw.recipe, LegalFilePolicy::StandardPlusAdditional)?;
-        let resource = ResourceName::new(kind.resource_name())
-            .map_err(|error| invalid_identity(path, "resource", error))?;
-        validate_exact_resources(
+        let header = RecipeHeader::from_raw(
             path,
-            kind.recipe_kind(),
-            &header.resources,
-            &[kind.resource_name()],
-        )?;
-        validate_exact_platforms(
-            path,
-            kind.recipe_kind(),
-            &header.platforms,
-            &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"],
+            raw.recipe,
+            kind.label,
+            LegalFilePolicy::StandardPlusAdditional,
+            &[kind.resource],
+            NATIVE_PLATFORMS,
         )?;
 
-        let artifact = BackingArtifact::from_raw(path, raw.artifact)?;
-        let tracks = parse_backing_tracks(path, &header.platforms, raw.tracks)?;
-        validate_default_track_exists(
-            path,
-            &header.default_track,
-            tracks.iter().map(BackingTrack::name),
+        if raw.artifact.payload_paths.is_empty() {
+            return Err(invalid(path, "artifact.payload_paths must not be empty"));
+        }
+        validate_file_list("artifact.payload_paths", &raw.artifact.payload_paths)
+            .map_err(|reason| invalid(path, reason))?;
+        let tracks = header.parse_tracks(
+            raw.tracks,
+            |track| track.name.clone(),
+            |name, track| BackingTrack::from_raw(path, name, &header.platforms, track),
         )?;
 
         Ok(Self {
-            path: path.to_path_buf(),
-            kind,
-            resource,
+            resource: kind.resource,
             header,
-            artifact,
+            payload_paths: raw.artifact.payload_paths,
             tracks,
         })
     }
 }
 
-impl BackingArtifact {
-    fn from_raw(path: &Utf8Path, raw: RawBackingArtifact) -> crate::Result<Self> {
-        if raw.payload_paths.is_empty() {
-            return Err(invalid(path, "artifact.payload_paths must not be empty"));
-        }
-        validate_relative_file_list(path, "artifact.payload_paths", &raw.payload_paths)?;
-
-        Ok(Self {
-            payload_paths: raw.payload_paths,
-        })
-    }
-}
-
 impl BackingTrack {
-    pub fn name(&self) -> &TrackName {
-        &self.name
-    }
-
-    pub fn upstream_version(&self) -> &str {
-        &self.upstream_version
-    }
-
-    pub fn source_for_platform(
-        &self,
-        path: &Utf8Path,
-        platform: ArtifactPlatform,
-    ) -> crate::Result<&BackingSource> {
-        self.sources
-            .iter()
-            .find(|source| match source.platform {
-                Some(candidate) => candidate == platform,
-                None => true,
-            })
-            .ok_or_else(|| {
-                invalid(
-                    path,
-                    format!(
-                        "backing recipe track `{}` has no source for platform `{platform}`",
-                        self.name
-                    ),
-                )
-            })
-    }
-
     fn from_raw(
         path: &Utf8Path,
         name: TrackName,
         platforms: &[ArtifactPlatform],
         raw: RawBackingTrack,
     ) -> crate::Result<Self> {
-        let upstream_version =
-            require_non_empty(path, "upstream_version", &raw.upstream_version)?.to_string();
-        let sources = parse_backing_sources(path, platforms, raw)?;
+        let upstream_version = non_empty("upstream_version", raw.upstream_version)
+            .map_err(|reason| invalid(path, reason))?;
+        let sources = match (raw.source_url, raw.source_sha256, raw.sources.is_empty()) {
+            (Some(url), Some(sha256), true) => {
+                let source = RecipeSource::parse(path, "", url, sha256)?;
+                Ok(platforms
+                    .iter()
+                    .map(|&platform| (platform, source.clone()))
+                    .collect())
+            }
+            (None, None, false) => {
+                let mut sources = BTreeMap::new();
+                for raw in raw.sources {
+                    let platform = ArtifactPlatform::new(&raw.platform)
+                        .map_err(|error| invalid_identity(path, "sources.platform", error))?;
+                    let source =
+                        RecipeSource::parse(path, "sources.", raw.source_url, raw.source_sha256)?;
+                    if !platforms.contains(&platform) {
+                        return Err(invalid(
+                            path,
+                            format!(
+                                "sources.platform `{platform}` is not listed in recipe.platforms"
+                            ),
+                        ));
+                    }
+                    if sources.insert(platform, source).is_some() {
+                        return Err(invalid(
+                            path,
+                            format!("duplicate source for platform `{platform}`"),
+                        ));
+                    }
+                }
+
+                for platform in platforms {
+                    if !sources.contains_key(platform) {
+                        return Err(invalid(
+                            path,
+                            format!("missing source for platform `{platform}`"),
+                        ));
+                    }
+                }
+
+                Ok(sources)
+            }
+            (Some(_), None, _) | (None, Some(_), _) => Err(invalid(
+                path,
+                "source_url and source_sha256 must be provided together",
+            )),
+            (Some(_), Some(_), false) => Err(invalid(
+                path,
+                "track-level source_url/source_sha256 cannot be combined with sources",
+            )),
+            (None, None, true) => Err(invalid(
+                path,
+                "backing recipe track must define source_url/source_sha256 or sources",
+            )),
+        }?;
 
         Ok(Self {
             name,
@@ -445,148 +348,64 @@ impl BackingTrack {
     }
 }
 
-impl BackingSource {
-    pub fn source_url(&self) -> &str {
-        &self.source_url
-    }
-
-    pub fn source_sha256(&self) -> &Sha256Digest {
-        &self.source_sha256
-    }
-
-    fn common(path: &Utf8Path, source_url: String, source_sha256: String) -> crate::Result<Self> {
-        Ok(Self {
-            platform: None,
-            source_url: parse_https_url(path, "source_url", source_url)?,
-            source_sha256: Sha256Digest::new(source_sha256)
-                .map_err(|error| invalid_identity(path, "source_sha256", error))?,
-        })
-    }
-
-    fn platform_specific(path: &Utf8Path, raw: RawBackingSource) -> crate::Result<Self> {
-        Ok(Self {
-            platform: Some(
-                ArtifactPlatform::new(&raw.platform)
-                    .map_err(|error| invalid_identity(path, "sources.platform", error))?,
-            ),
-            source_url: parse_https_url(path, "sources.source_url", raw.source_url)?,
-            source_sha256: Sha256Digest::new(raw.source_sha256)
-                .map_err(|error| invalid_identity(path, "sources.source_sha256", error))?,
-        })
-    }
-}
-
 impl PhpRecipe {
-    pub fn from_toml(path: &Utf8Path, content: &str) -> crate::Result<Self> {
-        let raw: RawPhpRecipe = toml::from_str(content).map_err(|error| invalid(path, error))?;
-        Self::from_raw(path, raw)
-    }
-
     pub fn load(path: &Utf8Path) -> crate::Result<Self> {
-        let content = read_to_string(path)?;
-        Self::from_toml(path, &content)
-    }
-
-    pub fn tracks(&self) -> &[PhpTrack] {
-        &self.tracks
-    }
-
-    pub fn path(&self) -> &Utf8Path {
-        &self.path
-    }
-
-    pub fn platforms(&self) -> &[ArtifactPlatform] {
-        &self.header.platforms
-    }
-
-    pub fn default_track(&self) -> &TrackName {
-        &self.header.default_track
-    }
-
-    pub fn minimum_pv_version(&self) -> &PvVersion {
-        &self.header.minimum_pv_version
-    }
-
-    pub fn pv_build_revision(&self) -> &str {
-        &self.header.pv_build_revision
-    }
-
-    pub fn license_files(&self) -> &[String] {
-        &self.header.license_files
-    }
-
-    pub fn notice_files(&self) -> &[String] {
-        &self.header.notice_files
-    }
-
-    pub fn deployment_target(&self) -> &str {
-        &self.php.deployment_target
+        Self::from_toml(path, &read_to_string(path)?)
     }
 
     pub fn default_extensions(&self) -> &[String] {
         &self.php.default_extensions
     }
 
-    pub fn optional_extensions(&self) -> &[String] {
-        &self.php.optional_extensions
-    }
-
     pub fn expected_extensions(&self) -> &[String] {
         &self.php.expected_extensions
     }
 
-    pub fn rar_source_revision(&self) -> &str {
-        &self.php.rar_source_revision
-    }
-
-    pub fn rar_source_url(&self) -> &str {
-        &self.php.rar_source_url
-    }
-
-    pub fn rar_source_sha256(&self) -> &Sha256Digest {
-        &self.php.rar_source_sha256
-    }
-
-    pub fn frankenphp_version(&self) -> &str {
-        &self.frankenphp.version
-    }
-
-    pub fn frankenphp_source_url(&self) -> &str {
-        &self.frankenphp.source_url
-    }
-
-    pub fn frankenphp_source_sha256(&self) -> &Sha256Digest {
-        &self.frankenphp.source_sha256
-    }
-
-    fn from_raw(path: &Utf8Path, raw: RawPhpRecipe) -> crate::Result<Self> {
-        let header = RecipeHeader::from_raw(path, raw.recipe, LegalFilePolicy::ExactStandard)?;
-        validate_exact_resources(
+    pub fn from_toml(path: &Utf8Path, content: &str) -> crate::Result<Self> {
+        let raw: RawPhpRecipe = toml::from_str(content).map_err(|error| invalid(path, error))?;
+        let header = RecipeHeader::from_raw(
             path,
+            raw.recipe,
             "PHP recipe",
-            &header.resources,
+            LegalFilePolicy::ExactStandard,
             &["frankenphp", "php"],
-        )?;
-        validate_exact_platforms(
-            path,
-            "PHP recipe",
-            &header.platforms,
-            &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"],
+            NATIVE_PLATFORMS,
         )?;
 
         let php = PhpSettings::from_raw(path, raw.php)?;
-        let frankenphp = FrankenphpSettings::from_raw(path, raw.frankenphp)?;
-        let tracks = parse_php_tracks(path, raw.tracks)?;
-        validate_default_track_exists(
+        let frankenphp_version = non_empty("frankenphp.version", raw.frankenphp.version)
+            .map_err(|reason| invalid(path, reason))?;
+        let frankenphp = RecipeSource::parse(
             path,
-            &header.default_track,
-            tracks.iter().map(PhpTrack::name),
+            "frankenphp.",
+            raw.frankenphp.source_url,
+            raw.frankenphp.source_sha256,
+        )?;
+        let tracks = header.parse_tracks(
+            raw.tracks,
+            |track| track.name.clone(),
+            |name, track| {
+                let upstream_version = non_empty("php_version", track.php_version)
+                    .map_err(|reason| invalid(path, reason))?;
+                validate_php_track_version(path, &name, &upstream_version)?;
+                let source = RecipeSource::parse(
+                    path,
+                    "php_",
+                    track.php_source_url,
+                    track.php_source_sha256,
+                )?;
+                Ok(RecipeTrack {
+                    name,
+                    upstream_version,
+                    source,
+                })
+            },
         )?;
 
         Ok(Self {
-            path: path.to_path_buf(),
             header,
             php,
+            frankenphp_version,
             frankenphp,
             tracks,
         })
@@ -597,31 +416,66 @@ impl RecipeHeader {
     fn from_raw(
         path: &Utf8Path,
         raw: RawRecipeHeader,
+        kind: &'static str,
         legal_file_policy: LegalFilePolicy,
+        expected_resources: &[&str],
+        expected_platforms: &[&str],
     ) -> crate::Result<Self> {
-        let resources = parse_resource_list(path, raw.resources)?;
+        if raw.resources.is_empty() {
+            return Err(invalid(path, "recipe.resources must not be empty"));
+        }
+        let resources = parse_names(path, "resource", raw.resources, ResourceName::new)?;
         let default_track = TrackName::new(raw.default_track)
             .map_err(|error| invalid_identity(path, "default_track", error))?;
-        let platforms = parse_platform_list(path, raw.platforms)?;
+        if raw.platforms.is_empty() {
+            return Err(invalid(path, "recipe.platforms must not be empty"));
+        }
+        let platforms = parse_names(path, "platform", raw.platforms, |value| {
+            ArtifactPlatform::new(&value)
+        })?;
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)
             .map_err(|error| invalid_identity(path, "minimum_pv_version", error))?;
-        let pv_build_revision =
-            require_non_empty(path, "pv_build_revision", &raw.pv_build_revision)?.to_string();
-        validate_relative_file_list(path, "license_files", &raw.license_files)?;
-        validate_relative_file_list(path, "notice_files", &raw.notice_files)?;
-        match legal_file_policy {
-            LegalFilePolicy::ExactStandard => {
-                validate_exact_file_list(path, "license_files", &raw.license_files, &["LICENSE"])?;
-                validate_exact_file_list(path, "notice_files", &raw.notice_files, &["NOTICE"])?;
-            }
-            LegalFilePolicy::StandardPlusAdditional => {
-                validate_required_file(path, "license_files", &raw.license_files, "LICENSE")?;
-                validate_required_file(path, "notice_files", &raw.notice_files, "NOTICE")?;
+        let pv_build_revision = non_empty("pv_build_revision", raw.pv_build_revision)
+            .map_err(|reason| invalid(path, reason))?;
+        validate_legal_files(&raw.license_files, &raw.notice_files)
+            .map_err(|reason| invalid(path, reason))?;
+        for (field, files, required) in [
+            ("license_files", &raw.license_files, "LICENSE"),
+            ("notice_files", &raw.notice_files, "NOTICE"),
+        ] {
+            match legal_file_policy {
+                LegalFilePolicy::ExactStandard if files != &[required] => {
+                    return Err(invalid(
+                        path,
+                        format!("{field} must be exactly `{required}`"),
+                    ));
+                }
+                LegalFilePolicy::StandardPlusAdditional
+                    if !files.iter().any(|file| file == required) =>
+                {
+                    return Err(invalid(path, format!("{field} must include `{required}`")));
+                }
+                _ => {}
             }
         }
 
+        validate_exact_names(
+            path,
+            kind,
+            "resources",
+            resources.iter().map(ResourceName::as_str),
+            expected_resources,
+        )?;
+        validate_exact_names(
+            path,
+            kind,
+            "platforms",
+            platforms.iter().map(|platform| platform.as_str()),
+            expected_platforms,
+        )?;
         Ok(Self {
-            resources,
+            path: path.to_path_buf(),
+            kind,
             default_track,
             platforms,
             minimum_pv_version,
@@ -634,141 +488,67 @@ impl RecipeHeader {
 
 impl PhpSettings {
     fn from_raw(path: &Utf8Path, raw: RawPhpSettings) -> crate::Result<Self> {
-        validate_deployment_target(path, &raw.deployment_target)?;
+        if raw.deployment_target != PHP_DEPLOYMENT_TARGET {
+            return Err(invalid(
+                path,
+                format!("deployment_target must be `{PHP_DEPLOYMENT_TARGET}`"),
+            ));
+        }
         validate_expected_extensions(path, &raw.expected_extensions)?;
-        validate_extension_list(path, "php.default_extensions", &raw.default_extensions)?;
-        validate_build_extensions(path, &raw.default_extensions, &raw.expected_extensions)?;
-        validate_extension_list(path, "php.optional_extensions", &raw.optional_extensions)?;
-        validate_extension_lists_do_not_overlap(
-            path,
-            "php.default_extensions",
-            &raw.default_extensions,
-            "php.optional_extensions",
-            &raw.optional_extensions,
-        )?;
-        let rar_source_revision =
-            require_non_empty(path, "php.rar_source_revision", &raw.rar_source_revision)?
-                .to_string();
-        let rar_source_url = parse_https_url(path, "php.rar_source_url", raw.rar_source_url)?;
-        let rar_source_sha256 = Sha256Digest::new(raw.rar_source_sha256)
-            .map_err(|error| invalid_identity(path, "php.rar_source_sha256", error))?;
-
+        let defaults = extension_names(path, "php.default_extensions", &raw.default_extensions)?;
+        if defaults.is_empty() {
+            return Err(invalid(path, "php.default_extensions must not be empty"));
+        }
+        for extension in &raw.default_extensions {
+            if !BUILT_IN_PHP_EXTENSIONS.contains(&extension.as_str()) {
+                return Err(invalid(
+                    path,
+                    format!(
+                        "php.default_extensions contains extension `{extension}` outside expected_extensions"
+                    ),
+                ));
+            }
+        }
+        extension_names(path, "php.optional_extensions", &raw.optional_extensions)?;
+        for extension in &raw.optional_extensions {
+            if defaults.contains(extension.as_str()) {
+                return Err(invalid(
+                    path,
+                    format!(
+                        "php.default_extensions and php.optional_extensions both contain extension `{extension}`"
+                    ),
+                ));
+            }
+        }
+        let rar_source_revision = non_empty("php.rar_source_revision", raw.rar_source_revision)
+            .map_err(|reason| invalid(path, reason))?;
+        let rar = RecipeSource::parse(path, "php.rar_", raw.rar_source_url, raw.rar_source_sha256)?;
         Ok(Self {
-            deployment_target: raw.deployment_target,
             default_extensions: raw.default_extensions,
             optional_extensions: raw.optional_extensions,
             expected_extensions: raw.expected_extensions,
             rar_source_revision,
-            rar_source_url,
-            rar_source_sha256,
-        })
-    }
-}
-
-impl FrankenphpSettings {
-    fn from_raw(path: &Utf8Path, raw: RawFrankenphpSettings) -> crate::Result<Self> {
-        let version = require_non_empty(path, "frankenphp.version", &raw.version)?.to_string();
-        let source_url = parse_https_url(path, "frankenphp.source_url", raw.source_url)?;
-        let source_sha256 = Sha256Digest::new(raw.source_sha256)
-            .map_err(|error| invalid_identity(path, "frankenphp.source_sha256", error))?;
-
-        Ok(Self {
-            version,
-            source_url,
-            source_sha256,
-        })
-    }
-}
-
-impl PhpTrack {
-    pub fn name(&self) -> &TrackName {
-        &self.name
-    }
-
-    pub fn php_version(&self) -> &str {
-        &self.php_version
-    }
-
-    pub fn php_source_url(&self) -> &str {
-        &self.php_source_url
-    }
-
-    pub fn php_source_sha256(&self) -> &Sha256Digest {
-        &self.php_source_sha256
-    }
-
-    fn from_raw(path: &Utf8Path, name: TrackName, raw: RawPhpTrack) -> crate::Result<Self> {
-        let php_version = require_non_empty(path, "php_version", &raw.php_version)?.to_string();
-        validate_php_track_version(path, &name, &php_version)?;
-        let php_source_url = parse_https_url(path, "php_source_url", raw.php_source_url)?;
-        let php_source_sha256 = Sha256Digest::new(raw.php_source_sha256)
-            .map_err(|error| invalid_identity(path, "php_source_sha256", error))?;
-
-        Ok(Self {
-            name,
-            php_version,
-            php_source_url,
-            php_source_sha256,
+            rar,
         })
     }
 }
 
 impl ComposerRecipe {
+    pub fn load(path: &Utf8Path) -> crate::Result<Self> {
+        Self::from_toml(path, &read_to_string(path)?)
+    }
+
     pub fn from_toml(path: &Utf8Path, content: &str) -> crate::Result<Self> {
         let raw: RawComposerRecipe =
             toml::from_str(content).map_err(|error| invalid(path, error))?;
-        Self::from_raw(path, raw)
-    }
-
-    pub fn load(path: &Utf8Path) -> crate::Result<Self> {
-        let content = read_to_string(path)?;
-        Self::from_toml(path, &content)
-    }
-
-    pub fn track(&self) -> &TrackName {
-        &self.track.name
-    }
-
-    pub fn path(&self) -> &Utf8Path {
-        &self.path
-    }
-
-    pub fn upstream_version(&self) -> &str {
-        &self.track.upstream_version
-    }
-
-    pub fn platform(&self) -> ArtifactPlatform {
-        self.platform
-    }
-
-    pub fn minimum_pv_version(&self) -> &PvVersion {
-        &self.header.minimum_pv_version
-    }
-
-    pub fn pv_build_revision(&self) -> &str {
-        &self.header.pv_build_revision
-    }
-
-    pub fn license_files(&self) -> &[String] {
-        &self.header.license_files
-    }
-
-    pub fn notice_files(&self) -> &[String] {
-        &self.header.notice_files
-    }
-
-    pub fn source_url(&self) -> &str {
-        &self.track.source_url
-    }
-
-    pub fn source_sha256(&self) -> &Sha256Digest {
-        &self.track.source_sha256
-    }
-
-    fn from_raw(path: &Utf8Path, raw: RawComposerRecipe) -> crate::Result<Self> {
-        let header = RecipeHeader::from_raw(path, raw.recipe, LegalFilePolicy::ExactStandard)?;
-        validate_exact_resources(path, "Composer recipe", &header.resources, &["composer"])?;
-        validate_exact_platforms(path, "Composer recipe", &header.platforms, &["any"])?;
+        let header = RecipeHeader::from_raw(
+            path,
+            raw.recipe,
+            "Composer recipe",
+            LegalFilePolicy::ExactStandard,
+            &["composer"],
+            &["any"],
+        )?;
 
         let [raw_track] = raw
             .tracks
@@ -782,37 +562,171 @@ impl ComposerRecipe {
                     ),
                 )
             })?;
-        let track = ComposerTrack::from_raw(path, raw_track)?;
+        let name = TrackName::new(raw_track.name)
+            .map_err(|error| invalid_identity(path, "track", error))?;
+        let upstream_version = non_empty("upstream_version", raw_track.upstream_version)
+            .map_err(|reason| invalid(path, reason))?;
+        let source = RecipeSource::parse(path, "", raw_track.source_url, raw_track.source_sha256)?;
+        let track = RecipeTrack {
+            name,
+            upstream_version,
+            source,
+        };
         if track.name.as_str() != "2" {
             return Err(invalid(path, "Composer recipe track must be `2`"));
         }
-        validate_default_track_exists(path, &header.default_track, std::iter::once(&track.name))?;
+        if header.default_track != track.name {
+            return Err(header.missing_default_track());
+        }
 
-        Ok(Self {
-            path: path.to_path_buf(),
-            header,
-            track,
-            platform: ArtifactPlatform::Any,
-        })
+        Ok(Self { header, track })
     }
 }
 
-impl ComposerTrack {
-    fn from_raw(path: &Utf8Path, raw: RawComposerTrack) -> crate::Result<Self> {
-        let name =
-            TrackName::new(raw.name).map_err(|error| invalid_identity(path, "track", error))?;
-        let upstream_version =
-            require_non_empty(path, "upstream_version", &raw.upstream_version)?.to_string();
-        let source_url = parse_https_url(path, "source_url", raw.source_url)?;
-        let source_sha256 = Sha256Digest::new(raw.source_sha256)
-            .map_err(|error| invalid_identity(path, "source_sha256", error))?;
+pub(crate) struct RecipeArtifact<'a> {
+    pub header: &'a RecipeHeader,
+    pub resource: &'a str,
+    pub track: &'a str,
+    pub platform: ArtifactPlatform,
+    pub upstream_version: String,
+    pub source: &'a RecipeSource,
+}
 
-        Ok(Self {
-            name,
+impl RecipeArtifact<'_> {
+    pub fn version(&self) -> String {
+        format!(
+            "{}-{}",
+            self.upstream_version, self.header.pv_build_revision
+        )
+    }
+
+    fn env(&self, php: Option<(&PhpSettings, &RecipeTrack)>) -> crate::Result<String> {
+        let mut env = String::new();
+        let mut set = |field: &str, value: &str| -> crate::Result<()> {
+            if value.contains(['\n', '\r']) {
+                return Err(invalid(
+                    &self.header.path,
+                    format!(
+                        "{field} contains a line break and cannot be written to recipe env output"
+                    ),
+                ));
+            }
+            let key = field.to_ascii_uppercase();
+            let escaped = value.replace('\'', "'\\''");
+            env.push_str(&format!("PV_{key}='{escaped}'\n"));
+            Ok(())
+        };
+
+        set("resource", self.resource)?;
+        set("track", self.track)?;
+        set("platform", self.platform.as_str())?;
+        if let Some((_, track)) = php {
+            set("php_version", &track.upstream_version)?;
+        }
+        set("upstream_version", &self.upstream_version)?;
+        set("artifact_version", &self.version())?;
+        set("source_url", &self.source.url)?;
+        set("source_sha256", self.source.sha256.as_str())?;
+        if let Some((settings, track)) = php {
+            if self.resource == "frankenphp" {
+                set("php_source_url", &track.source.url)?;
+                set("php_source_sha256", track.source.sha256.as_str())?;
+            }
+            set("rar_source_revision", &settings.rar_source_revision)?;
+            set("rar_source_url", &settings.rar.url)?;
+            set("rar_source_sha256", settings.rar.sha256.as_str())?;
+            set("deployment_target", PHP_DEPLOYMENT_TARGET)?;
+
+            let default_extensions = settings.default_extensions.join(",");
+            // Microsoft's ODBC driver hangs with the OpenSSL statically linked into PHP on Linux.
+            let linux = matches!(
+                self.platform,
+                ArtifactPlatform::Native(TargetPlatform::LinuxAmd64 | TargetPlatform::LinuxArm64)
+            );
+            let optional_extensions = settings
+                .optional_extensions
+                .iter()
+                .map(String::as_str)
+                .filter(|extension| !(linux && matches!(*extension, "sqlsrv" | "pdo_sqlsrv")))
+                .collect::<Vec<_>>()
+                .join(",");
+            set("default_extensions", &default_extensions)?;
+            set("optional_extensions", &optional_extensions)?;
+            set("build_extensions", &default_extensions)?;
+            set(
+                "expected_extensions",
+                &settings.expected_extensions.join(","),
+            )?;
+        }
+        set(
+            "minimum_pv_version",
+            self.header.minimum_pv_version.as_str(),
+        )?;
+        set("pv_build_revision", &self.header.pv_build_revision)?;
+        Ok(env)
+    }
+}
+
+impl BackingRecipe {
+    pub(crate) fn artifact<'a>(
+        &'a self,
+        track: &'a BackingTrack,
+        platform: ArtifactPlatform,
+    ) -> RecipeArtifact<'a> {
+        let source = track
+            .sources
+            .get(&platform)
+            .expect("validated recipes cover every declared platform");
+        RecipeArtifact {
+            header: &self.header,
+            resource: self.resource,
+            track: track.name.as_str(),
+            platform,
+            upstream_version: track.upstream_version.clone(),
+            source,
+        }
+    }
+}
+
+impl ComposerRecipe {
+    pub(crate) fn artifact(&self) -> RecipeArtifact<'_> {
+        RecipeArtifact {
+            header: &self.header,
+            resource: "composer",
+            track: self.track.name.as_str(),
+            platform: ArtifactPlatform::Any,
+            upstream_version: self.track.upstream_version.clone(),
+            source: &self.track.source,
+        }
+    }
+}
+
+impl PhpRecipe {
+    pub(crate) fn artifact<'a>(
+        &'a self,
+        resource: PhpRecipeResource,
+        track: &'a RecipeTrack,
+        platform: ArtifactPlatform,
+    ) -> RecipeArtifact<'a> {
+        let (resource, upstream_version, source) = match resource {
+            PhpRecipeResource::Php => ("php", track.upstream_version.clone(), &track.source),
+            PhpRecipeResource::Frankenphp => (
+                "frankenphp",
+                format!(
+                    "{}-frankenphp{}",
+                    track.upstream_version, self.frankenphp_version
+                ),
+                &self.frankenphp,
+            ),
+        };
+        RecipeArtifact {
+            header: &self.header,
+            resource,
+            track: track.name.as_str(),
+            platform,
             upstream_version,
-            source_url,
-            source_sha256,
-        })
+            source,
+        }
     }
 }
 
@@ -824,50 +738,14 @@ pub fn backing_recipe_env(
     platform: &str,
 ) -> crate::Result<String> {
     let recipe = BackingRecipe::load(recipe, kind)?;
-    let track = validate_backing_recipe_track(&recipe, track)?;
-    let platform = validate_backing_recipe_platform(&recipe, platform)?;
-    validate_request_value(
-        recipe.path(),
-        kind.recipe_kind(),
-        "resource",
-        resource,
-        recipe.resource().as_str(),
-    )?;
-
-    let source = track.source_for_platform(recipe.path(), platform)?;
-    let upstream_version = track.upstream_version();
-    let pv_build_revision = recipe.pv_build_revision();
-    let artifact_version = format!("{upstream_version}-{pv_build_revision}");
-    let source_url = source.source_url();
-    let source_sha256 = source.source_sha256().as_str();
-    let minimum_pv_version = recipe.minimum_pv_version().as_str();
-
-    shell_assignments(
-        recipe.path(),
-        &[
-            ("PV_RESOURCE", "resource", recipe.resource().as_str()),
-            ("PV_TRACK", "track", track.name().as_str()),
-            ("PV_PLATFORM", "platform", platform.as_str()),
-            ("PV_UPSTREAM_VERSION", "upstream_version", upstream_version),
-            (
-                "PV_ARTIFACT_VERSION",
-                "artifact_version",
-                artifact_version.as_str(),
-            ),
-            ("PV_SOURCE_URL", "source_url", source_url),
-            ("PV_SOURCE_SHA256", "source_sha256", source_sha256),
-            (
-                "PV_MINIMUM_PV_VERSION",
-                "minimum_pv_version",
-                minimum_pv_version,
-            ),
-            (
-                "PV_PV_BUILD_REVISION",
-                "pv_build_revision",
-                pv_build_revision,
-            ),
-        ],
-    )
+    let track = recipe
+        .header
+        .select("track", track, &recipe.tracks, |track| track.name.as_str())?;
+    let platform = recipe.header.platform(platform)?;
+    recipe
+        .header
+        .require_value("resource", resource, recipe.resource)?;
+    recipe.artifact(track, platform).env(None)
 }
 
 pub fn composer_recipe_env(
@@ -877,41 +755,15 @@ pub fn composer_recipe_env(
     platform: &str,
 ) -> crate::Result<String> {
     let recipe = ComposerRecipe::load(composer)?;
-    validate_composer_recipe_request(&recipe, resource, track, platform)?;
-
-    let upstream_version = recipe.upstream_version();
-    let pv_build_revision = recipe.pv_build_revision();
-    let artifact_version = format!("{upstream_version}-{pv_build_revision}");
-    let source_url = recipe.source_url();
-    let source_sha256 = recipe.source_sha256().as_str();
-    let minimum_pv_version = recipe.minimum_pv_version().as_str();
-
-    shell_assignments(
-        recipe.path(),
-        &[
-            ("PV_RESOURCE", "resource", "composer"),
-            ("PV_TRACK", "track", "2"),
-            ("PV_PLATFORM", "platform", "any"),
-            ("PV_UPSTREAM_VERSION", "upstream_version", upstream_version),
-            (
-                "PV_ARTIFACT_VERSION",
-                "artifact_version",
-                artifact_version.as_str(),
-            ),
-            ("PV_SOURCE_URL", "source_url", source_url),
-            ("PV_SOURCE_SHA256", "source_sha256", source_sha256),
-            (
-                "PV_MINIMUM_PV_VERSION",
-                "minimum_pv_version",
-                minimum_pv_version,
-            ),
-            (
-                "PV_PV_BUILD_REVISION",
-                "pv_build_revision",
-                pv_build_revision,
-            ),
-        ],
-    )
+    let artifact = recipe.artifact();
+    for (field, actual, expected) in [
+        ("resource", resource, artifact.resource),
+        ("track", track, artifact.track),
+        ("platform", platform, artifact.platform.as_str()),
+    ] {
+        recipe.header.require_value(field, actual, expected)?;
+    }
+    artifact.env(None)
 }
 
 pub fn php_recipe_env(
@@ -921,530 +773,137 @@ pub fn php_recipe_env(
     platform: &str,
 ) -> crate::Result<String> {
     let recipe = PhpRecipe::load(php)?;
-    let resource = validate_php_recipe_resource(&recipe, resource)?;
-    let track = validate_php_recipe_track(&recipe, track)?;
-    let platform = validate_php_recipe_platform(&recipe, platform)?;
-
-    let php_version = track.php_version();
-    let php_source_url = track.php_source_url();
-    let php_source_sha256 = track.php_source_sha256().as_str();
-    let (upstream_version, source_url, source_sha256) = match resource {
-        PhpRecipeResource::Php => (php_version.to_string(), php_source_url, php_source_sha256),
-        PhpRecipeResource::Frankenphp => (
-            format!("{php_version}-frankenphp{}", recipe.frankenphp_version()),
-            recipe.frankenphp_source_url(),
-            recipe.frankenphp_source_sha256().as_str(),
-        ),
+    let resource = match resource {
+        "php" => PhpRecipeResource::Php,
+        "frankenphp" => PhpRecipeResource::Frankenphp,
+        _ => {
+            return Err(invalid(
+                php,
+                format!("PHP recipe resource must be `php` or `frankenphp`, got `{resource}`"),
+            ));
+        }
     };
+    let track = recipe
+        .header
+        .select("track", track, &recipe.tracks, |track| track.name.as_str())?;
+    let platform = recipe.header.platform(platform)?;
+    recipe
+        .artifact(resource, track, platform)
+        .env(Some((&recipe.php, track)))
+}
 
-    let pv_build_revision = recipe.pv_build_revision();
-    let artifact_version = format!("{upstream_version}-{pv_build_revision}");
-    let default_extensions = recipe.default_extensions().join(",");
-    // Microsoft's ODBC driver hangs with the OpenSSL statically linked into PHP on Linux.
-    let linux = matches!(
-        platform,
-        ArtifactPlatform::LinuxAmd64 | ArtifactPlatform::LinuxArm64
-    );
-    let optional_extensions = recipe
-        .optional_extensions()
-        .iter()
-        .map(String::as_str)
-        .filter(|extension| !(linux && matches!(*extension, "sqlsrv" | "pdo_sqlsrv")))
-        .collect::<Vec<_>>()
-        .join(",");
-    let build_extensions = default_extensions.clone();
-    let expected_extensions = recipe.expected_extensions().join(",");
-    let minimum_pv_version = recipe.minimum_pv_version().as_str();
-    let deployment_target = recipe.deployment_target();
-    let mut assignments = vec![
-        ("PV_RESOURCE", "resource", resource.as_str()),
-        ("PV_TRACK", "track", track.name().as_str()),
-        ("PV_PLATFORM", "platform", platform.as_str()),
-        ("PV_PHP_VERSION", "php_version", php_version),
-        (
-            "PV_UPSTREAM_VERSION",
-            "upstream_version",
-            upstream_version.as_str(),
-        ),
-        (
-            "PV_ARTIFACT_VERSION",
-            "artifact_version",
-            artifact_version.as_str(),
-        ),
-        ("PV_SOURCE_URL", "source_url", source_url),
-        ("PV_SOURCE_SHA256", "source_sha256", source_sha256),
-    ];
+impl RecipeHeader {
+    fn parse_tracks<Raw, Track>(
+        &self,
+        raw: Vec<Raw>,
+        name: impl Fn(&Raw) -> String,
+        parse: impl Fn(TrackName, Raw) -> crate::Result<Track>,
+    ) -> crate::Result<Vec<Track>> {
+        // Report duplicate or invalid names before source errors, and a missing default last.
+        let names = parse_names(&self.path, "track", raw.iter().map(name), TrackName::new)?;
+        let has_default = names.contains(&self.default_track);
+        let tracks = names
+            .into_iter()
+            .zip(raw)
+            .map(|(name, raw)| parse(name, raw))
+            .collect::<crate::Result<_>>()?;
+        if !has_default {
+            return Err(self.missing_default_track());
+        }
+        Ok(tracks)
+    }
 
-    if matches!(resource, PhpRecipeResource::Frankenphp) {
-        assignments.extend([
-            ("PV_PHP_SOURCE_URL", "php_source_url", php_source_url),
-            (
-                "PV_PHP_SOURCE_SHA256",
-                "php_source_sha256",
-                php_source_sha256,
+    fn missing_default_track(&self) -> crate::ReleaseError {
+        invalid(
+            &self.path,
+            format!(
+                "recipe.default_track `{}` must exist in tracks",
+                self.default_track
             ),
-        ]);
+        )
     }
 
-    assignments.extend([
-        (
-            "PV_RAR_SOURCE_REVISION",
-            "rar_source_revision",
-            recipe.rar_source_revision(),
-        ),
-        (
-            "PV_RAR_SOURCE_URL",
-            "rar_source_url",
-            recipe.rar_source_url(),
-        ),
-        (
-            "PV_RAR_SOURCE_SHA256",
-            "rar_source_sha256",
-            recipe.rar_source_sha256().as_str(),
-        ),
-        (
-            "PV_DEPLOYMENT_TARGET",
-            "deployment_target",
-            deployment_target,
-        ),
-        (
-            "PV_DEFAULT_EXTENSIONS",
-            "default_extensions",
-            default_extensions.as_str(),
-        ),
-        (
-            "PV_OPTIONAL_EXTENSIONS",
-            "optional_extensions",
-            optional_extensions.as_str(),
-        ),
-        (
-            "PV_BUILD_EXTENSIONS",
-            "build_extensions",
-            build_extensions.as_str(),
-        ),
-        (
-            "PV_EXPECTED_EXTENSIONS",
-            "expected_extensions",
-            expected_extensions.as_str(),
-        ),
-        (
-            "PV_MINIMUM_PV_VERSION",
-            "minimum_pv_version",
-            minimum_pv_version,
-        ),
-        (
-            "PV_PV_BUILD_REVISION",
-            "pv_build_revision",
-            pv_build_revision,
-        ),
-    ]);
-
-    shell_assignments(recipe.path(), &assignments)
-}
-
-fn shell_assignments(path: &Utf8Path, assignments: &[(&str, &str, &str)]) -> crate::Result<String> {
-    let mut env = String::new();
-    for (name, field, value) in assignments {
-        env.push_str(name);
-        env.push('=');
-        env.push_str(&shell_quote_assignment_value(path, field, value)?);
-        env.push('\n');
-    }
-    Ok(env)
-}
-
-fn shell_quote_assignment_value(
-    path: &Utf8Path,
-    field: &str,
-    value: &str,
-) -> crate::Result<String> {
-    if value.contains('\n') || value.contains('\r') {
-        return Err(invalid(
-            path,
-            format!("{field} contains a line break and cannot be written to recipe env output"),
-        ));
+    fn require_value(&self, field: &str, actual: &str, expected: &str) -> crate::Result<()> {
+        if actual != expected {
+            return Err(invalid(
+                &self.path,
+                format!("{} {field} must be `{expected}`, got `{actual}`", self.kind),
+            ));
+        }
+        Ok(())
     }
 
-    Ok(format!("'{}'", value.replace('\'', "'\\''")))
+    fn platform(&self, platform: &str) -> crate::Result<ArtifactPlatform> {
+        self.select("platform", platform, &self.platforms, |value| {
+            value.as_str()
+        })
+        .copied()
+    }
+
+    fn select<'a, T>(
+        &self,
+        field: &str,
+        value: &str,
+        options: &'a [T],
+        name: impl Fn(&T) -> &str,
+    ) -> crate::Result<&'a T> {
+        options
+            .iter()
+            .find(|candidate| name(candidate) == value)
+            .ok_or_else(|| {
+                invalid(
+                    &self.path,
+                    format!(
+                        "{} {field} must be one of {}, got `{value}`",
+                        self.kind,
+                        format_expected_values(options.iter().map(name))
+                    ),
+                )
+            })
+    }
 }
 
 #[derive(Clone, Copy)]
-enum PhpRecipeResource {
+pub(crate) enum PhpRecipeResource {
     Php,
     Frankenphp,
 }
 
-impl PhpRecipeResource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Php => "php",
-            Self::Frankenphp => "frankenphp",
+fn parse_names<T: Clone + Ord + Display>(
+    path: &Utf8Path,
+    kind: &str,
+    values: impl IntoIterator<Item = String>,
+    parse: impl Fn(String) -> Result<T, ResourcesError>,
+) -> crate::Result<Vec<T>> {
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::new();
+    for value in values {
+        let name = parse(value).map_err(|error| invalid_identity(path, kind, error))?;
+        if !seen.insert(name.clone()) {
+            return Err(invalid(path, format!("duplicate {kind} `{name}`")));
         }
+        names.push(name);
     }
+    Ok(names)
 }
 
-fn validate_php_recipe_resource(
-    recipe: &PhpRecipe,
-    resource: &str,
-) -> crate::Result<PhpRecipeResource> {
-    match resource {
-        "php" => Ok(PhpRecipeResource::Php),
-        "frankenphp" => Ok(PhpRecipeResource::Frankenphp),
-        _ => Err(invalid(
-            recipe.path(),
-            format!("PHP recipe resource must be `php` or `frankenphp`, got `{resource}`"),
-        )),
-    }
-}
-
-fn validate_php_recipe_track<'a>(
-    recipe: &'a PhpRecipe,
-    track: &str,
-) -> crate::Result<&'a PhpTrack> {
-    recipe
-        .tracks()
-        .iter()
-        .find(|candidate| candidate.name().as_str() == track)
-        .ok_or_else(|| {
-            let expected = recipe
-                .tracks()
-                .iter()
-                .map(|track| track.name().as_str())
-                .collect::<BTreeSet<_>>();
-            invalid(
-                recipe.path(),
-                format!(
-                    "PHP recipe track must be one of {}, got `{track}`",
-                    format_expected_values(&expected)
-                ),
-            )
-        })
-}
-
-fn validate_php_recipe_platform(
-    recipe: &PhpRecipe,
-    platform: &str,
-) -> crate::Result<ArtifactPlatform> {
-    recipe
-        .platforms()
-        .iter()
-        .copied()
-        .find(|candidate| candidate.as_str() == platform)
-        .ok_or_else(|| {
-            let expected = recipe
-                .platforms()
-                .iter()
-                .map(|platform| platform.as_str())
-                .collect::<BTreeSet<_>>();
-            invalid(
-                recipe.path(),
-                format!(
-                    "PHP recipe platform must be one of {}, got `{platform}`",
-                    format_expected_values(&expected)
-                ),
-            )
-        })
-}
-
-fn validate_composer_recipe_request(
-    recipe: &ComposerRecipe,
-    resource: &str,
-    track: &str,
-    platform: &str,
-) -> crate::Result<()> {
-    validate_request_value(
-        recipe.path(),
-        "Composer recipe",
-        "resource",
-        resource,
-        "composer",
-    )?;
-    validate_request_value(
-        recipe.path(),
-        "Composer recipe",
-        "track",
-        track,
-        recipe.track().as_str(),
-    )?;
-    validate_request_value(
-        recipe.path(),
-        "Composer recipe",
-        "platform",
-        platform,
-        recipe.platform().as_str(),
-    )
-}
-
-fn validate_backing_recipe_track<'a>(
-    recipe: &'a BackingRecipe,
-    track: &str,
-) -> crate::Result<&'a BackingTrack> {
-    recipe
-        .tracks()
-        .iter()
-        .find(|candidate| candidate.name().as_str() == track)
-        .ok_or_else(|| {
-            let expected = recipe
-                .tracks()
-                .iter()
-                .map(|track| track.name().as_str())
-                .collect::<BTreeSet<_>>();
-            invalid(
-                recipe.path(),
-                format!(
-                    "{} track must be one of {}, got `{track}`",
-                    recipe.kind().recipe_kind(),
-                    format_expected_values(&expected)
-                ),
-            )
-        })
-}
-
-fn validate_backing_recipe_platform(
-    recipe: &BackingRecipe,
-    platform: &str,
-) -> crate::Result<ArtifactPlatform> {
-    recipe
-        .platforms()
-        .iter()
-        .copied()
-        .find(|candidate| candidate.as_str() == platform)
-        .ok_or_else(|| {
-            let expected = recipe
-                .platforms()
-                .iter()
-                .map(|platform| platform.as_str())
-                .collect::<BTreeSet<_>>();
-            invalid(
-                recipe.path(),
-                format!(
-                    "{} platform must be one of {}, got `{platform}`",
-                    recipe.kind().recipe_kind(),
-                    format_expected_values(&expected)
-                ),
-            )
-        })
-}
-
-fn validate_request_value(
+fn validate_exact_names<'a>(
     path: &Utf8Path,
     recipe_kind: &str,
     field: &str,
-    actual: &str,
-    expected: &str,
-) -> crate::Result<()> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(invalid(
-            path,
-            format!("{recipe_kind} {field} must be `{expected}`, got `{actual}`"),
-        ))
-    }
-}
-
-fn parse_resource_list(path: &Utf8Path, values: Vec<String>) -> crate::Result<Vec<ResourceName>> {
-    if values.is_empty() {
-        return Err(invalid(path, "recipe.resources must not be empty"));
-    }
-
-    let mut resources = Vec::with_capacity(values.len());
-    let mut seen = BTreeSet::new();
-    for value in values {
-        let resource =
-            ResourceName::new(value).map_err(|error| invalid_identity(path, "resource", error))?;
-        if !seen.insert(resource.clone()) {
-            return Err(invalid(path, format!("duplicate resource `{resource}`")));
-        }
-        resources.push(resource);
-    }
-
-    Ok(resources)
-}
-
-fn parse_platform_list(
-    path: &Utf8Path,
-    values: Vec<String>,
-) -> crate::Result<Vec<ArtifactPlatform>> {
-    if values.is_empty() {
-        return Err(invalid(path, "recipe.platforms must not be empty"));
-    }
-
-    let mut platforms = Vec::with_capacity(values.len());
-    let mut seen = BTreeSet::new();
-    for value in values {
-        let platform = ArtifactPlatform::new(&value)
-            .map_err(|error| invalid_identity(path, "platform", error))?;
-        if !seen.insert(platform) {
-            return Err(invalid(path, format!("duplicate platform `{platform}`")));
-        }
-        platforms.push(platform);
-    }
-
-    Ok(platforms)
-}
-
-fn parse_php_tracks(path: &Utf8Path, values: Vec<RawPhpTrack>) -> crate::Result<Vec<PhpTrack>> {
-    let mut names = Vec::with_capacity(values.len());
-    let mut seen = BTreeSet::new();
-    for value in &values {
-        let name = TrackName::new(value.name.clone())
-            .map_err(|error| invalid_identity(path, "track", error))?;
-        if !seen.insert(name.clone()) {
-            return Err(invalid(path, format!("duplicate track `{name}`")));
-        }
-        names.push(name);
-    }
-
-    let mut tracks = Vec::with_capacity(values.len());
-    for (name, value) in names.into_iter().zip(values) {
-        let track = PhpTrack::from_raw(path, name, value)?;
-        tracks.push(track);
-    }
-
-    Ok(tracks)
-}
-
-fn parse_backing_tracks(
-    path: &Utf8Path,
-    platforms: &[ArtifactPlatform],
-    values: Vec<RawBackingTrack>,
-) -> crate::Result<Vec<BackingTrack>> {
-    let mut names = Vec::with_capacity(values.len());
-    let mut seen = BTreeSet::new();
-    for value in &values {
-        let name = TrackName::new(value.name.clone())
-            .map_err(|error| invalid_identity(path, "track", error))?;
-        if !seen.insert(name.clone()) {
-            return Err(invalid(path, format!("duplicate track `{name}`")));
-        }
-        names.push(name);
-    }
-
-    let mut tracks = Vec::with_capacity(values.len());
-    for (name, value) in names.into_iter().zip(values) {
-        let track = BackingTrack::from_raw(path, name, platforms, value)?;
-        tracks.push(track);
-    }
-
-    Ok(tracks)
-}
-
-fn parse_backing_sources(
-    path: &Utf8Path,
-    platforms: &[ArtifactPlatform],
-    raw: RawBackingTrack,
-) -> crate::Result<Vec<BackingSource>> {
-    match (raw.source_url, raw.source_sha256, raw.sources.is_empty()) {
-        (Some(source_url), Some(source_sha256), true) => Ok(vec![BackingSource::common(
-            path,
-            source_url,
-            source_sha256,
-        )?]),
-        (None, None, false) => {
-            let mut sources = Vec::with_capacity(raw.sources.len());
-            let mut seen = BTreeSet::new();
-            for raw_source in raw.sources {
-                let source = BackingSource::platform_specific(path, raw_source)?;
-                let Some(platform) = source.platform else {
-                    return Err(invalid(path, "backing source platform is required"));
-                };
-                if !platforms.contains(&platform) {
-                    return Err(invalid(
-                        path,
-                        format!("sources.platform `{platform}` is not listed in recipe.platforms"),
-                    ));
-                }
-                if !seen.insert(platform) {
-                    return Err(invalid(
-                        path,
-                        format!("duplicate source for platform `{platform}`"),
-                    ));
-                }
-                sources.push(source);
-            }
-
-            for platform in platforms {
-                if !seen.contains(platform) {
-                    return Err(invalid(
-                        path,
-                        format!("missing source for platform `{platform}`"),
-                    ));
-                }
-            }
-
-            Ok(sources)
-        }
-        (Some(_), None, _) | (None, Some(_), _) => Err(invalid(
-            path,
-            "source_url and source_sha256 must be provided together",
-        )),
-        (Some(_), Some(_), false) => Err(invalid(
-            path,
-            "track-level source_url/source_sha256 cannot be combined with sources",
-        )),
-        (None, None, true) => Err(invalid(
-            path,
-            "backing recipe track must define source_url/source_sha256 or sources",
-        )),
-    }
-}
-
-fn validate_exact_resources(
-    path: &Utf8Path,
-    recipe_kind: &str,
-    resources: &[ResourceName],
+    mut actual: impl ExactSizeIterator<Item = &'a str>,
     expected: &[&str],
 ) -> crate::Result<()> {
-    let actual: BTreeSet<&str> = resources.iter().map(ResourceName::as_str).collect();
-    let expected: BTreeSet<&str> = expected.iter().copied().collect();
-
-    if actual == expected {
+    // parse_names has already rejected duplicates.
+    if actual.len() == expected.len() && actual.all(|name| expected.contains(&name)) {
         Ok(())
     } else {
         Err(invalid(
             path,
             format!(
-                "{recipe_kind} resources must be exactly {}",
-                format_expected_values(&expected)
+                "{recipe_kind} {field} must be exactly {}",
+                format_expected_values(expected.iter().copied())
             ),
-        ))
-    }
-}
-
-fn validate_exact_platforms(
-    path: &Utf8Path,
-    recipe_kind: &str,
-    platforms: &[ArtifactPlatform],
-    expected: &[&str],
-) -> crate::Result<()> {
-    let actual: BTreeSet<&str> = platforms.iter().map(|platform| platform.as_str()).collect();
-    let expected: BTreeSet<&str> = expected.iter().copied().collect();
-
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(invalid(
-            path,
-            format!(
-                "{recipe_kind} platforms must be exactly {}",
-                format_expected_values(&expected)
-            ),
-        ))
-    }
-}
-
-fn validate_default_track_exists<'a>(
-    path: &Utf8Path,
-    default_track: &TrackName,
-    tracks: impl Iterator<Item = &'a TrackName>,
-) -> crate::Result<()> {
-    if tracks.into_iter().any(|track| track == default_track) {
-        Ok(())
-    } else {
-        Err(invalid(
-            path,
-            format!("recipe.default_track `{default_track}` must exist in tracks"),
         ))
     }
 }
@@ -1454,30 +913,21 @@ fn validate_php_track_version(
     track: &TrackName,
     php_version: &str,
 ) -> crate::Result<()> {
-    let parts = php_version.split('.').collect::<Vec<_>>();
-    let [major, minor, patch] = parts.as_slice() else {
-        return Err(invalid(
+    let malformed = || {
+        invalid(
             path,
             format!(
                 "php_version `{php_version}` must be major.minor.patch with numeric components"
             ),
-        ));
+        )
     };
-    if [major, minor, patch].iter().any(|component| {
-        component.is_empty()
-            || !component
-                .chars()
-                .all(|character| character.is_ascii_digit())
-    }) {
-        return Err(invalid(
-            path,
-            format!(
-                "php_version `{php_version}` must be major.minor.patch with numeric components"
-            ),
-        ));
+    let (expected_track, patch) = php_version.rsplit_once('.').ok_or_else(malformed)?;
+    let (major, minor) = expected_track.split_once('.').ok_or_else(malformed)?;
+    for part in [major, minor, patch] {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(malformed());
+        }
     }
-
-    let expected_track = format!("{major}.{minor}");
     if track.as_str() == expected_track {
         Ok(())
     } else {
@@ -1488,23 +938,12 @@ fn validate_php_track_version(
     }
 }
 
-fn validate_deployment_target(path: &Utf8Path, value: &str) -> crate::Result<()> {
-    if value == PHP_DEPLOYMENT_TARGET {
-        Ok(())
-    } else {
-        Err(invalid(
-            path,
-            format!("deployment_target must be `{PHP_DEPLOYMENT_TARGET}`"),
-        ))
-    }
-}
-
 fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Result<()> {
-    let actual: BTreeSet<&str> = values.iter().map(String::as_str).collect();
-    let missing = REQUIRED_PHP_EXTENSIONS
+    let mut unexpected: BTreeSet<_> = values.iter().map(String::as_str).collect();
+    let missing = BUILT_IN_PHP_EXTENSIONS
         .iter()
         .copied()
-        .filter(|extension| !actual.contains(extension))
+        .filter(|extension| !unexpected.remove(extension))
         .collect::<Vec<_>>();
 
     if !missing.is_empty() {
@@ -1517,15 +956,6 @@ fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Re
         ));
     }
 
-    let required = REQUIRED_PHP_EXTENSIONS
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let unexpected = actual
-        .iter()
-        .copied()
-        .filter(|extension| !required.contains(extension))
-        .collect::<Vec<_>>();
     if unexpected.is_empty() {
         Ok(())
     } else {
@@ -1533,48 +963,20 @@ fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Re
             path,
             format!(
                 "expected_extensions contains unexpected extensions: {}",
-                unexpected.join(", ")
+                unexpected.into_iter().collect::<Vec<_>>().join(", ")
             ),
         ))
     }
 }
 
-fn validate_build_extensions(
-    path: &Utf8Path,
-    build_extensions: &[String],
-    expected_extensions: &[String],
-) -> crate::Result<()> {
-    if build_extensions.is_empty() {
-        return Err(invalid(path, "php.default_extensions must not be empty"));
-    }
-
-    let expected: BTreeSet<&str> = expected_extensions.iter().map(String::as_str).collect();
-    for extension in build_extensions {
-        if !expected.contains(extension.as_str()) {
-            return Err(invalid(
-                path,
-                format!(
-                    "php.default_extensions contains extension `{extension}` outside expected_extensions"
-                ),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_extension_list(
+fn extension_names<'a>(
     path: &Utf8Path,
     field: &str,
-    extensions: &[String],
-) -> crate::Result<()> {
+    extensions: &'a [String],
+) -> crate::Result<BTreeSet<&'a str>> {
     let mut seen = BTreeSet::new();
     for extension in extensions {
-        let valid = !extension.is_empty()
-            && extension
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        if !valid {
+        if !valid_extension_name(extension) {
             return Err(invalid(
                 path,
                 format!("{field} contains invalid extension `{extension}`"),
@@ -1588,140 +990,20 @@ fn validate_extension_list(
         }
     }
 
-    Ok(())
+    Ok(seen)
 }
 
-fn validate_extension_lists_do_not_overlap(
-    path: &Utf8Path,
-    left_field: &str,
-    left: &[String],
-    right_field: &str,
-    right: &[String],
-) -> crate::Result<()> {
-    let left = left.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    for extension in right {
-        if left.contains(extension.as_str()) {
-            return Err(invalid(
-                path,
-                format!("{left_field} and {right_field} both contain extension `{extension}`"),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn parse_https_url(path: &Utf8Path, field: &str, value: String) -> crate::Result<String> {
-    let value = require_non_empty(path, field, &value)?.to_string();
-    if value.contains('\\') {
-        return Err(invalid(
-            path,
-            format!("{field} must be an https URL with a host"),
-        ));
-    }
-
-    let parsed = Url::parse(&value)
-        .map_err(|_error| invalid(path, format!("{field} must be an https URL with a host")))?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        return Err(invalid(
-            path,
-            format!("{field} must be an https URL with a host"),
-        ));
-    }
-
-    Ok(value)
-}
-
-fn validate_relative_file_list(
-    path: &Utf8Path,
-    field: &str,
-    values: &[String],
-) -> crate::Result<()> {
-    for value in values {
-        if !relative_path_is_valid(value) {
-            return Err(invalid(
-                path,
-                format!("{field} contains invalid relative path `{value}`"),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_exact_file_list(
-    path: &Utf8Path,
-    field: &str,
-    values: &[String],
-    expected: &[&str],
-) -> crate::Result<()> {
-    if values
-        .iter()
-        .map(String::as_str)
-        .eq(expected.iter().copied())
-    {
-        return Ok(());
-    }
-
-    Err(invalid(
-        path,
-        format!(
-            "{field} must be exactly {}",
-            expected
-                .iter()
-                .map(|value| format!("`{value}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    ))
-}
-
-fn validate_required_file(
-    path: &Utf8Path,
-    field: &str,
-    values: &[String],
-    required: &str,
-) -> crate::Result<()> {
-    if values.iter().any(|value| value == required) {
-        return Ok(());
-    }
-
-    Err(invalid(path, format!("{field} must include `{required}`")))
-}
-
-fn relative_path_is_valid(value: &str) -> bool {
-    let candidate = Utf8Path::new(value);
-    !candidate.is_absolute()
-        && !value.is_empty()
-        && !value.contains('\\')
-        && !value.split('/').any(str::is_empty)
-        && !candidate
-            .components()
-            .any(|component| matches!(component.as_str(), "." | ".."))
-}
-
-fn require_non_empty<'a>(path: &Utf8Path, field: &str, value: &'a str) -> crate::Result<&'a str> {
-    if value.trim().is_empty() {
-        Err(invalid(path, format!("{field} must not be empty")))
-    } else {
-        Ok(value)
-    }
-}
-
-fn format_expected_values(values: &BTreeSet<&str>) -> String {
+fn format_expected_values<'a>(values: impl Iterator<Item = &'a str>) -> String {
     values
-        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|value| format!("`{value}`"))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling reads repository-local recipe metadata"
-)]
 fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    std::fs::read_to_string(path).map_err(|error| invalid(path, error))
+    pv_fs::read_to_string(path).map_err(|error| invalid(path, error.source))
 }
 
 fn invalid(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {
@@ -1732,8 +1014,5 @@ fn invalid(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {
 }
 
 fn invalid_identity(path: &Utf8Path, field: &str, error: ResourcesError) -> crate::ReleaseError {
-    crate::ReleaseError::InvalidRecipeMetadata {
-        path: path.to_string(),
-        reason: format!("invalid {field}: {error}"),
-    }
+    invalid(path, format!("invalid {field}: {error}"))
 }

@@ -73,7 +73,7 @@ assertions while the runtime is live, then use explicit cleanup where the guard
 exposes it so cleanup failures fail the test. If an operation has already
 failed, preserve that primary failure while also reporting cleanup failures.
 Cleanup goes through `stop_recorded_runtimes` or
-`ProcessSupervisor::stop_subject`. The runtime's monitor stops its whole
+`supervisor::stop_subject`. The runtime's monitor stops its whole
 process group and waits for the members to exit. PV removes the records only
 after that verified stop.
 
@@ -98,13 +98,12 @@ refuses to start and says how to rebuild. Explicit cleanup still applies. To sto
 `descendant_spawned`, instead of marker files. Steer a running Gateway fake
 with `pv_fake::write_gateway_control`, which rejects unknown keys.
 
-Daemons started with
-`RunningDaemon::start_without_managed_resource_adapters` fetch the artifact
-manifest from a closed loopback port, so the fetch fails at once.
+Pass `RuntimeCatalog::without_adapters()` to `RunningDaemon::start_with_catalog`
+to make manifest fetches fail immediately on a closed loopback port. Use
+`RuntimeCatalog::new` with a scripted client to supply a manifest.
 
-Every daemon a test starts takes a `HostIntegration` whose Gateway listeners
-are `GatewayListenerSource::Bind` on two `pv_fake::ports()` and whose
-`dns_repair` is `DnsRepair::Off`; each test crate's `test_host()` builds one.
+Test daemons use `HostIntegration::isolated(pv_fake::ports()?)` to bind the
+Gateway to two test ports and leave system DNS and certificate trust alone.
 Only `pv daemon:run` passes `HostIntegration::production()`, because launchd's
 sockets, ports 80 and 443, and the privileged helper that repairs DNS belong to
 the machine's own PV. A fake's `started` event lists the sockets it
@@ -182,7 +181,7 @@ and how depends on the kind of failure:
    immediately, for example with `validate_exit_code` or a Gateway control
    response. No limit is involved.
 2. **A freeze, or a failure PV retries until a limit passes.** Hold pv-fake
-   (`Pause { until }`, a load gate, `TcpHolder`) and move PV's clock past the
+   (`start_hold_until`, a load gate, `TcpHolder`) and move PV's clock past the
    limit.
 
 To move the clock, call `platform::clock::install_fake_for_test()`, then
@@ -235,7 +234,12 @@ Clippy reports warnings in local runs by default. CI passes `-D warnings` to mak
 
 The root `clippy.toml` restricts raw filesystem methods, process spawning, environment access, timers (see [Time in Tests](#time-in-tests)), and unsafe zero-initialization. The workspace also checks direct printing and `dbg!` in production and requires `SAFETY` comments for unsafe blocks. Tests may print and use `dbg!`.
 
-Use PV helpers instead, so permissions, atomic writes, injected test homes, process ownership checks, structured output, and diagnostics stay consistent.
+Use PV helpers for permissions, atomic writes, injected test homes, structured output, and diagnostics.
+
+Any runtime that outlives the command that starts it goes through the supervisor.
+One-shot commands can use `Command::status` or `Command::output`. Clippy checks
+`Command::spawn` so the code that owns a child also accounts for its cleanup.
+Tests that need to control a direct child use `pv_fake::ChildGuard::spawn`.
 
 The Cargo workspace enables these lints through `[workspace.lints.clippy]`. Every workspace package should opt in with `[lints] workspace = true`.
 

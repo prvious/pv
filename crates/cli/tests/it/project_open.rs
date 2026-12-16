@@ -1,194 +1,83 @@
-use std::cell::RefCell;
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
-use std::process::ExitCode;
-
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use cli::{Answer, Environment, Prompt};
+use cli::Answer;
 use insta::assert_debug_snapshot;
-use state::{Database, ProjectMode, PvPaths};
+use state::{Database, JobsLock, PvPaths, UpdateLock, fs::canonicalize, testing::test_home};
 
-use crate::support::prompts;
+use crate::support::prompts::Step;
+use crate::support::{TestEnvironment, diagnostic_settings, run_pv, tempdir_settings};
 
-use crate::support::run_pv;
-use prompts::{ScriptedPrompts, Step};
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: RefCell<PathBuf>,
-    prompts: ScriptedPrompts,
-    opened_urls: RefCell<Vec<String>>,
-    stdin_terminal: bool,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: RefCell::new(current_dir.as_std_path().to_path_buf()),
-            prompts: ScriptedPrompts::default(),
-            opened_urls: RefCell::new(Vec::new()),
-            stdin_terminal: false,
-        }
-    }
-
-    fn interactive(mut self, steps: impl IntoIterator<Item = Step>) -> Self {
-        self.stdin_terminal = true;
-        self.prompts = ScriptedPrompts::new(steps);
-
-        self
-    }
-
-    fn set_current_dir(&self, current_dir: &Utf8Path) {
-        *self.current_dir.borrow_mut() = current_dir.as_std_path().to_path_buf();
-    }
-
-    fn opened_urls(&self) -> Vec<String> {
-        self.opened_urls.borrow().clone()
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.borrow().clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        self.stdin_terminal
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        self.stdin_terminal
-    }
-
-    fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
-        self.prompts.ask(prompt)
-    }
-
-    fn open_url(&self, url: &str) -> io::Result<()> {
-        self.opened_urls.borrow_mut().push(url.to_string());
-
-        Ok(())
-    }
+fn directory(parent: &Utf8Path, name: &str) -> anyhow::Result<Utf8PathBuf> {
+    let path = parent.join(name);
+    fs_err::create_dir_all(&path)?;
+    Ok(path)
 }
 
 #[test]
-fn open_primary_hostname_argument_normalizes_and_opens_project() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+fn open_resolves_hostname_or_current_directory() -> anyhow::Result<()> {
+    let (tempdir, paths) = test_home()?;
     let project = tempdir.path().join("acme");
-    let outside = tempdir.path().join("outside");
-    create_dir(&project)?;
-    create_dir(&outside)?;
-    let environment = TestEnvironment::new(&home, &project);
-
+    let nested = directory(&project, "nested")?;
+    let outside = directory(tempdir.path(), "outside")?;
+    let environment = TestEnvironment::new(paths.home(), &project);
     let link = run_pv(&["link"], &environment)?;
-    environment.set_current_dir(&outside);
-    let open = run_pv(&["open", "acme"], &environment)?;
-    let opened_urls = environment.opened_urls();
-
-    assert_eq!(link.exit_code, ExitCode::SUCCESS);
-    assert_eq!(open.exit_code, ExitCode::SUCCESS);
-    assert_eq!(opened_urls, vec!["https://acme.test"]);
-    assert!(!link.stderr.contains("error:"));
-    assert!(open.stderr.is_empty());
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, open, opened_urls));
-    });
-
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    let nested = canonicalize(&nested)?;
+    let primary = "open_resolves_project_primary_hostname";
+    let subdomain = "open_subdomain_argument_does_not_resolve_parent_project";
+    let outside_project = "open_without_current_project_fails_when_non_interactive";
+    for (name, directory, args) in [
+        (primary, &outside, &["open", "acme"][..]),
+        (primary, &outside, &["open", "acme.test"]),
+        (primary, &nested, &["open"]),
+        (subdomain, &outside, &["open", "tenant.acme.test"]),
+        (outside_project, &outside, &["open"]),
+    ] {
+        let environment = TestEnvironment::new(paths.home(), directory);
+        let open = run_pv(args, &environment)?;
+        let opened_urls = environment.opened_urls();
+        assert_debug_snapshot!(name, (&link, open, opened_urls));
+    }
     Ok(())
 }
 
 #[test]
-fn project_intent_is_recorded_while_reconciliation_holds_jobs_lock() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    let paths = PvPaths::for_home(&home);
-    let _jobs_lock = state::JobsLock::acquire(&paths)?;
-    let environment = TestEnvironment::new(&home, &project);
+fn link_is_blocked_by_updates_and_allowed_during_reconciliation() -> anyhow::Result<()> {
+    let (tempdir, paths) = test_home()?;
+    let project = directory(tempdir.path(), "acme")?;
+    let environment = TestEnvironment::new(paths.home(), &project);
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    let path = canonicalize(&project)?;
+    let linked = || Database::open(&paths)?.project_by_path(&path);
 
-    let link = run_pv(&["link"], &environment)?;
-    assert_eq!(link.exit_code, ExitCode::SUCCESS);
-    assert!(
-        Database::open(&paths)?
-            .project_by_path(&canonical_path(&project)?)?
-            .is_some()
-    );
-    let unlink = run_pv(&["unlink", "acme.test"], &environment)?;
-    assert_eq!(unlink.exit_code, ExitCode::SUCCESS);
-    assert!(Database::open(&paths)?.projects()?.is_empty());
-
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_debug_snapshot!((link, unlink)));
-    Ok(())
-}
-
-#[test]
-fn link_rejects_update_lock_without_recording_project() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    let paths = PvPaths::for_home(home.clone());
     state::fs::ensure_layout(&paths)?;
-    let _update_lock = state::UpdateLock::acquire(&paths)?;
-    let environment = TestEnvironment::new(&home, &project);
-
+    let update = UpdateLock::acquire(&paths)?;
     let link = run_pv(&["link"], &environment)?;
-    let database = Database::open(&paths)?;
-    let recorded_project = database.project_by_path(&canonical_path(&project)?)?;
+    assert!(linked()?.is_none());
+    assert_debug_snapshot!("link_rejects_update_lock_without_recording_project", link);
+    drop(update);
 
-    assert_eq!(link.exit_code, ExitCode::FAILURE);
-    assert!(link.stdout.is_empty());
-    assert!(recorded_project.is_none());
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!(link);
-    });
-
+    let _jobs = JobsLock::acquire(&paths)?;
+    let link = run_pv(&["link"], &environment)?;
+    assert!(linked()?.is_some());
+    let unlink = run_pv(&["unlink", "acme.test"], &environment)?;
+    assert!(Database::open(&paths)?.projects()?.is_empty());
+    assert_debug_snapshot!(
+        "project_intent_is_recorded_while_reconciliation_holds_jobs_lock",
+        (link, unlink)
+    );
     Ok(())
 }
 
 #[test]
 fn link_rejects_invalid_mode_change_without_replacing_served_state() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, &project);
+    let (tempdir, paths) = test_home()?;
+    let project = directory(tempdir.path(), "acme")?;
+    let environment = TestEnvironment::new(paths.home(), &project);
 
     let initial_link = run_pv(&["link"], &environment)?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(
+        project.join("pv.yml"),
         r#"serve: false
 postgres:
   allocations:
@@ -203,16 +92,10 @@ postgres:
     let invalid_link = run_pv(&["link"], &environment)?;
     let database = Database::open(&paths)?;
     let linked = database
-        .project_by_path(&canonical_path(&project)?)?
-        .ok_or_else(|| anyhow::anyhow!("expected linked Project"))?;
+        .project_by_path(&canonicalize(&project)?)?
+        .expect("the original link must remain");
 
-    assert_eq!(initial_link.exit_code, ExitCode::SUCCESS);
-    assert_eq!(invalid_link.exit_code, ExitCode::FAILURE);
-    assert_eq!(linked.mode, ProjectMode::Served);
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
+    let mut settings = diagnostic_settings(tempdir.path());
     settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
     settings.bind(|| {
         assert_debug_snapshot!((initial_link, invalid_link, linked));
@@ -229,84 +112,22 @@ fn link_rejects_malformed_managed_env_blocks() -> anyhow::Result<()> {
         ("default", "env:\n  APP_NAME: acme\n", ".env"),
         ("custom", "env_file: development.env\n", "development.env"),
     ] {
-        let home = tempdir.path().join(name).join("home");
-        let project = tempdir.path().join(name).join("acme");
-        create_dir(&project)?;
-        write_file(&project.join("pv.yml"), config)?;
-        write_file(&project.join(env_file), "# >>> PV MANAGED\nAPP_NAME=old\n")?;
+        let root = tempdir.path().join(name);
+        let home = root.join("home");
+        let project = directory(&root, "acme")?;
+        fs_err::write(project.join("pv.yml"), config)?;
+        fs_err::write(project.join(env_file), "# >>> PV MANAGED\nAPP_NAME=old\n")?;
         let environment = TestEnvironment::new(&home, &project);
 
         let link = run_pv(&["link"], &environment)?;
         let database = Database::open(&PvPaths::for_home(&home))?;
         let linked = database
-            .project_by_path(&canonical_path(&project)?)?
+            .project_by_path(&canonicalize(&project)?)?
             .is_some();
         results.push((name, link, linked));
     }
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_debug_snapshot!(results));
-
-    Ok(())
-}
-
-#[test]
-fn open_subdomain_argument_does_not_resolve_parent_project() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    let outside = tempdir.path().join("outside");
-    create_dir(&project)?;
-    create_dir(&outside)?;
-    let environment = TestEnvironment::new(&home, &project);
-
-    let link = run_pv(&["link"], &environment)?;
-    environment.set_current_dir(&outside);
-    let open = run_pv(&["open", "tenant.acme.test"], &environment)?;
-    let opened_urls = environment.opened_urls();
-
-    assert_eq!(link.exit_code, ExitCode::SUCCESS);
-    assert_eq!(open.exit_code, ExitCode::FAILURE);
-    assert!(opened_urls.is_empty());
-    assert!(!link.stderr.contains("error:"));
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, open, opened_urls));
-    });
-
-    Ok(())
-}
-
-#[test]
-fn open_without_hostname_uses_current_project_primary_hostname() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    let nested = project.join("nested");
-    create_dir(&nested)?;
-    let environment = TestEnvironment::new(&home, &project);
-
-    let link = run_pv(&["link"], &environment)?;
-    let canonical_nested = canonical_path(&nested)?;
-    environment.set_current_dir(&canonical_nested);
-    let open = run_pv(&["open"], &environment)?;
-    let opened_urls = environment.opened_urls();
-
-    assert_eq!(link.exit_code, ExitCode::SUCCESS);
-    assert_eq!(open.exit_code, ExitCode::SUCCESS);
-    assert_eq!(opened_urls, vec!["https://acme.test"]);
-    assert!(!link.stderr.contains("error:"));
-    assert!(open.stderr.is_empty());
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, open, opened_urls));
-    });
+    tempdir_settings(tempdir.path()).bind(|| assert_debug_snapshot!(results));
 
     Ok(())
 }
@@ -315,15 +136,12 @@ fn open_without_hostname_uses_current_project_primary_hostname() -> anyhow::Resu
 fn open_rejects_resource_only_target_and_excludes_it_from_picker() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     // Linked projects are stored by resolved path, so the current directory must be resolved too.
-    let root = state::fs::canonicalize(tempdir.path())?;
+    let root = canonicalize(tempdir.path())?;
     let home = root.join("home");
-    let resource_only = root.join("resources");
-    let served = root.join("web");
-    let outside = root.join("outside");
-    create_dir(&resource_only)?;
-    create_dir(&served)?;
-    create_dir(&outside)?;
-    write_file(&resource_only.join("pv.yml"), "serve: false\n")?;
+    let resource_only = directory(&root, "resources")?;
+    let served = directory(&root, "web")?;
+    let outside = directory(&root, "outside")?;
+    fs_err::write(resource_only.join("pv.yml"), "serve: false\n")?;
     let environment = TestEnvironment::new(&home, &resource_only).interactive([Step::Accept]);
 
     let link_resource_only = run_pv(&["link"], &environment)?;
@@ -335,16 +153,7 @@ fn open_rejects_resource_only_target_and_excludes_it_from_picker() -> anyhow::Re
     let picker_open = run_pv(&["open"], &environment)?;
     let opened_urls = environment.opened_urls();
 
-    assert_eq!(link_resource_only.exit_code, ExitCode::SUCCESS);
-    assert_eq!(explicit_open.exit_code, ExitCode::FAILURE);
-    assert_eq!(current_open.exit_code, ExitCode::FAILURE);
-    assert_eq!(link_served.exit_code, ExitCode::SUCCESS);
-    assert_eq!(picker_open.exit_code, ExitCode::SUCCESS);
-    assert_eq!(opened_urls, ["https://web.test"]);
-    assert!(!picker_open.stdout.contains("resources"));
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(root.as_str(), "<tempdir>");
-    settings.bind(|| {
+    tempdir_settings(&root).bind(|| {
         assert_debug_snapshot!((
             link_resource_only,
             explicit_open,
@@ -362,12 +171,9 @@ fn open_rejects_resource_only_target_and_excludes_it_from_picker() -> anyhow::Re
 fn open_project_picker_sorts_projects_by_primary_hostname() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
-    let first_by_slug = tempdir.path().join("alpha-project");
-    let second_by_slug = tempdir.path().join("zeta-project");
-    let outside = tempdir.path().join("outside");
-    create_dir(&first_by_slug)?;
-    create_dir(&second_by_slug)?;
-    create_dir(&outside)?;
+    let first_by_slug = directory(tempdir.path(), "alpha-project")?;
+    let second_by_slug = directory(tempdir.path(), "zeta-project")?;
+    let outside = directory(tempdir.path(), "outside")?;
     let environment = TestEnvironment::new(&home, &first_by_slug)
         .interactive([Step::Answer(Answer::Selected(1))]);
 
@@ -378,17 +184,7 @@ fn open_project_picker_sorts_projects_by_primary_hostname() -> anyhow::Result<()
     let open = run_pv(&["open"], &environment)?;
     let opened_urls = environment.opened_urls();
 
-    assert_eq!(link_zeta.exit_code, ExitCode::SUCCESS);
-    assert_eq!(link_alpha.exit_code, ExitCode::SUCCESS);
-    assert_eq!(open.exit_code, ExitCode::SUCCESS);
-    assert_eq!(opened_urls, vec!["https://zeta.test"]);
-    assert!(!link_zeta.stderr.contains("error:"));
-    assert!(!link_alpha.stderr.contains("error:"));
-    assert!(open.stderr.is_empty());
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
+    tempdir_settings(tempdir.path()).bind(|| {
         assert_debug_snapshot!((
             link_zeta,
             link_alpha,
@@ -399,64 +195,4 @@ fn open_project_picker_sorts_projects_by_primary_hostname() -> anyhow::Result<()
     });
 
     Ok(())
-}
-
-#[test]
-fn open_without_current_project_fails_when_non_interactive() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    let outside = tempdir.path().join("outside");
-    create_dir(&project)?;
-    create_dir(&outside)?;
-    let environment = TestEnvironment::new(&home, &project);
-
-    let link = run_pv(&["link"], &environment)?;
-    environment.set_current_dir(&outside);
-    let open = run_pv(&["open"], &environment)?;
-    let opened_urls = environment.opened_urls();
-
-    assert_eq!(link.exit_code, ExitCode::SUCCESS);
-    assert_eq!(open.exit_code, ExitCode::FAILURE);
-    assert!(opened_urls.is_empty());
-    assert!(!link.stderr.contains("error:"));
-    assert!(open.stdout.is_empty());
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, open, opened_urls));
-    });
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project open tests create fixture directories"
-)]
-fn create_dir(path: &Utf8Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project open tests write fixture config files"
-)]
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    std::fs::write(path, contents)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI project open tests mirror std::env::current_dir canonical paths"
-)]
-fn canonical_path(path: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
-    let path = std::fs::canonicalize(path)?;
-    Utf8PathBuf::from_path_buf(path)
-        .map_err(|path| anyhow::anyhow!("non-UTF-8 fixture path `{}`", path.display()))
 }

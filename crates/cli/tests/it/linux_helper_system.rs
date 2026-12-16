@@ -6,7 +6,7 @@ mod unprivileged_ports_system;
 
 use platform::clock::{self, real};
 use std::io::{self, Write as _};
-use std::process::Output;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -20,12 +20,6 @@ use platform::{
 };
 use serde_json::{Value, json};
 use state::fs;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "opt-in system fixture controls native helper lifecycle and diagnostics"
-)]
-type SystemTestCommand = std::process::Command;
 
 const CONTROL_DIRECTORY: &str = "/run/pv-helper-system-test";
 const EXECUTABLE_DIRECTORY: &str = "/usr/local/libexec/pv";
@@ -66,7 +60,7 @@ fn with_helper_fixture(exercise: fn(&mut HelperFixture, &Utf8Path) -> Result<()>
     }
     let helper = environment
         .var_os("PV_LINUX_SYSTEM_HELPER")
-        .ok_or_else(|| anyhow!("PV_LINUX_SYSTEM_HELPER must name the built pv-helper"))?;
+        .context("PV_LINUX_SYSTEM_HELPER must name the built pv-helper")?;
     let helper = Utf8PathBuf::from_path_buf(helper.into())
         .map_err(|path| anyhow!("non-UTF-8 helper executable: {path:?}"))?;
     ensure!(helper.is_absolute(), "helper executable must be absolute");
@@ -92,14 +86,7 @@ fn with_helper_fixture(exercise: fn(&mut HelperFixture, &Utf8Path) -> Result<()>
         processes: Vec::new(),
     };
     let result = exercise(&mut fixture, &helper);
-    let cleanup = fixture.cleanup();
-    match (result, cleanup) {
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("cleanup also failed: {cleanup:#}")))
-        }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    pv_fake::propagate_after_cleanup(result, fixture.cleanup())
 }
 
 struct HelperFixture {
@@ -116,7 +103,8 @@ impl HelperFixture {
         fs::copy_file_atomically(helper, &original)?;
         fs::copy_file_atomically(helper, &replacement)?;
         // ELF ignores a trailer. Change the bytes without changing the helper's identity.
-        fs::open_append_file(&replacement)?.write_all(b"\nPV lifecycle replacement fixture\n")?;
+        fs::open_private_append_file(&replacement)?
+            .write_all(b"\nPV lifecycle replacement fixture\n")?;
         let original_sha256 = checksum(&original)?;
         let replacement_sha256 = checksum(&replacement)?;
         ensure!(original_sha256 != replacement_sha256);
@@ -191,13 +179,7 @@ impl HelperFixture {
             &format!("{DROP_IN_DIRECTORY}/10-pv-system-test.conf"),
             "0644",
         )?;
-        let before = root_text(&[
-            "/usr/bin/sha256sum",
-            HELPER_EXECUTABLE_PATH,
-            HELPER_METADATA_PATH,
-            SOCKET_UNIT,
-            SERVICE_UNIT,
-        ])?;
+        let before = installed_checksums()?;
         let failure = self
             .install(&original, &original_sha256)
             .err()
@@ -207,16 +189,7 @@ impl HelperFixture {
         })?;
         assert_ne!(restored, replaced);
         require_exited(replaced)?;
-        assert_eq!(
-            root_text(&[
-                "/usr/bin/sha256sum",
-                HELPER_EXECUTABLE_PATH,
-                HELPER_METADATA_PATH,
-                SOCKET_UNIT,
-                SERVICE_UNIT,
-            ])?,
-            before
-        );
+        assert_eq!(installed_checksums()?, before);
         let condition = root_text(&[
             "/usr/bin/cat",
             &format!("{CONTROL_DIRECTORY}/condition.log"),
@@ -265,21 +238,15 @@ impl HelperFixture {
             PRIVILEGED_HELPER_VERSION,
             HELPER_PROTOCOL_VERSION,
         )?;
-        assert_eq!(outcome.status().owner_uid, self.owner_uid);
-        assert_eq!(outcome.status().version, "5.0.0");
-        assert_eq!(outcome.status().protocol_version, HELPER_PROTOCOL_VERSION);
-        ensure!(outcome.cleanup_warning().is_none(), "{outcome:?}");
+        assert_eq!(outcome.status.owner_uid, self.owner_uid);
+        assert_eq!(outcome.status.version, "5.0.0");
+        assert_eq!(outcome.status.protocol_version, HELPER_PROTOCOL_VERSION);
+        ensure!(outcome.cleanup_warning.is_none(), "{outcome:?}");
         Ok(())
     }
 
     fn require_other_owner_refused(&self, original: &Utf8Path) -> Result<()> {
-        let installed = root_text(&[
-            "/usr/bin/sha256sum",
-            HELPER_EXECUTABLE_PATH,
-            HELPER_METADATA_PATH,
-            SOCKET_UNIT,
-            SERVICE_UNIT,
-        ])?;
+        let installed = installed_checksums()?;
         root(&[
             "/usr/bin/install",
             "-o",
@@ -292,7 +259,7 @@ impl HelperFixture {
             CANDIDATE,
         ])?;
         let other_uid = self.owner_uid.checked_add(1).context("test UID range")?;
-        let output = SystemTestCommand::new("sudo")
+        let output = Command::new("sudo")
             .args([
                 "-n",
                 CANDIDATE,
@@ -316,16 +283,7 @@ impl HelperFixture {
         );
         let _guard = settings.bind_to_scope();
         assert_snapshot!(String::from_utf8(output.stderr)?, @"Error: PV privileged helper installation failed: helper belongs to installing UID [owner]; uninstall it from that account before setting up UID [other]");
-        assert_eq!(
-            root_text(&[
-                "/usr/bin/sha256sum",
-                HELPER_EXECUTABLE_PATH,
-                HELPER_METADATA_PATH,
-                SOCKET_UNIT,
-                SERVICE_UNIT,
-            ])?,
-            installed
-        );
+        assert_eq!(installed_checksums()?, installed);
         Ok(())
     }
 
@@ -444,6 +402,16 @@ fn service_property(unit: &str, property: &str) -> Result<String> {
     .to_owned())
 }
 
+fn installed_checksums() -> Result<String> {
+    root_text(&[
+        "/usr/bin/sha256sum",
+        HELPER_EXECUTABLE_PATH,
+        HELPER_METADATA_PATH,
+        SOCKET_UNIT,
+        SERVICE_UNIT,
+    ])
+}
+
 fn checksum(path: &Utf8Path) -> Result<String> {
     let output = text(checked("/usr/bin/sha256sum", &[path.as_str()])?)?;
     output
@@ -454,7 +422,7 @@ fn checksum(path: &Utf8Path) -> Result<String> {
 }
 
 fn root(arguments: &[&str]) -> Result<Output> {
-    let mut command = SystemTestCommand::new("sudo");
+    let mut command = Command::new("sudo");
     command.arg("-n").args(arguments);
     checked_output(&mut command)
 }
@@ -464,12 +432,12 @@ fn root_text(arguments: &[&str]) -> Result<String> {
 }
 
 fn checked(program: &str, arguments: &[&str]) -> Result<Output> {
-    checked_output(SystemTestCommand::new(program).args(arguments))
+    checked_output(Command::new(program).args(arguments))
 }
 
 fn require_units_absent(units: &[&str]) -> Result<()> {
     for operation in ["list-unit-files", "list-units"] {
-        let mut command = SystemTestCommand::new("/usr/bin/systemctl");
+        let mut command = Command::new("/usr/bin/systemctl");
         command
             .args([operation, "--all", "--no-legend", "--no-pager", "--plain"])
             .args(units);
@@ -489,7 +457,7 @@ fn require_units_absent(units: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn checked_output(command: &mut SystemTestCommand) -> Result<Output> {
+fn checked_output(command: &mut Command) -> Result<Output> {
     let output = command.output()?;
     ensure!(
         output.status.success(),

@@ -1,0 +1,45 @@
+---
+source: crates/pv-release/tests/it/app_installer.rs
+expression: "reports.join(\"\\n\\n\")"
+---
+machine=arm64 translated=0
+curl:
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
+output=<download>
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-arm64
+output=<download>
+
+checksum:
+tool=<checksum-tool> target=<download> sha=<arm64-sha256>
+tool=<checksum-tool> target=<download> sha=<helper-sha256>
+
+pv:
+<missing>
+
+machine=x86_64 translated=0
+curl:
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-amd64
+output=<download>
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-amd64
+output=<download>
+
+checksum:
+tool=<checksum-tool> target=<download> sha=<amd64-sha256>
+tool=<checksum-tool> target=<download> sha=<helper-sha256>
+
+pv:
+<missing>
+
+machine=x86_64 translated=1
+curl:
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
+output=<download>
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-arm64
+output=<download>
+
+checksum:
+tool=<checksum-tool> target=<download> sha=<arm64-sha256>
+tool=<checksum-tool> target=<download> sha=<helper-sha256>
+
+pv:
+<missing>

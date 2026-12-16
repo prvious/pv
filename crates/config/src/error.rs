@@ -1,26 +1,7 @@
-use std::{fmt, io};
+use std::io;
 
 use camino::Utf8PathBuf;
 use thiserror::Error;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConfigCapability {
-    PermissionPreservingWrite,
-}
-
-impl ConfigCapability {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::PermissionPreservingWrite => "permission-preserving config writes",
-        }
-    }
-}
-
-impl fmt::Display for ConfigCapability {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -38,12 +19,6 @@ pub enum ConfigError {
         path: Utf8PathBuf,
         #[source]
         source: io::Error,
-    },
-
-    #[error("{capability} are unsupported on {target}")]
-    UnsupportedPlatform {
-        capability: ConfigCapability,
-        target: &'static str,
     },
 
     #[error("Project root must be an existing directory: {path:?}")]
@@ -167,11 +142,6 @@ pub enum ConfigError {
     #[error("unknown Project config env placeholder `{placeholder}` in `{field}`")]
     UnknownEnvPlaceholder { field: String, placeholder: String },
 
-    #[error(
-        "failed to load env placeholder contract for Project config resource `{resource}`: {reason}"
-    )]
-    EnvPlaceholderContract { resource: String, reason: String },
-
     #[error("missing Project env context for resource `{resource}`")]
     MissingResourceEnvContext { resource: String },
 
@@ -197,15 +167,19 @@ pub enum ConfigError {
     MalformedManagedEnvBlock { reason: &'static str },
 }
 
-#[cfg(not(unix))]
-pub(crate) const fn unsupported_target_name(
-    capability: ConfigCapability,
-    target: &'static str,
-) -> ConfigError {
-    ConfigError::UnsupportedPlatform { capability, target }
+impl From<yaml_serde::Error> for ConfigError {
+    fn from(source: yaml_serde::Error) -> Self {
+        Self::Parse { source }
+    }
 }
 
-#[cfg(not(unix))]
-pub(crate) const fn unsupported_current_target(capability: ConfigCapability) -> ConfigError {
-    unsupported_target_name(capability, std::env::consts::OS)
+impl From<pv_fs::Error> for ConfigError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::Filesystem {
+            path: error.path,
+            source: error.source,
+        }
+    }
 }
+
+pub type Result<T> = std::result::Result<T, ConfigError>;

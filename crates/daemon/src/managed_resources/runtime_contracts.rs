@@ -3,26 +3,21 @@
 //! MySQL transactions that the fakes cannot reproduce.
 
 use std::collections::BTreeMap;
-use std::future;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::{Utf8TempDir, tempdir};
-use pv_fake::{Persona, real_artifact_manifest_url};
-use resources::{
-    ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
-    TrackSelector, mysql_adapter, postgres_adapter, redis_adapter,
-};
+use pv_fake::{Lifeline, Persona};
+use resources::testing::real_artifact_home;
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
+use state::testing::initialized_home;
 use state::{Database, PvPaths};
 
-use super::sql::{self, SqlEngine};
-use super::tests::ManagedResourceFixtureGuard;
+use super::sql::{self, DatabaseAction, SqlAdmin, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
-use crate::{DaemonError, ProcessSupervisor};
+use crate::test_host::{RuntimeGuard, install_latest, runtime_log};
+use crate::{DaemonError, supervisor};
 
 enum Artifact {
     Fake,
@@ -31,12 +26,10 @@ enum Artifact {
 
 #[tokio::test]
 async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
-    let artifact_path = fake_artifact(
-        &paths,
-        "redis",
-        "8.8",
-        "bin/redis-server",
+    let (_tempdir, paths) = initialized_home()?;
+    let artifact_path = paths.resources().join("redis/8.8/releases/fake");
+    pv_fake::install(
+        &artifact_path.join("bin/redis-server"),
         Persona::RedisServer,
     )?;
 
@@ -46,11 +39,10 @@ async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let redis = install_real_artifact(&paths, manifest_url, &redis_adapter()?)?;
+    let redis = install_latest(&commands, "redis")?;
 
     redis_contract(
         &paths,
@@ -62,62 +54,34 @@ async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
 }
 
 #[tokio::test]
-async fn fake_mailpit_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
-    let artifact_path = fake_artifact(&paths, "mailpit", "1", "bin/mailpit", Persona::Mailpit)?;
-
-    let [smtp_port, dashboard_port] = pv_fake::ports()?;
-    run_contract(
-        &paths,
-        &super::mailpit::MailpitRuntimeAdapter::new(),
-        runtime_context(
-            &paths,
-            "mailpit",
-            "1",
-            &artifact_path,
-            [("smtp", smtp_port), ("dashboard", dashboard_port)],
-        ),
-        future::ready(Ok(())),
-    )
-    .await
-}
-
-#[tokio::test]
 async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
-    let artifact_path = fake_artifact(&paths, "rustfs", "1", "bin/rustfs", Persona::Rustfs)?;
+    let (_tempdir, paths) = initialized_home()?;
+    let artifact_path = paths.resources().join("rustfs/1/releases/fake");
+    pv_fake::install(&artifact_path.join("bin/rustfs"), Persona::Rustfs)?;
 
-    let [api_port, console_port] = pv_fake::ports()?;
-    let adapter = super::rustfs::RustfsRuntimeAdapter;
-    let mut context = runtime_context(
-        &paths,
-        "rustfs",
-        "1",
-        &artifact_path,
-        [("api", api_port), ("console", console_port)],
-    );
-    // Sign requests with the same generated keys the runtime receives.
-    context.env = adapter.resource_env(&context)?;
-
-    run_contract(
-        &paths,
-        &adapter,
-        context.clone(),
-        rustfs_deletes_allocations(&adapter, &context),
-    )
+    let adapter = super::rustfs::RustfsRuntimeAdapter::DEFAULT;
+    run_contract(&paths, &adapter, &artifact_path, "1", async |context| {
+        rustfs_deletes_allocations(&adapter, context).await
+    })
     .await
 }
 
-fn fake_postgres_artifact(paths: &PvPaths) -> Result<Utf8PathBuf> {
-    let artifact_path = fake_artifact(paths, "postgres", "18", "bin/postgres", Persona::Postgres)?;
+fn fake_postgres_artifact(paths: &PvPaths) -> Result<(Utf8PathBuf, Lifeline)> {
+    let artifact_path = paths.resources().join("postgres/18/releases/fake");
+    let lifeline = Lifeline::new()?;
+    lifeline.install(
+        &artifact_path.join("bin/postgres"),
+        Persona::Postgres,
+        Default::default(),
+    )?;
     pv_fake::install(&artifact_path.join("bin/initdb"), Persona::Initdb)?;
-    Ok(artifact_path)
+    Ok((artifact_path, lifeline))
 }
 
 #[tokio::test]
 async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
-    let artifact_path = fake_postgres_artifact(&paths)?;
+    let (_tempdir, paths) = initialized_home()?;
+    let (artifact_path, _lifeline) = fake_postgres_artifact(&paths)?;
 
     postgres_contract(&paths, &artifact_path, "18", Artifact::Fake).await
 }
@@ -125,15 +89,10 @@ async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let postgres = install_real_artifact(
-        &paths,
-        manifest_url,
-        &postgres_adapter(TargetPlatform::current()?)?,
-    )?;
+    let postgres = install_latest(&commands, "postgres")?;
 
     postgres_contract(
         &paths,
@@ -146,29 +105,19 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
 
 #[tokio::test]
 async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
-    let artifact_path = fake_postgres_artifact(&paths)?;
-    let port = pv_fake::port()?;
-    let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
-    let context = runtime_context(
-        &paths,
-        "postgres",
-        "18",
-        &artifact_path,
-        [("postgres", port)],
-    );
-
-    run_contract(&paths, &adapter, context, async {
+    let (_tempdir, paths) = initialized_home()?;
+    let (artifact_path, lifeline) = fake_postgres_artifact(&paths)?;
+    let adapter = SqlEngine::Postgres;
+    run_contract(&paths, &adapter, &artifact_path, "18", async |_| {
         let metadata = paths.resource_runtime_metadata("postgres", "18");
-        let postmaster = ProcessSupervisor::new(paths.clone())
-            .adopt_recorded(&metadata)?
+        let postmaster = supervisor::adopt_recorded(&paths, &metadata)?
             .context("Postgres ownership was not verified")?;
-        postmaster.kill_and_wait_for_test(Duration::from_secs(2))?;
+        lifeline.close_and_wait(postmaster.pid()).await?;
 
-        let stopped = crate::stop_recorded_runtimes(paths.clone()).await;
+        let stopped = crate::stop_recorded_runtimes(&paths).await;
         ensure!(
             matches!(&stopped, Err(DaemonError::RuntimeStopFailures { failures })
-                if failures.iter().any(|failure| matches!(failure.error(),
+                if failures.iter().any(|(_, error)| matches!(error,
                     DaemonError::RuntimeCleanupUnproven { pid, .. } if *pid == postmaster.pid()))),
             "forced Postgres exit did not block cleanup: {stopped:?}"
         );
@@ -187,32 +136,12 @@ async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
 }
 
 #[tokio::test]
-async fn fake_mysql_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
-    let artifact_path = fake_artifact(&paths, "mysql", "8.4", "bin/mysqld", Persona::Mysqld)?;
-
-    let port = pv_fake::port()?;
-    // The fake only accepts TCP connections. Real MySQL below exercises PV's SQL client.
-    let adapter = super::mysql::MysqlRuntimeAdapter::with_recording_admin(
-        super::mysql::RecordingMysqlAdmin::default(),
-    )?;
-    run_contract(
-        &paths,
-        &adapter,
-        runtime_context(&paths, "mysql", "8.4", &artifact_path, [("mysql", port)]),
-        future::ready(Ok(())),
-    )
-    .await
-}
-
-#[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_mysql_satisfies_the_runtime_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let mysql = install_real_artifact(&paths, manifest_url, &mysql_adapter()?)?;
+    let mysql = install_latest(&commands, "mysql")?;
 
     real_mysql_deletes_allocations(
         &paths,
@@ -228,11 +157,9 @@ async fn redis_contract(
     track: &str,
     artifact: Artifact,
 ) -> Result<()> {
-    let [port] = pv_fake::ports()?;
-    let adapter = super::redis::RedisRuntimeAdapter::new();
-    let context = runtime_context(paths, "redis", track, artifact_path, [("redis", port)]);
-
-    run_contract(paths, &adapter, context.clone(), async {
+    let adapter = super::redis::RedisRuntimeAdapter::DEFAULT;
+    run_contract(paths, &adapter, artifact_path, track, async |context| {
+        let port = context.required_port("redis")?;
         let (databases, key_count, attempts): (&[u8], _, _) = match artifact {
             // Check isolation across databases and retry after the keys are gone.
             Artifact::Fake => (&[0, 1], 2, 2),
@@ -261,9 +188,7 @@ async fn redis_contract(
         }
 
         for attempt in 1..=attempts {
-            adapter
-                .delete_allocation(&context, &context.env, "acme.cache.")
-                .await?;
+            adapter.delete_allocation(context, "acme.cache.").await?;
             for (database, connection) in &mut connections {
                 let left: (usize, usize) = redis::pipe()
                     .cmd("EXISTS")
@@ -307,7 +232,7 @@ async fn rustfs_deletes_allocations(
     // Checked after each call: the first must finish the job, and a retried cleanup that runs
     // again after the bucket is gone must succeed.
     for attempt in 1..=2 {
-        adapter.delete_allocation(context, env, deleted).await?;
+        adapter.delete_allocation(context, deleted).await?;
         let deleted_bucket = client.head_bucket().bucket(deleted).send().await;
         let kept_objects = client
             .list_objects_v2()
@@ -339,27 +264,25 @@ async fn postgres_contract(
     track: &str,
     artifact: Artifact,
 ) -> Result<()> {
-    let [port] = pv_fake::ports()?;
-    let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
-    let context = runtime_context(
-        paths,
-        "postgres",
-        track,
-        artifact_path,
-        [("postgres", port)],
-    );
-
-    run_contract(paths, &adapter, context.clone(), async {
+    let adapter = SqlEngine::Postgres;
+    run_contract(paths, &adapter, artifact_path, track, async |context| {
+        let port = context.required_port("postgres")?;
         let database = "pv_contract";
-        sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
+        SqlEngine::Postgres
+            .execute(port, DatabaseAction::Create, database)
+            .await?;
         // Keep an admin client connected through PV's monitored stop (#391).
         let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
         let kept = "pv_contract_kept";
         let attempts = match artifact {
             Artifact::Fake => {
                 // Reconciliation must find the existing database and leave its neighbor alone.
-                sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
-                sql::create_database_if_missing(SqlEngine::Postgres, port, kept).await?;
+                SqlEngine::Postgres
+                    .execute(port, DatabaseAction::Create, database)
+                    .await?;
+                SqlEngine::Postgres
+                    .execute(port, DatabaseAction::Create, kept)
+                    .await?;
                 2
             }
             Artifact::Real => 1,
@@ -374,9 +297,7 @@ async fn postgres_contract(
                 .map(|row| row.is_some())
         };
         for attempt in 1..=attempts {
-            adapter
-                .delete_allocation(&context, &context.env, database)
-                .await?;
+            adapter.delete_allocation(context, database).await?;
             ensure!(
                 !exists(database).await?,
                 "{database} survived cleanup {attempt}"
@@ -396,17 +317,17 @@ async fn real_mysql_deletes_allocations(
     artifact_path: &Utf8Path,
     track: &str,
 ) -> Result<()> {
-    let [port] = pv_fake::ports()?;
-    let adapter = super::mysql::MysqlRuntimeAdapter::new();
-    let context = runtime_context(paths, "mysql", track, artifact_path, [("mysql", port)]);
-
-    run_contract(paths, &adapter, context.clone(), async {
+    let adapter = SqlEngine::Mysql;
+    run_contract(paths, &adapter, artifact_path, track, async |context| {
+        let port = context.required_port("mysql")?;
         let deleted = "pv_contract";
-        sql::create_database_if_missing(SqlEngine::Mysql, port, deleted).await?;
-        let pool = MySqlPool::connect(&adapter.resource_env(&context)?["url"]).await?;
+        SqlEngine::Mysql
+            .execute(port, DatabaseAction::Create, deleted)
+            .await?;
+        let pool = MySqlPool::connect(&context.env["url"]).await?;
         let mut database = Database::open(paths)?;
         adapter
-            .reconcile_allocations(paths, &mut database, &context, &context.env, &[])
+            .reconcile_allocations(paths, &mut database, context, &[])
             .await?;
         sqlx::query("SELECT 1 FROM mysql.time_zone_name LIMIT 1")
             .fetch_one(&pool)
@@ -422,8 +343,8 @@ async fn real_mysql_deletes_allocations(
             .execute(&mut *transaction)
             .await?;
         let (create, drop) = tokio::join!(
-            sql::create_database_if_missing(SqlEngine::Mysql, port, deleted),
-            adapter.delete_allocation(&context, &context.env, deleted),
+            SqlEngine::Mysql.execute(port, DatabaseAction::Create, deleted),
+            adapter.delete_allocation(context, deleted),
         );
         for (operation, held) in [("create", create), ("drop", drop)] {
             // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
@@ -437,9 +358,7 @@ async fn real_mysql_deletes_allocations(
             );
         }
         transaction.rollback().await?;
-        adapter
-            .delete_allocation(&context, &context.env, deleted)
-            .await?;
+        adapter.delete_allocation(context, deleted).await?;
         let remaining =
             sqlx::query("SELECT 1 FROM information_schema.schemata WHERE schema_name = ?")
                 .bind(deleted)
@@ -458,122 +377,47 @@ async fn real_mysql_deletes_allocations(
 async fn run_contract<Held>(
     paths: &PvPaths,
     adapter: &dyn ManagedResourceRuntimeAdapter,
-    context: ManagedResourceRuntimeContext,
-    check: impl Future<Output = Result<Held>>,
-) -> Result<()> {
-    let env = adapter.resource_env(&context)?;
-    let context = ManagedResourceRuntimeContext { env, ..context };
-    let mut runtimes = ManagedResourceFixtureGuard::new(paths)?;
-
-    let outcome = start_wait_and_stop(paths, adapter, &context, check).await;
-    match (outcome, runtimes.cleanup().await) {
-        (Ok(()), cleanup) => cleanup,
-        (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(cleanup_error)) => Err(anyhow!(
-            "{error:#}; fixture cleanup also failed: {cleanup_error:#}"
-        )),
-    }
-}
-
-async fn start_wait_and_stop<Held>(
-    paths: &PvPaths,
-    adapter: &dyn ManagedResourceRuntimeAdapter,
-    context: &ManagedResourceRuntimeContext,
-    check: impl Future<Output = Result<Held>>,
-) -> Result<()> {
-    let spec = adapter.build_process_spec(paths, context)?;
-    let (log_path, metadata_path) = (spec.log_path.clone(), spec.metadata_path.clone());
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let pending = start_or_adopt_runtime(
-        &supervisor,
-        spec,
-        adapter.stop_signal(),
-        adapter.readiness(context)?,
-        adapter.prepare_runtime(paths, context),
-    )
-    .await?;
-    let checked = match pending.wait().await {
-        Ok(()) => check.await,
-        Err(error) => Err(error.into()),
-    };
-    // A runtime that failed its readiness wait has been stopped and its records removed already.
-    let stopped = crate::stop_recorded_runtimes(paths.clone()).await;
-
-    // Released only now, so whatever the check held stayed open through the stop.
-    checked.with_context(|| runtime_log(&log_path))?;
-    stopped?;
-    ensure!(
-        !state::fs::path_entry_exists(&metadata_path)?,
-        "runtime metadata remains after stop"
-    );
-
-    Ok(())
-}
-
-/// Installs a fake as an artifact in the resource's directory, where the fixture guard expects a
-/// runtime's command.
-fn fake_artifact(
-    paths: &PvPaths,
-    resource_name: &str,
-    track: &str,
-    executable: &str,
-    persona: Persona,
-) -> Result<Utf8PathBuf> {
-    let artifact_path = paths
-        .resources()
-        .join(resource_name)
-        .join(track)
-        .join("releases/fake");
-    pv_fake::install(&artifact_path.join(executable), persona)?;
-
-    Ok(artifact_path)
-}
-
-fn runtime_context<const PORTS: usize>(
-    paths: &PvPaths,
-    resource_name: &str,
-    track: &str,
     artifact_path: &Utf8Path,
-    ports: [(&str, u16); PORTS],
-) -> ManagedResourceRuntimeContext {
-    ManagedResourceRuntimeContext {
+    track: &str,
+    check: impl AsyncFnOnce(&ManagedResourceRuntimeContext) -> Result<Held>,
+) -> Result<()> {
+    let resource_name = adapter.resource_name();
+    let mut context = ManagedResourceRuntimeContext {
         resource_name: resource_name.to_owned(),
         track: track.to_owned(),
         artifact_path: artifact_path.to_owned(),
         data_dir: paths.resource_data_dir(resource_name, track),
-        ports: ports
-            .into_iter()
-            .map(|(name, port)| (name.to_owned(), port))
-            .collect::<BTreeMap<_, _>>(),
+        ports: adapter
+            .port_specs()
+            .iter()
+            .map(|&(name, _)| Ok((name.to_owned(), pv_fake::port()?)))
+            .collect::<Result<_>>()?,
         env: BTreeMap::new(),
+    };
+    context.env = adapter.resource_env(&context)?;
+    let spec = adapter.build_process_spec(paths, &context)?;
+    let log_path = spec.log_path.clone();
+    let metadata_path = spec.metadata_path.clone();
+    let mut runtimes = RuntimeGuard::new(paths)?;
+    let checked = async {
+        let ready = start_or_adopt_runtime(
+            paths,
+            spec,
+            adapter.readiness(&context)?,
+            Some(adapter.prepare_runtime(paths, &context)),
+        )
+        .await?;
+        ready.await?;
+        check(&context).await
     }
-}
+    .await
+    .with_context(|| runtime_log(&log_path));
 
-fn install_real_artifact(
-    paths: &PvPaths,
-    manifest_url: String,
-    adapter: &impl ResourceAdapter,
-) -> Result<ManagedResourceInstall> {
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-
-    Ok(commands.install(
-        adapter,
-        TrackSelector::Latest,
-        &resources::UreqResourceHttpClient::new(),
-    )?)
-}
-
-fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-
-    Ok((tempdir, paths))
-}
-
-fn runtime_log(path: &Utf8Path) -> String {
-    let log = state::fs::read_to_string(path).unwrap_or_default();
-    format!("runtime log {path}:\n{log}")
+    // Hold any client returned by the check through the monitored stop.
+    pv_fake::propagate_after_cleanup(checked, runtimes.cleanup().await)?;
+    ensure!(
+        !state::fs::path_entry_exists(&metadata_path)?,
+        "runtime metadata remains after stop"
+    );
+    Ok(())
 }

@@ -1,30 +1,5 @@
-use std::fmt;
-
 use camino::Utf8PathBuf;
 use thiserror::Error;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StateCapability {
-    OwnerOnlyFilesystem,
-    FileLocking,
-    SymbolicLinks,
-}
-
-impl StateCapability {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::OwnerOnlyFilesystem => "owner-only filesystem",
-            Self::FileLocking => "file locking",
-            Self::SymbolicLinks => "symbolic link",
-        }
-    }
-}
-
-impl fmt::Display for StateCapability {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -39,12 +14,6 @@ pub enum StateError {
         path: Utf8PathBuf,
         #[source]
         source: std::io::Error,
-    },
-
-    #[error("{capability} is unsupported on {target}")]
-    UnsupportedPlatform {
-        capability: StateCapability,
-        target: &'static str,
     },
 
     #[error("invalid PV app release version `{version}`")]
@@ -276,10 +245,13 @@ impl StateError {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) const fn unsupported_current_target(capability: StateCapability) -> StateError {
-    StateError::UnsupportedPlatform {
-        capability,
-        target: std::env::consts::OS,
+impl From<pv_fs::Error> for StateError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::Filesystem {
+            path: error.path,
+            source: error.source,
+        }
     }
 }
+
+pub type Result<T> = std::result::Result<T, StateError>;

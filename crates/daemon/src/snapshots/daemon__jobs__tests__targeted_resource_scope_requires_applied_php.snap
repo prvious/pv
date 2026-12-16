@@ -1,0 +1,25 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "outcomes.join(\"\\n\")"
+---
+ResourceOnly "php: \"8.5\"\n" installed=false
+  Managed Resource mailpit track 1.0 reconciled; Project env rendered
+  Rendered: Some("rendered Project env")
+ResourceOnly "php: latest\n" installed=false
+  Managed Resource mailpit track 1.0 reconciled; Project env rendered
+  Rendered: Some("rendered Project env")
+ResourceOnly "php: \"8.4\"\n" installed=false
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project: Project `<project>` env dependencies cannot be refreshed: PHP track or extensions differ from their last applied state
+  Failed: Some("previous PHP application failed")
+ResourceOnly "php:\n  version: \"8.5\"\n  extensions: [redis]\n" installed=false
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project: Project `<project>` env dependencies cannot be refreshed: PHP track or extensions differ from their last applied state
+  Failed: Some("previous PHP application failed")
+ResourceOnly "" installed=false
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project: Project `<project>` env dependencies cannot be refreshed: PHP track or extensions differ from their last applied state
+  Failed: Some("previous PHP application failed")
+Served "php: \"8.5\"\n" installed=false
+  Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 0 of 1 Projects; failures: project.test: Project `<project>` env dependencies cannot be refreshed: PHP track or extensions differ from their last applied state
+  Failed: Some("Project `<project>` env dependencies cannot be refreshed: PHP track or extensions differ from their last applied state")
+Served "php: \"8.5\"\n" installed=true
+  Managed Resource mailpit track 1.0 reconciled; Project env rendered
+  Rendered: Some("rendered Project env")

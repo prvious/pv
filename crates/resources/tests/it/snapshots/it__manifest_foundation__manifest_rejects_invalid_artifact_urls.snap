@@ -3,40 +3,40 @@ source: crates/resources/tests/it/manifest_foundation.rs
 expression: invalid_urls
 ---
 [
-    InvalidUrlSnapshot {
-        name: "non_https",
-        error: InvalidArtifactUrl {
+    (
+        "non_https",
+        InvalidArtifactUrl {
             url: "http://artifacts.example.test/redis-7.2.5-pv1-darwin-arm64.tar.gz",
         },
-    },
-    InvalidUrlSnapshot {
-        name: "missing_host",
-        error: InvalidArtifactUrl {
+    ),
+    (
+        "missing_host",
+        InvalidArtifactUrl {
             url: "https:///redis-7.2.5-pv1-darwin-arm64.tar.gz",
         },
-    },
-    InvalidUrlSnapshot {
-        name: "missing_file_name",
-        error: InvalidArtifactUrl {
+    ),
+    (
+        "missing_file_name",
+        InvalidArtifactUrl {
             url: "https://artifacts.example.test/",
         },
-    },
-    InvalidUrlSnapshot {
-        name: "dot_file_name",
-        error: InvalidArtifactUrl {
+    ),
+    (
+        "dot_file_name",
+        InvalidArtifactUrl {
             url: "https://artifacts.example.test/.",
         },
-    },
-    InvalidUrlSnapshot {
-        name: "parent_file_name",
-        error: InvalidArtifactUrl {
+    ),
+    (
+        "parent_file_name",
+        InvalidArtifactUrl {
             url: "https://artifacts.example.test/..",
         },
-    },
-    InvalidUrlSnapshot {
-        name: "backslash_file_name",
-        error: InvalidArtifactUrl {
+    ),
+    (
+        "backslash_file_name",
+        InvalidArtifactUrl {
             url: "https://artifacts.example.test/redis\\7.2.5-pv1-darwin-arm64.tar.gz",
         },
-    },
+    ),
 ]

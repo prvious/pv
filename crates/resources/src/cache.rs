@@ -1,8 +1,7 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use url::Url;
 
-use crate::fs;
-use crate::http::ResourceHttpClient;
+use crate::fs::write_atomically_with;
+use crate::http::{ResourceHttpClient, parse_https_url};
 use crate::{ArtifactManifest, ResourcesError, Result};
 
 const MANIFEST_CACHE_FILE: &str = "manifest.json";
@@ -14,8 +13,8 @@ pub struct ArtifactManifestCache {
 
 #[derive(Debug)]
 pub struct ArtifactManifestRefresh {
-    manifest: ArtifactManifest,
-    source: ArtifactManifestSource,
+    pub manifest: ArtifactManifest,
+    pub source: ArtifactManifestSource,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,36 +23,10 @@ pub enum ArtifactManifestSource {
     Cached { reason: String },
 }
 
-impl ArtifactManifestRefresh {
-    fn latest(manifest: ArtifactManifest) -> Self {
-        Self {
-            manifest,
-            source: ArtifactManifestSource::Latest,
-        }
-    }
-
-    fn cached(manifest: ArtifactManifest, reason: String) -> Self {
-        Self {
-            manifest,
-            source: ArtifactManifestSource::Cached { reason },
-        }
-    }
-
-    pub fn manifest(&self) -> &ArtifactManifest {
-        &self.manifest
-    }
-
-    pub fn into_manifest(self) -> ArtifactManifest {
-        self.manifest
-    }
-
-    pub fn source(&self) -> &ArtifactManifestSource {
-        &self.source
-    }
-
-    pub fn is_from_cache(&self) -> bool {
-        matches!(self.source, ArtifactManifestSource::Cached { .. })
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManifestPolicy {
+    LatestOnly,
+    AllowCached,
 }
 
 impl ArtifactManifestCache {
@@ -65,27 +38,15 @@ impl ArtifactManifestCache {
 
     pub fn refresh(
         &self,
+        policy: ManifestPolicy,
         manifest_url: &str,
         client: &(impl ResourceHttpClient + ?Sized),
     ) -> Result<ArtifactManifestRefresh> {
-        self.refresh_manifest(manifest_url, client, true)
-    }
-
-    pub fn refresh_latest(
-        &self,
-        manifest_url: &str,
-        client: &(impl ResourceHttpClient + ?Sized),
-    ) -> Result<ArtifactManifestRefresh> {
-        self.refresh_manifest(manifest_url, client, false)
-    }
-
-    fn refresh_manifest(
-        &self,
-        manifest_url: &str,
-        client: &(impl ResourceHttpClient + ?Sized),
-        allow_cached: bool,
-    ) -> Result<ArtifactManifestRefresh> {
-        validate_manifest_url(manifest_url)?;
+        if parse_https_url(manifest_url).is_none() {
+            return Err(ResourcesError::InvalidManifestUrl {
+                url: manifest_url.to_owned(),
+            });
+        }
 
         let json = match client.get_text(manifest_url) {
             Ok(json) => json,
@@ -95,7 +56,7 @@ impl ArtifactManifestCache {
                     status_code: 500..=599,
                     ..
                 },
-            ) if allow_cached => {
+            ) if policy == ManifestPolicy::AllowCached => {
                 return self.fallback(manifest_url, error);
             }
             Err(error) => return Err(error),
@@ -103,12 +64,21 @@ impl ArtifactManifestCache {
         let manifest = match ArtifactManifest::parse(&json) {
             Ok(manifest) => manifest,
             Err(error @ ResourcesError::RequiresNewerPv { .. }) => return Err(error),
-            Err(error) if allow_cached => return self.fallback(manifest_url, error),
+            Err(error) if policy == ManifestPolicy::AllowCached => {
+                return self.fallback(manifest_url, error);
+            }
             Err(error) => return Err(error),
         };
-        fs::write_string_atomically(&self.cache_path, &json)?;
+        write_atomically_with(&self.cache_path, |writer| {
+            writer
+                .write_all(json.as_bytes())
+                .map_err(|source| pv_fs::Error::new(&self.cache_path, source).into())
+        })?;
 
-        Ok(ArtifactManifestRefresh::latest(manifest))
+        Ok(ArtifactManifestRefresh {
+            manifest,
+            source: ArtifactManifestSource::Latest,
+        })
     }
 
     fn fallback(
@@ -123,14 +93,16 @@ impl ArtifactManifestCache {
                     cache_path: self.cache_path.to_string(),
                     reason: format!("{refresh_error}; cache fallback failed: {cache_error}"),
                 })?;
-        Ok(ArtifactManifestRefresh::cached(
+        Ok(ArtifactManifestRefresh {
             manifest,
-            refresh_error.to_string(),
-        ))
+            source: ArtifactManifestSource::Cached {
+                reason: refresh_error.to_string(),
+            },
+        })
     }
 
     pub fn load_cached(&self) -> Result<ArtifactManifest> {
-        let json = fs::read_to_string(&self.cache_path)?;
+        let json = pv_fs::read_to_string(&self.cache_path)?;
 
         ArtifactManifest::parse(&json)
     }
@@ -138,29 +110,4 @@ impl ArtifactManifestCache {
     pub fn path(&self) -> &Utf8Path {
         &self.cache_path
     }
-}
-
-fn validate_manifest_url(url: &str) -> Result<()> {
-    if url.contains('\\') {
-        return Err(ResourcesError::InvalidManifestUrl {
-            url: url.to_string(),
-        });
-    }
-
-    let parsed = match Url::parse(url) {
-        Ok(parsed) => parsed,
-        Err(_error) => {
-            return Err(ResourcesError::InvalidManifestUrl {
-                url: url.to_string(),
-            });
-        }
-    };
-
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        return Err(ResourcesError::InvalidManifestUrl {
-            url: url.to_string(),
-        });
-    }
-
-    Ok(())
 }

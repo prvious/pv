@@ -5,16 +5,16 @@ expression: snapshot
 Object {
     "projects": Array [
         Object {
-            "config_path": String("<tempdir>/Resource Project/pv.yml"),
+            "config_path": String("<tempdir>/Billing Worker/pv.yml"),
             "env": String("none"),
             "env_file": String("config/development.env"),
             "hostname": Null,
             "id": String("<project-id>"),
             "mode": String("resource-only"),
-            "path": String("<tempdir>/Resource Project"),
+            "path": String("<tempdir>/Billing Worker"),
             "php": String("default"),
             "resources": Array [],
-            "slug": String("resource-project"),
+            "slug": String("billing-worker"),
             "status": String("unknown"),
         },
     ],

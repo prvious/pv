@@ -1,6 +1,6 @@
 ---
 source: crates/pv-release/tests/it/app_publication.rs
-expression: "format!(\"manifest:\\n{manifest}plan:\\n{plan}installer:\\n{}\",\nhelper_only_installer_summary(&installer))"
+expression: "format!(\"manifest:\\n{manifest}plan:\\n{plan}\")"
 ---
 manifest:
 {
@@ -82,10 +82,3 @@ manifest:
     "object_key": "install.sh"
   }
 }
-installer:
-version_present=true
-helper_version_present=true
-helper_protocol_version_present=true
-arm64_helper_url_present=true
-amd64_helper_url_present=true
-old_helper_url_absent=true

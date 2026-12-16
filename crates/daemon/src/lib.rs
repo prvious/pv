@@ -18,7 +18,10 @@ mod reconciliation;
 mod runtime_stop;
 mod server;
 mod structured_log;
-mod supervisor;
+pub mod supervisor;
+#[cfg(test)]
+#[path = "../tests/it/host.rs"]
+mod test_host;
 mod watcher;
 mod worktrees;
 #[cfg(test)]
@@ -28,32 +31,29 @@ use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
-use managed_resources::ManagedResourceRuntimeCatalog;
-use platform::PlatformTarget;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use state::{Database, PvPaths, StateError};
-use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 pub use caddy_admin::{
-    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminClient, CaddyAdminEndpoint, CaddyAdminError,
-    CaddyAdminOperation, MAX_RESPONSE_DETAIL_BYTES, load_caddyfile, wait_until_ready,
+    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, MAX_RESPONSE_DETAIL_BYTES,
+    load_caddyfile, wait_until_ready,
 };
 pub use client::{
-    CompletedJob, DAEMON_RESPONSE_TIMEOUT, JobDownloadProgress, JobEventHandler, SubmittedJob,
-    health_blocking, managed_resource_update_check_blocking, run_job_blocking,
-    run_job_with_events_blocking, submit_job, submit_job_blocking,
-    wait_until_healthy_allowing_protocol_mismatch_blocking, wait_until_healthy_blocking,
+    CompletedJob, DAEMON_RESPONSE_TIMEOUT, JobDownloadProgress, JobEventHandler, ProtocolCheck,
+    health, managed_resource_update_check, run_job, submit_job, wait_until_healthy,
 };
-pub use dns::{dns_port_available, response_bytes};
-pub use error::{DaemonError, ManagedResourceProjectFailure, RuntimeReconciliationFailure};
+pub use dns::dns_port_available;
+pub use error::{DaemonError, Result};
 pub use health::RUNTIME_HEALTH_SCAN;
 #[cfg(target_os = "macos")]
 pub use host::OpenSslCaHost;
 pub use host::{
     DnsRepair, GatewayListenerHolder, HostIntegration, gateway_failure_is_port_conflict,
 };
+pub use jobs::JobSuccess;
+pub use managed_resources::RuntimeCatalog;
 pub use monitor::{
     LiveRuntime, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, MonitorCleanup, MonitorErrorKind,
     MonitorExit, MonitorHooks, MonitorPause, MonitorStart, MonitorState, MonitorStop, live_runtime,
@@ -62,128 +62,97 @@ pub use monitor::{
 };
 pub use project_env::resolve_project_php_extensions;
 pub use protocol::PROTOCOL_VERSION;
-pub use reconciliation::{
-    EnqueueResult, QueuedReconciliation, ReconciliationDebouncer, ReconciliationJob,
-    ReconciliationQueue, ReconciliationScope, ReconciliationScopeParseError, RunningReconciliation,
-};
+pub use reconciliation::{ReconciliationScope, ReconciliationScopeParseError};
 pub use runtime_stop::{
     DAEMON_EXIT_GRACE, DaemonProcess, daemon_process_for_stop, require_runtimes_stopped,
-    stop_recorded_gateway_blocking, stop_recorded_runtimes, stop_recorded_runtimes_blocking,
+    stop_recorded_gateway, stop_recorded_runtimes,
 };
+pub use structured_log::ReconciliationPhaseLog;
 pub use supervisor::{
-    AdoptedProcess, ManagedProcess, OwnedRuntime, ProcessSpec, ProcessSupervisor,
-    READINESS_PROBE_TIMEOUT, ReadinessCheck, StopSignal, wait_for_custom_readiness,
-    wait_for_readiness,
+    ManagedProcess, OwnedRuntime, ProcessSpec, READINESS_PROBE_TIMEOUT, ReadinessCheck, StopSignal,
 };
 pub use worktrees::hook_approval_folder;
+
+fn random_hex() -> std::result::Result<String, getrandom::Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
 
 #[derive(Debug)]
 pub struct RunningDaemon {
     paths: PvPaths,
-    shutdown: oneshot::Sender<()>,
-    task: JoinHandle<Result<(), DaemonError>>,
-    dns: dns::RunningDnsResolver,
+    server: DaemonTask,
+    dns: DaemonTask,
 }
 
-impl RunningDaemon {
-    pub async fn start(paths: PvPaths, host: HostIntegration) -> Result<Self, DaemonError> {
-        Self::start_for_target(paths, host, PlatformTarget::current()?).await
-    }
+#[derive(Debug)]
+struct DaemonTask {
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<Result<()>>,
+}
 
-    async fn start_for_target(
-        paths: PvPaths,
-        host: HostIntegration,
-        target: PlatformTarget,
-    ) -> Result<Self, DaemonError> {
-        ipc::require_ipc_for(target)?;
-        Self::start_with_runtime_catalog(paths, host, None).await
-    }
-
-    #[doc(hidden)]
-    pub async fn start_without_managed_resource_adapters(
-        paths: PvPaths,
-        host: HostIntegration,
-    ) -> Result<Self, DaemonError> {
-        ipc::require_ipc_for(PlatformTarget::current()?)?;
-        Self::start_with_runtime_catalog(
-            paths,
-            host,
-            Some(ManagedResourceRuntimeCatalog::without_adapters()?),
-        )
-        .await
-    }
-
-    #[doc(hidden)]
-    pub async fn start_without_managed_resource_adapters_with_manifest_client(
-        paths: PvPaths,
-        host: HostIntegration,
-        manifest_url: impl Into<String>,
-        client: impl resources::ResourceHttpClient + Send + Sync + 'static,
-    ) -> Result<Self, DaemonError> {
-        ipc::require_ipc_for(PlatformTarget::current()?)?;
-        Self::start_with_runtime_catalog(
-            paths,
-            host,
-            Some(
-                ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
-                    manifest_url,
-                    client,
-                )?,
-            ),
-        )
-        .await
-    }
-
-    async fn start_with_runtime_catalog(
-        paths: PvPaths,
-        host: HostIntegration,
-        runtime_catalog: Option<ManagedResourceRuntimeCatalog>,
-    ) -> Result<Self, DaemonError> {
-        let _runtime_lifecycle_lock = state::RuntimeLifecycleLock::acquire_shared(&paths)?;
-        match Self::start_with_runtime_catalog_inner(paths.clone(), host, runtime_catalog).await {
-            Ok(daemon) => Ok(daemon),
-            Err(error) => {
-                write_startup_failure_marker(&paths, &error);
-
-                Err(error)
-            }
+impl DaemonTask {
+    fn spawn<F>(run: impl FnOnce(oneshot::Receiver<()>) -> F) -> Self
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let (shutdown, receiver) = oneshot::channel();
+        Self {
+            shutdown,
+            task: tokio::spawn(run(receiver)),
         }
     }
 
-    async fn start_with_runtime_catalog_inner(
+    async fn wait(&mut self) -> Result<()> {
+        (&mut self.task).await?
+    }
+
+    async fn shutdown(self) -> Result<()> {
+        let _ = self.shutdown.send(());
+        self.task.await?
+    }
+}
+
+impl RunningDaemon {
+    pub async fn start(paths: PvPaths, host: HostIntegration) -> Result<Self> {
+        Self::start_with_catalog(paths, host, RuntimeCatalog::production()?).await
+    }
+
+    pub async fn start_with_catalog(
         paths: PvPaths,
         host: HostIntegration,
-        runtime_catalog: Option<ManagedResourceRuntimeCatalog>,
-    ) -> Result<Self, DaemonError> {
+        runtime_catalog: RuntimeCatalog,
+    ) -> Result<Self> {
+        let _runtime_lifecycle_lock = state::RuntimeLifecycleLock::acquire_shared(&paths)?;
+        Self::launch(paths.clone(), host, runtime_catalog)
+            .await
+            .inspect_err(|error| write_startup_failure_marker(&paths, error))
+    }
+
+    async fn launch(
+        paths: PvPaths,
+        host: HostIntegration,
+        runtime_catalog: RuntimeCatalog,
+    ) -> Result<Self> {
         runtime_stop::require_previous_daemon_exited(&paths)?;
         let mut database = Database::open(&paths)?;
         ipc::prepare_endpoint(&paths).await?;
         let listener = ipc::bind(&paths)?;
         let gateway_listeners = Arc::new(GatewayListenerHolder::new(host.gateway_listeners));
-        if let Err(error) =
-            database.fail_running_jobs("daemon was interrupted before job completed")
-        {
-            return Err(cleanup_startup_endpoint(&paths, error.into()));
-        }
-        if let Err(error) = clear_startup_failure_marker(&paths) {
-            return Err(cleanup_startup_endpoint(&paths, error));
-        }
+        let cleanup = |error| startup_error_after_cleanup(error, ipc::remove_endpoint(&paths));
+        database
+            .fail_running_jobs("daemon was interrupted before job completed")
+            .map_err(|error| cleanup(error.into()))?;
+        state::fs::remove_file_if_exists(&paths.daemon_startup_error())
+            .map_err(|error| cleanup(error.into()))?;
         let project_config_watcher =
-            match watcher::ProjectConfigWatcher::start(paths.clone(), &database) {
-                Ok(project_config_watcher) => project_config_watcher,
-                Err(error) => return Err(cleanup_startup_endpoint(&paths, error)),
-            };
-        let dns = match dns::RunningDnsResolver::start(paths.clone(), host.dns_repair).await {
-            Ok(dns) => dns,
-            Err(error) => {
-                return Err(cleanup_startup_endpoint(&paths, error));
-            }
-        };
+            watcher::ProjectConfigWatcher::start(paths.clone(), &database).map_err(cleanup)?;
+        let dns = dns::start(&paths, host.dns_repair).await.map_err(cleanup)?;
         structured_log::daemon_started(&paths);
-        let (shutdown, shutdown_receiver) = oneshot::channel();
         let server_paths = paths.clone();
-        let runtime_catalog = runtime_catalog.map(Arc::new);
-        let task = tokio::spawn(async move {
+        let runtime_catalog = Arc::new(runtime_catalog);
+        let server = DaemonTask::spawn(|shutdown| async move {
             // Held open so no other connection closes last while the daemon runs. The last close
             // checkpoints the WAL under an exclusive lock, and a slow fsync there outlasts other
             // processes' busy timeout.
@@ -191,7 +160,7 @@ impl RunningDaemon {
             server::serve(
                 server_paths,
                 listener,
-                shutdown_receiver,
+                shutdown,
                 runtime_catalog,
                 gateway_listeners,
                 host,
@@ -200,45 +169,24 @@ impl RunningDaemon {
             .await
         });
 
-        Ok(Self {
-            paths,
-            shutdown,
-            task,
-            dns,
-        })
+        Ok(Self { paths, server, dns })
     }
 
-    pub async fn shutdown(self) -> Result<(), DaemonError> {
-        let _ = self.shutdown.send(());
-        let join_result = self.task.await;
-        let dns_result = self.dns.shutdown().await;
-        let socket_result = ipc::remove_endpoint(&self.paths);
-
-        socket_result?;
-        dns_result?;
-        let task_result = join_result?;
-        task_result?;
-        structured_log::daemon_stopped(&self.paths);
-
-        Ok(())
+    pub async fn shutdown(self) -> Result<()> {
+        // Keep DNS available until the server has drained its jobs.
+        finish_shutdown(&self.paths, self.server.shutdown().await, self.dns).await
     }
 }
 
-#[derive(Serialize)]
-struct StartupFailureMarker {
-    kind: &'static str,
-    message: String,
-}
-
-fn clear_startup_failure_marker(paths: &PvPaths) -> Result<(), DaemonError> {
-    state::fs::remove_file_if_exists(&paths.daemon_startup_error())?;
-
-    Ok(())
+#[derive(Deserialize, Serialize)]
+pub struct StartupFailureMarker {
+    pub kind: String,
+    pub message: String,
 }
 
 fn write_startup_failure_marker(paths: &PvPaths, error: &DaemonError) {
     let marker = StartupFailureMarker {
-        kind: startup_failure_kind(error),
+        kind: startup_failure_kind(error).into(),
         message: error.to_string(),
     };
     let Ok(json) = serde_json::to_string(&marker) else {
@@ -258,13 +206,9 @@ fn startup_failure_kind(error: &DaemonError) -> &'static str {
     }
 }
 
-fn cleanup_startup_endpoint(paths: &PvPaths, startup_error: DaemonError) -> DaemonError {
-    startup_error_after_endpoint_cleanup(startup_error, ipc::remove_endpoint(paths))
-}
-
-fn startup_error_after_endpoint_cleanup(
+fn startup_error_after_cleanup(
     startup_error: DaemonError,
-    cleanup_result: Result<(), DaemonError>,
+    cleanup_result: Result<()>,
 ) -> DaemonError {
     match cleanup_result {
         Ok(()) => startup_error,
@@ -275,23 +219,12 @@ fn startup_error_after_endpoint_cleanup(
     }
 }
 
-pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<(), DaemonError> {
-    run_blocking_for_target(paths, host, PlatformTarget::current()?)
-}
-
-fn run_blocking_for_target(
-    paths: PvPaths,
-    host: HostIntegration,
-    target: PlatformTarget,
-) -> Result<(), DaemonError> {
-    ipc::require_ipc_for(target)?;
+pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<()> {
     // If bootstrap fails before identity publication, admission must outlive
     // runtime destruction too: canceled blocking work can still be running.
     let mut admission = Some(state::RuntimeLifecycleLock::acquire_shared(&paths)?);
-    let runtime = build_runtime()?;
-
-    runtime.block_on(async {
-        let daemon = RunningDaemon::start_with_runtime_catalog(paths.clone(), host, None).await?;
+    block_on(async {
+        let daemon = RunningDaemon::start(paths.clone(), host).await?;
         let daemon = publish_started_daemon(&paths, daemon).await?;
         drop(admission.take());
         // Keep the identity record through runtime teardown and OS process exit.
@@ -300,10 +233,7 @@ fn run_blocking_for_target(
     })
 }
 
-async fn publish_started_daemon(
-    paths: &PvPaths,
-    daemon: RunningDaemon,
-) -> Result<RunningDaemon, DaemonError> {
+async fn publish_started_daemon(paths: &PvPaths, daemon: RunningDaemon) -> Result<RunningDaemon> {
     if let Err(source) = runtime_stop::record_daemon_process(paths) {
         let error = match daemon.shutdown().await {
             Ok(()) => source,
@@ -319,160 +249,63 @@ async fn publish_started_daemon(
     Ok(daemon)
 }
 
-fn build_runtime() -> io::Result<Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
+/// Run an asynchronous operation on a synchronous caller's thread.
+pub fn block_on<T, E: From<io::Error>>(
+    operation: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
+    platform::current_thread_runtime()?.block_on(operation)
 }
 
 async fn wait_for_shutdown(
-    daemon: RunningDaemon,
+    mut daemon: RunningDaemon,
     shutdown_signal: impl Future<Output = io::Result<()>>,
-) -> Result<(), DaemonError> {
-    let RunningDaemon {
-        paths,
-        shutdown,
-        mut task,
-        mut dns,
-    } = daemon;
+) -> Result<()> {
+    // Keep the signal subscription alive while the other task drains.
     tokio::pin!(shutdown_signal);
-
-    tokio::select! {
-        signal_result = &mut shutdown_signal => {
-            signal_result?;
-            let _ = shutdown.send(());
-            let join_result = task.await;
-            let dns_result = dns.shutdown().await;
-            let socket_result = ipc::remove_endpoint(&paths);
-
-            socket_result?;
-            dns_result?;
-            let task_result = join_result?;
-            task_result?;
-            structured_log::daemon_stopped(&paths);
-
-            Ok(())
+    let (first, remaining) = tokio::select! {
+        signal = &mut shutdown_signal => {
+            signal?;
+            return daemon.shutdown().await;
         }
-        task_result = &mut task => {
-            let dns_result = dns.shutdown().await;
-            let socket_result = ipc::remove_endpoint(&paths);
-            socket_result?;
-            dns_result?;
-            let result = task_result?;
-            if result.is_ok() {
-                structured_log::daemon_stopped(&paths);
-            }
-            result
-        }
-        dns_result = dns.wait_for_completion() => {
-            let _ = shutdown.send(());
-            let join_result = task.await;
-            let socket_result = ipc::remove_endpoint(&paths);
+        result = daemon.server.wait() => (result, daemon.dns),
+        result = daemon.dns.wait() => (result, daemon.server),
+    };
+    finish_shutdown(&daemon.paths, first, remaining).await
+}
 
-            socket_result?;
-            let task_result = join_result?;
-            task_result?;
-            let result = dns_result;
-            if result.is_ok() {
-                structured_log::daemon_stopped(&paths);
-            }
-            result
-        }
-    }
+async fn finish_shutdown(paths: &PvPaths, first: Result<()>, remaining: DaemonTask) -> Result<()> {
+    // Attempt both cleanups even on failure. Cleanup errors take precedence.
+    let cleanup = remaining.shutdown().await;
+    ipc::remove_endpoint(paths)?;
+    cleanup?;
+    first?;
+    structured_log::daemon_stopped(paths);
+    Ok(())
 }
 
 async fn termination_signal() -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    /// Two test ports for the Gateway instead of the host's ports 80 and 443.
-    fn test_host() -> anyhow::Result<super::HostIntegration> {
-        let [http_port, https_port] = pv_fake::ports()?;
-
-        Ok(super::HostIntegration {
-            gateway_listeners: platform::GatewayListenerSource::Bind {
-                http_port,
-                https_port,
-            },
-            dns_repair: super::DnsRepair::Off,
-            #[cfg(target_os = "macos")]
-            openssl_ca: None,
-        })
-    }
+    use crate::test_host::test_host;
 
     use std::{future, io, time::Duration};
 
-    use camino_tempfile::tempdir;
-    #[cfg(unix)]
     use insta::assert_debug_snapshot;
-    use platform::clock::{self, real};
-    use platform::{PlatformCapability, PlatformError, PlatformTarget};
-    use state::PvPaths;
-    use tokio::sync::oneshot;
-
-    #[cfg(unix)]
-    use super::publish_started_daemon;
+    use platform::clock::real;
+    use state::testing::{initialized_home, test_home};
 
     use super::{
-        DaemonError, RunningDaemon, build_runtime, run_blocking_for_target,
-        startup_error_after_endpoint_cleanup, wait_for_shutdown,
+        DaemonError, DaemonTask, RunningDaemon, RuntimeCatalog, publish_started_daemon,
+        startup_error_after_cleanup, wait_for_shutdown,
     };
-
-    #[test]
-    fn unsupported_daemon_starts_leave_home_untouched() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-
-        let started = build_runtime()?
-            .block_on(RunningDaemon::start_for_target(
-                paths.clone(),
-                test_host()?,
-                PlatformTarget::Windows,
-            ))
-            .map(|_daemon| ());
-        let ran = run_blocking_for_target(paths.clone(), test_host()?, PlatformTarget::Windows);
-
-        for result in [started, ran] {
-            assert!(matches!(
-                result,
-                Err(DaemonError::Platform(PlatformError::Unsupported {
-                    capability: PlatformCapability::DaemonIpc,
-                    target: PlatformTarget::Windows,
-                }))
-            ));
-        }
-        assert!(!paths.home().exists());
-
-        Ok(())
-    }
-
-    #[test]
-    fn daemon_runtime_enables_tokio_timers() -> anyhow::Result<()> {
-        let runtime = build_runtime()?;
-
-        runtime.block_on(async {
-            clock::poll(std::time::Duration::from_millis(1)).await;
-        });
-
-        Ok(())
-    }
 
     #[test]
     fn startup_cleanup_failure_keeps_startup_error_primary() {
@@ -483,7 +316,7 @@ mod tests {
         };
         let cleanup_error = DaemonError::Io(io::Error::other("socket cleanup failed"));
 
-        let error = startup_error_after_endpoint_cleanup(startup_error, Err(cleanup_error));
+        let error = startup_error_after_cleanup(startup_error, Err(cleanup_error));
         let message = error.to_string();
 
         assert!(matches!(
@@ -508,28 +341,25 @@ mod tests {
         assert!(message.contains("socket cleanup failed"), "{message}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn daemon_publication_failure_records_startup_and_cleanup_errors() -> anyhow::Result<()> {
         for cleanup_fails in [false, true] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
-            state::fs::ensure_layout(&paths)?;
+            let (tempdir, paths) = initialized_home()?;
             state::fs::ensure_user_dir(&paths.daemon_process_record())?;
-            let (shutdown, shutdown_receiver) = oneshot::channel();
-            let task = tokio::spawn(async move {
-                let _requested = shutdown_receiver.await;
-                if cleanup_fails {
-                    Err(DaemonError::Io(io::Error::other("server cleanup failed")))
-                } else {
-                    Ok(())
-                }
-            });
             let daemon = RunningDaemon {
                 paths: paths.clone(),
-                shutdown,
-                task,
-                dns: super::dns::RunningDnsResolver::pending_for_test(),
+                server: DaemonTask::spawn(|shutdown| async move {
+                    shutdown.await.unwrap();
+                    if cleanup_fails {
+                        Err(io::Error::other("server cleanup failed").into())
+                    } else {
+                        Ok(())
+                    }
+                }),
+                dns: DaemonTask::spawn(|shutdown| async {
+                    shutdown.await.unwrap();
+                    Ok(())
+                }),
             };
             let error = match publish_started_daemon(&paths, daemon).await {
                 Ok(daemon) => {
@@ -564,20 +394,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn startup_records_invalid_previous_daemon_record() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::ensure_layout(&paths)?;
+        let (_tempdir, paths) = initialized_home()?;
         state::fs::ensure_user_dir(&paths.daemon_process_record())?;
-        let error = match RunningDaemon::start_with_runtime_catalog(
-            paths.clone(),
-            test_host()?,
-            None,
-        )
-        .await
-        {
+        let error = match RunningDaemon::start(paths.clone(), test_host()?).await {
             Ok(daemon) => {
                 daemon.shutdown().await?;
                 return Err(anyhow::anyhow!("startup unexpectedly succeeded"));
@@ -595,70 +416,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_wait_returns_when_server_task_fails_before_signal() {
-        let paths = PvPaths::for_home("/tmp/pv-daemon-test-home");
-        let (shutdown, _shutdown_receiver) = oneshot::channel();
-        let task =
-            tokio::spawn(async { Err(DaemonError::Io(io::Error::other("server stopped early"))) });
-        let daemon = RunningDaemon {
-            paths,
-            shutdown,
-            task,
-            dns: super::dns::RunningDnsResolver::pending_for_test(),
-        };
-
-        let result = wait_for_shutdown(daemon, future::pending::<io::Result<()>>()).await;
-
-        assert!(matches!(
-            result,
-            Err(DaemonError::Io(error)) if error.to_string() == "server stopped early"
-        ));
-    }
-
-    #[tokio::test]
-    async fn shutdown_wait_returns_when_dns_task_fails_before_signal() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::ensure_layout(&paths)?;
-        let stale_listener = tokio::net::UnixListener::bind(paths.daemon_socket())?;
-        drop(stale_listener);
-        let (shutdown, shutdown_receiver) = oneshot::channel();
-        let task = tokio::spawn(async {
-            let _ = shutdown_receiver.await;
-            Ok(())
-        });
-        let daemon = RunningDaemon {
-            paths: paths.clone(),
-            shutdown,
-            task,
-            dns: super::dns::RunningDnsResolver::failed_for_test(io::Error::other(
-                "dns stopped early",
-            )),
-        };
-
-        let result = real::timeout(
-            Duration::from_millis(100),
-            wait_for_shutdown(daemon, future::pending::<io::Result<()>>()),
-        )
-        .await;
-
-        assert!(matches!(
-            result,
-            Ok(Err(DaemonError::Io(error))) if error.to_string() == "dns stopped early"
-        ));
-        assert!(!paths.daemon_socket().exists());
-
+    async fn an_early_failure_stops_the_other_task_and_removes_the_socket() -> anyhow::Result<()> {
+        for failed in ["server", "dns"] {
+            let (_tempdir, paths) = initialized_home()?;
+            drop(tokio::net::UnixListener::bind(paths.daemon_socket())?);
+            let task = |name| {
+                DaemonTask::spawn(|shutdown| async move {
+                    if failed == name {
+                        return Err(io::Error::other(format!("{name} stopped early")).into());
+                    }
+                    shutdown.await.unwrap();
+                    Ok(())
+                })
+            };
+            let daemon = RunningDaemon {
+                paths: paths.clone(),
+                server: task("server"),
+                dns: task("dns"),
+            };
+            let result = real::timeout(
+                Duration::from_millis(100),
+                wait_for_shutdown(daemon, future::pending()),
+            )
+            .await?;
+            assert!(
+                matches!(result, Err(DaemonError::Io(error)) if error.to_string() == format!("{failed} stopped early"))
+            );
+            assert!(!paths.daemon_socket().exists());
+        }
         Ok(())
     }
 
     #[tokio::test]
     async fn daemon_start_and_shutdown_write_structured_daemon_log() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         pv_fake::seed_dns_port(&paths)?;
-        let daemon =
-            RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
-                .await?;
+        let daemon = RunningDaemon::start_with_catalog(
+            paths.clone(),
+            test_host()?,
+            RuntimeCatalog::without_adapters()?,
+        )
+        .await?;
 
         daemon.shutdown().await?;
 
@@ -666,7 +464,7 @@ mod tests {
         let events = content
             .lines()
             .map(serde_json::from_str::<serde_json::Value>)
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<serde_json::Result<Vec<_>>>()?;
 
         assert!(
             events

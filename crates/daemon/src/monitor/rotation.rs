@@ -14,7 +14,7 @@ use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
 use time::{OffsetDateTime, PlainDateTime, SignedDuration};
 
-use crate::DaemonError;
+use crate::Result;
 
 /// How many archives a log keeps.
 const KEEP: usize = 5;
@@ -38,7 +38,7 @@ pub(super) fn rotate_if_needed(
     path: &Utf8Path,
     threshold: u64,
     before_copy: impl FnOnce(),
-) -> Result<(), DaemonError> {
+) -> Result<()> {
     let size = log.metadata()?.len();
     if size < threshold {
         return Ok(());
@@ -71,11 +71,7 @@ pub(super) fn rotate_if_needed(
     clippy::disallowed_types,
     reason = "rotation copies from the monitor's retained log descriptor"
 )]
-fn copy_prefix(
-    log: &std::fs::File,
-    archive: &mut std::fs::File,
-    size: u64,
-) -> Result<(), DaemonError> {
+fn copy_prefix(log: &std::fs::File, archive: &mut std::fs::File, size: u64) -> Result<()> {
     let mut buffer = vec![0; COPY_BUFFER_BYTES];
     let mut offset = 0;
     while offset < size {
@@ -97,17 +93,13 @@ fn copy_prefix(
     Ok(())
 }
 
-fn archive_path(
-    parent: &Utf8Path,
-    stem: &str,
-    stamp: OffsetDateTime,
-) -> Result<Utf8PathBuf, DaemonError> {
+fn archive_path(parent: &Utf8Path, stem: &str, stamp: OffsetDateTime) -> Result<Utf8PathBuf> {
     let stamp = stamp.format(STAMP_FORMAT)?;
     Ok(parent.join(format!("{stem}-{stamp}.log")))
 }
 
 /// Chooses the next daemon archive name in log order, even if wall-clock time moves back.
-pub(crate) fn next_archive_path(parent: &Utf8Path, stem: &str) -> Result<Utf8PathBuf, DaemonError> {
+pub(crate) fn next_archive_path(parent: &Utf8Path, stem: &str) -> Result<Utf8PathBuf> {
     let prefix = format!("{stem}-");
     let newest = archives(parent, stem)?.iter().rev().find_map(|path| {
         let stamp = path.file_stem()?.strip_prefix(&prefix)?;
@@ -125,7 +117,7 @@ pub(crate) fn next_archive_path(parent: &Utf8Path, stem: &str) -> Result<Utf8Pat
     archive_path(parent, stem, stamp)
 }
 
-pub(crate) fn prune(parent: &Utf8Path, stem: &str) -> Result<(), DaemonError> {
+pub(crate) fn prune(parent: &Utf8Path, stem: &str) -> Result<()> {
     let archives = archives(parent, stem)?;
     let excess = archives.len().saturating_sub(KEEP);
     for archive in archives.iter().take(excess) {
@@ -135,7 +127,7 @@ pub(crate) fn prune(parent: &Utf8Path, stem: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-fn archives(parent: &Utf8Path, stem: &str) -> Result<Vec<Utf8PathBuf>, DaemonError> {
+fn archives(parent: &Utf8Path, stem: &str) -> Result<Vec<Utf8PathBuf>> {
     let prefix = format!("{stem}-");
     let mut archives = fs::read_dir_paths(parent)?
         .into_iter()
@@ -173,7 +165,7 @@ mod tests {
     fn rotation_keeps_the_newest_archives_and_appends_after_truncation() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let path = tempdir.path().join("php-8.3.log");
-        let log = fs::open_private_log_file(&path)?;
+        let log = fs::open_private_append_file(&path)?;
         let unrelated = tempdir.path().join("php-8.4-20260101-000000-000.log");
         fs::write_sensitive_file(&unrelated, "another runtime\n")?;
 
@@ -198,7 +190,7 @@ mod tests {
         let contents = archives
             .iter()
             .map(|archive| fs::read_to_string(archive))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<pv_fs::Result<Vec<_>>>()?;
 
         assert_eq!(
             contents,
@@ -211,7 +203,7 @@ mod tests {
             ]
         );
         assert_eq!(fs::read_to_string(&path)?, "after rotation\n");
-        assert!(fs::path_exists(&unrelated));
+        assert!(unrelated.exists());
 
         Ok(())
     }
@@ -220,7 +212,7 @@ mod tests {
     fn failed_rotation_keeps_the_active_log() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let path = tempdir.path().join("gateway.log");
-        let log = fs::open_private_log_file(&path)?;
+        let log = fs::open_private_append_file(&path)?;
         writeln!(&log, "kept")?;
         // A directory where the archive's temporary file must go.
         fs::ensure_user_dir(&tempdir.path().join(".gateway.log.rotating"))?;

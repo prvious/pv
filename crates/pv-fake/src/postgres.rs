@@ -32,7 +32,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::{FakeSettings, accept, write_fixture};
+use crate::{FakeSettings, accept, fake::Started, write_fixture};
 
 const PG_VERSION: &str = "18\n";
 const SERVER_VERSION: &str = "18.4";
@@ -56,11 +56,6 @@ const USER_SETTING_ERRORS: &str = concat!(
     "WHERE sourcefile NOT IN ($1, $2) AND error IS NOT NULL ",
     "ORDER BY seqno"
 );
-
-pub(crate) enum Postgres {
-    Exited(u8),
-    Serving(Clients),
-}
 
 /// Handles PV's `initdb` arguments and returns its exit code.
 pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
@@ -121,7 +116,7 @@ pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
 }
 
 /// Handles PV's pinned configuration and one-shot `-C` checks.
-pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Postgres> {
+pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Started> {
     let (mut data_dir, mut host, mut port) = (None, None, None);
     let mut check = false;
     let mut arguments = argv.iter().skip(1);
@@ -159,7 +154,7 @@ pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Po
         [&auto, &settings, &generated]
             .into_iter()
             .find_map(|source| setting(source, name))
-            .map(|value| value.trim_matches('\''))
+            .map(|(_, _, value)| value.trim_matches('\''))
     };
     let locks = file_setting(MAX_LOCKS_PER_TRANSACTION).unwrap_or("64");
     if !locks.parse::<i32>().is_ok_and(|value| value >= 10) {
@@ -167,11 +162,11 @@ pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Po
             io::stderr(),
             "LOG:  {locks} is outside the valid range for parameter \"{MAX_LOCKS_PER_TRANSACTION}\" (10 .. 2147483647)\nFATAL:  configuration file \"{user_config}\" contains errors"
         );
-        return Ok(Postgres::Exited(1));
+        return Ok(Started::Exited(1));
     }
     if check {
         writeln!(io::stdout(), "{locks}")?;
-        return Ok(Postgres::Exited(0));
+        return Ok(Started::Exited(0));
     }
     let pg_stat_statements_preloaded =
         file_setting("shared_preload_libraries").is_some_and(|libraries| {
@@ -205,7 +200,7 @@ pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Po
         }
     });
 
-    Ok(Postgres::Serving(Clients {
+    Ok(Started::ServingPostgres(Clients {
         address,
         accepting,
         closed,
@@ -214,7 +209,7 @@ pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Po
 
 fn included_settings(generated: &str) -> Result<(Utf8PathBuf, String)> {
     let include = setting(generated, "include")
-        .and_then(|value| value.strip_prefix('\'')?.strip_suffix('\''))
+        .and_then(|(_, _, value)| value.strip_prefix('\'')?.strip_suffix('\''))
         .context("expected a PostgreSQL configuration include")?;
     let path = Utf8PathBuf::from(include.replace("''", "'").replace("\\\\", "\\"));
     let settings = state::fs::read_to_string(&path)?;
@@ -229,11 +224,18 @@ fn optional_auto_settings(path: &Utf8Path) -> Result<String> {
     }
 }
 
-fn setting<'a>(settings: &'a str, name: &str) -> Option<&'a str> {
-    settings.lines().rev().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key.trim().eq_ignore_ascii_case(name)).then(|| value.trim())
-    })
+/// The last assignment, with its 1-based line number and original spelling for pg_file_settings.
+fn setting<'a>(settings: &'a str, name: &str) -> Option<(usize, &'a str, &'a str)> {
+    settings
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            key.eq_ignore_ascii_case(name)
+                .then(|| (index + 1, key, value.trim()))
+        })
+        .last()
 }
 
 /// The connections a `postgres` persona serves.
@@ -279,15 +281,14 @@ impl Cluster {
     }
 
     fn database_exists(&self, name: &str) -> bool {
-        self.database(name)
-            .is_some_and(|path| state::fs::path_exists(&path))
+        self.database(name).is_some_and(|path| path.exists())
     }
 
     fn create_database(&self, name: &str) -> PgWireResult<Response> {
         let Some(path) = self.database(name) else {
             return Err(unsupported(&format!("CREATE DATABASE \"{name}\"")));
         };
-        if state::fs::path_exists(&path) {
+        if path.exists() {
             return Err(error(
                 "ERROR",
                 "42P04",
@@ -332,41 +333,30 @@ impl AuthSource for Cluster {
 }
 
 /// The statements PV's SQL client sends.
-enum Statement {
+enum Statement<'a> {
     SelectOne,
     DatabaseExists,
     ShadowedSettings,
     UnappliedSettings,
-    CreateDatabase(String),
-    DropDatabase(String),
+    CreateDatabase(&'a str),
+    DropDatabase(&'a str),
 }
 
-impl Statement {
-    fn parse(sql: &str) -> PgWireResult<Self> {
-        if sql == SELECT_ONE {
-            return Ok(Self::SelectOne);
-        }
-        if sql == DATABASE_EXISTS {
-            return Ok(Self::DatabaseExists);
-        }
-        if sql == SHADOWED_SETTINGS {
-            return Ok(Self::ShadowedSettings);
-        }
-        if sql == USER_SETTING_ERRORS {
-            return Ok(Self::UnappliedSettings);
-        }
-        if let Some(name) = sql
-            .strip_prefix("CREATE DATABASE \"")
-            .and_then(|rest| rest.strip_suffix('"'))
-        {
-            return Ok(Self::CreateDatabase(name.to_owned()));
-        }
-        match sql
-            .strip_prefix("DROP DATABASE IF EXISTS \"")
-            .and_then(|rest| rest.strip_suffix("\" WITH (FORCE)"))
-        {
-            Some(name) => Ok(Self::DropDatabase(name.to_owned())),
-            None => Err(unsupported(sql)),
+impl<'a> Statement<'a> {
+    fn parse(sql: &'a str) -> PgWireResult<Self> {
+        let between = |prefix: &str, suffix: &str| sql.strip_prefix(prefix)?.strip_suffix(suffix);
+        match sql {
+            SELECT_ONE => Ok(Self::SelectOne),
+            DATABASE_EXISTS => Ok(Self::DatabaseExists),
+            SHADOWED_SETTINGS => Ok(Self::ShadowedSettings),
+            USER_SETTING_ERRORS => Ok(Self::UnappliedSettings),
+            _ if let Some(name) = between("CREATE DATABASE \"", "\"") => {
+                Ok(Self::CreateDatabase(name))
+            }
+            _ if let Some(name) = between("DROP DATABASE IF EXISTS \"", "\" WITH (FORCE)") => {
+                Ok(Self::DropDatabase(name))
+            }
+            _ => Err(unsupported(sql)),
         }
     }
 
@@ -378,60 +368,53 @@ impl Statement {
         }
     }
 
-    /// Both queries return one unnamed `int4` column, as `SELECT 1` does.
     fn columns(&self, format: &Format) -> Vec<FieldInfo> {
+        let column = |index, name: &str, ty| {
+            FieldInfo::new(name.to_owned(), None, None, ty, format.format_for(index))
+        };
         match self {
-            Self::SelectOne | Self::DatabaseExists => vec![FieldInfo::new(
-                "?column?".to_owned(),
-                None,
-                None,
-                Type::INT4,
-                format.format_for(0),
-            )],
-            Self::ShadowedSettings => vec![FieldInfo::new(
-                "name".to_owned(),
-                None,
-                None,
-                Type::TEXT,
-                format.format_for(0),
-            )],
-            Self::UnappliedSettings => [
-                ("name", Type::TEXT),
-                ("sourcefile", Type::TEXT),
-                ("sourceline", Type::INT4),
-                ("error", Type::TEXT),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, data_type))| {
-                FieldInfo::new(
-                    name.to_owned(),
-                    None,
-                    None,
-                    data_type,
-                    format.format_for(index),
-                )
-            })
-            .collect(),
+            Self::SelectOne | Self::DatabaseExists => vec![column(0, "?column?", Type::INT4)],
+            Self::ShadowedSettings => vec![column(0, "name", Type::TEXT)],
+            Self::UnappliedSettings => vec![
+                column(0, "name", Type::TEXT),
+                column(1, "sourcefile", Type::TEXT),
+                column(2, "sourceline", Type::INT4),
+                column(3, "error", Type::TEXT),
+            ],
             Self::CreateDatabase(_) | Self::DropDatabase(_) => Vec::new(),
         }
     }
 }
 
-fn ones(columns: Vec<FieldInfo>, count: usize) -> PgWireResult<Response> {
-    let columns = Arc::new(columns);
-    let rows = (0..count)
-        .map(|_index| {
-            let mut encoder = DataRowEncoder::new(columns.clone());
-            encoder.encode_field(&1_i32)?;
-            Ok(encoder.take_row())
-        })
-        .collect::<Vec<_>>();
+impl Cluster {
+    /// Only the last assignment counts, and ALTER SYSTEM settings take precedence.
+    fn encode_setting(
+        &self,
+        statement: Statement<'_>,
+        encoder: &mut DataRowEncoder,
+    ) -> Result<bool> {
+        let generated = state::fs::read_to_string(&self.data_dir.join("postgresql.conf"))?;
+        let (path, user) = included_settings(&generated)?;
+        let auto = optional_auto_settings(&self.data_dir.join("postgresql.auto.conf"))?;
+        if matches!(statement, Statement::ShadowedSettings) {
+            let name = MAX_LOCKS_PER_TRANSACTION;
+            encoder.encode_field(&name)?;
+            return Ok(setting(&user, name).is_some() && setting(&auto, name).is_some());
+        }
 
-    Ok(Response::Query(QueryResponse::new(
-        columns,
-        stream::iter(rows),
-    )))
+        // The module registers its setting only at startup, after the -C check.
+        if self.pg_stat_statements_preloaded
+            && setting(&auto, PG_STAT_STATEMENTS_TRACK).is_none()
+            && let Some((line, name, "'invalid'")) = setting(&user, PG_STAT_STATEMENTS_TRACK)
+        {
+            encoder.encode_field(&name)?;
+            encoder.encode_field(&path.as_str())?;
+            encoder.encode_field(&i32::try_from(line)?)?;
+            encoder.encode_field(&"setting could not be applied")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 #[async_trait]
@@ -453,93 +436,42 @@ impl ExtendedQueryHandler for Cluster {
         C: ClientInfo + Unpin + Send + Sync,
     {
         let statement = Statement::parse(&portal.statement.statement)?;
-        let columns = statement.columns(&portal.result_column_format);
-        let expected_config = self.data_dir.join("postgresql.conf");
-        if matches!(
-            statement,
-            Statement::ShadowedSettings | Statement::UnappliedSettings
-        ) {
-            if self.reject_file_settings_lookup {
-                return Err(error(
-                    "ERROR",
-                    "42501",
-                    "permission denied for view pg_file_settings".to_owned(),
-                ));
+        let columns = Arc::new(statement.columns(&portal.result_column_format));
+        let mut encoder = DataRowEncoder::new(columns.clone());
+        let found = match statement {
+            Statement::CreateDatabase(name) => return self.create_database(name),
+            Statement::DropDatabase(name) => return self.drop_database(name),
+            Statement::SelectOne | Statement::DatabaseExists => {
+                encoder.encode_field(&1_i32)?;
+                matches!(statement, Statement::SelectOne)
+                    || portal
+                        .parameter::<String>(0, &Type::TEXT)?
+                        .is_some_and(|name| self.database_exists(&name))
             }
-            let auto_path = portal.parameter::<String>(0, &Type::TEXT)?;
-            let config_path = portal.parameter::<String>(1, &Type::TEXT)?;
-            let expected_auto = self.data_dir.join("postgresql.auto.conf");
-            if auto_path.as_deref() != Some(expected_auto.as_str())
-                || config_path.as_deref() != Some(expected_config.as_str())
-            {
-                return Err(unsupported(&portal.statement.statement));
-            }
-        }
-        match statement {
-            Statement::SelectOne => ones(columns, 1),
-            Statement::DatabaseExists => {
-                let name = portal.parameter::<String>(0, &Type::TEXT)?;
-                let exists = name.is_some_and(|name| self.database_exists(&name));
-                ones(columns, usize::from(exists))
-            }
-            Statement::ShadowedSettings => {
-                let rows = (|| -> Result<_> {
-                    let generated = state::fs::read_to_string(&expected_config)?;
-                    let (_, user) = included_settings(&generated)?;
-                    let auto = optional_auto_settings(&self.data_dir.join("postgresql.auto.conf"))?;
-                    let name = MAX_LOCKS_PER_TRANSACTION;
-                    let found = setting(&user, name).is_some() && setting(&auto, name).is_some();
-                    let columns = Arc::new(columns);
-                    let mut encoder = DataRowEncoder::new(columns.clone());
-                    encoder.encode_field(&name)?;
-                    let rows = found.then(|| Ok(encoder.take_row()));
-                    Ok(Response::Query(QueryResponse::new(
-                        columns,
-                        stream::iter(rows),
-                    )))
-                })()
-                .map_err(|source| PgWireError::ApiError(source.into()))?;
-                Ok(rows)
-            }
-            Statement::UnappliedSettings => (|| -> Result<_> {
-                let generated = state::fs::read_to_string(&expected_config)?;
-                let (path, user) = included_settings(&generated)?;
-                let auto = optional_auto_settings(&self.data_dir.join("postgresql.auto.conf"))?;
-                let columns = Arc::new(columns);
-                let mut rows = Vec::new();
-                for (index, line) in user.lines().enumerate() {
-                    let Some((name, value)) = line.split_once('=') else {
-                        continue;
-                    };
-                    let name = name.trim();
-                    let shadowed = setting(&auto, name).is_some()
-                        || user
-                            .lines()
-                            .skip(index + 1)
-                            .any(|later| setting(later, name).is_some());
-                    // The module registers its setting only at startup, after the -C check.
-                    if !shadowed
-                        && self.pg_stat_statements_preloaded
-                        && name.eq_ignore_ascii_case(PG_STAT_STATEMENTS_TRACK)
-                        && value.trim() == "'invalid'"
-                    {
-                        let mut encoder = DataRowEncoder::new(columns.clone());
-                        encoder.encode_field(&name)?;
-                        encoder.encode_field(&path.as_str())?;
-                        encoder.encode_field(&i32::try_from(index + 1)?)?;
-                        encoder.encode_field(&"setting could not be applied")?;
-                        rows.push(Ok(encoder.take_row()));
-                    }
+            Statement::ShadowedSettings | Statement::UnappliedSettings => {
+                if self.reject_file_settings_lookup {
+                    return Err(error(
+                        "ERROR",
+                        "42501",
+                        "permission denied for view pg_file_settings".to_owned(),
+                    ));
                 }
-                Ok(Response::Query(QueryResponse::new(
-                    columns,
-                    stream::iter(rows),
-                )))
-            })()
-            .map_err(|source| PgWireError::ApiError(source.into())),
-            Statement::CreateDatabase(name) => self.create_database(&name),
-            Statement::DropDatabase(name) => self.drop_database(&name),
-        }
+                let auto = portal.parameter::<String>(0, &Type::TEXT)?;
+                let config = portal.parameter::<String>(1, &Type::TEXT)?;
+                if auto.as_deref() != Some(self.data_dir.join("postgresql.auto.conf").as_str())
+                    || config.as_deref() != Some(self.data_dir.join("postgresql.conf").as_str())
+                {
+                    return Err(unsupported(&portal.statement.statement));
+                }
+                self.encode_setting(statement, &mut encoder)
+                    .map_err(|source| PgWireError::ApiError(source.into()))?
+            }
+        };
+        let row = found.then(|| Ok(encoder.take_row()));
+        Ok(Response::Query(QueryResponse::new(
+            columns,
+            stream::iter(row),
+        )))
     }
 
     async fn do_describe_statement<C>(

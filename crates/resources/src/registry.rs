@@ -1,87 +1,30 @@
-use crate::allocation::{EnvPlaceholderContract, ResourceAllocationKind};
+use crate::allocation::ResourceAllocationKind;
 use crate::error::{ResourcesError, Result};
-
-/// Classifies a managed resource by its role in PV.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResourceKind {
-    /// Execution environment used to run project workloads.
-    Runtime,
-    /// Developer-facing tool or command-line utility.
-    Tool,
-    /// Long-lived service that projects depend on.
-    BackingService,
-}
-
-/// Describes operations supported by a managed resource.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResourceCapability {
-    /// Resource can be installed from a managed artifact.
-    Install,
-    /// Resource has an initialization or configuration step.
-    Init,
-    /// Resource has start lifecycle behavior.
-    Start,
-    /// Resource has stop lifecycle behavior.
-    Stop,
-    /// Resource can report readiness after start.
-    Readiness,
-    /// Resource allocates per-project or per-track state.
-    Allocation,
-    /// Resource contributes environment values.
-    EnvValues,
-    /// Resource exposes logs.
-    Logs,
-    /// Resource exposes user-facing commands.
-    Commands,
-}
 
 /// Static registry entry for a PV-managed resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResourceDescriptor {
-    name: &'static str,
+    pub name: &'static str,
+    pub executable: &'static str,
     aliases: &'static [&'static str],
-    kind: ResourceKind,
-    capabilities: &'static [ResourceCapability],
-    allocation_kind: Option<ResourceAllocationKind>,
-    env_placeholder_contract: EnvPlaceholderContract,
+    pub backing_service: bool,
+    pub allocation_kind: Option<ResourceAllocationKind>,
+    pub resource_placeholders: &'static [&'static str],
+    pub allocation_placeholders: &'static [&'static str],
 }
 
-const RUNTIME_CAPABILITIES: &[ResourceCapability] = &[
-    ResourceCapability::Install,
-    ResourceCapability::Start,
-    ResourceCapability::Stop,
-    ResourceCapability::Readiness,
-    ResourceCapability::Logs,
-    ResourceCapability::Commands,
-];
+const fn standalone(name: &'static str, executable: &'static str) -> ResourceDescriptor {
+    ResourceDescriptor {
+        name,
+        executable,
+        aliases: &[],
+        backing_service: false,
+        allocation_kind: None,
+        resource_placeholders: &[],
+        allocation_placeholders: &[],
+    }
+}
 
-const TOOL_CAPABILITIES: &[ResourceCapability] =
-    &[ResourceCapability::Install, ResourceCapability::Commands];
-
-const BACKING_SERVICE_CAPABILITIES: &[ResourceCapability] = &[
-    ResourceCapability::Install,
-    ResourceCapability::Init,
-    ResourceCapability::Start,
-    ResourceCapability::Stop,
-    ResourceCapability::Readiness,
-    ResourceCapability::Allocation,
-    ResourceCapability::EnvValues,
-    ResourceCapability::Logs,
-    ResourceCapability::Commands,
-];
-
-const NO_ALLOCATION_BACKING_SERVICE_CAPABILITIES: &[ResourceCapability] = &[
-    ResourceCapability::Install,
-    ResourceCapability::Init,
-    ResourceCapability::Start,
-    ResourceCapability::Stop,
-    ResourceCapability::Readiness,
-    ResourceCapability::EnvValues,
-    ResourceCapability::Logs,
-    ResourceCapability::Commands,
-];
-
-const NO_ENV_PLACEHOLDERS: &[&str] = &[];
 const SQL_RESOURCE_ENV_PLACEHOLDERS: &[&str] = &["host", "password", "port", "url", "username"];
 const SQL_ALLOCATION_ENV_PLACEHOLDERS: &[&str] =
     &["database", "host", "password", "port", "url", "username"];
@@ -107,111 +50,56 @@ const RUSTFS_ALLOCATION_ENV_PLACEHOLDERS: &[&str] = &[
 ];
 
 static RESOURCES: &[ResourceDescriptor] = &[
-    ResourceDescriptor {
-        name: "php",
-        aliases: &[],
-        kind: ResourceKind::Runtime,
-        capabilities: RUNTIME_CAPABILITIES,
-        allocation_kind: None,
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            NO_ENV_PLACEHOLDERS,
-            NO_ENV_PLACEHOLDERS,
-        ),
-    },
-    ResourceDescriptor {
-        name: "frankenphp",
-        aliases: &[],
-        kind: ResourceKind::Runtime,
-        capabilities: RUNTIME_CAPABILITIES,
-        allocation_kind: None,
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            NO_ENV_PLACEHOLDERS,
-            NO_ENV_PLACEHOLDERS,
-        ),
-    },
-    ResourceDescriptor {
-        name: "caddy",
-        aliases: &[],
-        kind: ResourceKind::Runtime,
-        capabilities: RUNTIME_CAPABILITIES,
-        allocation_kind: None,
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            NO_ENV_PLACEHOLDERS,
-            NO_ENV_PLACEHOLDERS,
-        ),
-    },
-    ResourceDescriptor {
-        name: "composer",
-        aliases: &[],
-        kind: ResourceKind::Tool,
-        capabilities: TOOL_CAPABILITIES,
-        allocation_kind: None,
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            NO_ENV_PLACEHOLDERS,
-            NO_ENV_PLACEHOLDERS,
-        ),
-    },
+    standalone("php", "bin/php"),
+    standalone("frankenphp", "bin/frankenphp"),
+    standalone("caddy", "bin/caddy"),
+    standalone("composer", "composer.phar"),
     ResourceDescriptor {
         name: "mysql",
+        executable: "bin/mysqld",
         aliases: &[],
-        kind: ResourceKind::BackingService,
-        capabilities: BACKING_SERVICE_CAPABILITIES,
+        backing_service: true,
         allocation_kind: Some(ResourceAllocationKind::SqlDatabase),
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            SQL_RESOURCE_ENV_PLACEHOLDERS,
-            SQL_ALLOCATION_ENV_PLACEHOLDERS,
-        ),
+        resource_placeholders: SQL_RESOURCE_ENV_PLACEHOLDERS,
+        allocation_placeholders: SQL_ALLOCATION_ENV_PLACEHOLDERS,
     },
     ResourceDescriptor {
         name: "postgres",
+        executable: "bin/postgres",
         aliases: &["postgresql", "pg"],
-        kind: ResourceKind::BackingService,
-        capabilities: BACKING_SERVICE_CAPABILITIES,
+        backing_service: true,
         allocation_kind: Some(ResourceAllocationKind::SqlDatabase),
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            SQL_RESOURCE_ENV_PLACEHOLDERS,
-            SQL_ALLOCATION_ENV_PLACEHOLDERS,
-        ),
+        resource_placeholders: SQL_RESOURCE_ENV_PLACEHOLDERS,
+        allocation_placeholders: SQL_ALLOCATION_ENV_PLACEHOLDERS,
     },
     ResourceDescriptor {
         name: "redis",
+        executable: "bin/redis-server",
         aliases: &[],
-        kind: ResourceKind::BackingService,
-        capabilities: BACKING_SERVICE_CAPABILITIES,
+        backing_service: true,
         allocation_kind: Some(ResourceAllocationKind::RedisPrefix),
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            REDIS_RESOURCE_ENV_PLACEHOLDERS,
-            REDIS_ALLOCATION_ENV_PLACEHOLDERS,
-        ),
+        resource_placeholders: REDIS_RESOURCE_ENV_PLACEHOLDERS,
+        allocation_placeholders: REDIS_ALLOCATION_ENV_PLACEHOLDERS,
     },
     ResourceDescriptor {
         name: "mailpit",
+        executable: "bin/mailpit",
         aliases: &["mail"],
-        kind: ResourceKind::BackingService,
-        capabilities: NO_ALLOCATION_BACKING_SERVICE_CAPABILITIES,
+        backing_service: true,
         allocation_kind: None,
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            MAILPIT_RESOURCE_ENV_PLACEHOLDERS,
-            NO_ENV_PLACEHOLDERS,
-        ),
+        resource_placeholders: MAILPIT_RESOURCE_ENV_PLACEHOLDERS,
+        allocation_placeholders: &[],
     },
     ResourceDescriptor {
         name: "rustfs",
+        executable: "bin/rustfs",
         aliases: &["s3"],
-        kind: ResourceKind::BackingService,
-        capabilities: BACKING_SERVICE_CAPABILITIES,
+        backing_service: true,
         allocation_kind: Some(ResourceAllocationKind::RustfsBucket),
-        env_placeholder_contract: EnvPlaceholderContract::new(
-            RUSTFS_RESOURCE_ENV_PLACEHOLDERS,
-            RUSTFS_ALLOCATION_ENV_PLACEHOLDERS,
-        ),
+        resource_placeholders: RUSTFS_RESOURCE_ENV_PLACEHOLDERS,
+        allocation_placeholders: RUSTFS_ALLOCATION_ENV_PLACEHOLDERS,
     },
 ];
-
-/// Returns every statically registered resource descriptor.
-pub fn all() -> &'static [ResourceDescriptor] {
-    RESOURCES
-}
 
 /// Resolves a descriptor by canonical resource name only.
 pub fn resolve_canonical(name: &str) -> Result<&'static ResourceDescriptor> {
@@ -233,46 +121,4 @@ pub fn resolve(name_or_alias: &str) -> Result<&'static ResourceDescriptor> {
         .ok_or_else(|| ResourcesError::UnknownResource {
             name: name_or_alias.to_string(),
         })
-}
-
-impl ResourceDescriptor {
-    /// Returns the canonical resource name.
-    pub fn name(&self) -> &'static str {
-        self.name
-    }
-
-    /// Returns alternate names accepted by alias-aware lookup.
-    pub fn aliases(&self) -> &'static [&'static str] {
-        self.aliases
-    }
-
-    /// Returns the resource category.
-    pub fn kind(&self) -> ResourceKind {
-        self.kind
-    }
-
-    /// Returns the supported resource operations.
-    pub fn capabilities(&self) -> &'static [ResourceCapability] {
-        self.capabilities
-    }
-
-    /// Returns the Resource allocation kind when allocations are supported.
-    pub fn allocation_kind(&self) -> Option<ResourceAllocationKind> {
-        self.allocation_kind
-    }
-
-    /// Returns env placeholder metadata for this resource.
-    pub fn env_placeholder_contract(&self) -> EnvPlaceholderContract {
-        self.env_placeholder_contract
-    }
-
-    /// Returns true when the value is a registered alias.
-    pub fn is_alias(&self, value: &str) -> bool {
-        self.aliases.contains(&value)
-    }
-
-    /// Returns true when the value is the canonical resource name.
-    pub fn is_canonical(&self, value: &str) -> bool {
-        self.name == value
-    }
 }

@@ -8,9 +8,7 @@
 //! proven. Controllers talk to the monitor over a private socket, and the monitor's reservation
 //! lock proves when it has exited.
 
-#[cfg(unix)]
 pub(crate) mod rotation;
-#[cfg(unix)]
 mod unix;
 
 use std::collections::BTreeMap;
@@ -23,17 +21,10 @@ use serde::{Deserialize, Serialize};
 use crate::StopSignal;
 use crate::supervisor::PrivateEnvironmentDebug;
 
-#[cfg(unix)]
 pub use unix::{
     live_runtime, monitor_from_earlier_boot, monitor_state, recorded_monitor_instance,
     recorded_monitor_subjects, recover_monitor, release_monitor, run_monitor_blocking,
-    run_monitor_gate, start_monitor, start_monitor_with_listeners, stop_monitor,
-};
-#[cfg(not(unix))]
-pub use unsupported::{
-    live_runtime, monitor_from_earlier_boot, monitor_state, recorded_monitor_instance,
-    recorded_monitor_subjects, recover_monitor, release_monitor, run_monitor_blocking,
-    run_monitor_gate, start_monitor, start_monitor_with_listeners, stop_monitor,
+    run_monitor_gate, start_monitor, stop_monitor,
 };
 
 /// A monitor's runtime that is still running; see [`live_runtime`].
@@ -190,7 +181,6 @@ pub enum MonitorPause {
     RotationCopy,
 }
 
-#[cfg(unix)]
 impl MonitorPause {
     const fn name(self) -> &'static str {
         match self {
@@ -200,119 +190,5 @@ impl MonitorPause {
             Self::GateAfterPermission => "gate_after_permission",
             Self::RotationCopy => "rotation_copy",
         }
-    }
-}
-
-/// Monitors need Unix process containment. Every entry point fails
-/// before any side effect.
-#[cfg(not(unix))]
-mod unsupported {
-    use camino::Utf8Path;
-    use platform::PlatformCapability;
-    use state::PvPaths;
-
-    use super::{LiveRuntime, MonitorHooks, MonitorStart, MonitorState, MonitorStop};
-    use crate::DaemonError;
-
-    fn require_process_containment() -> Result<(), DaemonError> {
-        platform::require_capability(PlatformCapability::ProcessContainment)?;
-
-        Ok(())
-    }
-
-    fn unavailable(subject: &str) -> DaemonError {
-        DaemonError::MonitorUnavailable {
-            subject: subject.to_owned(),
-            reason: "monitors are not supported on this platform".to_owned(),
-        }
-    }
-
-    pub fn run_monitor_blocking(_paths: PvPaths, _hooks: MonitorHooks) -> Result<(), DaemonError> {
-        require_process_containment()
-    }
-
-    pub fn run_monitor_gate(_hooks: &MonitorHooks) -> Result<(), DaemonError> {
-        require_process_containment()
-    }
-
-    pub async fn start_monitor_with_listeners(
-        _paths: &PvPaths,
-        _executable: &Utf8Path,
-        start: MonitorStart,
-        _listeners: Option<&platform::GatewayListeners>,
-    ) -> Result<MonitorState, DaemonError> {
-        require_process_containment()?;
-
-        Err(unavailable(&start.subject))
-    }
-
-    pub async fn start_monitor(
-        _paths: &PvPaths,
-        _executable: &Utf8Path,
-        start: MonitorStart,
-    ) -> Result<MonitorState, DaemonError> {
-        require_process_containment()?;
-
-        Err(unavailable(&start.subject))
-    }
-
-    pub async fn monitor_state(
-        _paths: &PvPaths,
-        subject: &str,
-    ) -> Result<MonitorState, DaemonError> {
-        require_process_containment()?;
-
-        Err(unavailable(subject))
-    }
-
-    pub async fn stop_monitor(
-        _paths: &PvPaths,
-        subject: &str,
-        _stop: MonitorStop,
-    ) -> Result<MonitorState, DaemonError> {
-        require_process_containment()?;
-
-        Err(unavailable(subject))
-    }
-
-    pub async fn release_monitor(_paths: &PvPaths, _subject: &str) -> Result<(), DaemonError> {
-        require_process_containment()
-    }
-
-    pub async fn recover_monitor(_paths: &PvPaths, _subject: &str) -> Result<(), DaemonError> {
-        require_process_containment()
-    }
-
-    pub fn live_runtime(
-        _paths: &PvPaths,
-        _subject: &str,
-    ) -> Result<Option<LiveRuntime>, DaemonError> {
-        require_process_containment()?;
-
-        Ok(None)
-    }
-
-    pub fn recorded_monitor_instance(
-        _paths: &PvPaths,
-        _subject: &str,
-    ) -> Result<Option<String>, DaemonError> {
-        require_process_containment()?;
-
-        Ok(None)
-    }
-
-    pub fn monitor_from_earlier_boot(
-        _paths: &PvPaths,
-        _subject: &str,
-    ) -> Result<bool, DaemonError> {
-        require_process_containment()?;
-
-        Ok(false)
-    }
-
-    pub fn recorded_monitor_subjects(_paths: &PvPaths) -> Result<Vec<String>, DaemonError> {
-        require_process_containment()?;
-
-        Ok(Vec::new())
     }
 }

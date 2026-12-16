@@ -16,14 +16,18 @@ pub(crate) enum Shell {
 
 impl Shell {
     pub(crate) fn detect(shell_path: &OsStr) -> Option<Self> {
-        let file_name = Path::new(shell_path).file_name()?;
-        let shell_name = file_name.to_string_lossy();
+        let name = Path::new(shell_path).file_name()?;
+        Self::value_variants()
+            .iter()
+            .copied()
+            .find(|shell| name == shell.name())
+    }
 
-        match shell_name.as_ref() {
-            "bash" => Some(Self::Bash),
-            "fish" => Some(Self::Fish),
-            "zsh" => Some(Self::Zsh),
-            _ => None,
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Fish => "fish",
+            Self::Zsh => "zsh",
         }
     }
 

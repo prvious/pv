@@ -48,7 +48,11 @@ expression: snapshot
             "type": String("job_failed"),
         },
     ],
-    "# pv: APP_URL=https://user.test\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
+    Some(
+        "# pv: APP_URL=https://user.test\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
+    ),
+    [],
+    [],
     Some(
         ProjectEnvObservedStateRecord {
             project_id: "<project_id>",

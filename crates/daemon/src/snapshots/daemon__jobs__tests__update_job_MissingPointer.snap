@@ -1,0 +1,9 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "report.join(\"\\n\")"
+---
+Failed summary=None error=Some("Managed Resource command failed: invalid artifact layout for `frankenphp`: installed track `8.5` does not point to recorded artifact `8.5.0-pv1`")
+caddy 2 Current current="2.11.4-pv1" latest=Some("2.11.4-pv1") installed=Some("2.11.4-pv1") minimum=None reason=None
+composer 2 UpdateAvailable current="2.8.0-pv1" latest=Some("2.8.1-pv1") installed=Some("2.8.0-pv1") minimum=None reason=None
+frankenphp 8.5 Failed current="8.5.0-pv1" latest=None installed=Some("8.5.0-pv1") minimum=None reason=Some("invalid artifact layout for `frankenphp`: installed track `8.5` does not point to recorded artifact `8.5.0-pv1`")
+php 8.5 Blocked current="8.5.0-pv1" latest=None installed=Some("8.5.0-pv1") minimum=None reason=Some("paired frankenphp 8.5 failed validation: invalid artifact layout for `frankenphp`: installed track `8.5` does not point to recorded artifact `8.5.0-pv1`")

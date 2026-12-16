@@ -16,7 +16,7 @@ const MARKER_RETRY: Duration = Duration::from_secs(1);
 /// A new stream receives the events numbered after it starts, and on a busy machine FSEvents
 /// numbers a write some milliseconds after it happens. It numbers writes in order across the
 /// machine, so once a marker written now reaches a separate stream, every earlier write has a lower
-/// number. The watcher's own test fixture waits the same way.
+/// number.
 pub async fn wait_for_file_events_before_now() -> Result<()> {
     let tempdir = tempdir()?;
     // Events name canonical paths, and macOS temporary directories sit behind a symlink.

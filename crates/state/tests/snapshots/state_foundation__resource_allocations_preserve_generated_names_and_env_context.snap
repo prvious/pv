@@ -1,6 +1,6 @@
 ---
 source: crates/state/tests/state_foundation.rs
-expression: "(created, ready, context, removed, after_removal, readded)"
+expression: "(created, ready, context, after_removal, readded)"
 ---
 (
     [
@@ -38,7 +38,6 @@ expression: "(created, ready, context, removed, after_removal, readded)"
         ),
         resources: {
             "mysql": ProjectEnvResourceContext {
-                track: "8.0",
                 values: {
                     "host": "127.0.0.1",
                     "password": "secret",
@@ -56,7 +55,6 @@ expression: "(created, ready, context, removed, after_removal, readded)"
             },
         },
     },
-    [],
     [
         ResourceAllocationRecord {
             id: "allocation_000001",

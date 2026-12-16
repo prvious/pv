@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
+use state::ProjectMode;
+
+use crate::env::value_uses_serving_placeholder;
 
 const DEFAULT_ENV_FILE: &str = ".env";
 
@@ -12,17 +15,11 @@ pub struct ProjectConfig {
     pub serve: bool,
     #[serde(rename = "proxy", skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
-    #[serde(
-        skip_serializing_if = "is_default_env_file",
-        serialize_with = "serialize_path"
-    )]
+    #[serde(skip_serializing_if = "is_default_env_file")]
     pub env_file: Utf8PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub php: Option<PhpConfig>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_optional_path"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<Utf8PathBuf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -37,7 +34,7 @@ impl Default for ProjectConfig {
         Self {
             serve: true,
             proxy_port: None,
-            env_file: default_env_file(),
+            env_file: DEFAULT_ENV_FILE.into(),
             php: None,
             root: None,
             env: BTreeMap::new(),
@@ -56,6 +53,11 @@ pub struct ProjectHooks {
 }
 
 impl ProjectHooks {
+    /// All commands in approval order, including both phases.
+    pub fn commands(&self) -> impl Iterator<Item = &String> {
+        self.prepare.iter().chain(&self.setup)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.prepare.is_empty() && self.setup.is_empty()
     }
@@ -84,10 +86,6 @@ impl PhpConfig {
 
     pub fn version_selector(&self) -> Option<&str> {
         self.version.as_deref()
-    }
-
-    pub fn requested_extensions(&self) -> &[String] {
-        &self.extensions
     }
 }
 
@@ -132,121 +130,55 @@ pub struct AllocationConfig {
 }
 
 impl ProjectConfig {
+    pub const fn project_mode(&self) -> ProjectMode {
+        if self.serve {
+            ProjectMode::Served
+        } else {
+            ProjectMode::ResourceOnly
+        }
+    }
+
     pub fn active_proxy_port(&self) -> Option<u16> {
         self.proxy_port.filter(|_| self.serve)
+    }
+
+    pub fn requested_php_extensions(&self) -> &[String] {
+        self.php.as_ref().map_or(&[], |php| &php.extensions)
     }
 
     pub fn serves_php(&self) -> bool {
         self.serve && self.proxy_port.is_none()
     }
 
-    pub fn has_env_mappings(&self) -> bool {
-        !self.env.is_empty()
-            || self.resources.values().any(|resource| {
-                !resource.env.is_empty()
-                    || resource
+    fn env_values(&self) -> impl Iterator<Item = &String> {
+        self.env
+            .values()
+            .chain(self.resources.values().flat_map(|resource| {
+                resource.env.values().chain(
+                    resource
                         .allocations
                         .values()
-                        .any(|allocation| !allocation.env.is_empty())
-            })
+                        .flat_map(|allocation| allocation.env.values()),
+                )
+            }))
+    }
+
+    pub fn has_env_mappings(&self) -> bool {
+        self.env_values().next().is_some()
     }
 
     pub fn uses_tls_placeholders(&self) -> bool {
         self.serve
-            && (self
-                .env
-                .values()
-                .any(|value| value_uses_tls_placeholder(value))
-                || self.resources.values().any(|resource| {
-                    resource
-                        .env
-                        .values()
-                        .any(|value| value_uses_tls_placeholder(value))
-                        || resource.allocations.values().any(|allocation| {
-                            allocation
-                                .env
-                                .values()
-                                .any(|value| value_uses_tls_placeholder(value))
-                        })
-                }))
+            && self
+                .env_values()
+                .any(|value| value_uses_serving_placeholder(value, false))
     }
-}
-
-fn value_uses_tls_placeholder(value: &str) -> bool {
-    value_uses_any_placeholder(value, &["tls.ca", "tls.cert", "tls.key"])
-}
-
-pub(crate) fn value_uses_serving_placeholder(value: &str, project_scope: bool) -> bool {
-    if project_scope {
-        value_uses_any_placeholder(value, &["url", "tls.ca", "tls.cert", "tls.key"])
-    } else {
-        value_uses_tls_placeholder(value)
-    }
-}
-
-fn value_uses_any_placeholder(value: &str, placeholders: &[&str]) -> bool {
-    let characters = value.chars().collect::<Vec<_>>();
-    let mut index = 0;
-
-    while index < characters.len() {
-        if characters[index] != '$' {
-            index += 1;
-            continue;
-        }
-
-        if characters.get(index + 1) == Some(&'$') {
-            index += 2;
-            continue;
-        }
-
-        if characters.get(index + 1) != Some(&'{') {
-            index += 1;
-            continue;
-        }
-
-        let Some(end_index) = characters[index + 2..]
-            .iter()
-            .position(|character| *character == '}')
-            .map(|offset| index + 2 + offset)
-        else {
-            index += 2;
-            continue;
-        };
-        let placeholder = characters[index + 2..end_index].iter().collect::<String>();
-        if placeholders.contains(&placeholder.as_str()) {
-            return true;
-        }
-
-        index = end_index + 1;
-    }
-
-    false
-}
-
-fn serialize_optional_path<S>(path: &Option<Utf8PathBuf>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    path.as_ref()
-        .map(|path| path.as_str())
-        .serialize(serializer)
-}
-
-fn serialize_path<S>(path: &Utf8PathBuf, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    path.as_str().serialize(serializer)
-}
-
-fn default_env_file() -> Utf8PathBuf {
-    Utf8PathBuf::from(DEFAULT_ENV_FILE)
 }
 
 const fn is_true(value: &bool) -> bool {
     *value
 }
 
-fn is_default_env_file(path: &Utf8PathBuf) -> bool {
+fn is_default_env_file(path: &Utf8Path) -> bool {
     path == Utf8Path::new(DEFAULT_ENV_FILE)
 }

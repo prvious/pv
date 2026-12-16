@@ -1,0 +1,23 @@
+---
+source: crates/pv-release/tests/it/smoke.rs
+expression: removals
+---
+[
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/bin/frankenphp|/usr/local/lib",
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/lib/php/extensions/pdo_sqlsrv.so|/usr/local/lib",
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/lib/php/extensions/pdo_sqlsrv.so|staticphp/buildroot/lib",
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/lib/php/extensions/redis.so|/usr/local/lib",
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/lib/php/extensions/redis.so|staticphp/buildroot/lib",
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/lib/php/extensions/sqlsrv.so|/usr/local/lib",
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/lib/php/extensions/sqlsrv.so|staticphp/buildroot/lib",
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/lib/php/extensions/xdebug.so|/usr/local/lib",
+    "frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/lib/php/extensions/xdebug.so|staticphp/buildroot/lib",
+    "php-8.4.20-pv1-darwin-arm64/lib/php/extensions/pdo_sqlsrv.so|/usr/local/lib",
+    "php-8.4.20-pv1-darwin-arm64/lib/php/extensions/pdo_sqlsrv.so|staticphp/buildroot/lib",
+    "php-8.4.20-pv1-darwin-arm64/lib/php/extensions/redis.so|/usr/local/lib",
+    "php-8.4.20-pv1-darwin-arm64/lib/php/extensions/redis.so|staticphp/buildroot/lib",
+    "php-8.4.20-pv1-darwin-arm64/lib/php/extensions/sqlsrv.so|/usr/local/lib",
+    "php-8.4.20-pv1-darwin-arm64/lib/php/extensions/sqlsrv.so|staticphp/buildroot/lib",
+    "php-8.4.20-pv1-darwin-arm64/lib/php/extensions/xdebug.so|/usr/local/lib",
+    "php-8.4.20-pv1-darwin-arm64/lib/php/extensions/xdebug.so|staticphp/buildroot/lib",
+]

@@ -1,185 +1,123 @@
 use std::process::ExitCode;
 
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
-use pv_fake::write_fixture;
-use state::{Database, ManagedResourceDesiredState, ManagedResourceTrackRecord};
-
-use crate::support::php_cli::{
-    ExecCall, FixtureArtifact, PhpPairArtifacts, TestEnvironment, composer_fixture_artifact,
-    manifest_resource, manifest_track, manifest_with_resources, php_pair_artifacts,
-    prepare_existing_php_pair_releases, prepare_existing_release, record_installed_artifact,
-    record_installed_php, record_installed_php_with_extensions, register_project,
-    with_tempdir_filters,
+use pv_fake::acme_project;
+use resources::testing::{
+    FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
+use state::testing::test_home;
+use state::{Database, PvPaths, php_runtime_input};
+
+use crate::support::php_cli::{php83, php84};
 use crate::support::resource_cli::{
-    ScriptedClient, create_dir, pv_paths, resource_record_snapshots,
+    ScriptedClient, prepare_existing_release, record_installed_artifact, resource_records,
 };
-use crate::support::run_pv;
+use crate::support::{TestEnvironment, register_project, run_pv, tempdir_settings};
 
-fn composer_exec_env(home: &Utf8Path, php_track: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let paths = pv_paths(home);
-    let defaults = resources::php_track_defaults(&paths, php_track)?;
-
-    Ok(vec![
-        ("COMPOSER_HOME".to_string(), paths.composer().to_string()),
-        (
-            "COMPOSER_CACHE_DIR".to_string(),
-            paths.composer().join("cache").to_string(),
-        ),
-        (
-            "PATH".to_string(),
-            format!("{}:{}", paths.bin(), paths.composer().join("vendor/bin")),
-        ),
-        ("PHPRC".to_string(), defaults.etc_dir().to_string()),
-        (
-            "PHP_INI_SCAN_DIR".to_string(),
-            defaults.conf_dir().to_string(),
-        ),
-    ])
+fn composer_artifact() -> FixtureArtifact {
+    FixtureArtifact::new("composer", "2.8.1-pv1", "any")
 }
 
 #[test]
-fn composer_install_uses_manifest_default_php_track_without_cached_manifest() -> anyhow::Result<()>
-{
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let terminal_home = tempdir.path().join("terminal-home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let php_artifacts = php_pair_artifacts("8.4.8-pv1");
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    let manifest = composer_manifest("8.4", &php_artifacts, &[&composer_artifact]);
-    for home in [&home, &terminal_home] {
-        prepare_existing_php_pair_releases(home, "8.4", &php_artifacts)?;
-        prepare_existing_release(home, "2", &composer_artifact)?;
-    }
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&manifest),
-    );
-    let terminal_environment = TestEnvironment::new(
-        &terminal_home,
-        &current_dir,
-        ScriptedClient::new().with_text(&manifest),
-    )
-    .with_terminal();
+fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
+    let php83 = php83();
+    let php84 = php84();
+    let composer = composer_artifact();
+    let manifest = manifest_with_resources(&[
+        manifest_resource(
+            "php",
+            "8.4",
+            vec![
+                manifest_track("8.3", &[&php83.php]),
+                manifest_track("8.4", &[&php84.php]),
+            ],
+        ),
+        manifest_resource(
+            "frankenphp",
+            "8.4",
+            vec![
+                manifest_track("8.3", &[&php83.frankenphp]),
+                manifest_track("8.4", &[&php84.frankenphp]),
+            ],
+        ),
+        single_track("composer", "2", &[&composer]),
+    ]);
 
-    let output = run_pv(&["composer:install"], &environment)?;
-    let terminal = run_pv(&["composer:install", "--no-color"], &terminal_environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(terminal.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert!(!terminal.stderr.contains("error:"));
-    assert_eq!(environment.byte_request_count(), 0);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            resource_record_snapshots(&records, tempdir.path())?,
-            environment.text_request_count(),
-            environment.byte_request_count(),
-        ));
-        assert_snapshot!(
-            "composer_install_on_a_terminal_reports_the_php_pair",
-            terminal.stdout
+    for (name, global) in [
+        (
+            "composer_install_uses_manifest_default_php_track_without_cached_manifest",
+            None,
+        ),
+        (
+            "composer_install_prefers_global_php_default_track",
+            Some("8.3"),
+        ),
+    ] {
+        let (tempdir, paths) = test_home()?;
+        let prepare = |home: &Utf8Path| -> anyhow::Result<_> {
+            if let Some(track) = global {
+                Database::open(&PvPaths::for_home(home))?.record_global_php_default_track(track)?;
+                php83.prepare(home)?;
+            } else {
+                php84.prepare(home)?;
+            }
+            prepare_existing_release(home, "2", &composer)?;
+            Ok(TestEnvironment::for_resources(
+                home,
+                tempdir.path(),
+                ScriptedClient::default().with_text(&manifest),
+            ))
+        };
+        let environment = prepare(paths.home())?;
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(
+            name,
+            environment.run_resource(&["composer:install"], tempdir.path())?
         );
-        Ok(())
-    })?;
 
-    Ok(())
-}
-
-#[test]
-fn composer_install_prefers_global_php_default_track() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let php83_artifacts = php_pair_artifacts("8.3.24-pv1");
-    let php84_artifacts = php_pair_artifacts("8.4.8-pv1");
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    let manifest = composer_manifest_with_php_tracks(
-        &[("8.3", &php83_artifacts), ("8.4", &php84_artifacts)],
-        "8.4",
-        &[&composer_artifact],
-    );
-    prepare_existing_php_pair_releases(&home, "8.3", &php83_artifacts)?;
-    prepare_existing_release(&home, "2", &composer_artifact)?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.record_global_php_default_track("8.3")?;
+        if global.is_none() {
+            let terminal = prepare(&tempdir.path().join("terminal-home"))?
+                .on_terminal(100)
+                .interactive([]);
+            let output = run_pv(&["composer:install", "--no-color"], &terminal)?;
+            assert_eq!(output.exit_code, ExitCode::SUCCESS);
+            assert!(!output.stderr.contains("error:"));
+            assert_snapshot!(
+                "composer_install_on_a_terminal_reports_the_php_pair",
+                output.stdout
+            );
+        }
     }
-    let environment = TestEnvironment::new(
-        &home,
-        &current_dir,
-        ScriptedClient::new().with_text(&manifest),
-    );
-
-    let output = run_pv(&["composer:install"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            resource_record_snapshots(&records, tempdir.path())?,
-            environment.text_request_count(),
-            environment.byte_request_count(),
-        ));
-        Ok(())
-    })?;
-
     Ok(())
 }
 
 #[test]
 fn composer_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    record_installed_artifact(&home, "2", &composer_artifact)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let (tempdir, paths) = test_home()?;
+    record_installed_artifact(paths.home(), "2", &composer_artifact())?;
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
 
     let output = run_pv(&["composer:uninstall", "--force", "--prune"], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database)?;
+    let database = Database::open(&paths)?;
+    let records = resource_records(&database, tempdir.path())?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert!(records.iter().all(|record| {
-        record.desired_state == ManagedResourceDesiredState::Removed
-            && record.removal_force
-            && record.removal_prune
-    }));
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((output, resource_record_snapshots(&records, tempdir.path())?,));
-        Ok(())
-    })?;
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((output, records,));
 
     Ok(())
 }
 
 #[test]
 fn composer_uninstall_reports_preserved_home_on_both_surfaces() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let terminal_home = tempdir.path().join("terminal-home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    record_installed_artifact(&home, "2", &composer_fixture_artifact("2.8.1-pv1"))?;
-    record_installed_artifact(&terminal_home, "2", &composer_fixture_artifact("2.8.1-pv1"))?;
-    let plain_environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
-    let terminal_environment =
-        TestEnvironment::new(&terminal_home, &current_dir, ScriptedClient::new()).with_terminal();
+    record_installed_artifact(paths.home(), "2", &composer_artifact())?;
+    record_installed_artifact(&terminal_home, "2", &composer_artifact())?;
+    let plain_environment = TestEnvironment::offline(paths.home(), tempdir.path());
+    let terminal_environment = TestEnvironment::offline(&terminal_home, tempdir.path())
+        .on_terminal(100)
+        .interactive([]);
 
     let plain = run_pv(&["composer:uninstall", "--force"], &plain_environment)?;
     let terminal = run_pv(
@@ -187,31 +125,21 @@ fn composer_uninstall_reports_preserved_home_on_both_surfaces() -> anyhow::Resul
         &terminal_environment,
     )?;
 
-    assert_eq!(plain.exit_code, ExitCode::SUCCESS);
-    assert_eq!(terminal.exit_code, ExitCode::SUCCESS);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((plain, terminal));
-        Ok(())
-    })?;
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((plain, terminal));
 
     Ok(())
 }
 
 #[test]
 fn composer_shim_fails_clearly_when_composer_is_missing() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let (tempdir, paths) = test_home()?;
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
 
     let output = run_pv(&["shim:composer", "--version"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
     assert!(environment.exec_calls().is_empty());
-    assert_eq!(environment.text_request_count(), 0);
-    assert_eq!(environment.byte_request_count(), 0);
+    environment.assert_offline();
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -219,75 +147,51 @@ fn composer_shim_fails_clearly_when_composer_is_missing() -> anyhow::Result<()> 
 
 #[test]
 fn composer_shim_execs_installed_phar_through_php_shim() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let php_release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    let composer_release = record_installed_artifact(&home, "2", &composer_artifact)?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.record_global_php_default_track("8.4")?;
-    }
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let (tempdir, paths) = test_home()?;
+    php84().record_cli_only(paths.home())?;
+    record_installed_artifact(paths.home(), "2", &composer_artifact())?;
+    Database::open(&paths)?.record_global_php_default_track("8.4")?;
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
 
     let output = run_pv(&["shim:composer", "install", "--dry-run"], &environment)?;
     let exec_calls = environment.exec_calls();
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        exec_calls,
-        vec![ExecCall {
-            program: php_release.join("bin/php").as_std_path().to_path_buf(),
-            args: vec![
-                composer_release.join("composer.phar").to_string(),
-                "install".to_string(),
-                "--dry-run".to_string(),
-            ],
-            env: composer_exec_env(&home, "8.4")?,
-        }]
+    environment.assert_offline();
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((output, &exec_calls));
+
+    // With a PATH already containing both PV directories, keep each once at the front.
+    let existing_path = format!(
+        "/usr/bin:{}:/bin:{}",
+        paths.bin(),
+        paths.composer().join("vendor/bin")
     );
-    assert_eq!(environment.text_request_count(), 0);
-    assert_eq!(environment.byte_request_count(), 0);
-    with_tempdir_filters(tempdir.path(), || {
-        assert_debug_snapshot!((output, exec_calls));
-        Ok(())
-    })?;
+    let environment =
+        TestEnvironment::offline(paths.home(), tempdir.path()).with_var("PATH", existing_path);
+    let output = run_pv(&["shim:composer", "install", "--dry-run"], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    let mut expected = exec_calls;
+    let (_, path) = expected[0]
+        .env
+        .iter_mut()
+        .find(|(key, _)| key == "PATH")
+        .unwrap();
+    path.push_str(":/usr/bin:/bin");
+    assert_eq!(environment.exec_calls(), expected);
 
     Ok(())
 }
 
 #[test]
 fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_fixture(
-        &project.join("pv.yml"),
-        "php:\n  version: 8.4\n  extensions: [redis]\n",
-    )?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    let composer_release = record_installed_artifact(&home, "2", &composer_artifact)?;
+    let (_tempdir, paths, project) = acme_project("php:\n  version: 8.4\n  extensions: [redis]\n")?;
+    let project_record = register_project(paths.home(), &project, Some("acme.test"))?;
+    php84().record_with_extensions(paths.home(), &["redis"])?;
+    let composer_release = record_installed_artifact(paths.home(), "2", &composer_artifact())?;
     let composer_phar = composer_release.join("composer.phar");
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.replace_project_php_runtime(
-            &project_record.id,
-            Some(&state::ProjectPhpRuntimeInput {
-                track: "8.4".to_string(),
-                requested_extensions: vec!["redis".to_string()],
-                loaded_extensions: vec!["redis".to_string()],
-                ignored_extensions: Vec::new(),
-            }),
-        )?;
-    }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    Database::open(&paths)?
+        .replace_project_php_runtime(&project_record.id, &php_runtime_input("8.4", &["redis"]))?;
+    let environment = TestEnvironment::offline(paths.home(), &project_record.path);
 
     let output = run_pv(&["shim:composer", "about"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -301,110 +205,4 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
     }));
 
     Ok(())
-}
-
-#[test]
-fn composer_shim_sets_pv_owned_env_overlay() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    create_dir(&current_dir)?;
-    let php_release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
-    let composer_release = record_installed_artifact(&home, "2", &composer_artifact)?;
-    {
-        let mut database = Database::open(&pv_paths(&home))?;
-        database.record_global_php_default_track("8.4")?;
-    }
-    let pv_bin = pv_paths(&home).bin().to_string();
-    let composer_bin = pv_paths(&home).composer().join("vendor/bin").to_string();
-    let defaults = resources::php_track_defaults(&pv_paths(&home), "8.4")?;
-    let existing_path = format!("/usr/bin:{pv_bin}:/bin:{composer_bin}");
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new())
-        .with_var("PATH", existing_path);
-
-    let output = run_pv(&["shim:composer", "about"], &environment)?;
-    let exec_calls = environment.exec_calls();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(
-        exec_calls,
-        vec![ExecCall {
-            program: php_release.join("bin/php").as_std_path().to_path_buf(),
-            args: vec![
-                composer_release.join("composer.phar").to_string(),
-                "about".to_string()
-            ],
-            env: vec![
-                (
-                    "COMPOSER_HOME".to_string(),
-                    pv_paths(&home).composer().to_string()
-                ),
-                (
-                    "COMPOSER_CACHE_DIR".to_string(),
-                    pv_paths(&home).composer().join("cache").to_string(),
-                ),
-                (
-                    "PATH".to_string(),
-                    format!("{pv_bin}:{composer_bin}:/usr/bin:/bin"),
-                ),
-                ("PHPRC".to_string(), defaults.etc_dir().to_string()),
-                (
-                    "PHP_INI_SCAN_DIR".to_string(),
-                    defaults.conf_dir().to_string(),
-                ),
-            ],
-        }]
-    );
-
-    Ok(())
-}
-
-fn managed_resource_records(
-    database: &Database,
-) -> anyhow::Result<Vec<ManagedResourceTrackRecord>> {
-    Ok(database
-        .managed_resource_tracks()?
-        .into_iter()
-        .filter(|record| {
-            record.resource_name == "composer"
-                || record.resource_name == "php"
-                || record.resource_name == "frankenphp"
-        })
-        .collect())
-}
-
-fn composer_manifest(
-    default_php_track: &str,
-    php_artifacts: &PhpPairArtifacts,
-    composer_artifacts: &[&FixtureArtifact],
-) -> String {
-    composer_manifest_with_php_tracks(
-        &[(default_php_track, php_artifacts)],
-        default_php_track,
-        composer_artifacts,
-    )
-}
-
-fn composer_manifest_with_php_tracks(
-    php_tracks: &[(&str, &PhpPairArtifacts)],
-    default_php_track: &str,
-    composer_artifacts: &[&FixtureArtifact],
-) -> String {
-    let mut php_track_fixtures = Vec::new();
-    let mut frankenphp_track_fixtures = Vec::new();
-    for (track, artifacts) in php_tracks {
-        php_track_fixtures.push(manifest_track(track, &[&artifacts.php]));
-        frankenphp_track_fixtures.push(manifest_track(track, &[&artifacts.frankenphp]));
-    }
-
-    manifest_with_resources(&[
-        manifest_resource("php", default_php_track, php_track_fixtures),
-        manifest_resource("frankenphp", default_php_track, frankenphp_track_fixtures),
-        manifest_resource(
-            "composer",
-            "2",
-            vec![manifest_track("2", composer_artifacts)],
-        ),
-    ])
 }

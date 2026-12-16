@@ -2,36 +2,37 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectHooks;
 use platform::hooks::{self, HookCommandContext, HookError, HookOutput};
-use state::{Database, JobDiagnosticSubject, PvPaths};
-use tokio::sync::{Notify, watch};
-use tokio::task::JoinSet;
+use state::{Database, JobDiagnosticSubject, ProjectRecord, PvPaths};
+use tokio::sync::Notify;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::DaemonError;
 use crate::reconciliation::ReconciliationDebouncer;
+use crate::{DaemonError, Result};
 use crate::{structured_log, worktrees};
 
 const CONCURRENCY: usize = 4;
 
-#[derive(Clone)]
 pub(crate) struct DaemonHooks {
     paths: PvPaths,
-    inner: Arc<Mutex<HookState>>,
-    changed: Arc<Notify>,
+    state: Mutex<HookState>,
+    changed: Notify,
+    shutdown: CancellationToken,
 }
 
 #[derive(Default)]
 struct HookState {
-    stopping: bool,
     queued: VecDeque<HookRun>,
-    active: BTreeMap<String, ActiveRun>,
+    active: BTreeMap<String, Arc<HookRun>>,
     prepares: BTreeMap<String, PrepareState>,
     /// The worktree discovery changes that failed in the last discovery run.
-    failed_worktree_changes: Vec<worktrees::ChangeAttempt>,
+    failed_worktree_changes: worktrees::FailedChanges,
 }
 
 struct PrepareState {
@@ -48,19 +49,12 @@ enum PrepareOutcome {
     Failed,
 }
 
-struct ActiveRun {
-    run: HookRun,
-    cancel: watch::Sender<bool>,
-}
-
-#[derive(Clone)]
 struct HookRun {
+    cancellation: CancellationToken,
     job_id: String,
     scope: String,
-    phase: &'static str,
-    commands: Vec<String>,
-    /// Every command in both lists; the run needs all of them approved.
-    approval_commands: Vec<String>,
+    /// Both phases must still be approved when this run leaves the queue.
+    hooks: ProjectHooks,
     project_path: Utf8PathBuf,
     source_path: Utf8PathBuf,
     log: Utf8PathBuf,
@@ -69,25 +63,28 @@ struct HookRun {
     source_project_id: String,
 }
 
-impl DaemonHooks {
-    pub(crate) fn new(paths: PvPaths) -> Self {
-        Self {
-            paths,
-            inner: Arc::default(),
-            changed: Arc::default(),
+impl HookRun {
+    fn phase(&self) -> &'static str {
+        if self.project_id.is_some() {
+            "setup"
+        } else {
+            "prepare"
         }
+    }
+}
+
+impl DaemonHooks {
+    pub(crate) fn new(paths: PvPaths) -> Arc<Self> {
+        Arc::new(Self {
+            paths,
+            state: Mutex::default(),
+            changed: Notify::new(),
+            shutdown: CancellationToken::new(),
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, HookState> {
-        self.inner.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    pub(crate) fn begin_shutdown(&self) {
-        let mut state = self.state();
-        state.stopping = true;
-        for active in state.active.values() {
-            active.cancel.send_replace(true);
-        }
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub(crate) fn prepare_is_blocked(&self, source: &str, worktree: &str) -> bool {
@@ -110,13 +107,14 @@ impl DaemonHooks {
             .remove(&worktree_scope(source, worktree));
     }
 
-    pub(crate) fn remember_failed_worktree_changes(&self, failed: Vec<worktrees::ChangeAttempt>) {
+    pub(crate) fn remember_failed_worktree_changes(&self, failed: worktrees::FailedChanges) {
         self.state().failed_worktree_changes = failed;
     }
 
-    /// Whether `attempt` failed in the last discovery run and nothing it depends on has changed.
-    pub(crate) fn worktree_change_failed(&self, attempt: &worktrees::ChangeAttempt) -> bool {
-        self.state().failed_worktree_changes.contains(attempt)
+    /// Whether `change` failed in the last discovery run and nothing it depends on has changed.
+    pub(crate) fn worktree_change_failed(&self, change: &worktrees::WorktreeChange) -> bool {
+        let config = worktrees::change_config(change);
+        self.state().failed_worktree_changes.get(change) == Some(&config)
     }
 
     pub(crate) fn queue_prepare(
@@ -124,14 +122,10 @@ impl DaemonHooks {
         source_project_id: &str,
         worktree_id: &str,
         project_path: &Utf8Path,
-        hooks: &ProjectHooks,
-    ) -> Result<(), DaemonError> {
+        hooks: ProjectHooks,
+    ) -> Result<()> {
         let mut database = Database::open(&self.paths)?;
-        let source = database.project_by_id(source_project_id)?.ok_or_else(|| {
-            state::StateError::ProjectNotFound {
-                target: source_project_id.to_owned(),
-            }
-        })?;
+        let source = database.require_project(source_project_id)?;
         let scope = worktree_scope(source_project_id, worktree_id);
         let mut state = self.state();
         if state.prepares.contains_key(&scope)
@@ -156,11 +150,10 @@ impl DaemonHooks {
             },
         );
         let run = HookRun {
+            cancellation: self.shutdown.child_token(),
             job_id: job.id,
             scope,
-            phase: "prepare",
-            commands: hooks.prepare.clone(),
-            approval_commands: all_hook_commands(hooks),
+            hooks,
             project_path: project_path.to_owned(),
             source_path: source.path,
             log,
@@ -168,70 +161,55 @@ impl DaemonHooks {
             worktree_id: worktree_id.to_owned(),
             source_project_id: source_project_id.to_owned(),
         };
-        if state.stopping {
-            self.record_outcome(&run, &Err(HookError::Interrupted));
-        } else {
-            state.queued.push_back(run);
-        }
-        self.changed.notify_one();
+        self.enqueue(&mut state, run);
         Ok(())
     }
 
     pub(crate) fn queue_setup(
         &self,
         project_id: &str,
-        job_id: &str,
-        hooks: &ProjectHooks,
-    ) -> Result<(), DaemonError> {
+        job_id: String,
+        hooks: ProjectHooks,
+    ) -> Result<()> {
         let mut database = Database::open(&self.paths)?;
-        let discovered = database
-            .discovered_projects()?
-            .into_iter()
-            .find(|project| project.project_id == project_id);
-        let project = database.project_by_id(project_id)?;
-        let source = if let Some(discovered) = &discovered {
-            database.project_by_id(&discovered.source_project_id)?
-        } else {
-            None
-        };
-        let scope = format!("project:{project_id}");
         let log = self.paths.project_hook_log(project_id);
-        let (Some(discovered), Some(project), Some(source)) = (discovered, project, source) else {
-            database.fail_job_with_subject(
+        if let Some(project) = database.project_by_id(project_id)?
+            && let Some(worktree) = project.worktree
+            && let Some(source) = database.project_by_id(&worktree.source_project_id)?
+        {
+            let run = HookRun {
+                cancellation: self.shutdown.child_token(),
                 job_id,
+                scope: format!("project:{project_id}"),
+                hooks,
+                project_path: project.path,
+                source_path: source.path,
+                log,
+                project_id: Some(project.id),
+                worktree_id: worktree.worktree_id,
+                source_project_id: worktree.source_project_id,
+            };
+            self.enqueue(&mut self.state(), run);
+        } else {
+            database.fail_job(
+                &job_id,
                 &format!("setup interrupted before execution (log: {log})"),
-                &JobDiagnosticSubject::Other {
-                    kind: "hooks".to_string(),
-                    scope: scope.clone(),
-                },
             )?;
-            return Ok(());
-        };
-        let mut state = self.state();
-        let run = HookRun {
-            job_id: job_id.to_string(),
-            scope,
-            phase: "setup",
-            commands: hooks.setup.clone(),
-            approval_commands: all_hook_commands(hooks),
-            project_path: project.path,
-            source_path: source.path,
-            log,
-            project_id: Some(project_id.to_owned()),
-            worktree_id: discovered.worktree_id,
-            source_project_id: discovered.source_project_id,
-        };
-        if state.stopping {
+        }
+        Ok(())
+    }
+
+    fn enqueue(&self, state: &mut HookState, run: HookRun) {
+        if self.shutdown.is_cancelled() {
             self.record_outcome(&run, &Err(HookError::Interrupted));
         } else {
             state.queued.push_back(run);
         }
         self.changed.notify_one();
-        Ok(())
     }
 
     /// Waits for obsolete runs to finish or report cleanup failure before allocation cleanup.
-    pub(crate) async fn stop_obsolete(&self) -> Result<(), DaemonError> {
+    pub(crate) async fn stop_obsolete(&self) -> Result<()> {
         loop {
             let notified = self.changed.notified();
             let pending = self.cancel_obsolete()?;
@@ -242,7 +220,7 @@ impl DaemonHooks {
         }
     }
 
-    fn cancel_obsolete(&self) -> Result<bool, DaemonError> {
+    fn cancel_obsolete(&self) -> Result<bool> {
         let mut state = self.state();
         if state.queued.is_empty() && state.active.is_empty() && state.prepares.is_empty() {
             return Ok(false);
@@ -253,11 +231,8 @@ impl DaemonHooks {
             let source = database.project_by_id(&prepare.source_project_id)?;
             let summary = if database.project_by_path(&prepare.path)?.is_some() {
                 Some("prepare skipped: linked as an ordinary Project")
-            } else if source
-                .as_ref()
-                .and_then(|source| {
-                    self.registered_path(&source.path, &prepare.path, &prepare.worktree_id, scope)
-                })
+            } else if self
+                .registered_path(source, &prepare.path, &prepare.worktree_id, scope)
                 .is_none()
             {
                 Some("prepare skipped: worktree removed")
@@ -275,22 +250,14 @@ impl DaemonHooks {
         for run in state
             .queued
             .iter()
-            .chain(state.active.values().map(|active| &active.run))
+            .chain(state.active.values().map(Arc::as_ref))
         {
             // Stop a removed worktree's setup at the first barrier, before discovery removes it.
             if let Some(project_id) = &run.project_id {
                 let source = database.project_by_id(&run.source_project_id)?;
                 if database.project_by_id(project_id)?.is_none()
-                    || source
-                        .as_ref()
-                        .and_then(|source| {
-                            self.registered_path(
-                                &source.path,
-                                &run.project_path,
-                                &run.worktree_id,
-                                &run.scope,
-                            )
-                        })
+                    || self
+                        .registered_path(source, &run.project_path, &run.worktree_id, &run.scope)
                         .is_none()
                 {
                     obsolete.push(run.scope.clone());
@@ -299,14 +266,17 @@ impl DaemonHooks {
         }
         for scope in obsolete {
             if let Some(active) = state.active.get(&scope) {
-                active.cancel.send_replace(true);
+                active.cancellation.cancel();
             } else if let Some(index) = state.queued.iter().position(|run| run.scope == scope)
                 && let Some(run) = state.queued.remove(index)
             {
                 self.record_outcome(&run, &Err(HookError::Interrupted));
             }
         }
-        Ok(state.active.values().any(|active| *active.cancel.borrow()))
+        Ok(state
+            .active
+            .values()
+            .any(|active| active.cancellation.is_cancelled()))
     }
 
     fn discard_prepare(
@@ -315,22 +285,18 @@ impl DaemonHooks {
         database: &mut Database,
         scope: &str,
         summary: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<()> {
         let Some(prepare) = state.prepares.get(scope) else {
             return Ok(());
         };
         let active = state.active.get(scope);
         if let Some(active) = active {
-            active.cancel.send_replace(true);
+            active.cancellation.cancel();
         }
-        let subject = JobDiagnosticSubject::Other {
-            kind: "hooks".to_owned(),
-            scope: scope.to_owned(),
-        };
         if let Some(job) = database.active_hook_job(scope)? {
-            database.complete_job_with_coverage(&job.id, summary, &[subject])?;
+            database.finish_job(&job.id, Ok(summary), &[JobDiagnosticSubject::hooks(scope)])?;
         } else if prepare.outcome == PrepareOutcome::Failed {
-            database.record_finished_job("hooks", scope, Ok(summary), &[subject])?;
+            database.record_hook_run(scope, Ok(summary), true)?;
         }
         state.prepares.remove(scope);
         state.queued.retain(|run| run.scope != scope);
@@ -342,28 +308,24 @@ impl DaemonHooks {
         Ok(())
     }
 
-    fn ready_to_run(&self, run: &mut HookRun) -> Result<bool, DaemonError> {
+    fn ready_to_run(&self, run: &mut HookRun) -> Result<bool> {
         let mut database = Database::open(&self.paths)?;
         let current = if let Some(project_id) = &run.project_id {
             database
                 .project_by_id(project_id)?
                 .map(|project| project.path)
         } else {
-            database
-                .project_by_id(&run.source_project_id)?
-                .and_then(|source| {
-                    self.registered_path(
-                        &source.path,
-                        &run.project_path,
-                        &run.worktree_id,
-                        &run.scope,
-                    )
-                })
+            self.registered_path(
+                database.project_by_id(&run.source_project_id)?,
+                &run.project_path,
+                &run.worktree_id,
+                &run.scope,
+            )
         };
         let summary = if let Some(path) = current {
             run.project_path = path;
             if run.project_id.is_some() || database.project_by_path(&run.project_path)?.is_none() {
-                if hooks_approved(&database, &run.project_path, &run.approval_commands)? {
+                if hooks_approved(&database, &run.project_path, &run.hooks)? {
                     return Ok(true);
                 }
                 // A setup's commands come from the config applied at first success, which can
@@ -372,7 +334,7 @@ impl DaemonHooks {
                     &run.job_id,
                     &format!(
                         "{} skipped: hook commands aren't approved; run `pv hooks:trust` in {} to review them",
-                        run.phase, run.project_path
+                        run.phase(), run.project_path
                     ),
                 )?;
                 self.state().prepares.remove(&run.scope);
@@ -382,7 +344,7 @@ impl DaemonHooks {
         } else {
             "prepare skipped: worktree removed"
         };
-        if run.phase == "prepare" {
+        if run.project_id.is_none() {
             self.discard_prepare(&mut self.state(), &mut database, &run.scope, summary)?;
         } else {
             self.record_outcome(run, &Err(HookError::Interrupted));
@@ -392,12 +354,12 @@ impl DaemonHooks {
 
     fn registered_path(
         &self,
-        source: &Utf8Path,
+        source: Option<ProjectRecord>,
         path: &Utf8Path,
         worktree_id: &str,
         scope: &str,
     ) -> Option<Utf8PathBuf> {
-        match worktrees::registered_worktree_path(source, path, worktree_id) {
+        match worktrees::registered_worktree_path(&source?.path, path, worktree_id) {
             Ok(registered) => registered,
             Err(error) => {
                 // An unreadable Git entry is not evidence of removal. Discovery skips new
@@ -408,14 +370,20 @@ impl DaemonHooks {
         }
     }
 
-    pub(crate) async fn run(
-        &self,
-        debouncer: ReconciliationDebouncer,
-        mut shutdown: watch::Receiver<bool>,
-    ) {
+    pub(crate) fn start(
+        self: Arc<Self>,
+        debouncer: Arc<ReconciliationDebouncer>,
+    ) -> (DropGuard, JoinHandle<()>) {
+        (
+            self.shutdown.clone().drop_guard(),
+            tokio::spawn(self.run(debouncer)),
+        )
+    }
+
+    async fn run(self: Arc<Self>, debouncer: Arc<ReconciliationDebouncer>) {
         let mut tasks = JoinSet::new();
         loop {
-            while tasks.len() < CONCURRENCY && !*shutdown.borrow() {
+            while tasks.len() < CONCURRENCY && !self.shutdown.is_cancelled() {
                 let Some(mut run) = self.state().queued.pop_front() else {
                     break;
                 };
@@ -430,40 +398,30 @@ impl DaemonHooks {
                         continue;
                     }
                 }
-                let (cancel, receiver) = watch::channel(false);
-                self.state().active.insert(
-                    run.scope.clone(),
-                    ActiveRun {
-                        run: run.clone(),
-                        cancel,
-                    },
-                );
-                let paths = self.paths.clone();
+                let run = Arc::new(run);
+                self.state().active.insert(run.scope.clone(), run.clone());
+                let hooks = self.clone();
                 tasks.spawn(async move {
-                    let outcome = execute(&paths, &run, receiver).await;
+                    let outcome = execute(&hooks.paths, &run).await;
                     (run, outcome)
                 });
             }
             tokio::select! {
                 biased;
-                _ = async { let _result = shutdown.wait_for(|requested| *requested).await; } => break,
-                joined = tasks.join_next(), if !tasks.is_empty() => {
-                    match joined {
-                        Some(Ok((run, outcome))) => {
-                            self.complete(&run, &outcome);
-                            if outcome.is_ok() && run.phase == "prepare" && self.is_prepared(&run.source_project_id, &run.worktree_id) {
-                                debouncer.request(crate::ReconciliationScope::System).await;
-                            }
+                () = self.shutdown.cancelled() => break,
+                Some(joined) = tasks.join_next() => match joined {
+                    Ok((run, outcome)) => {
+                        self.complete(&run, &outcome);
+                        if outcome.is_ok() && run.project_id.is_none() && self.is_prepared(&run.source_project_id, &run.worktree_id) {
+                            debouncer.request(crate::ReconciliationScope::System);
                         }
-                        Some(Err(error)) => structured_log::job_abandonment_failed(&self.paths, "unknown", "hooks", &error.to_string()),
-                        None => {}
                     }
-                }
+                    Err(error) => structured_log::job_abandonment_failed(&self.paths, "unknown", "hooks", &error.to_string()),
+                },
                 _ = self.changed.notified() => {}
             }
         }
-        self.begin_shutdown();
-        let queued = self.state().queued.drain(..).collect::<Vec<_>>();
+        let queued = mem::take(&mut self.state().queued);
         for run in queued {
             self.record_outcome(&run, &Err(HookError::Interrupted));
         }
@@ -482,11 +440,11 @@ impl DaemonHooks {
         self.changed.notify_waiters();
     }
 
-    fn complete(&self, run: &HookRun, outcome: &Result<(), HookError>) {
+    fn complete(&self, run: &HookRun, outcome: &std::result::Result<(), HookError>) {
         let mut state = self.state();
         state.active.remove(&run.scope);
         self.changed.notify_waiters();
-        if run.phase == "prepare" {
+        if run.project_id.is_none() {
             let Some(prepare) = state.prepares.get_mut(&run.scope) else {
                 // Its subject is gone. Keep the successful skip even if cleanup failed.
                 if let Err(error @ (HookError::Cleanup { .. } | HookError::CleanupFailed(_))) =
@@ -514,77 +472,55 @@ impl DaemonHooks {
         self.record_outcome(run, outcome);
     }
 
-    fn record_outcome(&self, run: &HookRun, outcome: &Result<(), HookError>) {
-        let subject = JobDiagnosticSubject::Other {
-            kind: "hooks".to_owned(),
-            scope: run.scope.clone(),
-        };
+    fn record_outcome(&self, run: &HookRun, outcome: &std::result::Result<(), HookError>) {
         let message = match outcome {
-            Ok(()) => format!("{} hooks completed (log: {})", run.phase, run.log),
+            Ok(()) => format!("{} hooks completed (log: {})", run.phase(), run.log),
             Err(error) => {
-                let retry = if run.phase == "prepare" {
+                let retry = if run.project_id.is_none() {
                     "; fix the cause and run `pv daemon:restart`"
                 } else {
                     ""
                 };
-                format!("{}: {error} (log: {}){retry}", run.phase, run.log)
+                format!("{}: {error} (log: {}){retry}", run.phase(), run.log)
             }
         };
-        if outcome.is_err() {
+        let result = if outcome.is_ok() {
+            Ok(message.as_str())
+        } else {
             // Retain the command failure even if the database cannot persist its outcome.
             structured_log::job_failed(&self.paths, &run.job_id, "hooks", &run.scope, &message);
-        }
+            Err(message.as_str())
+        };
         let recording = Database::open(&self.paths).and_then(|mut database| {
-            if outcome.is_ok() {
-                database.complete_job_with_coverage(&run.job_id, &message, &[subject])
-            } else {
-                database.fail_job_with_subject(&run.job_id, &message, &subject)
-            }
+            database.finish_job(
+                &run.job_id,
+                result,
+                &[JobDiagnosticSubject::hooks(&run.scope)],
+            )
         });
-        match (outcome, recording) {
-            (Ok(()), Ok(())) => structured_log::job_completed(
+        if result.is_ok() || recording.is_err() {
+            structured_log::job_finished(
                 &self.paths,
                 &run.job_id,
                 "hooks",
                 &run.scope,
-                &message,
-            ),
-            (Ok(()), Err(error)) => structured_log::job_completion_recording_failed(
-                &self.paths,
-                &run.job_id,
-                "hooks",
-                &run.scope,
-                &message,
-                &error.to_string(),
-            ),
-            (Err(_), Err(error)) => structured_log::job_failure_recording_failed(
-                &self.paths,
-                &run.job_id,
-                "hooks",
-                &run.scope,
-                &message,
-                &error.to_string(),
-            ),
-            (Err(_), Ok(())) => {}
+                result,
+                recording.as_ref().err(),
+            );
         }
     }
-}
-
-/// Every command a Project's hooks declare, in order.
-pub(crate) fn all_hook_commands(hooks: &ProjectHooks) -> Vec<String> {
-    hooks.prepare.iter().chain(&hooks.setup).cloned().collect()
 }
 
 /// Hooks run only when every one of their commands is approved for the Project's folder.
 pub(crate) fn hooks_approved(
     database: &Database,
     project_path: &Utf8Path,
-    commands: &[String],
-) -> Result<bool, DaemonError> {
+    hooks: &ProjectHooks,
+) -> Result<bool> {
     let folder = worktrees::hook_approval_folder(project_path);
 
     Ok(database
-        .unapproved_hook_commands(&folder, commands)?
+        .unapproved_hook_commands(&folder, hooks.commands())?
         .is_empty())
 }
 
@@ -592,11 +528,7 @@ fn worktree_scope(source: &str, worktree: &str) -> String {
     format!("worktree:{source}:{worktree}")
 }
 
-async fn execute(
-    paths: &PvPaths,
-    run: &HookRun,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), HookError> {
+async fn execute(paths: &PvPaths, run: &HookRun) -> std::result::Result<(), HookError> {
     structured_log::job_started(paths, &run.job_id, "hooks", &run.scope);
     // Create/truncate the log even if environment capture fails before the first command.
     state::fs::write_sensitive_file(&run.log, "")?;
@@ -604,7 +536,7 @@ async fn execute(
         &hooks::login_shell()?,
         paths.home(),
         &run.project_path,
-        &mut shutdown,
+        &run.cancellation,
     )
     .await?;
     hooks::run_commands(
@@ -615,38 +547,38 @@ async fn execute(
             environment: &environment,
             output: HookOutput::Log(&run.log),
         },
-        run.phase,
-        &run.commands,
-        &mut shutdown,
+        run.phase(),
+        if run.project_id.is_some() {
+            &run.hooks.setup
+        } else {
+            &run.hooks.prepare
+        },
+        &run.cancellation,
         |_announcement| Ok(()),
     )
     .await
 }
 
-pub(crate) fn delete_log(path: &Utf8Path) -> Result<(), DaemonError> {
+pub(crate) fn delete_log(path: &Utf8Path) -> Result<()> {
     state::fs::remove_file_if_exists(path).map_err(DaemonError::from)
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use std::collections::BTreeSet;
 
     use std::time::Duration;
 
-    use anyhow::{Result, anyhow};
+    use anyhow::{Context, Result};
     use camino_tempfile::tempdir;
-    use platform::clock::{self, real};
-
-    use state::{
-        Database, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput, ProjectMode, PvPaths,
-    };
-    use tokio::sync::watch;
+    use pv_fake::register_worktree;
+    use state::testing::{resource_only_input, worktree_input};
+    use state::{Database, JobStatus, ProjectMode, PvPaths};
 
     use super::DaemonHooks;
-    use crate::project_env::{
-        ProjectApplyOptions, ProjectApplyStage, reconcile_project_env_with_runtime_catalog,
-    };
+    use crate::managed_resources::RuntimeCatalog;
+    use crate::project_env::{ProjectApplyStage, SystemDemand, apply_project_env};
     use crate::reconciliation::ReconciliationDebouncer;
+    use crate::test_host::poll_until;
 
     #[tokio::test]
     async fn setup_uses_applied_commands_after_the_config_disappears() -> Result<()> {
@@ -654,11 +586,9 @@ mod tests {
         let paths = PvPaths::for_home(directory.path().join("home"));
         let source_path = directory.path().join("source");
         let project_path = directory.path().join("worktree");
-        let entry = source_path.join(".git/worktrees/fixture");
+        let entry = register_worktree(&source_path, "fixture", &project_path)?;
         state::fs::write_sensitive_file(&source_path.join("pv.yml"), "serve: false\n")?;
-        state::fs::write_sensitive_file(&entry.join("gitdir"), &format!("{project_path}/.git\n"))?;
         state::fs::write_sensitive_file(&entry.join("pv-id"), "fixtureid")?;
-        state::fs::write_sensitive_file(&project_path.join(".git"), &format!("gitdir: {entry}\n"))?;
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(
             &config_path,
@@ -670,64 +600,44 @@ mod tests {
             &["touch setup-ran".to_owned()],
         )?;
         let source = database
-            .link_project_with_mode(
-                LinkProjectInput {
-                    path: source_path.clone(),
-                    original_path: source_path,
-                    primary_hostname: "source.test".to_owned(),
-                    config_path: directory.path().join("source/pv.yml"),
-                    desired_php_track: None,
-                },
-                ProjectMode::ResourceOnly,
-            )?
+            .link_project(resource_only_input(&source_path, None))?
             .project;
-        let project = database.link_discovered_project(LinkDiscoveredProjectInput {
-            source_project_id: source.id,
-            worktree_id: "fixtureid".to_owned(),
-            worktree_name: "worktree".to_owned(),
-            path: project_path.clone(),
-            config_path: config_path.clone(),
-            mode: ProjectMode::ResourceOnly,
-        })?;
+        let input = worktree_input(
+            &source,
+            "fixtureid",
+            &project_path,
+            ProjectMode::ResourceOnly,
+        );
+        let project = database.link_discovered_project(input)?;
         let hooks = DaemonHooks::new(paths.clone());
-        reconcile_project_env_with_runtime_catalog(
+        apply_project_env(
             &paths,
+            &mut database,
             &project.id,
-            None,
-            None,
-            &BTreeSet::new(),
-            ProjectApplyOptions::new(ProjectApplyStage::CompleteStagedApply)
-                .with_hooks(Some(&hooks)),
+            &RuntimeCatalog::production()?,
+            &SystemDemand::default(),
+            ProjectApplyStage::CompleteStagedApply(Some(&hooks)),
         )
         .await?;
-        state::fs::delete_file(&config_path)?;
+        state::fs::remove_file(&config_path)?;
         let queued = database
             .active_hook_job(&format!("project:{}", project.id))?
-            .ok_or_else(|| anyhow!("setup was not queued"))?;
-        let (shutdown, receiver) = watch::channel(false);
-        let runner = hooks.clone();
-        let task = tokio::spawn(async move {
-            runner
-                .run(
-                    ReconciliationDebouncer::new(Duration::ZERO, |_| {}),
-                    receiver,
-                )
-                .await
-        });
-        let completed = real::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(job) = database.job(&queued.id)?
-                    && job.status != JobStatus::Running
-                {
-                    return Ok::<_, state::StateError>(job);
-                }
-                clock::poll(Duration::from_millis(10)).await;
-            }
-        })
+            .context("setup was not queued")?;
+        let (debouncer, _scopes) = ReconciliationDebouncer::channel();
+        let (shutdown, task) = hooks.start(debouncer);
+        let completed = poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+            async || {
+                Ok(database
+                    .job(&queued.id)?
+                    .filter(|job| job.status != JobStatus::Running))
+            },
+        )
         .await;
-        shutdown.send_replace(true);
+        drop(shutdown);
         task.await?;
-        let completed = completed??;
+        let completed = completed?;
         anyhow::ensure!(
             completed.status == JobStatus::Succeeded,
             "setup failed: {:?}",

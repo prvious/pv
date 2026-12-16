@@ -1,6 +1,5 @@
-use crate::{PlatformCapability, PlatformError, require_capability};
+use crate::{PlatformError, Result};
 
-pub fn open_url(url: &str) -> Result<(), PlatformError> {
-    require_capability(PlatformCapability::BrowserHandoff)?;
+pub fn open_url(url: &str) -> Result<()> {
     webbrowser::open(url).map_err(PlatformError::BrowserOpen)
 }

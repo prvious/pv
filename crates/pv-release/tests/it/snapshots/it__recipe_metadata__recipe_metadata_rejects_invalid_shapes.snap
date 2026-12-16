@@ -1,36 +1,62 @@
 ---
 source: crates/pv-release/tests/it/recipe_metadata.rs
-expression: "(PhpRecipe::from_toml(Utf8Path::new(\"duplicate.toml\"), &duplicate_track),\nPhpRecipe::from_toml(Utf8Path::new(\"missing-extension.toml\"),\n&missing_extension),\nComposerRecipe::from_toml(Utf8Path::new(\"bad-composer.toml\"), &bad_checksum),\nPhpRecipe::from_toml(Utf8Path::new(\"extra-license.toml\"),\n&extra_license_file),\nComposerRecipe::from_toml(Utf8Path::new(\"alternate-notice.toml\"),\n&alternate_notice_file),)"
+expression: errors
 ---
-(
-    Err(
-        InvalidRecipeMetadata {
-            path: "duplicate.toml",
-            reason: "duplicate track `8.4`",
-        },
-    ),
-    Err(
-        InvalidRecipeMetadata {
-            path: "missing-extension.toml",
-            reason: "expected_extensions missing required extensions: phar",
-        },
-    ),
-    Err(
-        InvalidRecipeMetadata {
-            path: "bad-composer.toml",
-            reason: "invalid source_sha256: invalid sha256 `bad`",
-        },
-    ),
-    Err(
-        InvalidRecipeMetadata {
-            path: "extra-license.toml",
-            reason: "license_files must be exactly `LICENSE`",
-        },
-    ),
-    Err(
-        InvalidRecipeMetadata {
-            path: "alternate-notice.toml",
-            reason: "notice_files must be exactly `NOTICE`",
-        },
-    ),
-)
+[
+    InvalidRecipeMetadata {
+        path: "duplicate.toml",
+        reason: "duplicate track `8.4`",
+    },
+    InvalidRecipeMetadata {
+        path: "missing-extension.toml",
+        reason: "expected_extensions missing required extensions: phar",
+    },
+    InvalidRecipeMetadata {
+        path: "bad-composer.toml",
+        reason: "invalid source_sha256: invalid sha256 `bad`",
+    },
+    InvalidRecipeMetadata {
+        path: "extra-license.toml",
+        reason: "license_files must be exactly `LICENSE`",
+    },
+    InvalidRecipeMetadata {
+        path: "alternate-notice.toml",
+        reason: "notice_files must be exactly `NOTICE`",
+    },
+    InvalidRecipeMetadata {
+        path: "invalid-deployment-target.toml",
+        reason: "deployment_target must be `13.0`",
+    },
+    InvalidRecipeMetadata {
+        path: "php-version-without-patch.toml",
+        reason: "php_version `8.4` must be major.minor.patch with numeric components",
+    },
+    InvalidRecipeMetadata {
+        path: "unexpected-expected-extension.toml",
+        reason: "expected_extensions contains unexpected extensions: xdebug",
+    },
+    InvalidRecipeMetadata {
+        path: "duplicate-default-extension.toml",
+        reason: "php.default_extensions contains duplicate extension `bcmath`",
+    },
+    InvalidRecipeMetadata {
+        path: "invalid-default-extension.toml",
+        reason: "php.default_extensions contains invalid extension `bad-extension`",
+    },
+    InvalidRecipeMetadata {
+        path: "overlapping-optional-extension.toml",
+        reason: "php.default_extensions and php.optional_extensions both contain extension `bcmath`",
+    },
+    InvalidRecipeMetadata {
+        path: "empty-license-files.toml",
+        reason: "license_files must be exactly `LICENSE`",
+    },
+    InvalidRecipeMetadata {
+        path: "unsafe-license-file.toml",
+        reason: "license_files contains invalid relative path `../LICENSE`",
+    },
+    InvalidRecipeMetadata {
+        path: "unsafe-notice-file.toml",
+        reason: "notice_files contains invalid relative path `../NOTICE`",
+    },
+]

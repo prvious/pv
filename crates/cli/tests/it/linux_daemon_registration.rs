@@ -1,36 +1,18 @@
 #![cfg(target_os = "linux")]
 
-use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
-use std::process::ExitCode;
-
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8PathBuf;
 use camino_tempfile::tempdir;
-use cli::Environment;
-use insta::{Settings, assert_debug_snapshot};
-use platform::{DaemonRegistrationConfig, PlatformError};
+use insta::assert_debug_snapshot;
+use platform::DaemonRegistrationConfig;
 use serde_json::Value;
 use state::{PvPaths, fs};
 
-use crate::support::run_pv;
+use crate::support::{
+    linux::{LinuxEnvironment, doctor_check},
+    run_pv, tempdir_settings,
+};
 
-struct TestEnvironment {
-    home: Utf8PathBuf,
-    operations: RefCell<Vec<&'static str>>,
-    fail_next_enable: Cell<bool>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path) -> Self {
-        Self {
-            home: home.to_owned(),
-            operations: RefCell::new(Vec::new()),
-            fail_next_enable: Cell::new(false),
-        }
-    }
-
+impl LinuxEnvironment {
     fn unit_path(&self) -> Utf8PathBuf {
         self.home.join(".config/systemd/user/pv-daemon.service")
     }
@@ -42,96 +24,12 @@ impl TestEnvironment {
     }
 }
 
-impl Environment for TestEnvironment {
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.as_std_path().to_owned())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.home.as_std_path().to_owned())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PvPaths::for_home(&self.home)
-            .active_pv_binary()
-            .into_std_path_buf())
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn enable_daemon_registration(&self, _path: &Utf8Path) -> Result<(), PlatformError> {
-        self.operations.borrow_mut().push("enable");
-        if self.fail_next_enable.replace(false) {
-            return Err(PlatformError::SystemIntegration(
-                "fixture rejected enable".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn restart_daemon_registration(&self) -> Result<(), PlatformError> {
-        self.operations.borrow_mut().push("restart");
-        Err(PlatformError::SystemIntegration(
-            "fixture stopped before health".to_owned(),
-        ))
-    }
-
-    fn stop_daemon_registration(&self) -> Result<(), PlatformError> {
-        self.operations.borrow_mut().push("stop");
-        Ok(())
-    }
-
-    fn remove_daemon_registration(&self, path: &Utf8Path) -> Result<(), PlatformError> {
-        self.operations.borrow_mut().push("remove");
-        fs::delete_file(path).map_err(PlatformError::DaemonRegistrationFile)
-    }
-
-    fn daemon_process_for_stop(
-        &self,
-        _paths: &PvPaths,
-    ) -> Result<Option<daemon::DaemonProcess>, daemon::DaemonError> {
-        Ok(None)
-    }
-
-    fn check_linux_setup_host(&self) -> Result<(), PlatformError> {
-        Err(PlatformError::SystemIntegration(
-            "fixture host has no active systemd-resolved".to_owned(),
-        ))
-    }
-
-    fn os_release_path(&self) -> PathBuf {
-        self.home.join("etc/os-release").into_std_path_buf()
-    }
-
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, PlatformError> {
-        Err(PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn privileged_helper_status(&self) -> Result<platform::PrivilegedHelperStatus, PlatformError> {
-        Err(PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn trusted_ca_certificates(&self) -> Result<Vec<platform::KeychainCertificate>, PlatformError> {
-        Ok(Vec::new())
-    }
-}
-
 #[test]
 fn linux_enable_and_restart_retry_persistent_enablement_after_it_fails() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let mut observed = Vec::new();
     for command in ["daemon:enable", "daemon:restart"] {
-        let environment = TestEnvironment::new(&tempdir.path().join(command));
+        let environment = LinuxEnvironment::new(&tempdir.path().join(command));
         if command == "daemon:restart" {
             environment.write_unit()?;
         }
@@ -159,7 +57,7 @@ fn linux_doctor_reports_a_unit_that_is_not_enabled() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let mut observed = Vec::new();
     for (case, enabled) in [("enabled", true), ("not enabled", false)] {
-        let environment = TestEnvironment::new(&tempdir.path().join(case));
+        let environment = LinuxEnvironment::new(&tempdir.path().join(case));
         environment.write_unit()?;
         if enabled {
             let unit = environment.unit_path();
@@ -169,9 +67,9 @@ fn linux_doctor_reports_a_unit_that_is_not_enabled() -> anyhow::Result<()> {
         }
         let output = run_pv(&["doctor", "--json"], &environment)?;
         let report: Value = serde_json::from_str(&output.stdout)?;
-        observed.push((case, registration_check(&report)?.clone()));
+        observed.push((case, doctor_check(&report, "Daemon service")?.clone()));
     }
-    snapshot_settings(tempdir.path()).bind(|| {
+    tempdir_settings(tempdir.path()).bind(|| {
         assert_debug_snapshot!(observed);
     });
     Ok(())
@@ -180,11 +78,10 @@ fn linux_doctor_reports_a_unit_that_is_not_enabled() -> anyhow::Result<()> {
 #[test]
 fn linux_setup_checks_the_host_before_touching_pv_state() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let environment = TestEnvironment::new(&tempdir.path().join("home"));
+    let environment = LinuxEnvironment::new(&tempdir.path().join("home"));
 
     let output = run_pv(&["setup", "--yes", "--no-path"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(!fs::path_entry_exists(
         PvPaths::for_home(&environment.home).root()
     )?);
@@ -204,7 +101,7 @@ fn linux_doctor_reports_the_distribution_name_without_judging_it() -> anyhow::Re
         ("single quoted", Some("PRETTY_NAME='Debian GNU/Linux 13'\n")),
         ("missing", None),
     ] {
-        let environment = TestEnvironment::new(&tempdir.path().join(case));
+        let environment = LinuxEnvironment::new(&tempdir.path().join(case));
         if let Some(os_release) = os_release {
             fs::write_sensitive_file(&environment.home.join("etc/os-release"), os_release)?;
         }
@@ -219,20 +116,4 @@ fn linux_doctor_reports_the_distribution_name_without_judging_it() -> anyhow::Re
     }
     assert_debug_snapshot!(observed);
     Ok(())
-}
-
-fn registration_check(report: &Value) -> anyhow::Result<&Value> {
-    report["sections"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|section| section["checks"].as_array().into_iter().flatten())
-        .find(|check| check["name"] == "Daemon service")
-        .ok_or_else(|| anyhow::anyhow!("missing daemon service diagnostic"))
-}
-
-fn snapshot_settings(tempdir: &Utf8Path) -> Settings {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings
 }

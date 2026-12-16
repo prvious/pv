@@ -1,47 +1,41 @@
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::fs;
-use crate::{ResourceAdapter, ResourceName, ResourcesError, Result, TargetPlatform};
+use crate::{ResourceName, ResourcesError, Result, TargetPlatform, registry};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimeArtifactAdapter {
+pub struct ResourceAdapter {
     resource_name: ResourceName,
-    executable_relative_path: Utf8PathBuf,
+    executable_relative_path: &'static str,
     required_file_relative_paths: Vec<Utf8PathBuf>,
 }
 
-impl RuntimeArtifactAdapter {
-    pub fn new(
-        resource_name: ResourceName,
-        executable_relative_path: impl Into<Utf8PathBuf>,
-    ) -> Self {
-        Self {
-            resource_name,
-            executable_relative_path: executable_relative_path.into(),
-            required_file_relative_paths: Vec::new(),
+impl ResourceAdapter {
+    pub fn for_target(name: &str, target: TargetPlatform) -> Result<Self> {
+        if name == "postgres" {
+            postgres_adapter(target)
+        } else {
+            runtime_adapter(name)
         }
     }
 
     pub fn executable_path(&self, release: &Utf8Path) -> Utf8PathBuf {
-        release.join(&self.executable_relative_path)
+        release.join(self.executable_relative_path)
     }
 
     fn required_file(mut self, relative_path: impl Into<Utf8PathBuf>) -> Self {
         self.required_file_relative_paths.push(relative_path.into());
         self
     }
-}
 
-impl ResourceAdapter for RuntimeArtifactAdapter {
-    fn resource_name(&self) -> &ResourceName {
+    pub fn resource_name(&self) -> &ResourceName {
         &self.resource_name
     }
 
-    fn validate_installation(&self, root: &Utf8Path) -> Result<()> {
+    pub fn validate_installation(&self, root: &Utf8Path) -> Result<()> {
         let executable_path = self.executable_path(root);
-        if fs::path_is_file(&executable_path)? {
+        if pv_fs::path_is_file(&executable_path)? {
             for required_file in &self.required_file_relative_paths {
-                if !fs::path_is_file(&root.join(required_file))? {
+                if !pv_fs::path_is_file(&root.join(required_file))? {
                     return Err(ResourcesError::InvalidArtifactLayout {
                         resource: self.resource_name.as_str().to_string(),
                         reason: format!("missing required file `{required_file}`"),
@@ -59,40 +53,24 @@ impl ResourceAdapter for RuntimeArtifactAdapter {
     }
 }
 
-pub fn php_adapter() -> Result<RuntimeArtifactAdapter> {
-    runtime_adapter("php", "bin/php")
+pub fn php_adapter() -> Result<ResourceAdapter> {
+    runtime_adapter("php")
 }
 
-pub fn frankenphp_adapter() -> Result<RuntimeArtifactAdapter> {
-    runtime_adapter("frankenphp", "bin/frankenphp")
+pub fn frankenphp_adapter() -> Result<ResourceAdapter> {
+    runtime_adapter("frankenphp")
 }
 
-pub fn caddy_adapter() -> Result<RuntimeArtifactAdapter> {
-    runtime_adapter("caddy", "bin/caddy")
+pub fn caddy_adapter() -> Result<ResourceAdapter> {
+    runtime_adapter("caddy")
 }
 
-pub fn composer_adapter() -> Result<RuntimeArtifactAdapter> {
-    runtime_adapter("composer", "composer.phar")
+pub fn composer_adapter() -> Result<ResourceAdapter> {
+    runtime_adapter("composer")
 }
 
-pub fn mailpit_adapter() -> Result<RuntimeArtifactAdapter> {
-    runtime_adapter("mailpit", "bin/mailpit")
-}
-
-pub fn redis_adapter() -> Result<RuntimeArtifactAdapter> {
-    runtime_adapter("redis", "bin/redis-server")
-}
-
-pub fn rustfs_adapter() -> Result<RuntimeArtifactAdapter> {
-    runtime_adapter("rustfs", "bin/rustfs")
-}
-
-pub fn mysql_adapter() -> Result<RuntimeArtifactAdapter> {
-    runtime_adapter("mysql", "bin/mysqld")
-}
-
-pub fn postgres_adapter(target_platform: TargetPlatform) -> Result<RuntimeArtifactAdapter> {
-    let mut adapter = runtime_adapter("postgres", "bin/postgres")?
+fn postgres_adapter(target_platform: TargetPlatform) -> Result<ResourceAdapter> {
+    let mut adapter = runtime_adapter("postgres")?
         .required_file("bin/initdb")
         .required_file("share/postgres.bki");
     for library in target_platform.openssl_library_names() {
@@ -111,12 +89,11 @@ pub fn postgres_adapter(target_platform: TargetPlatform) -> Result<RuntimeArtifa
         .required_file("share/extension/sslinfo.control"))
 }
 
-fn runtime_adapter(
-    resource_name: &str,
-    executable_relative_path: &str,
-) -> Result<RuntimeArtifactAdapter> {
-    Ok(RuntimeArtifactAdapter::new(
-        ResourceName::new(resource_name)?,
-        executable_relative_path,
-    ))
+fn runtime_adapter(resource_name: &str) -> Result<ResourceAdapter> {
+    let descriptor = registry::resolve_canonical(resource_name)?;
+    Ok(ResourceAdapter {
+        resource_name: ResourceName::new(descriptor.name)?,
+        executable_relative_path: descriptor.executable,
+        required_file_relative_paths: Vec::new(),
+    })
 }

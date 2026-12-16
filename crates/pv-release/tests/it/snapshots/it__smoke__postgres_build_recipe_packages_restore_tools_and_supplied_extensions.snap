@@ -1,21 +1,102 @@
 ---
 source: crates/pv-release/tests/it/smoke.rs
-expression: "record[\"provenance\"][\"source_inputs\"]"
+expression: "serde_json::to_string_pretty(&run.package())?"
 ---
-Array [
-    Object {
-        "name": String("openssl"),
-        "source_sha256": String("a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2"),
-        "source_url": String("https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz"),
+{
+  "files": [
+    "postgres-17.12-pv1-darwin-arm64/LICENSE",
+    "postgres-17.12-pv1-darwin-arm64/NOTICE",
+    "postgres-17.12-pv1-darwin-arm64/OPENSSL-LICENSE",
+    "postgres-17.12-pv1-darwin-arm64/PGVECTOR-LICENSE",
+    "postgres-17.12-pv1-darwin-arm64/THIRD-PARTY-NOTICES",
+    "postgres-17.12-pv1-darwin-arm64/ZLIB-LICENSE",
+    "postgres-17.12-pv1-darwin-arm64/bin/initdb",
+    "postgres-17.12-pv1-darwin-arm64/bin/pg_config",
+    "postgres-17.12-pv1-darwin-arm64/bin/pg_ctl",
+    "postgres-17.12-pv1-darwin-arm64/bin/pg_dump",
+    "postgres-17.12-pv1-darwin-arm64/bin/pg_restore",
+    "postgres-17.12-pv1-darwin-arm64/bin/postgres",
+    "postgres-17.12-pv1-darwin-arm64/bin/psql",
+    "postgres-17.12-pv1-darwin-arm64/lib/libcrypto.3.dylib",
+    "postgres-17.12-pv1-darwin-arm64/lib/libpgcommon.a",
+    "postgres-17.12-pv1-darwin-arm64/lib/libssl.3.dylib",
+    "postgres-17.12-pv1-darwin-arm64/lib/postgresql/pg_trgm.dylib",
+    "postgres-17.12-pv1-darwin-arm64/lib/postgresql/pgcrypto.dylib",
+    "postgres-17.12-pv1-darwin-arm64/lib/postgresql/pgxs/src/test/regress/pg_regress",
+    "postgres-17.12-pv1-darwin-arm64/lib/postgresql/sslinfo.dylib",
+    "postgres-17.12-pv1-darwin-arm64/lib/postgresql/vector.dylib",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/amcheck.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/autoinc.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/bloom.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/btree_gin.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/btree_gist.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/citext.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/cube.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/dblink.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/dict_int.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/dict_xsyn.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/earthdistance.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/file_fdw.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/fuzzystrmatch.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/hstore.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/insert_username.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/intagg.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/intarray.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/isn.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/lo.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/ltree.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/moddatetime.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pageinspect.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_buffercache.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_freespacemap.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_prewarm.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_stat_statements.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_surgery.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_trgm.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_visibility.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_walinspect.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pgcrypto.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pgrowlocks.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/pgstattuple.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/plpgsql.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/postgres_fdw.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/refint.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/seg.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/sslinfo.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/tablefunc.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/tcn.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/tsm_system_rows.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/tsm_system_time.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/unaccent.control",
+    "postgres-17.12-pv1-darwin-arm64/share/extension/vector.control",
+    "postgres-17.12-pv1-darwin-arm64/share/postgres.bki"
+  ],
+  "license_files": [
+    "LICENSE",
+    "OPENSSL-LICENSE",
+    "ZLIB-LICENSE",
+    "PGVECTOR-LICENSE"
+  ],
+  "notice_files": [
+    "NOTICE",
+    "THIRD-PARTY-NOTICES"
+  ],
+  "object_key": "resources/postgres/17/17.12-pv1/darwin-arm64/postgres-17.12-pv1-darwin-arm64.tar.gz",
+  "source_inputs": [
+    {
+      "name": "openssl",
+      "source_sha256": "a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2",
+      "source_url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz"
     },
-    Object {
-        "name": String("zlib"),
-        "source_sha256": String("02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"),
-        "source_url": String("https://zlib.net/fossils/zlib-1.4.tar.gz"),
+    {
+      "name": "zlib",
+      "source_sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+      "source_url": "https://zlib.net/fossils/zlib-1.4.tar.gz"
     },
-    Object {
-        "name": String("pgvector"),
-        "source_sha256": String("cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85"),
-        "source_url": String("https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.7"),
-    },
-]
+    {
+      "name": "pgvector",
+      "source_sha256": "cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85",
+      "source_url": "https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.7"
+    }
+  ]
+}

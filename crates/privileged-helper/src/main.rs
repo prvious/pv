@@ -2,7 +2,6 @@
 use clap::{Parser, Subcommand};
 #[cfg(target_os = "linux")]
 use platform::run_privileged_helper_lifecycle;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use platform::serve_privileged_helper;
 #[cfg(target_os = "linux")]
 use platform::{start_resolver_link, stop_resolver_link};
@@ -62,9 +61,4 @@ fn main() -> anyhow::Result<()> {
         None => serve_privileged_helper()?,
     }
     Ok(())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn main() -> anyhow::Result<()> {
-    anyhow::bail!("the PV privileged helper is only supported on macOS and Linux")
 }

@@ -1,6 +1,6 @@
 ---
 source: crates/resources/tests/it/artifact_cache_download.rs
-expression: "downloader.download(&artifact, &client)"
+expression: "downloader.download(&artifact, &client, &NoDownloadProgress)"
 ---
 Err(
     ArtifactChecksumMismatch {

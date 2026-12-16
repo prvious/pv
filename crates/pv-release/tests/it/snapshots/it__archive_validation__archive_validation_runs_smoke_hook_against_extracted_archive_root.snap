@@ -1,11 +1,8 @@
 ---
 source: crates/pv-release/tests/it/archive_validation.rs
-expression: "unit_validation_outcome(validate_archive_for_record_file_with_smoke_hook(&archive,\n&record, Some(&hook)), tempdir.path(),)"
+expression: "validate_archive_for_record_file(&archive, &record, Some(&hook)).unwrap_err()"
 ---
-Err(
-    (
-        "SmokeHookFailed",
-        "smoke.sh",
-        "exit status: 42",
-    ),
-)
+SmokeHookFailed {
+    hook: "<tempdir>/smoke.sh",
+    status: "exit status: 42",
+}

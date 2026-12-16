@@ -3,52 +3,62 @@
 //! The test process owns a pipe. The write end is close-on-exec, so it never leaves the test
 //! process. The read end is inherited by everything the test spawns, including runtimes the
 //! daemon supervisor starts. A fake blocks reading it, and the read returns end-of-file only once
-//! every write end is closed. That happens when the test process exits for any reason, SIGKILL
-//! included.
+//! every write end is closed. A test can drop a private lifeline to crash a single runtime.
+//! Exiting for any reason, SIGKILL included, closes every lifeline.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::{Mutex, PoisonError};
+use std::os::fd::OwnedFd;
+use std::sync::LazyLock;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use platform::clock::{self, real};
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 use rustix::process::{Signal, getpgrp, getpid, kill_process, kill_process_group};
 
 use crate::events::{EventKind, EventLog};
 
-struct Lifeline {
-    read: OwnedFd,
-    _write: OwnedFd,
+/// An inheritable pipe shared by the fakes that should stop together.
+pub struct Lifeline {
+    pub read: OwnedFd,
+    pub write: OwnedFd,
 }
 
-static LIFELINE: Mutex<Option<Lifeline>> = Mutex::new(None);
+pub(crate) fn shared() -> Result<&'static Lifeline> {
+    static SHARED: LazyLock<rustix::io::Result<Lifeline>> = LazyLock::new(Lifeline::new);
+    Ok(SHARED.as_ref().map_err(|error| *error)?)
+}
 
-/// Returns the inheritable read end of this test process's lifeline, creating it on first use.
-pub(crate) fn test_process_read_fd() -> Result<i32> {
-    let mut lifeline = LIFELINE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(lifeline) = lifeline.as_ref() {
-        return Ok(lifeline.read.as_raw_fd());
+impl Lifeline {
+    pub fn new() -> rustix::io::Result<Self> {
+        let (read, write) = rustix::pipe::pipe()?;
+        // ponytail: macOS has no pipe2, so close-on-exec lands one syscall late. A process spawned in
+        // that instant would hold the pipe open and keep fakes alive. If a leak is ever traced here,
+        // switch to a per-install named FIFO that the test opens with O_CLOEXEC and fakes open by path.
+        fcntl_setfd(&write, FdFlags::CLOEXEC)?;
+        // The Gateway's monitor maps its listeners to descriptors 3 and 4, which would replace a read
+        // end that `pipe` put there, so the inherited read end lives at 10 or above.
+        let read = {
+            let moved = fcntl_dupfd_cloexec(&read, 10)?;
+            fcntl_setfd(&moved, FdFlags::empty())?;
+            moved
+        };
+        Ok(Self { read, write })
     }
 
-    let (read, write) = rustix::pipe::pipe()?;
-    // ponytail: macOS has no pipe2, so close-on-exec lands one syscall late. A process spawned in
-    // that instant would hold the pipe open and keep fakes alive. If a leak is ever traced here,
-    // switch to a per-install named FIFO that the test opens with O_CLOEXEC and fakes open by path.
-    fcntl_setfd(&write, FdFlags::CLOEXEC)?;
-    // The Gateway's monitor maps its listeners to descriptors 3 and 4, which would replace a read
-    // end that `pipe` put there, so the inherited read end lives at 10 or above.
-    let read = {
-        let moved = fcntl_dupfd_cloexec(&read, 10)?;
-        fcntl_setfd(&moved, FdFlags::empty())?;
-        moved
-    };
-    let read_fd = read.as_raw_fd();
-    *lifeline = Some(Lifeline {
-        read,
-        _write: write,
-    });
-
-    Ok(read_fd)
+    /// Crash the fake, leaving the monitor and its recovery records alone.
+    pub async fn close_and_wait(self, pid: u32) -> Result<()> {
+        drop(self);
+        let deadline = real::now() + Duration::from_secs(5);
+        while platform::process_group_has_live_members(pid)? {
+            ensure!(
+                real::now() < deadline,
+                "fake process group {pid} did not exit"
+            );
+            clock::poll(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
 }
 
 /// Watches the inherited pipe `fd` in the background, recording `fired` once every write end is

@@ -9,7 +9,7 @@ pub fn postgres_user_config(paths: &PvPaths, track: &str) -> Utf8PathBuf {
         .join(format!("postgres/{track}/etc/postgresql.conf"))
 }
 
-pub fn ensure_postgres_user_config(paths: &PvPaths, track: &str) -> Result<(), StateError> {
+pub fn ensure_postgres_user_config(paths: &PvPaths, track: &str) -> state::Result<()> {
     let path = postgres_user_config(paths, track);
     if fs::path_entry_exists(&path)? {
         return Ok(());

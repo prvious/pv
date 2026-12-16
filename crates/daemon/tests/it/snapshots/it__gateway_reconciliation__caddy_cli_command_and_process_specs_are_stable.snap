@@ -3,20 +3,6 @@ source: crates/daemon/tests/it/gateway_reconciliation.rs
 expression: snapshot
 ---
 (
-    [
-        "validate",
-        "--config",
-        "<tempdir>/home/.pv/config/gateway/Caddyfile",
-        "--adapter",
-        "caddyfile",
-    ],
-    [
-        "run",
-        "--config",
-        "<tempdir>/home/.pv/config/gateway/Caddyfile",
-        "--adapter",
-        "caddyfile",
-    ],
     ProcessSpec {
         name: "gateway",
         command: "<tempdir>/caddy",
@@ -40,7 +26,7 @@ expression: snapshot
     },
     ProcessSpec {
         name: "php-worker-8.4",
-        command: "<tempdir>/frankenphp",
+        command: "<tempdir>/bin/frankenphp",
         arguments: [
             "run",
             "--config",

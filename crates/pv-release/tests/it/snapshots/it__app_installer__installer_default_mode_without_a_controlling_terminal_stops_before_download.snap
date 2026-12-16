@@ -1,0 +1,7 @@
+---
+source: crates/pv-release/tests/it/app_installer.rs
+expression: "normalize_output(&command_output_summary(&output), &fixture)"
+---
+code=Some(1)
+stdout=
+stderr=pv installer: setup confirmation requires a controlling terminal; rerun with --yes or --no-setup

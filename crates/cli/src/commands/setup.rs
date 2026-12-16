@@ -1,118 +1,73 @@
+use std::borrow::Cow;
 use std::io;
-use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use daemon::{block_on, run_job};
 use resources::{
-    ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ResourceHttpClient,
-    ResourceName, TargetPlatform, TrackName, TrackSelector, UreqResourceHttpClient,
+    ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ManifestPolicy, ResourceName,
+    TargetPlatform, TrackName, TrackSelector,
 };
-use state::{Database, ManagedResourceDesiredState, PortOwner, PvPaths, StateError};
+use state::{Database, PortOwner, PvPaths, app_release};
 
 use super::{ca, daemon as daemon_command, dns};
+use super::{pv_paths, with_resource_http_client};
 use crate::args::{SetupArgs, UninstallArgs};
-use crate::environment::{Environment, artifact_manifest_url};
-use crate::error::{CliError, ExecuteError};
+use crate::environment::Environment;
+use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metadata_path};
-use crate::output::{Line, Mark, Output, Streams, Tone};
+use crate::output::{CommandContext, Line, Mark, Output, Tone};
 use crate::progress::{DownloadProgressRenderer, step_spinner};
 use crate::prompt;
 use crate::shell::{Shell, shell_quote};
 
 const PV_ENV_START: &str = "# >>> PV ENV";
 const PV_ENV_END: &str = "# <<< PV ENV";
-#[cfg(unix)]
 const SHIM_FILE_MODE: u32 = 0o700;
 
-const DEFAULT_SETUP_RESOURCES: &[SetupResourceDefault] = &[
-    SetupResourceDefault::concrete("caddy", "2"),
-    SetupResourceDefault::manifest_default("frankenphp"),
-    SetupResourceDefault::manifest_default("php"),
-    SetupResourceDefault::manifest_default("mysql"),
-    SetupResourceDefault::manifest_default("postgres"),
-    SetupResourceDefault::manifest_default("redis"),
-    SetupResourceDefault::manifest_default("mailpit"),
-    SetupResourceDefault::manifest_default("rustfs"),
-    SetupResourceDefault::concrete("composer", "2"),
+const DEFAULT_SETUP_RESOURCES: &[&str] = &[
+    "caddy",
+    "frankenphp",
+    "php",
+    "mysql",
+    "postgres",
+    "redis",
+    "mailpit",
+    "rustfs",
+    "composer",
 ];
 
-#[derive(Clone, Copy, Debug)]
-struct SetupResourceDefault {
-    resource_name: &'static str,
-    track: SetupResourceTrackDefault,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SetupResourceTrackDefault {
-    ManifestDefault,
-    Concrete(&'static str),
-}
-
-#[derive(Clone, Debug)]
-struct SetupResourcePlan {
-    resource_name: ResourceName,
-    track: TrackName,
-}
-
-#[derive(Clone, Debug, Default)]
-struct SetupResourcePlans {
+struct SetupPlan {
     php_default_track: Option<TrackName>,
-    plans: Vec<SetupResourcePlan>,
+    tracks: Vec<(&'static str, TrackName)>,
     failures: Vec<String>,
 }
 
-struct PrivilegedHelperCandidate {
-    path: Utf8PathBuf,
-    metadata: HelperReleaseMetadata,
-}
-
-impl SetupResourceDefault {
-    const fn manifest_default(resource_name: &'static str) -> Self {
-        Self {
-            resource_name,
-            track: SetupResourceTrackDefault::ManifestDefault,
-        }
-    }
-
-    const fn concrete(resource_name: &'static str, track: &'static str) -> Self {
-        Self {
-            resource_name,
-            track: SetupResourceTrackDefault::Concrete(track),
-        }
-    }
-}
-
-pub(crate) fn setup(
-    args: SetupArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let environment = context.environment;
     let linux = cfg!(target_os = "linux");
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
     let authentication = if linux { "sudo" } else { "macOS" };
 
-    streams
+    context
         .out
         .flow_start("setup", "PV setup", Some("system integration"))?;
-    streams.out.flow_step(
+    context.out.flow_step(
         Mark::Done,
         Line::field("Ensured PV state layout: ", paths.root()),
     )?;
     install_command_shims(environment, &paths)?;
-    let default_resource_plan = refresh_setup_artifact_manifest(environment, &paths, streams)?;
+    let plan = refresh_setup_artifact_manifest(&paths, context)?;
 
-    let helper_candidate = privileged_helper_candidate(environment, &paths)?;
-    let helper_installation_required =
-        privileged_helper_installation_required(environment, &helper_candidate)?;
+    let helper_installation_required = helper_to_install(environment, &paths)?.is_some();
     if args.non_interactive && helper_installation_required {
         return Err(CliError::SetupHelperRequiresAuthentication.into());
     }
     if helper_installation_required
         && !args.yes
         && !prompt::confirm_or(
-            environment,
-            streams,
+            context,
             CliError::HelperConfirmationRequired,
             &format!(
                 "Allow PV to configure local HTTPS and .test domains?\nInstalls PV's administrator helper. {authentication} will ask for your password."
@@ -120,62 +75,36 @@ pub(crate) fn setup(
             true,
         )?
     {
-        return Ok(ExitCode::FAILURE);
+        return Err(ExecuteError::Reported);
     }
 
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
-    if ensure_privileged_helper(environment, &paths, helper_installation_required, streams)?
-        != ExitCode::SUCCESS
-    {
-        return Ok(ExitCode::FAILURE);
-    }
-    let mut replay_error = None;
-    if configure_shell_integration(&args, environment, &paths, streams)? != ExitCode::SUCCESS {
-        return Ok(ExitCode::FAILURE);
-    }
-    if !run_required_step(
-        "DNS resolver setup",
-        streams,
-        &mut replay_error,
-        |streams| dns::configure(environment, streams),
-    )? {
-        return Ok(ExitCode::FAILURE);
-    }
-    if !run_required_step("port setup", streams, &mut replay_error, |streams| {
-        ensure_low_ports(environment, &paths, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
-    if !run_required_step("CA trust setup", streams, &mut replay_error, |streams| {
-        ca::trust(environment, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
-    let has_php_default = record_setup_defaults(&paths, &default_resource_plan)?;
-    if !run_required_step(
-        "daemon registration",
-        streams,
-        &mut replay_error,
-        |streams| daemon_command::enable_without_reconciliation(environment, streams),
-    )? {
-        return Ok(ExitCode::FAILURE);
-    }
-    let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
-    let completed =
-        ::daemon::run_job_with_events_blocking(paths.clone(), "reconcile", "system", &mut progress);
+    ensure_privileged_helper(&paths, helper_installation_required, context)?;
+    let mut replay = Ok(());
+    edit_shell_integration(Some(&args), &paths, context)?;
+    run_required_step("DNS resolver setup", context, &mut replay, dns::configure)?;
+    run_required_step("port setup", context, &mut replay, |context| {
+        ensure_low_ports(&paths, context)
+    })?;
+    run_required_step("CA trust setup", context, &mut replay, ca::trust)?;
+    let has_php_default = record_setup_defaults(&paths, &plan)?;
+    run_required_step("daemon registration", context, &mut replay, |context| {
+        daemon_command::start(context, daemon_command::StartReason::Setup)
+    })?;
+    let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
+    let completed = block_on(run_job(&paths, "reconcile", "system", &mut progress));
     drop(progress);
     let php_default_after_install = if has_php_default {
         Ok(true)
     } else {
-        Database::open(&paths).and_then(|mut database| {
-            initialize_installed_php_default(&mut database, &default_resource_plan)
-        })
+        Database::open(&paths)
+            .and_then(|mut database| initialize_installed_php_default(&mut database, &plan))
     };
     let completed = completed?;
     php_default_after_install?;
-    let output = &mut streams.out;
+    let output = &mut context.out;
 
-    if output.surface().decorated() {
+    if output.surface.decorated {
         output.flow_step(
             Mark::Success,
             "Local HTTPS, .test domains and startup configured",
@@ -186,206 +115,124 @@ pub(crate) fn setup(
     let summary = Line::from("System reconciliation completed: ")
         .prose_with_quoted_values(&completed.summary, Tone::Value);
     output.flow_step(Mark::Done, summary)?;
-    if !default_resource_plan.failures.is_empty() {
+    if !plan.failures.is_empty() {
         output.flow_step(
             Mark::Failure,
             "Default Managed Resource planning failed for some defaults:",
         )?;
-        for failure in &default_resource_plan.failures {
+        for failure in &plan.failures {
             output.detail(format!("- {failure}"))?;
         }
         output.follow_up("PV setup completed core integrations; rerun `pv setup` after fixing the default Managed Resource manifest.")?;
         output.flow_end(Mark::Failure, "PV setup incomplete")?;
-        if let Some(error) = replay_error {
-            return Err(error.into());
-        }
+        replay?;
 
-        return Ok(ExitCode::FAILURE);
+        return Err(ExecuteError::Reported);
     }
-    if let Some(error) = replay_error {
-        return Err(error.into());
-    }
+    replay?;
     output.flow_end(Mark::Done, "PV setup complete")?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn refresh_setup_artifact_manifest(
-    environment: &impl Environment,
     paths: &PvPaths,
-    streams: &mut Streams<'_>,
-) -> Result<SetupResourcePlans, ExecuteError> {
+    context: &mut CommandContext<'_>,
+) -> ExecuteResult<SetupPlan> {
     let cache = ArtifactManifestCache::new(paths.downloads());
-    let manifest_url = artifact_manifest_url(environment);
+    let manifest_url = resources::default_artifact_manifest_url();
 
-    let refresh =
-        with_resource_http_client(environment, |client| cache.refresh(&manifest_url, client))?;
+    let refresh = with_resource_http_client(context.environment, |client| {
+        cache.refresh(ManifestPolicy::AllowCached, manifest_url, client)
+    })?;
 
-    if let ArtifactManifestSource::Cached { reason } = refresh.source() {
-        let _ = streams.err.warning(&format!(
+    if let ArtifactManifestSource::Cached { reason } = &refresh.source {
+        let _ = context.err.warning(&format!(
             "artifact manifest refresh failed ({reason}); using cached manifest at {:?}",
             cache.path()
         ));
     }
 
-    for warning in refresh.manifest().warnings() {
-        let _ = streams.err.warning(warning);
+    for warning in refresh.manifest.warnings() {
+        let _ = context.err.warning(warning);
     }
 
-    resolve_default_resource_plan(refresh.manifest(), target_platform(environment)?)
+    resolve_plan(&refresh.manifest, context.environment.target_platform()?)
 }
 
-fn resolve_default_resource_plan(
+fn resolve_plan(
     manifest: &ArtifactManifest,
     target_platform: TargetPlatform,
-) -> Result<SetupResourcePlans, ExecuteError> {
-    let php_resource = ResourceName::new("php")?;
-    let php_default_track = manifest
-        .resolve_track(&php_resource, TrackSelector::Latest)
-        .cloned();
-    let mut plans = SetupResourcePlans {
-        php_default_track: php_default_track.as_ref().ok().cloned(),
-        ..SetupResourcePlans::default()
-    };
-
-    for resource_default in DEFAULT_SETUP_RESOURCES {
-        let resource_name = match ResourceName::new(resource_default.resource_name) {
-            Ok(resource_name) => resource_name,
-            Err(error) => {
-                plans.failures.push(error.to_string());
-                continue;
-            }
+) -> ExecuteResult<SetupPlan> {
+    let php_default = manifest.resolve_track(&ResourceName::new("php")?, TrackSelector::Latest);
+    let mut tracks = Vec::new();
+    let mut failures = Vec::new();
+    for &name in DEFAULT_SETUP_RESOURCES {
+        let resource = ResourceName::new(name)?;
+        let selector = match name {
+            "caddy" | "composer" => TrackSelector::Track(TrackName::new("2")?),
+            "frankenphp" => match &php_default {
+                Ok(track) => TrackSelector::Track((*track).clone()),
+                Err(error) => {
+                    failures.push(format!(
+                        "could not resolve frankenphp default track from PHP default: {error}"
+                    ));
+                    continue;
+                }
+            },
+            _ => TrackSelector::Latest,
         };
-        let track_selector = match setup_resource_track_selector(
-            resource_default,
-            &resource_name,
-            &php_default_track,
-        ) {
-            Ok(track_selector) => track_selector,
-            Err(error) => {
-                plans.failures.push(error);
-                continue;
-            }
-        };
-        let track = match manifest.resolve_track(&resource_name, track_selector) {
-            Ok(track) => track.clone(),
-            Err(error) => {
-                plans.failures.push(error.to_string());
-                continue;
-            }
-        };
-
-        if let Err(error) = manifest.select_latest(&resource_name, &track, target_platform) {
-            plans.failures.push(error.to_string());
-            continue;
+        let selected = manifest
+            .resolve_track(&resource, selector)
+            .and_then(|track| {
+                manifest.select_latest(&resource, track, target_platform)?;
+                Ok(track)
+            });
+        match selected {
+            Ok(track) => tracks.push((name, track.clone())),
+            Err(error) => failures.push(error.to_string()),
         }
-
-        plans.plans.push(SetupResourcePlan {
-            resource_name,
-            track,
-        });
     }
 
-    Ok(plans)
+    Ok(SetupPlan {
+        php_default_track: php_default.ok().cloned(),
+        tracks,
+        failures,
+    })
 }
 
-fn setup_resource_track_selector(
-    resource_default: &SetupResourceDefault,
-    resource_name: &ResourceName,
-    php_default_track: &resources::Result<TrackName>,
-) -> Result<TrackSelector, String> {
-    if resource_name.as_str() == "frankenphp" {
-        return match php_default_track {
-            Ok(track) => Ok(TrackSelector::Track(track.clone())),
-            Err(error) => Err(format!(
-                "could not resolve frankenphp default track from PHP default: {error}"
-            )),
-        };
+fn install_command_shims(environment: &dyn Environment, paths: &PvPaths) -> ExecuteResult<()> {
+    let executable = shell_quote(current_executable(environment)?.as_str());
+    for name in ["php", "composer"] {
+        let path = paths.bin().join(name);
+        pv_fs::write_creating_parents(
+            &path,
+            &format!("#!/bin/sh\nexec {executable} shim:{name} \"$@\"\n"),
+        )
+        .map_err(path_io_error)?;
+        pv_fs::set_mode(&path, SHIM_FILE_MODE).map_err(path_io_error)?;
     }
-
-    match resource_default.track {
-        SetupResourceTrackDefault::ManifestDefault => Ok(TrackSelector::Latest),
-        SetupResourceTrackDefault::Concrete(track) => TrackName::new(track)
-            .map(TrackSelector::Track)
-            .map_err(|error| error.to_string()),
-    }
-}
-
-fn with_resource_http_client<T>(
-    environment: &impl Environment,
-    operation: impl FnOnce(&dyn ResourceHttpClient) -> resources::Result<T>,
-) -> resources::Result<T> {
-    if let Some(client) = environment.resource_http_client() {
-        return operation(client);
-    }
-
-    let client = UreqResourceHttpClient::default();
-
-    operation(&client)
-}
-
-fn target_platform(environment: &impl Environment) -> Result<TargetPlatform, ExecuteError> {
-    if let Some(target_platform) = environment.target_platform() {
-        return Ok(target_platform);
-    }
-
-    Ok(TargetPlatform::current()?)
-}
-
-fn install_command_shims(
-    environment: &impl Environment,
-    paths: &PvPaths,
-) -> Result<(), ExecuteError> {
-    let pv_executable = current_executable(environment)?;
-
-    for shim in [
-        CommandShim {
-            name: "php",
-            command: "shim:php",
-        },
-        CommandShim {
-            name: "composer",
-            command: "shim:composer",
-        },
-    ] {
-        let path = paths.bin().join(shim.name);
-        let content = format!(
-            "#!/bin/sh\nexec {} {} \"$@\"\n",
-            shell_quote(pv_executable.as_str()),
-            shim.command
-        );
-
-        write_executable_file(&path, &content)?;
-    }
-
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug)]
-struct CommandShim {
-    name: &'static str,
-    command: &'static str,
 }
 
 pub(crate) fn uninstall(
     args: UninstallArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+    context: &mut CommandContext<'_>,
+) -> ExecuteResult<()> {
+    let environment = context.environment;
     let paths = pv_paths(environment)?;
 
     if args.prune
         && !args.force
         && !prompt::confirm_or(
-            environment,
-            streams,
+            context,
             CliError::PruneRequiresTerminal,
             "Permanently remove all PV-owned state under ~/.pv?",
             false,
         )?
     {
-        super::write_prune_cancelled(&mut streams.out)?;
-        return Ok(ExitCode::SUCCESS);
+        super::write_prune_cancelled(&mut context.out)?;
+        return Ok(());
     }
 
     let _runtime_lifecycle_lock = state::RuntimeLifecycleLock::acquire_exclusive(&paths)
@@ -395,25 +242,19 @@ pub(crate) fn uninstall(
     } else {
         "system integration"
     };
-    streams
+    context
         .out
         .flow_start("uninstall", "PV uninstall", Some(subtitle))?;
 
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
-    let mut replay_error = None;
-    if !run_required_step("daemon removal", streams, &mut replay_error, |streams| {
-        daemon_command::disable(environment, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
-    if !run_required_step(
-        "DNS resolver removal",
-        streams,
-        &mut replay_error,
-        |streams| dns::remove(environment, streams),
-    )? {
-        return Ok(ExitCode::FAILURE);
-    }
+    let mut replay = Ok(());
+    run_required_step(
+        "daemon removal",
+        context,
+        &mut replay,
+        daemon_command::disable,
+    )?;
+    run_required_step("DNS resolver removal", context, &mut replay, dns::remove)?;
     // The daemon that listened on the DNS port is stopped by now, so the port can go.
     Database::open(&paths)?.release_port(PortOwner::Dns)?;
     // An installation without setup never wrote PV's port setting, and has no helper to ask.
@@ -421,73 +262,52 @@ pub(crate) fn uninstall(
     if !matches!(
         environment.inspect_unprivileged_ports(),
         platform::UnprivilegedPortsState::Missing
-    ) && !run_required_step(
-        "port setting removal",
-        streams,
-        &mut replay_error,
-        |streams| {
+    ) {
+        run_required_step("port setting removal", context, &mut replay, |context| {
             environment.remove_unprivileged_ports()?;
-            streams.out.success("Removed PV's port setting")?;
-            Ok(ExitCode::SUCCESS)
-        },
-    )? {
-        return Ok(ExitCode::FAILURE);
+            context.out.success("Removed PV's port setting")?;
+            Ok(())
+        })?;
     }
     // CA removal also cleans up macOS OpenSSL trust, so keep the helper available for it.
-    if !run_required_step("CA trust removal", streams, &mut replay_error, |streams| {
-        ca::untrust_for_uninstall(environment, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
+    run_required_step("CA trust removal", context, &mut replay, |context| {
+        ca::untrust(context, ca::UntrustReason::Uninstall)
+    })?;
     // sudo asks for the password in this terminal, so the step runs live
     // and is titled once it finishes, like the captured steps.
     super::write_administrator_step(
-        &mut streams.err,
-        streams.out.surface().decorated(),
+        &mut context.err,
+        context.out.surface.decorated,
         "Removing privileged helper".to_string(),
     );
     environment.remove_privileged_helper()?;
-    if streams.out.surface().decorated() {
-        streams
+    if context.out.surface.decorated {
+        context
             .out
             .flow_step(Mark::Done, "privileged helper removal")?;
     }
-    streams.out.success("Privileged helper removed")?;
-    if remove_shell_integration(environment, &paths, streams)? != ExitCode::SUCCESS {
-        return Ok(ExitCode::FAILURE);
-    }
+    context.out.success("Privileged helper removed")?;
+    edit_shell_integration(None, &paths, context)?;
 
-    run_required_step("PV state removal", streams, &mut replay_error, |streams| {
+    run_required_step("PV state removal", context, &mut replay, |context| {
         if args.prune {
-            prune_state(&paths, streams)?;
+            prune_state(&paths, context)
         } else {
-            remove_default_state(&paths, streams)?;
+            remove_default_state(&paths, context)
         }
-
-        Ok(ExitCode::SUCCESS)
     })?;
 
-    if let Some(error) = replay_error {
-        return Err(error.into());
-    }
-    streams.out.flow_end(Mark::Done, "PV uninstall complete")?;
+    replay?;
+    context.out.flow_end(Mark::Done, "PV uninstall complete")?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-/// Runs one required setup or uninstall step. A terminal stderr shows a
-/// spinner while it runs. Decorated stdout then places its rows under a title
-/// marked with the outcome and closes a failed flow with the stop line. Plain
-/// stdout streams rows as they happen and writes the stop line for a failing
-/// exit code. A step that needs sudo or a prompt must not run here.
 /// Makes sure the Gateway can have ports 80 and 443: no other program holds them, and on Linux
 /// the kernel lets PV open them.
-fn ensure_low_ports(
-    environment: &impl Environment,
-    paths: &PvPaths,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let output = &mut streams.out;
+fn ensure_low_ports(paths: &PvPaths, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let environment = context.environment;
+    let output = &mut context.out;
     let registration = platform::inspect_daemon_registration_file(
         &daemon_command::daemon_registration_path(environment)?,
         Some(&platform::DaemonRegistrationConfig::for_paths(paths)),
@@ -511,7 +331,7 @@ fn ensure_low_ports(
                 }
             }
             output.detail("Stop the conflicting service, then run `pv setup` again.")?;
-            return Ok(ExitCode::FAILURE);
+            return Err(ExecuteError::Reported);
         }
     }
     #[cfg(target_os = "linux")]
@@ -529,103 +349,85 @@ fn ensure_low_ports(
                     output.detail(format!("set by {file}"))?;
                 }
                 output.detail("Remove or change those files, then run `pv setup` again.")?;
-                return Ok(ExitCode::FAILURE);
+                return Err(ExecuteError::Reported);
             }
             platform::UnprivilegedPortsState::Missing => {
                 output.failure("PV's port setting is missing after it was written")?;
-                return Ok(ExitCode::FAILURE);
+                return Err(ExecuteError::Reported);
             }
             platform::UnprivilegedPortsState::Unreadable { message } => {
                 output.failure(format!("Could not read PV's port setting: {message}"))?;
-                return Ok(ExitCode::FAILURE);
+                return Err(ExecuteError::Reported);
             }
         }
     }
     output.success("Ports 80 and 443 are available to PV")?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
+/// Only non-interactive steps can buffer their output until the result is known.
+/// A failure to display a successful step is reported after the remaining steps run.
 fn run_required_step(
     label: &str,
-    streams: &mut Streams<'_>,
-    replay_error: &mut Option<io::Error>,
-    command: impl FnOnce(&mut Streams<'_>) -> Result<ExitCode, ExecuteError>,
-) -> Result<bool, ExecuteError> {
-    let active_label = match label {
-        "port setup" => "Getting ports 80 and 443",
-        "CA trust setup" => "Trust local HTTPS certificates",
-        "daemon registration" => "Start PV at login",
-        _ => label,
+    context: &mut CommandContext<'_>,
+    replay: &mut io::Result<()>,
+    command: impl FnOnce(&mut CommandContext<'_>) -> ExecuteResult<()>,
+) -> ExecuteResult<()> {
+    let (active, done) = match label {
+        "DNS resolver setup" => (label, ".test domains configured"),
+        "port setup" => ("Getting ports 80 and 443", "Ports 80 and 443 ready"),
+        "CA trust setup" => (
+            "Trust local HTTPS certificates",
+            "Local HTTPS certificates trusted",
+        ),
+        "daemon registration" => ("Start PV at login", "PV starts at login"),
+        _ => (label, label),
     };
-    let spinner = step_spinner(&streams.err, active_label);
-    if !streams.out.surface().decorated() {
-        let result = command(streams);
-        spinner.finish_and_clear();
-        if matches!(&result, Ok(exit_code) if *exit_code == ExitCode::SUCCESS) {
-            return Ok(true);
-        }
-        let stopped = streams.out.line(&format!("PV stopped during {label}."));
-        let _exit_code = result?;
-        stopped?;
-
-        return Ok(false);
-    }
-
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let result = streams.capture(&mut out, &mut err, command);
+    let spinner = step_spinner(&context.err, active);
+    let decorated = context.out.surface.decorated;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = if decorated {
+        context.capture(&mut out, &mut err, command)
+    } else {
+        command(context)
+    };
     spinner.finish_and_clear();
-    let succeeded = matches!(result, Ok(exit_code) if exit_code == ExitCode::SUCCESS);
-    let mark = if succeeded {
-        Mark::Success
-    } else {
-        Mark::Failure
-    };
-    let displayed_label = if succeeded {
-        match label {
-            "DNS resolver setup" => ".test domains configured",
-            "port setup" => "Ports 80 and 443 ready",
-            "CA trust setup" => "Local HTTPS certificates trusted",
-            "daemon registration" => "PV starts at login",
-            _ => label,
-        }
-    } else {
-        label
-    };
-    // The step's own error outranks a failure to replay its rows.
-    let replayed = streams
-        .out
-        .flow_step(mark, displayed_label)
-        .and_then(|()| streams.out.writer().write_all(&out))
-        .and_then(|()| streams.err.writer().write_all(&err));
-    if succeeded {
-        // A display failure cannot undo the completed step or skip later work.
-        if let Err(error) = replayed {
-            replay_error.get_or_insert(error);
-        }
-        return Ok(true);
-    }
-    let stopped = streams
-        .out
-        .flow_end(Mark::Failure, format!("PV stopped during {label}."));
-    let _exit_code = result?;
-    replayed?;
-    stopped?;
 
-    Ok(false)
-}
-
-fn privileged_helper_installation_required(
-    environment: &impl Environment,
-    candidate: &PrivilegedHelperCandidate,
-) -> Result<bool, ExecuteError> {
-    match environment.privileged_helper_status() {
-        Ok(status) => Ok(status.version != candidate.metadata.version()
-            || status.protocol_version != candidate.metadata.protocol_version()),
-        Err(error) if helper_status_error_is_repairable(&error) => Ok(true),
-        Err(error) => Err(error.into()),
+    let displayed = if decorated {
+        let (mark, title) = if result.is_ok() {
+            (Mark::Success, done)
+        } else {
+            (Mark::Failure, label)
+        };
+        context
+            .out
+            .flow_step(mark, title)
+            .and_then(|()| context.out.writer().write_all(&out))
+            .and_then(|()| context.err.writer().write_all(&err))
+    } else {
+        Ok(())
+    };
+    if result.is_ok() {
+        if replay.is_ok() {
+            *replay = displayed;
+        }
+        return Ok(());
     }
+
+    let message = format!("PV stopped during {label}.");
+    let stopped = if decorated {
+        context.out.flow_end(Mark::Failure, message)
+    } else {
+        context.out.line(&message)
+    };
+    // A command error outranks a failure to replay its rows. A reported failure
+    // relies on those rows reaching the user.
+    if matches!(result, Err(ExecuteError::Reported)) {
+        displayed?;
+        stopped?;
+    }
+    result
 }
 
 fn helper_status_error_is_repairable(error: &platform::PlatformError) -> bool {
@@ -642,90 +444,69 @@ fn helper_status_error_is_repairable(error: &platform::PlatformError) -> bool {
 }
 
 fn ensure_privileged_helper(
-    environment: &impl Environment,
     paths: &PvPaths,
-    installation_required: bool,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let candidate = privileged_helper_candidate(environment, paths)?;
-    let current_installation_required =
-        privileged_helper_installation_required(environment, &candidate)?;
-    if !current_installation_required {
-        let status = environment.privileged_helper_status()?;
-        if streams.out.surface().decorated() {
-            streams
-                .out
-                .flow_step(Mark::Success, "Administrator helper installed")?;
-            streams.out.detail(format!(
-                "{} (protocol {})",
-                status.version, status.protocol_version
-            ))?;
-        } else {
-            streams.out.flow_step(
-                Mark::Done,
-                format!(
-                    "Privileged helper: current {} (protocol {})",
-                    status.version, status.protocol_version
-                ),
-            )?;
-        }
+    installation_authorized: bool,
+    context: &mut CommandContext<'_>,
+) -> ExecuteResult<()> {
+    let environment = context.environment;
 
-        return Ok(ExitCode::SUCCESS);
-    }
-    if !installation_required {
-        return Err(platform::PlatformError::PrivilegedHelperInstallation(
-            "privileged-helper state changed during setup; rerun `pv setup`".to_string(),
-        )
-        .into());
-    }
-    super::write_administrator_step(
-        &mut streams.err,
-        streams.out.surface().decorated(),
-        format!(
-            "Installing administrator helper {} (protocol {})",
-            candidate.metadata.version(),
-            candidate.metadata.protocol_version()
-        ),
-    );
-    let prepared_directory = paths.config().join("helper");
-    let install_outcome = environment.install_privileged_helper(
-        &candidate.path,
-        &prepared_directory,
-        candidate.metadata.sha256(),
-        candidate.metadata.version(),
-        candidate.metadata.protocol_version(),
-    )?;
-    let status = install_outcome.status();
-    if streams.out.surface().decorated() {
-        streams
+    // Check again under the lifecycle lock. A new need for authentication must
+    // go back through setup's confirmation and non-interactive checks.
+    let (status, label, warning) =
+        if let Some((path, metadata)) = helper_to_install(environment, paths)? {
+            if !installation_authorized {
+                return Err(platform::PlatformError::PrivilegedHelperInstallation(
+                    "privileged-helper state changed during setup; rerun `pv setup`".to_string(),
+                )
+                .into());
+            }
+            super::write_administrator_step(
+                &mut context.err,
+                context.out.surface.decorated,
+                format!(
+                    "Installing administrator helper {} (protocol {})",
+                    metadata.version, metadata.protocol_version
+                ),
+            );
+            let outcome = environment.install_privileged_helper(
+                &path,
+                &paths.config().join("helper"),
+                &metadata,
+            )?;
+            (
+                outcome.status,
+                "Installed privileged helper",
+                outcome.cleanup_warning,
+            )
+        } else {
+            (
+                environment.privileged_helper_status()?,
+                "Privileged helper: current",
+                None,
+            )
+        };
+    let version = format!("{} (protocol {})", status.version, status.protocol_version);
+    if context.out.surface.decorated {
+        context
             .out
             .flow_step(Mark::Success, "Administrator helper installed")?;
-        streams.out.detail(format!(
-            "{} (protocol {})",
-            status.version, status.protocol_version
-        ))?;
+        context.out.detail(version)?;
     } else {
-        streams.out.flow_step(
-            Mark::Done,
-            format!(
-                "Installed privileged helper {} (protocol {})",
-                status.version, status.protocol_version,
-            ),
-        )?;
+        context
+            .out
+            .flow_step(Mark::Done, format!("{label} {version}"))?;
     }
-    if let Some(warning) = install_outcome.cleanup_warning() {
-        let _ = streams.err.warning(warning);
+    if let Some(warning) = warning {
+        let _ = context.err.warning(&warning);
     }
-
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-fn privileged_helper_candidate(
-    environment: &impl Environment,
+fn helper_to_install(
+    environment: &dyn Environment,
     paths: &PvPaths,
-) -> Result<PrivilegedHelperCandidate, ExecuteError> {
-    let layout = state::AppReleaseLayout::new(paths.clone());
-    let path = if let Some(active_version) = layout.active_release()? {
+) -> ExecuteResult<Option<(Utf8PathBuf, HelperReleaseMetadata)>> {
+    let path = if let Some(active_version) = app_release::active_version(paths)? {
         paths.app_release_helper(&active_version)
     } else {
         current_executable(environment)?.with_file_name("pv-helper")
@@ -741,42 +522,35 @@ fn privileged_helper_candidate(
     }
     let metadata = HelperReleaseMetadata::read(&path)?;
 
-    Ok(PrivilegedHelperCandidate { path, metadata })
+    match environment.privileged_helper_status() {
+        Ok(status) if metadata.matches_status(&status) => return Ok(None),
+        Ok(_) => {}
+        Err(error) if helper_status_error_is_repairable(&error) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some((path, metadata)))
 }
 
-fn record_setup_defaults(
-    paths: &PvPaths,
-    default_resource_plan: &SetupResourcePlans,
-) -> Result<bool, StateError> {
+fn record_setup_defaults(paths: &PvPaths, plan: &SetupPlan) -> state::Result<bool> {
     let mut database = Database::open(paths)?;
 
-    for planned in &default_resource_plan.plans {
-        database.record_default_managed_resource_track(
-            planned.resource_name.as_str(),
-            planned.track.as_str(),
-        )?;
+    for (name, track) in &plan.tracks {
+        database.record_default_managed_resource_track(name, track.as_str())?;
     }
 
-    initialize_installed_php_default(&mut database, default_resource_plan)
+    initialize_installed_php_default(&mut database, plan)
 }
 
 fn initialize_installed_php_default(
     database: &mut Database,
-    default_resource_plan: &SetupResourcePlans,
-) -> Result<bool, StateError> {
+    plan: &SetupPlan,
+) -> state::Result<bool> {
     if database.global_php_default_track()?.is_some() {
         return Ok(true);
     }
     let tracks = database.managed_resource_tracks()?;
-    let manifest_default = default_resource_plan
-        .php_default_track
-        .as_ref()
-        .map(TrackName::as_str);
-    let installed = tracks.iter().filter(|track| {
-        track.desired_state == ManagedResourceDesiredState::Installed
-            && track.installed_version.is_some()
-            && track.current_artifact_path.is_some()
-    });
+    let manifest_default = plan.php_default_track.as_ref().map(TrackName::as_str);
+    let installed = tracks.iter().filter(|track| track.is_installed());
     let selected = installed
         .clone()
         .filter(|track| track.resource_name == "php")
@@ -799,81 +573,93 @@ fn initialize_installed_php_default(
     Ok(selected.is_some())
 }
 
-fn configure_shell_integration(
-    args: &SetupArgs,
-    environment: &impl Environment,
+fn edit_shell_integration(
+    setup: Option<&SetupArgs>,
     paths: &PvPaths,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let output = &mut streams.out;
+    context: &mut CommandContext<'_>,
+) -> ExecuteResult<()> {
+    let output = &mut context.out;
 
-    if args.no_path {
+    if setup.is_some_and(|args| args.no_path) {
         output.flow_step(
             Mark::Idle,
             "Shell profile integration skipped by --no-path.",
         )?;
         write_manual_shell_integration(output, None)?;
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
-    let Some(shell_path) = environment.var_os("SHELL") else {
+    let shell_path = context.environment.var_os("SHELL");
+    let Some(shell) = shell_path.as_deref().and_then(Shell::detect) else {
+        let action = if setup.is_some() {
+            "skipped"
+        } else {
+            "not inspected"
+        };
+        let reason = match shell_path {
+            None => "because $SHELL is not set.".to_string(),
+            Some(path) => format!("for unsupported shell: {}", path.to_string_lossy()),
+        };
         output.flow_step(
             Mark::Idle,
-            "Shell profile integration skipped because $SHELL is not set.",
+            format!("Shell profile integration {action} {reason}"),
         )?;
-        write_manual_shell_integration(output, None)?;
-
-        return Ok(ExitCode::SUCCESS);
-    };
-    let Some(shell) = Shell::detect(shell_path.as_os_str()) else {
-        output.flow_step(
-            Mark::Idle,
-            format!(
-                "Shell profile integration skipped for unsupported shell: {}",
-                shell_path.to_string_lossy()
-            ),
-        )?;
-        write_manual_shell_integration(output, None)?;
-
-        return Ok(ExitCode::SUCCESS);
+        if setup.is_some() {
+            write_manual_shell_integration(output, None)?;
+        }
+        return Ok(());
     };
 
     let profile_path = shell_profile_path(paths.home(), shell);
-    let block = shell_profile_block(shell);
-    let existing = read_user_file(&profile_path)?;
-    let (next_content, action) = match existing.as_deref() {
-        Some(content) => {
-            let transform = remove_pv_env_block(content);
-            if !transform.complete {
-                output.flow_step(
-                    Mark::Failure,
-                    format!(
-                        "Shell profile has an incomplete PV ENV block; leaving it unchanged: {profile_path}"
-                    ),
-                )?;
+    let existing = pv_fs::read_optional_to_string(&profile_path).map_err(path_io_error)?;
+    let Some(clean) = remove_pv_env_block(existing.as_deref().unwrap_or_default()) else {
+        output.flow_step(
+            Mark::Failure,
+            format!(
+                "Shell profile has an incomplete PV ENV block; leaving it unchanged: {profile_path}"
+            ),
+        )?;
+        return Err(ExecuteError::Reported);
+    };
 
-                return Ok(ExitCode::FAILURE);
-            }
-
-            let next = if transform.found {
-                append_shell_block(&transform.content, &block)
+    let Some(args) = setup else {
+        let Cow::Owned(content) = clean else {
+            let message = if existing.is_some() {
+                "Shell profile has no PV ENV block: "
             } else {
-                append_shell_block(content, &block)
+                "Shell profile already absent: "
             };
-            if next == content {
-                output.flow_step(
-                    Mark::Done,
-                    Line::field("Shell profile integration already current: ", &profile_path),
-                )?;
+            output.flow_step(Mark::Idle, Line::field(message, &profile_path))?;
+            return Ok(());
+        };
+        let backup = backup_user_file(&profile_path)?;
+        pv_fs::write_creating_parents(&profile_path, &content).map_err(path_io_error)?;
+        output.flow_step(Mark::Done, Line::field("Backed up shell profile: ", backup))?;
+        output.flow_step(
+            Mark::Done,
+            Line::field("Removed shell profile integration: ", &profile_path),
+        )?;
+        return Ok(());
+    };
 
-                return Ok(ExitCode::SUCCESS);
-            }
-
-            let action = if transform.found { "repair" } else { "update" };
-            (next, action)
-        }
-        None => (block, "create"),
+    let block = shell_profile_block(shell);
+    let next_content = if clean.trim().is_empty() {
+        block.clone()
+    } else {
+        format!("{}\n\n{block}", clean.trim_end_matches('\n'))
+    };
+    if existing.as_ref() == Some(&next_content) {
+        output.flow_step(
+            Mark::Done,
+            Line::field("Shell profile integration already current: ", &profile_path),
+        )?;
+        return Ok(());
+    }
+    let action = match clean {
+        Cow::Owned(_) => "repair",
+        Cow::Borrowed(_) if existing.is_some() => "update",
+        Cow::Borrowed(_) => "create",
     };
 
     if args.non_interactive {
@@ -886,8 +672,7 @@ fn configure_shell_integration(
 
     if !args.yes
         && !prompt::confirm_or(
-            environment,
-            streams,
+            context,
             CliError::ShellProfileConfirmationRequired {
                 action,
                 path: profile_path.to_string(),
@@ -898,7 +683,7 @@ fn configure_shell_integration(
             true,
         )?
     {
-        let output = &mut streams.out;
+        let output = &mut context.out;
         output.flow_step(Mark::Idle, "Shell profile edit declined.")?;
         let instruction = if action == "repair" {
             "Remove the old PV ENV block, then add this one at the end of "
@@ -909,124 +694,45 @@ fn configure_shell_integration(
             Line::field(instruction, &profile_path)
                 .text(" after a blank line if there is other content."),
         )?;
-        for line in shell_profile_block(shell).lines() {
+        for line in block.lines() {
             output.line(line)?;
         }
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     if existing.is_some() {
         let backup_path = backup_user_file(&profile_path)?;
-        streams.out.flow_step(
+        context.out.flow_step(
             Mark::Done,
             Line::field("Backed up shell profile: ", backup_path),
         )?;
     }
-    write_user_file(&profile_path, &next_content)?;
+    pv_fs::write_creating_parents(&profile_path, &next_content).map_err(path_io_error)?;
 
-    let output = &mut streams.out;
-    output.flow_step(
-        if output.surface().decorated() {
-            Mark::Success
-        } else {
-            Mark::Done
-        },
-        Line::field(
-            if output.surface().decorated() {
-                "Shell profile updated: "
-            } else {
-                "Updated shell profile integration: "
-            },
-            &profile_path,
-        ),
-    )?;
+    let output = &mut context.out;
+    let (mark, message) = if output.surface.decorated {
+        (Mark::Success, "Shell profile updated: ")
+    } else {
+        (Mark::Done, "Updated shell profile integration: ")
+    };
+    output.flow_step(mark, Line::field(message, &profile_path))?;
     write_manual_shell_integration(output, Some(shell))?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-fn remove_shell_integration(
-    environment: &impl Environment,
-    paths: &PvPaths,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let output = &mut streams.out;
-    let Some(shell_path) = environment.var_os("SHELL") else {
-        output.flow_step(
-            Mark::Idle,
-            "Shell profile integration not inspected because $SHELL is not set.",
-        )?;
-
-        return Ok(ExitCode::SUCCESS);
-    };
-    let Some(shell) = Shell::detect(shell_path.as_os_str()) else {
-        output.flow_step(
-            Mark::Idle,
-            format!(
-                "Shell profile integration not inspected for unsupported shell: {}",
-                shell_path.to_string_lossy()
-            ),
-        )?;
-
-        return Ok(ExitCode::SUCCESS);
-    };
-
-    let profile_path = shell_profile_path(paths.home(), shell);
-    let Some(content) = read_user_file(&profile_path)? else {
-        output.flow_step(
-            Mark::Idle,
-            Line::field("Shell profile already absent: ", &profile_path),
-        )?;
-
-        return Ok(ExitCode::SUCCESS);
-    };
-    let transform = remove_pv_env_block(&content);
-
-    if !transform.complete {
-        output.flow_step(
-            Mark::Failure,
-            format!(
-                "Shell profile has an incomplete PV ENV block; leaving it unchanged: {profile_path}"
-            ),
-        )?;
-
-        return Ok(ExitCode::FAILURE);
-    }
-    if !transform.found {
-        output.flow_step(
-            Mark::Idle,
-            Line::field("Shell profile has no PV ENV block: ", &profile_path),
-        )?;
-
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let backup_path = backup_user_file(&profile_path)?;
-    write_user_file(&profile_path, &transform.content)?;
-    output.flow_step(
-        Mark::Done,
-        Line::field("Backed up shell profile: ", backup_path),
-    )?;
-    output.flow_step(
-        Mark::Done,
-        Line::field("Removed shell profile integration: ", &profile_path),
-    )?;
-
-    Ok(ExitCode::SUCCESS)
-}
-
-fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {
+fn remove_default_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     state::fs::remove_daemon_socket(paths)?;
 
-    let output = &mut streams.out;
+    let output = &mut context.out;
     for (label, path) in [
         ("PV app binaries and shims", paths.bin()),
         ("runtime metadata", paths.run()),
         ("generated configs", paths.config()),
         ("download cache", paths.downloads()),
     ] {
-        if delete_optional_dir(path)? {
+        if state::fs::remove_dir_all_if_exists(path)? {
             output.success(Line::field(&format!("Removed {label}: "), path))?;
         } else {
             output.note(Line::field(&format!("{label} already absent: "), path))?;
@@ -1037,28 +743,18 @@ fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<()
     Ok(())
 }
 
-fn prune_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {
+fn prune_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     ::daemon::require_runtimes_stopped(paths)?;
     state::fs::remove_daemon_socket(paths)?;
-    let output = &mut streams.out;
+    let output = &mut context.out;
 
-    if delete_optional_dir(paths.root())? {
+    if state::fs::remove_dir_all_if_exists(paths.root())? {
         output.success(Line::field("Removed PV state: ", paths.root()))?;
     } else {
         output.note(Line::field("PV state already absent: ", paths.root()))?;
     }
 
     Ok(())
-}
-
-fn delete_optional_dir(path: &Utf8Path) -> Result<bool, ExecuteError> {
-    match state::fs::delete_dir_all(path) {
-        Ok(()) => Ok(true),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(false)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn shell_profile_path(home: &Utf8Path, shell: Shell) -> Utf8PathBuf {
@@ -1072,6 +768,7 @@ fn shell_profile_path(home: &Utf8Path, shell: Shell) -> Utf8PathBuf {
 }
 
 fn shell_profile_block(shell: Shell) -> String {
+    let shell_name = shell.name();
     match shell {
         Shell::Bash | Shell::Zsh => format!(
             r#"{PV_ENV_START}
@@ -1080,7 +777,6 @@ if [ -x "$HOME/.pv/bin/pv" ]; then
 fi
 {PV_ENV_END}
 "#,
-            shell_name = shell_name(shell),
         ),
         Shell::Fish => format!(
             r#"{PV_ENV_START}
@@ -1089,29 +785,30 @@ if test -x "$HOME/.pv/bin/pv"
 end
 {PV_ENV_END}
 "#,
-            shell_name = shell_name(shell),
         ),
     }
 }
 
 fn write_manual_shell_integration(output: &mut Output<'_>, shell: Option<Shell>) -> io::Result<()> {
-    if output.surface().decorated() {
-        return match shell {
-            Some(Shell::Zsh) => output.hint("Activate now", "eval \"$(pv env --shell zsh)\""),
-            Some(Shell::Bash) => output.hint("Activate now", "eval \"$(pv env --shell bash)\""),
-            Some(Shell::Fish) => output.hint("Activate now", "pv env --shell fish | source"),
-            None => {
-                output.follow_up("Activate PV manually in this terminal:")?;
-                output.hint("zsh", "eval \"$(pv env --shell zsh)\"")?;
-                output.hint("bash", "eval \"$(pv env --shell bash)\"")?;
-                output.hint("fish", "pv env --shell fish | source")
-            }
+    if output.surface.decorated {
+        let command = |shell| match shell {
+            Shell::Bash => r#"eval "$(pv env --shell bash)""#,
+            Shell::Zsh => r#"eval "$(pv env --shell zsh)""#,
+            Shell::Fish => "pv env --shell fish | source",
         };
+        if let Some(shell) = shell {
+            return output.hint("Activate now", command(shell));
+        }
+        output.follow_up("Activate PV manually in this terminal:")?;
+        for shell in [Shell::Zsh, Shell::Bash, Shell::Fish] {
+            output.hint(shell.name(), command(shell))?;
+        }
+        return Ok(());
     }
     match shell {
         Some(shell) => output.follow_up(format!(
             "Open a new terminal, or run `pv env --shell {}` for current-session shell integration.",
-            shell_name(shell)
+            shell.name()
         )),
         None => output.follow_up(
             "Run `pv env --shell zsh`, `pv env --shell bash`, or `pv env --shell fish` for manual shell integration.",
@@ -1119,176 +816,57 @@ fn write_manual_shell_integration(output: &mut Output<'_>, shell: Option<Shell>)
     }
 }
 
-#[derive(Debug)]
-struct BlockTransform {
-    content: String,
-    found: bool,
-    complete: bool,
-}
+// Borrow the original bytes if no block exists. A partial block cannot be edited safely.
+fn remove_pv_env_block(content: &str) -> Option<Cow<'_, str>> {
+    if !content.contains(PV_ENV_START) {
+        return Some(Cow::Borrowed(content));
+    }
 
-fn remove_pv_env_block(content: &str) -> BlockTransform {
-    let mut next = String::new();
+    let mut next = String::with_capacity(content.len());
     let mut found = false;
     let mut in_block = false;
-    let mut complete = true;
-
     for line in content.lines() {
         match (line.trim(), in_block) {
             (PV_ENV_START, false) => {
                 found = true;
                 in_block = true;
             }
-            (PV_ENV_START, true) => {
-                complete = false;
-            }
-            (PV_ENV_END, true) => {
-                in_block = false;
-            }
-            (_line, true) => {}
-            (_line, false) => {
+            (PV_ENV_START, true) => return None,
+            (PV_ENV_END, true) => in_block = false,
+            (_, true) => {}
+            (_, false) => {
                 next.push_str(line);
                 next.push('\n');
             }
         }
     }
 
-    if in_block {
-        complete = false;
-    }
-
-    BlockTransform {
-        content: next,
-        found,
-        complete,
-    }
+    (!in_block).then_some(if found {
+        Cow::Owned(next)
+    } else {
+        Cow::Borrowed(content)
+    })
 }
 
-fn append_shell_block(content: &str, block: &str) -> String {
-    if content.trim().is_empty() {
-        return block.to_string();
-    }
-
-    let mut next = content.trim_end_matches('\n').to_string();
-    next.push_str("\n\n");
-    next.push_str(block);
-
-    next
-}
-
-fn shell_name(shell: Shell) -> &'static str {
-    match shell {
-        Shell::Bash => "bash",
-        Shell::Fish => "fish",
-        Shell::Zsh => "zsh",
-    }
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
-}
-
-fn current_executable(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
+fn current_executable(environment: &dyn Environment) -> ExecuteResult<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(environment.current_exe()?)
         .map_err(|path| CliError::NonUtf8Path { path }.into())
 }
 
-fn backup_user_file(path: &Utf8Path) -> Result<Utf8PathBuf, ExecuteError> {
-    let backup_path = backup_path(path);
-
-    copy_user_file(path, &backup_path)?;
-
-    Ok(backup_path)
-}
-
-fn backup_path(path: &Utf8Path) -> Utf8PathBuf {
+fn backup_user_file(path: &Utf8Path) -> ExecuteResult<Utf8PathBuf> {
     let file_name = path.file_name().unwrap_or("profile");
-    let timestamp = timestamp_suffix();
-
-    path.with_file_name(format!("{file_name}.{timestamp}.pv.bak"))
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let backup = path.with_file_name(format!("{file_name}.{timestamp}.pv.bak"));
+    pv_fs::copy_file(path, &backup).map_err(path_io_error)?;
+    Ok(backup)
 }
 
-fn timestamp_suffix() -> String {
-    let timestamp = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs(),
-        Err(_error) => 0,
-    };
-
-    timestamp.to_string()
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI shell integration helper owns user profile reads"
-)]
-fn read_user_file(path: &Utf8Path) -> Result<Option<String>, ExecuteError> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(path_io_error(path, error).into()),
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI shell integration helper owns user profile writes"
-)]
-fn write_user_file(path: &Utf8Path, content: &str) -> Result<(), ExecuteError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| path_io_error(parent, source))?;
-    }
-    std::fs::write(path, content).map_err(|source| path_io_error(path, source).into())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI setup helper owns PV command shim writes"
-)]
-fn write_executable_file(path: &Utf8Path, content: &str) -> Result<(), ExecuteError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| path_io_error(parent, source))?;
-    }
-
-    std::fs::write(path, content).map_err(|source| path_io_error(path, source))?;
-    set_command_shim_permissions(path)
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI setup helper owns PV command shim permission updates"
-)]
-fn set_command_shim_permissions(path: &Utf8Path) -> Result<(), ExecuteError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let permissions = std::fs::Permissions::from_mode(SHIM_FILE_MODE);
-    std::fs::set_permissions(path, permissions).map_err(|source| path_io_error(path, source).into())
-}
-
-#[cfg(not(unix))]
-fn set_command_shim_permissions(path: &Utf8Path) -> Result<(), ExecuteError> {
-    Err(path_io_error(
-        path,
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "PV command shims require Unix permissions",
-        ),
+fn path_io_error(error: pv_fs::Error) -> io::Error {
+    io::Error::new(
+        error.source.kind(),
+        format!("{}: {}", error.path, error.source),
     )
-    .into())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI shell integration helper owns user profile backups"
-)]
-fn copy_user_file(source: &Utf8Path, destination: &Utf8Path) -> Result<(), ExecuteError> {
-    std::fs::copy(source, destination)
-        .map(|_bytes| ())
-        .map_err(|error| path_io_error(destination, error).into())
-}
-
-fn path_io_error(path: &Utf8Path, source: io::Error) -> io::Error {
-    io::Error::new(source.kind(), format!("{path}: {source}"))
 }

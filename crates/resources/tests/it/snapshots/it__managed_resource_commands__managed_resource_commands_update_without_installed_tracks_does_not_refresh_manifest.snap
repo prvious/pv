@@ -1,9 +1,12 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(update_summary(&updated, tempdir.path())?,\ninstall_summaries(updated_php_pairs.installs(), tempdir.path())?,\nclient.text_request_count(),)"
+expression: "(updated, updated_php_pairs.installs, client.text_request_count(),)"
 ---
 (
-    [],
+    ManagedResourceUpdate {
+        installs: [],
+        blocked_tracks: [],
+    },
     [],
     0,
 )

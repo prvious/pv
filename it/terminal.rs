@@ -9,13 +9,15 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_snapshot;
 use platform::clock::{self, real};
 use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
-use state::{Database, LinkProjectInput, ProjectMode, PvPaths};
-use support::{create_dir, create_laravel_init_fixture, run_pv_in, write_file};
+use pv_fake::{acme_project, laravel_project, register_worktree};
+use state::testing::{resource_only_input, test_home};
+use state::{Database, PvPaths};
+use support::{PREPARE_HOOK, TRUST_HOOKS, assert_hook_trust, run_pv_in};
 
 mod support;
 
@@ -39,7 +41,7 @@ const CONFIRM_HINT: &str = "enter accepts the highlighted answer";
 #[test]
 fn init_prompts_accept_defaults_and_collapse_after_answers() -> Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let mut session = Session::spawn(&["init"], &project, tempdir.path())?;
 
     session.wait_for(SELECT_HINT)?;
@@ -48,12 +50,9 @@ fn init_prompts_accept_defaults_and_collapse_after_answers() -> Result<()> {
     session.press(ENTER)?;
     session.wait_for("Write Project config?")?;
     session.press("y")?;
-    session.wait_for("VITE_DEV_SERVER_KEY.")?;
-    let exit_code = session.wait_for_exit()?;
-
-    assert_eq!(exit_code, 0);
+    session.expect_exit_after("VITE_DEV_SERVER_KEY.", 0)?;
     assert!(project.join("pv.yml").is_file());
-    assert!(session.cursor_visible());
+
     assert_screen_snapshot("init_completed", tempdir.path(), &session);
 
     Ok(())
@@ -62,7 +61,7 @@ fn init_prompts_accept_defaults_and_collapse_after_answers() -> Result<()> {
 #[test]
 fn init_edit_path_moves_toggles_validates_and_declines() -> Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let mut session = Session::spawn(&["init"], &project, tempdir.path())?;
 
     session.wait_for(SELECT_HINT)?;
@@ -107,10 +106,7 @@ fn init_edit_path_moves_toggles_validates_and_declines() -> Result<()> {
     session.press(ENTER)?;
     session.wait_for("Write Project config?")?;
     session.press("n")?;
-    session.wait_for("pv init cancelled; no files changed.")?;
-    let exit_code = session.wait_for_exit()?;
-
-    assert_eq!(exit_code, 1);
+    session.expect_exit_after("pv init cancelled; no files changed.", 1)?;
     assert!(!project.join("pv.yml").exists());
     assert_screen_snapshot("init_edit_declined", tempdir.path(), &session);
 
@@ -119,24 +115,18 @@ fn init_edit_path_moves_toggles_validates_and_declines() -> Result<()> {
 
 #[test]
 fn init_escape_and_ctrl_c_cancel_restore_the_cursor_and_exit_130() -> Result<()> {
-    for (key, name) in [
-        (ESCAPE, "init_escape_cancelled"),
-        (CTRL_C, "init_ctrl_c_cancelled"),
-    ] {
+    for key in [ESCAPE, CTRL_C] {
         let tempdir = tempdir()?;
-        let project = laravel_project(tempdir.path())?;
+        let project = laravel_project(tempdir.path(), "acme")?;
         let mut session = Session::spawn(&["init"], &project, tempdir.path())?;
 
         session.wait_for(SELECT_HINT)?;
         session.press(key)?;
-        session.wait_for("Cancelled.")?;
-        let exit_code = session.wait_for_exit()?;
+        session.expect_exit_after("Cancelled.", 130)?;
 
-        assert_eq!(exit_code, 130, "{name}");
-        assert!(session.cursor_visible(), "{name}");
-        assert!(!project.join("pv.yml").exists(), "{name}");
-        assert!(!session.contents().contains("panicked"), "{name}");
-        assert_screen_snapshot(name, tempdir.path(), &session);
+        assert!(!project.join("pv.yml").exists(), "{key:?}");
+        assert!(!session.contents().contains("panicked"), "{key:?}");
+        assert_screen_snapshot("init_cancelled", tempdir.path(), &session);
     }
 
     Ok(())
@@ -144,10 +134,7 @@ fn init_escape_and_ctrl_c_cancel_restore_the_cursor_and_exit_130() -> Result<()>
 
 #[test]
 fn prune_confirmation_declines_with_n_or_the_default_answer() -> Result<()> {
-    for (key, snapshot) in [
-        ("n", "prune_declined_with_n"),
-        (ENTER, "prune_declined_by_default"),
-    ] {
+    for key in ["n", ENTER] {
         let tempdir = tempdir()?;
         let mut session = Session::spawn(
             &["redis:uninstall", "8.8", "--prune"],
@@ -157,12 +144,9 @@ fn prune_confirmation_declines_with_n_or_the_default_answer() -> Result<()> {
 
         session.wait_for(CONFIRM_HINT)?;
         session.press(key)?;
-        session.wait_for("nothing changed")?;
-        let exit_code = session.wait_for_exit()?;
+        session.expect_exit_after("nothing changed", 0)?;
 
-        assert_eq!(exit_code, 0);
-        assert!(session.cursor_visible());
-        assert_screen_snapshot(snapshot, tempdir.path(), &session);
+        assert_screen_snapshot("prune_declined", tempdir.path(), &session);
     }
 
     Ok(())
@@ -170,24 +154,17 @@ fn prune_confirmation_declines_with_n_or_the_default_answer() -> Result<()> {
 
 #[test]
 fn link_shows_hooks_to_approve_when_stdout_is_redirected() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    create_dir(&project)?;
-    write_file(
-        &project.join("pv.yml"),
-        "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
-    )?;
+    let (_tempdir, paths, project) = acme_project(PREPARE_HOOK)?;
     let mut command = CommandBuilder::new("/bin/sh");
     command.args(["-c", "exec \"$0\" link > out.log", env!("CARGO_BIN_EXE_pv")]);
-    let mut session = Session::spawn_command(command, &project, &home)?;
+    let mut session = Session::spawn_command(command, &project, paths.home())?;
 
     session.wait_for(CONFIRM_HINT)?;
     // The list is on the prompt's terminal, not in the redirected output.
     assert!(session.contents().contains("prepare  touch prepared"));
     session.press("n")?;
 
-    assert_eq!(session.wait_for_exit()?, 0);
+    session.expect_exit(0)?;
     assert!(!project.join("prepared").exists());
 
     Ok(())
@@ -196,15 +173,8 @@ fn link_shows_hooks_to_approve_when_stdout_is_redirected() -> Result<()> {
 #[test]
 fn link_asks_once_to_approve_hooks_and_remembers_the_answer() -> Result<()> {
     for (key, approved) in [("y", true), ("n", false)] {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
-        let project = tempdir.path().join("acme");
-        create_dir(&project)?;
-        write_file(
-            &project.join("pv.yml"),
-            "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
-        )?;
-        let mut session = Session::spawn(&["link"], &project, &home)?;
+        let (tempdir, paths, project) = acme_project(PREPARE_HOOK)?;
+        let mut session = Session::spawn(&["link"], &project, paths.home())?;
 
         session.wait_for(CONFIRM_HINT)?;
         if approved {
@@ -212,10 +182,10 @@ fn link_asks_once_to_approve_hooks_and_remembers_the_answer() -> Result<()> {
         }
         session.press(key)?;
 
-        assert_eq!(session.wait_for_exit()?, 0);
+        session.expect_exit(0)?;
         assert_eq!(project.join("prepared").exists(), approved);
         // Without a terminal, an approved command runs and a declined one is skipped again.
-        let relink = run_pv_in(&["link"], &project, &home)?;
+        let relink = run_pv_in(&["link"], &project, paths.home())?;
         assert!(relink.status.success());
         assert_eq!(
             String::from_utf8(relink.stdout)?.contains("Running prepare: touch prepared"),
@@ -235,68 +205,37 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
         "Hook commands not approved for ",
     );
     let _settings = settings.bind_to_scope();
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    create_dir(&project)?;
-    let config = "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - \"touch set-up # \\e[2K\\rhidden\"\n";
-    write_file(&project.join("pv.yml"), config)?;
-    let mut session = Session::spawn(&["hooks:trust"], &project, &home)?;
+    let (directory, paths, project) = acme_project(TRUST_HOOKS)?;
+    let mut session = Session::spawn(&["hooks:trust"], &project, paths.home())?;
     session.wait_for(CONFIRM_HINT)?;
     assert_screen_snapshot("hooks_trust_approval_prompt", directory.path(), &session);
     session.press("y")?;
-    session.wait_for("no hooks were run")?;
-    assert_eq!(session.wait_for_exit()?, 0);
-    assert!(session.cursor_visible());
-    let mut database = Database::open(&PvPaths::for_home(&home))?;
-    let folder = state::fs::canonicalize(&project)?;
-    let commands = vec![
-        "touch prepared".to_owned(),
-        "touch set-up # \u{1b}[2K\rhidden".to_owned(),
-    ];
-    assert!(
-        database
-            .unapproved_hook_commands(&folder, &commands)?
-            .is_empty()
-    );
-    assert!(database.projects()?.is_empty());
-    assert!(database.recent_jobs()?.is_empty());
-    assert!(!project.join("prepared").exists());
-    assert!(!project.join("set-up").exists());
-    assert!(!project.join(".env").exists());
-    assert_eq!(state::fs::read_to_string(&project.join("pv.yml"))?, config);
+    session.expect_exit_after("no hooks were run", 0)?;
+
+    assert_hook_trust(&paths, &project, true)?;
 
     // A linked Project can review an edit without changing its registration or running hooks.
+    let mut database = Database::open(&paths)?;
+    let folder = state::fs::canonicalize(&project)?;
     let linked = database
-        .link_project_with_mode(
-            LinkProjectInput {
-                path: folder.clone(),
-                original_path: folder.clone(),
-                primary_hostname: "acme.test".to_owned(),
-                config_path: folder.join("pv.yml"),
-                desired_php_track: None,
-            },
-            ProjectMode::ResourceOnly,
-        )?
+        .link_project(resource_only_input(&folder, None))?
         .project;
-    database.record_finished_job(
-        "hooks",
+    database.record_hook_run(
         &format!("project:{}", linked.id),
         Ok("setup skipped: hook commands aren't approved"),
-        &[],
+        false,
     )?;
     let jobs = database.recent_jobs()?;
-    write_file(&project.join(".env"), "APP_KEY=existing-project-value\n")?;
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(project.join(".env"), "APP_KEY=existing-project-value\n")?;
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  setup:\n    - touch prepared\n    - touch edited\n",
     )?;
-    let mut edited = Session::spawn(&["hooks:trust"], &project, &home)?;
+    let mut edited = Session::spawn(&["hooks:trust"], &project, paths.home())?;
     edited.wait_for(CONFIRM_HINT)?;
     assert_screen_snapshot("hooks_trust_edited_command", directory.path(), &edited);
     edited.press("y")?;
-    edited.wait_for("no hooks were run")?;
-    assert_eq!(edited.wait_for_exit()?, 0);
+    edited.expect_exit_after("no hooks were run", 0)?;
     assert!(!project.join("edited").exists());
     assert_eq!(database.projects()?, vec![linked]);
     assert_eq!(database.recent_jobs()?, jobs);
@@ -306,11 +245,11 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
     );
 
     // Removing/reordering commands or moving them between phases needs no approval.
-    write_file(
-        &project.join("pv.yml"),
+    fs_err::write(
+        project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch edited\n    - touch prepared\n",
     )?;
-    let repeated = run_pv_in(&["hooks:trust"], &project, &home)?;
+    let repeated = run_pv_in(&["hooks:trust"], &project, paths.home())?;
     assert!(repeated.status.success());
     assert!(repeated.stderr.is_empty());
     assert_eq!(
@@ -323,15 +262,8 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
 #[test]
 fn hooks_trust_decline_default_and_cancellation_save_no_approvals() -> Result<()> {
     for (key, exit_code) in [("n", 0), (ENTER, 0), (ESCAPE, 130), (CTRL_C, 130)] {
-        let directory = tempdir()?;
-        let home = directory.path().join("home");
-        let project = directory.path().join("acme");
-        create_dir(&project)?;
-        write_file(
-            &project.join("pv.yml"),
-            "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
-        )?;
-        let mut session = Session::spawn(&["hooks:trust"], &project, &home)?;
+        let (_directory, paths, project) = acme_project(TRUST_HOOKS)?;
+        let mut session = Session::spawn(&["hooks:trust"], &project, paths.home())?;
         session.wait_for(CONFIRM_HINT)?;
         session.press(key)?;
         session.wait_for(if exit_code == 130 {
@@ -339,17 +271,9 @@ fn hooks_trust_decline_default_and_cancellation_save_no_approvals() -> Result<()
         } else {
             "Hook approval skipped"
         })?;
-        assert_eq!(session.wait_for_exit()?, exit_code);
-        assert!(session.cursor_visible());
-        let database = Database::open(&PvPaths::for_home(&home))?;
-        let commands = vec!["touch prepared".to_owned()];
-        assert_eq!(
-            database.unapproved_hook_commands(&state::fs::canonicalize(&project)?, &commands)?,
-            commands
-        );
-        assert!(database.projects()?.is_empty());
-        assert!(database.recent_jobs()?.is_empty());
-        assert!(!project.join("prepared").exists());
+        session.expect_exit(exit_code)?;
+
+        assert_hook_trust(&paths, &project, false)?;
     }
     Ok(())
 }
@@ -361,24 +285,17 @@ fn hooks_trust_worktree_uses_its_main_checkout_project_folder() -> Result<()> {
     let home = root.join("home");
     let main = root.join("main");
     let worktree = root.join("elsewhere/feature");
-    let entry = main.join(".git/worktrees/feature");
-    create_dir(&entry)?;
-    create_dir(&worktree)?;
-    write_file(&entry.join("commondir"), "../..\n")?;
-    write_file(&entry.join("gitdir"), &format!("{worktree}/.git\n"))?;
-    write_file(&worktree.join(".git"), &format!("gitdir: {entry}\n"))?;
-    let config = "serve: false\nhooks:\n  prepare:\n    - touch prepared\n";
+    register_worktree(&main, "feature", &worktree)?;
     let main_project = main.join("apps/web");
     let worktree_project = worktree.join("apps/web");
     for project in [&main_project, &worktree_project] {
-        create_dir(project)?;
-        write_file(&project.join("pv.yml"), config)?;
+        fs_err::create_dir_all(project)?;
+        fs_err::write(project.join("pv.yml"), PREPARE_HOOK)?;
     }
     let mut session = Session::spawn(&["hooks:trust"], &worktree_project, &home)?;
     session.wait_for(CONFIRM_HINT)?;
     session.press("y")?;
-    session.wait_for("no hooks were run")?;
-    assert_eq!(session.wait_for_exit()?, 0);
+    session.expect_exit_after("no hooks were run", 0)?;
     let database = Database::open(&PvPaths::for_home(&home))?;
     let commands = vec!["touch prepared".to_owned()];
     assert!(
@@ -406,17 +323,16 @@ fn hooks_trust_worktree_uses_its_main_checkout_project_folder() -> Result<()> {
 
 #[test]
 fn open_picker_lists_served_projects_and_escape_cancels() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let outside = tempdir.path().join("outside");
-    create_dir(&outside)?;
+    fs_err::create_dir_all(&outside)?;
     for (directory, hostname) in [("zeta-project", "zeta"), ("alpha-project", "alpha")] {
         let project = tempdir.path().join(directory);
-        create_dir(&project)?;
-        let link = run_pv_in(&["link", "--hostname", hostname], &project, &home)?;
+        fs_err::create_dir_all(&project)?;
+        let link = run_pv_in(&["link", "--hostname", hostname], &project, paths.home())?;
         assert!(link.status.success());
     }
-    let mut session = Session::spawn(&["open"], &outside, &home)?;
+    let mut session = Session::spawn(&["open"], &outside, paths.home())?;
 
     session.wait_for(SELECT_HINT)?;
     session.press("j")?;
@@ -425,30 +341,23 @@ fn open_picker_lists_served_projects_and_escape_cancels() -> Result<()> {
     assert_screen_snapshot("open_picker_active", tempdir.path(), &session);
 
     session.press(ESCAPE)?;
-    session.wait_for("Cancelled.")?;
-    let exit_code = session.wait_for_exit()?;
-
-    assert_eq!(exit_code, 130);
-    assert!(session.cursor_visible());
+    session.expect_exit_after("Cancelled.", 130)?;
 
     Ok(())
 }
 
 #[test]
 fn linked_project_uses_full_https_url_and_grouped_list_report() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project = tempdir.path().join("acme");
-    create_dir(&project)?;
+    fs_err::create_dir_all(&project)?;
 
-    let mut link = Session::spawn(&["link", "--hostname", "acme"], &project, &home)?;
-    link.wait_for("Start it with `pv setup`")?;
-    assert_eq!(link.wait_for_exit()?, 0);
+    let mut link = Session::spawn(&["link", "--hostname", "acme"], &project, paths.home())?;
+    link.expect_exit_after("Start it with `pv setup`", 0)?;
     assert_screen_snapshot("link_full_https_url", tempdir.path(), &link);
 
-    let mut list = Session::spawn(&["list", "--no-color"], &project, &home)?;
-    list.wait_for("1 linked")?;
-    assert_eq!(list.wait_for_exit()?, 0);
+    let mut list = Session::spawn(&["list", "--no-color"], &project, paths.home())?;
+    list.expect_exit_after("1 linked", 0)?;
     assert_screen_snapshot("list_grouped_report", tempdir.path(), &list);
 
     Ok(())
@@ -457,11 +366,10 @@ fn linked_project_uses_full_https_url_and_grouped_list_report() -> Result<()> {
 #[test]
 fn init_yes_reports_written_config_before_detection_details() -> Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let mut session = Session::spawn(&["init", "--yes"], &project, tempdir.path())?;
 
-    session.wait_for("VITE_DEV_SERVER_KEY.")?;
-    assert_eq!(session.wait_for_exit()?, 0);
+    session.expect_exit_after("VITE_DEV_SERVER_KEY.", 0)?;
     assert!(project.join("pv.yml").is_file());
     assert_screen_snapshot("init_yes_result", tempdir.path(), &session);
 
@@ -470,16 +378,14 @@ fn init_yes_reports_written_config_before_detection_details() -> Result<()> {
 
 #[test]
 fn human_output_on_a_real_terminal_is_decorated_and_honors_no_color() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
 
-    let mut colored = Session::spawn(&["jobs"], tempdir.path(), &home)?;
+    let mut colored = Session::spawn(&["jobs"], tempdir.path(), paths.home())?;
     colored.wait_for("No recent daemon jobs")?;
-    let mut uncolored = Session::spawn(&["jobs", "--no-color"], tempdir.path(), &home)?;
+    let mut uncolored = Session::spawn(&["jobs", "--no-color"], tempdir.path(), paths.home())?;
     uncolored.wait_for("No recent daemon jobs")?;
-
-    assert_eq!(colored.wait_for_exit()?, 0);
-    assert_eq!(uncolored.wait_for_exit()?, 0);
+    colored.expect_exit(0)?;
+    uncolored.expect_exit(0)?;
     assert!(colored.raw().contains(ESCAPE));
     assert!(!uncolored.raw().contains(ESCAPE));
     assert!(uncolored.screen().starts_with('○'));
@@ -571,8 +477,13 @@ impl Session {
         Ok(())
     }
 
+    fn expect_exit_after(&mut self, text: &str, expected: u32) -> Result<()> {
+        self.wait_for(text)?;
+        self.expect_exit(expected)
+    }
+
     /// Waits for the exit status while consuming terminal output.
-    fn wait_for_exit(&mut self) -> Result<u32> {
+    fn expect_exit(&mut self, expected: u32) -> Result<()> {
         let deadline = real::now() + TIMEOUT;
         let status = loop {
             if let Some(status) = self
@@ -596,7 +507,14 @@ impl Session {
         while let Some(remaining) = deadline.checked_duration_since(real::now()) {
             match self.output.recv_timeout(remaining) {
                 Ok(bytes) => self.receive(bytes),
-                Err(RecvTimeoutError::Disconnected) => return Ok(status.exit_code()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    assert_eq!(status.exit_code(), expected, "{}", self.contents());
+                    assert!(
+                        !self.parser.screen().hide_cursor(),
+                        "cursor left hidden after pv exited"
+                    );
+                    return Ok(());
+                }
                 Err(RecvTimeoutError::Timeout) => break,
             }
         }
@@ -618,10 +536,6 @@ impl Session {
 
     fn contents(&self) -> String {
         self.parser.screen().contents()
-    }
-
-    fn cursor_visible(&self) -> bool {
-        !self.parser.screen().hide_cursor()
     }
 
     /// The visible screen with trailing blanks trimmed, for snapshots.
@@ -672,11 +586,4 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>) -> Receiver<Vec<u8>> {
     });
 
     receiver
-}
-
-fn laravel_project(tempdir: &Utf8Path) -> Result<Utf8PathBuf> {
-    let project = tempdir.join("acme");
-    create_laravel_init_fixture(&project)?;
-
-    Ok(project)
 }

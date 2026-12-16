@@ -1,41 +1,75 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(install_summary(installed.php(), tempdir.path())?,\ninstall_summary(installed.frankenphp(), tempdir.path())?,\ntrack_records_summary(&listed_after_install, tempdir.path())?,\nmanifest_request_count,)"
+expression: "(defaults, installed.php, installed.frankenphp, commands.list(None)?,\nprogress.events(),)"
 ---
 (
-    InstallSnapshot {
-        resource_name: "php",
-        track: "8.4",
-        artifact_version: "8.4.8-pv1",
-        current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
-        manifest_source: "Latest",
-        revoked_latest: None,
-        downloaded_from_cache: false,
+    PhpTrackDefaults {
+        etc_dir: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/etc",
+        php_ini: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/etc/php.ini",
+        conf_dir: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/etc/conf.d",
     },
-    InstallSnapshot {
-        resource_name: "frankenphp",
-        track: "8.4",
-        artifact_version: "8.4.8-pv1",
-        current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
-        manifest_source: "Latest",
+    ManagedResourceInstall {
         revoked_latest: None,
-        downloaded_from_cache: false,
+        download_path: None,
+        artifact_install: ArtifactInstall {
+            resource_name: ResourceName("php"),
+            track: TrackName("8.4"),
+            artifact_version: ArtifactVersion("8.4.8-pv1"),
+            release_path: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+            track_dir: "<tempdir>/different_defaults/home/.pv/resources/php/8.4",
+            previous_release: None,
+            release_existed_before: false,
+        },
+    },
+    ManagedResourceInstall {
+        revoked_latest: None,
+        download_path: None,
+        artifact_install: ArtifactInstall {
+            resource_name: ResourceName("frankenphp"),
+            track: TrackName("8.4"),
+            artifact_version: ArtifactVersion("8.4.8-pv1"),
+            release_path: "<tempdir>/different_defaults/home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+            track_dir: "<tempdir>/different_defaults/home/.pv/resources/frankenphp/8.4",
+            previous_release: None,
+            release_existed_before: false,
+        },
     },
     [
-        TrackRecordSnapshot {
-            resource_name: "frankenphp",
-            track: "8.4",
-            installed_version: "8.4.8-pv1",
-            current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+        ManagedResourceTrack {
+            resource_name: ResourceName("frankenphp"),
+            track: TrackName("8.4"),
+            installed_version: ArtifactVersion("8.4.8-pv1"),
+            current_artifact_path: "<tempdir>/different_defaults/home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
             usage_count: 0,
         },
-        TrackRecordSnapshot {
-            resource_name: "php",
-            track: "8.4",
-            installed_version: "8.4.8-pv1",
-            current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+        ManagedResourceTrack {
+            resource_name: ResourceName("php"),
+            track: TrackName("8.4"),
+            installed_version: ArtifactVersion("8.4.8-pv1"),
+            current_artifact_path: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/releases/8.4.8-pv1",
             usage_count: 0,
         },
     ],
-    1,
+    [
+        "manifest Started",
+        "manifest Succeeded",
+        "install php:8.4:8.4.8-pv1 Started",
+        "install php:8.4:8.4.8-pv1 Skipped",
+        "download php:8.4:8.4.8-pv1 Started",
+        "Started php 8.4 8.4.8-pv1 total=109",
+        "Advanced(109) php 8.4 8.4.8-pv1 total=109",
+        "Finished(109) php 8.4 8.4.8-pv1 total=109",
+        "download php:8.4:8.4.8-pv1 Succeeded",
+        "install php:8.4:8.4.8-pv1 Started",
+        "install php:8.4:8.4.8-pv1 Succeeded",
+        "install frankenphp:8.4:8.4.8-pv1 Started",
+        "install frankenphp:8.4:8.4.8-pv1 Skipped",
+        "download frankenphp:8.4:8.4.8-pv1 Started",
+        "Started frankenphp 8.4 8.4.8-pv1 total=116",
+        "Advanced(116) frankenphp 8.4 8.4.8-pv1 total=116",
+        "Finished(116) frankenphp 8.4 8.4.8-pv1 total=116",
+        "download frankenphp:8.4:8.4.8-pv1 Succeeded",
+        "install frankenphp:8.4:8.4.8-pv1 Started",
+        "install frankenphp:8.4:8.4.8-pv1 Succeeded",
+    ],
 )

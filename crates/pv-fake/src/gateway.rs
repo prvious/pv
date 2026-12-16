@@ -20,7 +20,6 @@ use bytes::Bytes;
 use camino::{Utf8Path, Utf8PathBuf};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -34,18 +33,17 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde_json::json;
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use crate::events::{EventKind, EventLog};
-use crate::fake::hold;
-use crate::{FakeSettings, GatewayListeners, write_fixture};
+use crate::fake::{Started, hold};
+use crate::{FakeSettings, GatewayListeners, response, write_fixture};
 
 mod control;
 
-pub use control::write_gateway_control;
-use control::{LoadControl, Records, record_validation};
+pub use control::{GatewayRequest, gateway_requests, write_gateway_control};
+use control::{Records, record_validation};
 
 const GATE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -53,13 +51,13 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 const UNFORMATTED_WARNING: &str = r#"[{"file":"Caddyfile","line":2,"message":"Caddyfile input is not formatted; run 'caddy fmt --overwrite' to fix inconsistencies"}]"#;
 
 /// Handles PV's `caddy`/`frankenphp` command lines: `<subcommand> --config <path> --adapter
-/// caddyfile`. Returns an exit code to exit with now, or `None` once `run` is serving.
+/// caddyfile`.
 pub(crate) async fn start(
     argv: &[String],
     settings: &FakeSettings,
     events: &EventLog,
     inherited: InheritedListeners,
-) -> Result<Option<u8>> {
+) -> Result<Started> {
     let subcommand = argv.get(1).map(String::as_str);
     let Some(config_path) = option_value(argv, "--config") else {
         bail!(
@@ -71,21 +69,19 @@ pub(crate) async fn start(
 
     match subcommand {
         Some("validate") => {
-            if let Some(pause) = &settings.validate_pause {
-                hold(pause, events).await?;
-            }
+            hold(settings.validate_hold_until.as_deref(), events).await?;
             match settings.validate_exit_code {
-                Some(code) => Ok(Some(code)),
-                None => Ok(Some(validate(&config_path)?)),
+                Some(code) => Ok(Started::Exited(code)),
+                None => Ok(Started::Exited(validate(&config_path)?)),
             }
         }
         Some("run") => {
             serve(&config_path, settings, events, inherited).await?;
-            Ok(None)
+            Ok(Started::Serving)
         }
         _ => {
             let _write_result = writeln!(io::stderr(), "pv-fake: unsupported command {argv:?}");
-            Ok(Some(2))
+            Ok(Started::Exited(2))
         }
     }
 }
@@ -227,7 +223,6 @@ async fn serve(
     let plan = config.listener_plan()?;
     let admin = config
         .admin
-        .clone()
         .ok_or_else(|| anyhow!("{config_path} has no `admin \"unix/<path>|0600\"` setting"))?;
     let runtime = Arc::new(Runtime {
         records: Records::beside(config_path)?,
@@ -238,17 +233,13 @@ async fn serve(
         serves_tcp: settings.gateway_listeners == GatewayListeners::All,
         health_body: Mutex::new(None),
         inherited,
-        listeners: tokio::sync::Mutex::new(Listeners::default()),
+        listeners: Default::default(),
     });
 
     runtime
-        .apply(config, &plan, &source)
+        .apply(plan, config.health_body, &source)
         .await
         .map_err(|error| anyhow!("loading initial config: {error}"))?;
-    // HTTP and HTTPS serve while paused; the admin socket isn't open yet.
-    if let Some(pause) = &settings.run_pause {
-        hold(pause, events).await?;
-    }
     // As with Caddy, `admin off` runs without an admin endpoint.
     if let Admin::Socket(admin_socket) = admin {
         let admin = UnixListener::bind(admin_socket.as_std_path())
@@ -260,7 +251,7 @@ async fn serve(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Admin {
     Socket(Utf8PathBuf),
     Off,
@@ -353,7 +344,7 @@ impl GatewayConfig {
             .map(Address::Fd)
             .or(self.https_port.map(Address::Port));
         let https = match (https_address, &self.ca_certificate, &self.ca_private_key) {
-            (Some(address), Some(certificate), Some(private_key)) => Some(HttpsPlan {
+            (Some(address), Some(certificate), Some(private_key)) => Some(Site::Https {
                 address,
                 certificate: certificate.clone(),
                 private_key: private_key.clone(),
@@ -361,7 +352,7 @@ impl GatewayConfig {
             _ => None,
         };
 
-        Ok(ListenerPlan { http, https })
+        Ok([http.map(Site::Http), https])
     }
 
     /// The port of the first `http://host:port` site among the imported fragments, like a
@@ -438,11 +429,8 @@ fn first_http_site_port(fragment: &str) -> Option<u16> {
     })
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ListenerPlan {
-    http: Option<Address>,
-    https: Option<HttpsPlan>,
-}
+/// HTTP and HTTPS are switched in that order, once both can be served.
+type ListenerPlan = [Option<Site>; 2];
 
 /// Where a site listens: a loopback port, or a listener inherited at a descriptor number.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -451,33 +439,19 @@ enum Address {
     Fd(i32),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct HttpsPlan {
-    address: Address,
-    certificate: Utf8PathBuf,
-    private_key: Utf8PathBuf,
+#[derive(Debug, Eq, PartialEq)]
+enum Site {
+    Http(Address),
+    Https {
+        address: Address,
+        certificate: Utf8PathBuf,
+        private_key: Utf8PathBuf,
+    },
 }
 
-/// The HTTP and HTTPS listeners a runtime is serving.
-#[derive(Default)]
-struct Listeners {
-    http: Option<Serving<Address>>,
-    https: Option<Serving<HttpsPlan>>,
-}
-
-/// A listener's plan and the task accepting its connections, which owns the socket.
-struct Serving<P> {
-    plan: P,
+struct Serving {
+    site: Site,
     task: JoinHandle<()>,
-}
-
-impl<P> Serving<P> {
-    /// Returns once the socket is closed, as Caddy's old listeners are by the time `/load`
-    /// responds.
-    async fn stop(self) {
-        self.task.abort();
-        let _cancelled = self.task.await;
-    }
 }
 
 /// Which listener a connection arrived on. As with Caddy, the admin API is only on the admin
@@ -486,12 +460,6 @@ impl<P> Serving<P> {
 enum Endpoint {
     Admin,
     Service,
-}
-
-/// A listener slot after a reload: unchanged, or replaced by a new listener or by none.
-enum Slot<T> {
-    Unchanged,
-    Replace(Option<T>),
 }
 
 struct Runtime {
@@ -506,71 +474,60 @@ struct Runtime {
     health_body: Mutex<Option<String>>,
     inherited: InheritedListeners,
     /// Held while switching listeners, so loads apply one at a time.
-    listeners: tokio::sync::Mutex<Listeners>,
+    listeners: tokio::sync::Mutex<[Option<Serving>; 2]>,
 }
 
 impl Runtime {
-    /// Serves `config` as Caddy does on a load: binds the new ports first, keeps listeners whose
+    /// Serves the new config as Caddy does on a load: binds the new ports first, keeps listeners whose
     /// settings didn't change, and leaves everything as it was if a new port can't be bound.
     /// Inherited listeners are never closed, only the handles serving them. Returns Caddy's error
     /// message on failure.
     async fn apply(
         self: &Arc<Self>,
-        config: GatewayConfig,
-        plan: &ListenerPlan,
+        plan: ListenerPlan,
+        health_body: Option<String>,
         source: &str,
     ) -> Result<(), String> {
         let mut listeners = self.listeners.lock().await;
-        let (http, https) = if !self.serves_tcp {
-            (Slot::Unchanged, Slot::Unchanged)
-        } else {
-            let http = match (plan.http, &listeners.http) {
-                (port, Some(serving)) if port == Some(serving.plan) => Slot::Unchanged,
-                (None, None) => Slot::Unchanged,
-                (address, _) => Slot::Replace(
-                    address
-                        .map(|address| self.listen(address).map(|listener| (address, listener)))
-                        .transpose()?,
-                ),
-            };
-            let https = match (&plan.https, &listeners.https) {
-                (Some(https), Some(serving)) if *https == serving.plan => Slot::Unchanged,
-                (None, None) => Slot::Unchanged,
-                (https, _) => Slot::Replace(
-                    https
-                        .as_ref()
-                        .map(|https| {
-                            let acceptor = tls_acceptor(https)
+        let mut changes = Vec::new();
+        if self.serves_tcp {
+            for (current, site) in listeners.iter_mut().zip(plan) {
+                if current.as_ref().map(|serving| &serving.site) == site.as_ref() {
+                    continue;
+                }
+                let next = if let Some(site) = site {
+                    let (address, tls) = match &site {
+                        Site::Http(address) => (*address, None),
+                        Site::Https {
+                            address,
+                            certificate,
+                            private_key,
+                        } => {
+                            let acceptor = tls_acceptor(certificate, private_key)
                                 .map_err(|error| format!("loading config: {error:#}"))?;
-                            Ok::<_, String>((https.clone(), self.listen(https.address)?, acceptor))
-                        })
-                        .transpose()?,
-                ),
-            };
-            (http, https)
-        };
-
-        // Everything the config needs is ready; switch over.
+                            (*address, Some(acceptor))
+                        }
+                    };
+                    Some((site, self.listen(address)?, tls))
+                } else {
+                    None
+                };
+                changes.push((current, next));
+            }
+        }
+        // Every bind succeeded. Wait for a removed socket to close before /load responds.
         *self
             .health_body
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = config.health_body;
-        if let Slot::Replace(next) = http {
-            if let Some(serving) = listeners.http.take() {
-                serving.stop().await;
+            .unwrap_or_else(PoisonError::into_inner) = health_body;
+        for (current, next) in changes {
+            if let Some(serving) = current.take() {
+                serving.task.abort();
+                let _cancelled = serving.task.await;
             }
-            listeners.http = next.map(|(address, listener)| Serving {
-                plan: address,
-                task: tokio::spawn(self.clone().accept_http(listener)),
-            });
-        }
-        if let Slot::Replace(next) = https {
-            if let Some(serving) = listeners.https.take() {
-                serving.stop().await;
-            }
-            listeners.https = next.map(|(plan, listener, acceptor)| Serving {
-                plan,
-                task: tokio::spawn(self.clone().accept_https(listener, acceptor)),
+            *current = next.map(|(site, listener, tls)| Serving {
+                site,
+                task: tokio::spawn(self.clone().accept_site(listener, tls)),
             });
         }
         self.records
@@ -585,41 +542,31 @@ impl Runtime {
         }
     }
 
-    async fn accept_http(self: Arc<Self>, listener: TcpListener) {
+    async fn accept_site(self: Arc<Self>, listener: TcpListener, tls: Option<TlsAcceptor>) {
         loop {
             let Ok((stream, _address)) = listener.accept().await else {
                 clock::poll(ACCEPT_RETRY_DELAY).await;
                 continue;
             };
-            if self
-                .records
-                .read_control()
-                .is_ok_and(|control| control.stop_service == Some(true))
-            {
-                return;
-            }
-            tokio::spawn(
-                self.clone()
-                    .serve_connection(TokioIo::new(stream), Endpoint::Service),
-            );
-        }
-    }
-
-    async fn accept_https(self: Arc<Self>, listener: TcpListener, acceptor: TlsAcceptor) {
-        loop {
-            let Ok((stream, _address)) = listener.accept().await else {
-                clock::poll(ACCEPT_RETRY_DELAY).await;
-                continue;
-            };
-            let acceptor = acceptor.clone();
             let runtime = self.clone();
-            tokio::spawn(async move {
-                if let Ok(stream) = acceptor.accept(stream).await {
-                    runtime
-                        .serve_connection(TokioIo::new(stream), Endpoint::Service)
-                        .await;
+            if let Some(acceptor) = tls.clone() {
+                tokio::spawn(async move {
+                    if let Ok(stream) = acceptor.accept(stream).await {
+                        runtime
+                            .serve_connection(TokioIo::new(stream), Endpoint::Service)
+                            .await;
+                    }
+                });
+            } else {
+                if self
+                    .records
+                    .read_control()
+                    .is_ok_and(|control| control.stop_service)
+                {
+                    return;
                 }
-            });
+                tokio::spawn(runtime.serve_connection(TokioIo::new(stream), Endpoint::Service));
+            }
         }
     }
 
@@ -656,18 +603,17 @@ impl Runtime {
         request: Request<Incoming>,
         endpoint: Endpoint,
     ) -> Result<Response<Full<Bytes>>, Infallible> {
-        let method = request.method().clone();
-        let path = request.uri().path().to_owned();
-        let result = self
-            .route(endpoint, &method, &path, request.into_body())
-            .await;
+        let (parts, body) = request.into_parts();
+        let method = parts.method;
+        let path = parts.uri.path();
+        let result = self.route(endpoint, &method, path, body).await;
 
         Ok(result.unwrap_or_else(|error| {
             let message = format!("pv-fake: {method} {path}: {error:#}\n");
             let _write_result = io::stderr().write_all(message.as_bytes());
             response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "text/plain; charset=utf-8",
+                Some("text/plain; charset=utf-8"),
                 message,
             )
         }))
@@ -685,21 +631,18 @@ impl Runtime {
     ) -> Result<Response<Full<Bytes>>> {
         let body = body.collect().await?.to_bytes();
         match (endpoint, method, path) {
-            (Endpoint::Admin, &Method::GET, "/config/") => self.admin_config().await,
+            (Endpoint::Admin, &Method::GET, "/config/") => {
+                self.records.request(method, path, 200, "")?;
+                self.hold_readiness().await;
+                Ok(response(StatusCode::OK, Some("application/json"), "{}\n"))
+            }
             (Endpoint::Admin, &Method::POST, "/load") => self.load(body).await,
             (Endpoint::Service, &Method::GET, "/__pv/health") => self.health(),
             _ => self
                 .records
-                .request(method, path, 404, 0)
-                .map(|()| response(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", "")),
+                .request(method, path, 404, "")
+                .map(|()| response(StatusCode::NOT_FOUND, Some("text/plain; charset=utf-8"), "")),
         }
-    }
-
-    async fn admin_config(&self) -> Result<Response<Full<Bytes>>> {
-        self.records.request(&Method::GET, "/config/", 200, 0)?;
-        self.hold_readiness().await;
-
-        Ok(response(StatusCode::OK, "application/json", "{}\n"))
     }
 
     fn health(&self) -> Result<Response<Full<Bytes>>> {
@@ -713,9 +656,9 @@ impl Runtime {
             None => (StatusCode::NOT_FOUND, String::new()),
         };
         self.records
-            .request(&Method::GET, "/__pv/health", status.as_u16(), 0)?;
+            .request(&Method::GET, "/__pv/health", status.as_u16(), "")?;
 
-        Ok(response(status, "text/plain; charset=utf-8", body))
+        Ok(response(status, Some("text/plain; charset=utf-8"), body))
     }
 
     /// Records the load, then finishes it in its own task: hyper drops a request's handler when
@@ -724,51 +667,27 @@ impl Runtime {
         let source = String::from_utf8_lossy(&body).into_owned();
         // Caddy adapts the config, reading its imports, as soon as it arrives.
         let adapted = adapt(&source);
-        let control = self
-            .records
-            .take_control(|control| LoadControl::take(control, adapted.is_ok()))?;
+        let (status, apply) = self.records.take_load(adapted.is_ok())?;
         self.records
-            .request(&Method::POST, "/load", control.status, body.len())?;
-        self.records.load(&source)?;
+            .request(&Method::POST, "/load", status.as_u16(), &source)?;
 
-        let (sender, receiver) = oneshot::channel();
-        tokio::spawn(async move {
-            let response = self.finish_load(control, adapted, &source).await;
-            let _send_result = sender.send(response);
-        });
-
-        receiver.await?
-    }
-
-    async fn finish_load(
-        self: &Arc<Self>,
-        control: LoadControl,
-        adapted: Result<(GatewayConfig, ListenerPlan), String>,
-        source: &str,
-    ) -> Result<Response<Full<Bytes>>> {
-        let (applied, adapt_error) = match adapted {
-            Ok((config, plan)) if control.apply => (self.apply(config, &plan, source).await, None),
-            Ok(_adapted) => (Ok(()), None),
-            Err(error) => (Ok(()), Some(error)),
-        };
-        let body = match (adapt_error, applied) {
-            (Some(error), _) => {
-                error_body(&format!("adapting config using caddyfile adapter: {error}"))
-            }
-            (None, _) if !control.accepted() => error_body(&format!(
+        let body = match adapted {
+            Err(error) => error_body(&format!("adapting config using caddyfile adapter: {error}")),
+            Ok(_) if !status.is_success() => error_body(&format!(
                 "pv-fake: fake-admin-control.json rejected this load with status {}",
-                control.status
+                status.as_u16()
             )),
-            (None, Ok(())) => UNFORMATTED_WARNING.to_owned(),
-            // Caddy has already sent its adapter warnings with a 200 when applying fails.
-            (None, Err(error)) => format!("{UNFORMATTED_WARNING}{}", error_body(&error)),
+            Ok((config, plan)) => {
+                let mut body = UNFORMATTED_WARNING.to_owned();
+                // Caddy has already sent its adapter warnings with a 200 when applying fails.
+                let load = async move { self.apply(plan, config.health_body, &source).await };
+                if apply && let Err(error) = tokio::spawn(load).await? {
+                    body.push_str(&error_body(&error));
+                }
+                body
+            }
         };
-
-        Ok(response(
-            StatusCode::from_u16(control.status)?,
-            "application/json",
-            body,
-        ))
+        Ok(response(status, Some("application/json"), body))
     }
 
     /// Test controls next to the runtime config: `.readiness-fail` makes the runtime exit during
@@ -831,18 +750,11 @@ fn error_body(message: &str) -> String {
     body
 }
 
-fn tls_acceptor(https: &HttpsPlan) -> Result<TlsAcceptor> {
-    Ok(TlsAcceptor::from(Arc::new(tls_config(
-        &https.certificate,
-        &https.private_key,
-    )?)))
-}
-
 /// Issues leaf certificates for each requested hostname from the configured CA, as Caddy's
 /// internal issuer does. Caddy signs through its own intermediate; PV only verifies up to the CA,
 /// so signing leaves with the CA directly verifies the same way. Tests seed the CA with
 /// `platform::generate_local_ca`, as `pv setup` does.
-fn tls_config(certificate: &Utf8Path, private_key: &Utf8Path) -> Result<rustls::ServerConfig> {
+fn tls_acceptor(certificate: &Utf8Path, private_key: &Utf8Path) -> Result<TlsAcceptor> {
     let certificate_pem = state::fs::read_to_string(certificate)?;
     let private_key_pem = state::fs::read_to_string(private_key)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -858,7 +770,9 @@ fn tls_config(certificate: &Utf8Path, private_key: &Utf8Path) -> Result<rustls::
         leaves: Mutex::new(HashMap::new()),
     };
 
-    Ok(config.with_cert_resolver(Arc::new(resolver)))
+    Ok(TlsAcceptor::from(Arc::new(
+        config.with_cert_resolver(Arc::new(resolver)),
+    )))
 }
 
 struct LeafIssuer {
@@ -903,18 +817,4 @@ impl ResolvesServerCert for LeafIssuer {
 
         Some(leaf)
     }
-}
-
-fn response(
-    status: StatusCode,
-    content_type: &'static str,
-    body: impl Into<Bytes>,
-) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(body.into()));
-    *response.status_mut() = status;
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-
-    response
 }
