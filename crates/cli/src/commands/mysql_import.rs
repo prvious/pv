@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -7,7 +7,8 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectConfigFile;
 use mysql_dump::{
-    PreflightError, RoutineKind, preflight_dump, source_database_header, write_transformed,
+    Edit, PreflightError, RewriteError, RoutineKind, preflight_dump, source_database_header,
+    write_transformed,
 };
 use platform::clock::{self, Limit};
 use resources::TrackSelector;
@@ -126,15 +127,19 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     state::fs::ensure_user_dir(paths.run())?;
     let temporary = camino_tempfile::tempdir_in(paths.run())?;
     let snapshot = temporary.path().join("source.sql");
-    {
+    let mut source = BufReader::new(open_for_preflight(&input, &cancel)?);
+    if source.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+        source.consume(3);
         let mut snapshot_file = state::fs::create_new_file(&snapshot)?;
         state::fs::secure_sensitive_file(&snapshot)?;
-        let mut source = BufReader::new(open_for_preflight(&input, &cancel)?);
-        if source.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
-            source.consume(3);
-        }
         io::copy(&mut source, &mut snapshot_file)?;
+    } else {
+        // A copy-on-write clone on APFS, Btrfs or XFS takes no time or space,
+        // and like a copy it cannot change when the dump does.
+        pv_fs::copy_file(&input, &snapshot)?;
+        state::fs::secure_sensitive_file(&snapshot)?;
     }
+    drop(source);
     check_cancelled(&cancel)?;
 
     let header = source_database_header(open_for_preflight(&snapshot, &cancel)?).map_err(fail)?;
@@ -211,19 +216,6 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             Some((source, allocation, created.get(allocation)?))
         })
         .collect::<Vec<_>>();
-    let transformed = temporary.path().join("transformed.sql");
-    let mut transformed_file = state::fs::create_new_file(&transformed)?;
-    state::fs::secure_sensitive_file(&transformed)?;
-    write_transformed(
-        open_for_preflight(&snapshot, &cancel)?,
-        &mut transformed_file,
-        plan.edits,
-    )
-    .map_err(fail)?;
-    transformed_file.flush()?;
-    drop(transformed_file);
-    check_cancelled(&cancel)?;
-
     let options = MySqlConnectOptions::new()
         .host("127.0.0.1")
         .port(port)
@@ -339,7 +331,8 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     let result = runtime.block_on(execute_import(
         &client,
         &option_file,
-        &transformed,
+        &snapshot,
+        plan.edits,
         temporary.path(),
         cancel,
     ));
@@ -619,13 +612,17 @@ async fn nonempty_targets(
 async fn execute_import(
     client: &Utf8Path,
     option_file: &Utf8Path,
-    transformed: &Utf8Path,
+    snapshot: &Utf8Path,
+    edits: Vec<Edit>,
     temporary: &Utf8Path,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<(), ExecuteError> {
     let stderr_path = temporary.join("client.stderr");
     let stderr = state::fs::create_new_file(&stderr_path)?;
     state::fs::secure_sensitive_file(&stderr_path)?;
+    // The rewritten dump streams to the client instead of into a second copy.
+    let source = open_required(snapshot)?;
+    let (input, mut output) = io::pipe()?;
     let mut child = tokio::process::Command::new(client.as_std_path())
         .arg(format!("--defaults-file={option_file}"))
         .arg("--no-login-paths")
@@ -634,20 +631,49 @@ async fn execute_import(
         .arg("--local-infile=0")
         // The client's own limit is 16 MiB; the server's limit was checked above.
         .arg("--max-allowed-packet=1073741824")
-        .stdin(Stdio::from(open_required(transformed)?))
+        .stdin(Stdio::from(input))
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr))
         .kill_on_drop(true)
         .spawn()?;
-    let status = tokio::select! {
-        biased;
-        status = child.wait() => status?,
-        changed = cancel.changed() => {
-            changed.map_err(|error| fail(format!("cancellation handler failed: {error}")))?;
-            child.kill().await?;
-            return Err(fail("import cancelled"));
+    let mut writing = tokio::task::spawn_blocking(move || {
+        let written = write_transformed(source, &mut output, edits);
+        // Hand the pipe back open: closing it would let the client run the
+        // cut-off statement at the end of its input.
+        (written, output)
+    });
+    // Whether the client was sent the whole dump, once writing ends.
+    let mut complete = None;
+    let status = loop {
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                changed.map_err(|error| fail(format!("cancellation handler failed: {error}")))?;
+                child.kill().await?;
+                return Err(fail("import cancelled"));
+            }
+            result = &mut writing, if complete.is_none() => {
+                let (result, output) = result
+                    .map_err(|error| fail(format!("writing the dump to the mysql client: {error}")))?;
+                match result {
+                    Ok(()) => complete = Some(true),
+                    // The client stopped reading; its exit status says why.
+                    Err(RewriteError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
+                        complete = Some(false);
+                    }
+                    Err(error) => {
+                        child.kill().await?;
+                        return Err(fail(format!("writing the dump to the mysql client: {error}")));
+                    }
+                }
+                drop(output);
+            }
+            status = child.wait() => break status?,
         }
     };
+    if status.success() && complete != Some(true) {
+        return Err(fail("mysql client exited before reading the whole dump"));
+    }
     if !status.success() {
         let mut stderr = open_required(&stderr_path)?;
         let mut prefix = Vec::new();
