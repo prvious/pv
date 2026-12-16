@@ -100,11 +100,26 @@ impl<R: Read> ValueReader<R> {
         Ok(value)
     }
 
-    fn whitespace(&mut self) -> Result<(), InsertError> {
-        while self.peek()?.is_some_and(|byte| byte.is_ascii_whitespace()) {
-            self.next()?;
+    /// Consume a run of bytes matching `class` and return its length.
+    fn run(&mut self, class: impl Fn(u8) -> bool) -> Result<usize, InsertError> {
+        let mut length = 0;
+        loop {
+            let buffer = self.input.fill_buf()?;
+            let matched = buffer
+                .iter()
+                .position(|byte| !class(*byte))
+                .unwrap_or(buffer.len());
+            let ended = matched < buffer.len() || buffer.is_empty();
+            self.input.consume(matched);
+            length += matched;
+            if ended {
+                return Ok(length);
+            }
         }
-        Ok(())
+    }
+
+    fn whitespace(&mut self) -> Result<(), InsertError> {
+        self.run(|byte| byte.is_ascii_whitespace()).map(|_| ())
     }
 
     fn expect(&mut self, expected: u8) -> Result<(), InsertError> {
@@ -183,13 +198,17 @@ impl<R: Read> ValueReader<R> {
     }
 
     fn word(&mut self) -> Result<(), InsertError> {
-        let mut word = Vec::new();
+        // Every NULL is a word, so keep it off the heap.
+        let mut buffer = [0; 32];
+        let mut length = 0;
         while self.peek()?.is_some_and(identifier_byte) {
-            if word.len() >= 32 {
+            if length == buffer.len() {
                 return Err(InsertError::Unsupported);
             }
-            word.push(self.next()?.ok_or(InsertError::Unsupported)?);
+            buffer[length] = self.next()?.ok_or(InsertError::Unsupported)?;
+            length += 1;
         }
+        let word = &buffer[..length];
         if [b"NULL".as_slice(), b"TRUE", b"FALSE", b"DEFAULT"]
             .iter()
             .any(|candidate| word.eq_ignore_ascii_case(candidate))
@@ -218,12 +237,7 @@ impl<R: Read> ValueReader<R> {
     }
 
     fn digits(&mut self) -> Result<usize, InsertError> {
-        let mut count = 0;
-        while self.peek()?.is_some_and(|byte| byte.is_ascii_digit()) {
-            self.next()?;
-            count += 1;
-        }
-        Ok(count)
+        self.run(|byte| byte.is_ascii_digit())
     }
 
     fn number(&mut self) -> Result<(), InsertError> {
@@ -242,12 +256,7 @@ impl<R: Read> ValueReader<R> {
                 .is_some_and(|byte| byte == b'x' || byte == b'X')
         {
             self.next()?;
-            let mut digits = 0;
-            while self.peek()?.is_some_and(|byte| byte.is_ascii_hexdigit()) {
-                self.next()?;
-                digits += 1;
-            }
-            return if digits > 0 {
+            return if self.run(|byte| byte.is_ascii_hexdigit())? > 0 {
                 Ok(())
             } else {
                 Err(InsertError::Unsupported)
