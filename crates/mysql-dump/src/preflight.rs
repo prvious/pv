@@ -27,7 +27,9 @@ use crate::table::table_database_references;
 use crate::view::view_statement_references;
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
-const DEFINER_REPLACEMENT: &[u8] = b"DEFINER='pv_root'@'127.0.0.1'";
+/// The account that owns imported stored objects: PV's MySQL login.
+pub const DEFINER_USER: &str = "root";
+const DEFINER_REPLACEMENT: &[u8] = b"DEFINER='root'@'localhost'";
 
 /// Complete preflight output; callers transform an immutable snapshot with
 /// these edits before opening the MySQL client.
