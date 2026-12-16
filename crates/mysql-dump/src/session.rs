@@ -344,6 +344,62 @@ const CONNECTION_VARIABLES: [&str; 10] = [
     "sql_notes",
 ];
 
+/// What `mysqldump --source-data=1` writes: `CHANGE MASTER TO` or `CHANGE
+/// REPLICATION SOURCE TO` with only the binary log file and position. It only
+/// makes sense on a replica, and running it would configure the shared server.
+pub(crate) fn replication_position(source: &str) -> bool {
+    let Ok(tokens) = tokenize_with_builtin(source, BuiltinDialect::MySql) else {
+        return false;
+    };
+    let words = tokens
+        .iter()
+        .map(|token| {
+            (
+                token.kind,
+                source
+                    .get(token.span.start() as usize..token.span.end() as usize)
+                    .unwrap_or_default()
+                    .to_ascii_uppercase(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let rest = match words.as_slice() {
+        [(_, change), (_, master), (_, to), rest @ ..]
+            if change == "CHANGE" && master == "MASTER" && to == "TO" =>
+        {
+            rest
+        }
+        [
+            (_, change),
+            (_, replication),
+            (_, source),
+            (_, to),
+            rest @ ..,
+        ] if change == "CHANGE"
+            && replication == "REPLICATION"
+            && source == "SOURCE"
+            && to == "TO" =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    let rest = match rest.split_last() {
+        Some(((TokenKind::Punctuation(Punctuation::Semicolon), _), options)) => options,
+        _ => rest,
+    };
+    rest.split(|(kind, _)| *kind == TokenKind::Punctuation(Punctuation::Comma))
+        .all(|option| match option {
+            [(_, name), (TokenKind::Operator(Operator::Eq), _), (kind, _)] => {
+                matches!(
+                    name.as_str(),
+                    "MASTER_LOG_FILE" | "SOURCE_LOG_FILE" | "MASTER_LOG_POS" | "SOURCE_LOG_POS"
+                ) && matches!(kind, TokenKind::String | TokenKind::Number)
+            }
+            _ => false,
+        })
+}
+
 /// What `mysqldump` writes for a server with GTIDs: `SET @@SESSION.SQL_LOG_BIN`
 /// around the dump and `SET @@GLOBAL.GTID_PURGED` at its start. MySQL joins
 /// GTID_PURGED's adjacent strings, which the parser cannot read, so this
