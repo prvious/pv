@@ -20,8 +20,9 @@ pub enum SessionSetup {
     /// Keep the statement with these byte ranges replaced. A `sql_mode` value
     /// loses modes MySQL 8 removed, which it would otherwise reject.
     Rewrite(Vec<(Range<usize>, String)>),
-    /// Restores a user variable the dump never saved. MySQL would read it as
-    /// `NULL` and reject the statement, so the import omits it.
+    /// Restores a user variable the dump never saved, which MySQL would read
+    /// as `NULL` and reject, or turns on the event scheduler, which MySQL
+    /// already runs. The import omits it.
     Skip,
     /// Replication state from a source server with GTIDs. Only a replica needs
     /// it, and `GTID_PURGED` would change the shared server, so the import
@@ -122,6 +123,11 @@ impl SessionState {
                                 return Err(SessionError::UnsafeSetup);
                             };
                             let name = name.to_ascii_lowercase();
+                            if assignments.len() == 1
+                                && event_scheduler_on(*scope, &name, expr, source)
+                            {
+                                return Ok(Some(SessionSetup::Skip));
+                            }
                             if !connection_scope(*scope) || !CONNECTION_VARIABLES.contains(&&*name)
                             {
                                 return Err(SessionError::UnsafeSetup);
@@ -446,6 +452,22 @@ fn replication_statement(source: &str) -> bool {
                 TokenKind::String | TokenKind::Number | TokenKind::Variable
             )
         })
+}
+
+/// SQLyog writes `SET GLOBAL event_scheduler = 1` before a dump's events. The
+/// scheduler is on by default, so leaving the statement out changes nothing,
+/// while running it would set the shared server.
+fn event_scheduler_on(scope: SystemVariableScope, name: &str, value: &Expr, source: &str) -> bool {
+    let Expr::Literal { literal, .. } = value else {
+        return false;
+    };
+    let span = literal.meta.span;
+    matches!(
+        scope,
+        SystemVariableScope::Keyword(SystemVariableScopeKind::Global)
+            | SystemVariableScope::AtAtScoped(SystemVariableScopeKind::Global)
+    ) && name == "event_scheduler"
+        && source.get(span.start() as usize..span.end() as usize) == Some("1")
 }
 
 fn connection_scope(scope: SystemVariableScope) -> bool {
