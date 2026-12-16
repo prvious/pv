@@ -12,6 +12,8 @@ use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::write_fixture;
+
 const CONTROL_FILE: &str = "fake-admin-control.json";
 const CONTROL_LOCK_FILE: &str = "fake-admin-control.lock";
 const REQUESTS_FILE: &str = "fake-admin-requests.jsonl";
@@ -144,7 +146,7 @@ impl Records {
         if let Value::Object(settings) = &mut value {
             settings.retain(|_key, setting| !setting.is_null());
         }
-        state::fs::write_sensitive_file(
+        write_fixture(
             &self.directory.join(CONTROL_FILE),
             &serde_json::to_string(&value)?,
         )?;
@@ -175,7 +177,7 @@ impl Records {
 
     pub(crate) fn load(&self, body: &str) -> Result<()> {
         let number = self.loads.fetch_add(1, Ordering::Relaxed);
-        state::fs::write_sensitive_file(
+        write_fixture(
             &self
                 .directory
                 .join(format!("fake-admin-load-{number:03}.bin")),
@@ -188,7 +190,7 @@ impl Records {
     /// Records the config the runtime serves: the initial config at startup, then each applied
     /// load.
     pub(crate) fn current(&self, config: &str) -> Result<()> {
-        state::fs::write_sensitive_file(&self.directory.join(CURRENT_CONFIG_FILE), config)?;
+        write_fixture(&self.directory.join(CURRENT_CONFIG_FILE), config)?;
 
         Ok(())
     }

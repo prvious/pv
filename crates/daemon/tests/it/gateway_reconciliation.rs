@@ -15,7 +15,7 @@ use daemon::gateway_config::{
 use daemon::{CaddyAdminError, DaemonError, GatewayListenerHolder, ProcessSupervisor, StopSignal};
 use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
-use pv_fake::{FakeSettings, GatewayListeners, Persona};
+use pv_fake::{FakeSettings, GatewayListeners, Persona, write_fixture};
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
@@ -166,8 +166,8 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
         );
 
         let defaults = php_track_defaults(&paths, "8.4")?;
-        fs::write_sensitive_file(defaults.php_ini(), "memory_limit = 768M\n")?;
-        fs::write_sensitive_file(
+        write_fixture(defaults.php_ini(), "memory_limit = 768M\n")?;
+        write_fixture(
             &defaults.conf_dir().join("extra.ini"),
             "display_errors = On\n",
         )?;
@@ -186,7 +186,7 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
             "{}.readiness-fail",
             paths.worker_root_config("8.4")
         ));
-        fs::write_sensitive_file(&readiness_failure, "")?;
+        write_fixture(&readiness_failure, "")?;
         let Err(failure) = restart("8.4").await? else {
             bail!("the base worker exited during readiness");
         };
@@ -347,7 +347,7 @@ async fn php_restart_refuses_or_skips_a_pair_pending_removal() -> Result<()> {
         let workers = ["8.4", "8.4+redis"].map(|key| paths.worker_runtime_metadata(key));
         let original_pids = workers.iter().map(|path| required_runtime_metadata_pid(path))
             .collect::<Result<Vec<_>>>()?;
-        fs::write_sensitive_file(&readiness_gate, "")?;
+        write_fixture(&readiness_gate, "")?;
         let blocker = daemon::submit_job(paths.clone(), "restart", "resource:php:8.5").await?;
         let pending = daemon::submit_job(paths.clone(), "restart", "resource:php:8.4").await?;
         assert_eq!(
@@ -545,7 +545,7 @@ async fn gateway_reconciliation_rolls_back_after_fresh_startup_failure() -> Resu
         )?;
         seed_runtime_ports(&paths, &mut database, &[])?;
         drop(database);
-        fs::write_sensitive_file(&paths.gateway_root_config(), previous_root_config)?;
+        write_fixture(&paths.gateway_root_config(), previous_root_config)?;
 
         let result = reconcile_past(
             limit,
@@ -729,7 +729,7 @@ async fn gateway_reconciliation_recovers_after_bounded_worker_wave_is_cancelled(
         })
         .collect::<Vec<_>>();
     for gate in &gates {
-        fs::write_sensitive_file(gate, "wait\n")?;
+        write_fixture(gate, "wait\n")?;
     }
 
     let reconciliation_paths = paths.clone();
@@ -899,7 +899,7 @@ async fn runtime_move_accepts_prior_proof_after_artifact_change() -> Result<()> 
         "fake-84b-pv1",
         &replaced_release,
     )?;
-    fs::write_sensitive_file(&moving.config_path, "php: \"8.5\"\n")?;
+    write_fixture(&moving.config_path, "php: \"8.5\"\n")?;
 
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
     let moved_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
@@ -969,14 +969,14 @@ async fn gateway_runtime_move_to_a_missing_track_keeps_the_source() -> Result<()
         "# preserved source site\n{}",
         fs::read_to_string(&source_fragment)?
     );
-    fs::write_sensitive_file(&source_fragment, &previous_source)?;
-    fs::write_sensitive_file(&moving.config_path, "php: [\n")?;
+    write_fixture(&source_fragment, &previous_source)?;
+    write_fixture(&moving.config_path, "php: [\n")?;
     let validation_error = project_config_error(&moving_root)?;
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
     assert_eq!(fs::read_to_string(&source_fragment)?, previous_source);
     assert_project_error(&paths, &moving.id, &validation_error)?;
     let previous_gateway = fs::read_to_string(&gateway_fragment)?;
-    fs::write_sensitive_file(&moving.config_path, "php: \"8.5\"\n")?;
+    write_fixture(&moving.config_path, "php: \"8.5\"\n")?;
 
     let missing_destination = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
     assert!(matches!(
@@ -1080,7 +1080,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         .worker_projects_config_dir(&base_runtime_key)
         .join(format!("{}.Caddyfile", peer_record.id));
     let old_source_content = fs::read_to_string(&source_fragment)?;
-    fs::write_sensitive_file(
+    write_fixture(
         &base_record.config_path,
         "php:\n  version: \"8.4\"\n  extensions: [xdebug]\n",
     )?;
@@ -1091,7 +1091,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         "{}.readiness-fail",
         paths.worker_root_config(&redis_runtime_key)
     ));
-    fs::write_sensitive_file(&redis_failure_marker, "fail\n")?;
+    write_fixture(&redis_failure_marker, "fail\n")?;
 
     let xdebug_gate = Utf8PathBuf::from(format!(
         "{}.readiness-gate",
@@ -1101,7 +1101,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         "{}.readiness-probed",
         paths.worker_root_config(&xdebug_runtime_key)
     ));
-    fs::write_sensitive_file(&xdebug_gate, "wait\n")?;
+    write_fixture(&xdebug_gate, "wait\n")?;
     let release_sibling_after_failure = async {
         real::timeout(Duration::from_secs(5), async {
             loop {
@@ -1162,7 +1162,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     let peer_content_after_failure = fs::read_to_string(&peer_fragment)?;
     stop_recorded_runtime_preserving_files(&paths, &paths.gateway_runtime_metadata()).await?;
     let verified_gateway_root = fs::read_to_string(&paths.gateway_root_config())?;
-    fs::write_sensitive_file(
+    write_fixture(
         &paths.gateway_root_config(),
         &format!("{verified_gateway_root}# unverified change\n"),
     )?;
@@ -1180,7 +1180,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     assert!(!fs::read_to_string(&paths.gateway_root_config())?.contains("# unverified change"));
     assert_eq!(fs::read_to_string(&source_fragment)?, old_source_content);
 
-    fs::write_sensitive_file(&paths.gateway_root_config(), &verified_gateway_root)?;
+    write_fixture(&paths.gateway_root_config(), &verified_gateway_root)?;
     let recovery_failure = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
     assert!(matches!(
         recovery_failure,
@@ -1413,7 +1413,7 @@ root: public
     let gateway_validations = fake_validator_spawns(&paths.gateway_root_config())?;
     let worker_validations = fake_validator_spawns(&paths.worker_root_config("8.4"))?;
 
-    fs::write_sensitive_file(
+    write_fixture(
         &project_root.join("pv.yml"),
         r#"php: "8.4"
 root: public
@@ -1441,10 +1441,10 @@ env:
         .join(format!("{}.Caddyfile", project.project.id));
     let edited_gateway_fragment = "# externally edited generated Gateway fragment\n";
     let edited_worker_fragment = "# externally edited generated worker fragment\n";
-    fs::write_sensitive_file(&paths.gateway_root_config(), edited_gateway_root)?;
-    fs::write_sensitive_file(&paths.worker_root_config("8.4"), edited_worker_root)?;
-    fs::write_sensitive_file(&gateway_fragment_path, edited_gateway_fragment)?;
-    fs::write_sensitive_file(&worker_fragment_path, edited_worker_fragment)?;
+    write_fixture(&paths.gateway_root_config(), edited_gateway_root)?;
+    write_fixture(&paths.worker_root_config("8.4"), edited_worker_root)?;
+    write_fixture(&gateway_fragment_path, edited_gateway_fragment)?;
+    write_fixture(&worker_fragment_path, edited_worker_fragment)?;
     let defaults = php_track_defaults(&paths, "8.4")?;
     fs::remove_file(defaults.php_ini())?;
     fs::delete_dir_all(defaults.conf_dir())?;
@@ -1568,7 +1568,7 @@ async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     let root_bytes = read_test_bytes(root_config.clone())?;
     let fragment_bytes = read_test_bytes(fragment.clone())?;
     let sentinel = fragments_dir.join("notes.txt");
-    fs::write_sensitive_file(&sentinel, "preserve me\n")?;
+    write_fixture(&sentinel, "preserve me\n")?;
     let sentinel_bytes = read_test_bytes(sentinel.clone())?;
     let validation_count = fake_validator_spawns(&root_config)?;
 
@@ -1730,8 +1730,8 @@ async fn targeted_project_reconciliation_touches_only_old_and_new_workers() -> R
     }
     drop(database);
 
-    fs::write_sensitive_file(&unrelated.join("pv.yml"), "php: [\n")?;
-    fs::write_sensitive_file(
+    write_fixture(&unrelated.join("pv.yml"), "php: [\n")?;
+    write_fixture(
         &acme.config_path,
         r#"php: "8.4"
 root: public
@@ -1793,8 +1793,8 @@ env:
         assert_eq!(observed.message, initial.message);
     }
 
-    fs::write_sensitive_file(&acme.path.join("web/index.php"), "<?php\n")?;
-    fs::write_sensitive_file(&acme.config_path, "php: \"8.4\"\nroot: web\n")?;
+    write_fixture(&acme.path.join("web/index.php"), "<?php\n")?;
+    write_fixture(&acme.config_path, "php: \"8.4\"\nroot: web\n")?;
     reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id).await?;
 
     assert_eq!(
@@ -1830,7 +1830,7 @@ env:
         worker_83_requests
     );
 
-    fs::write_sensitive_file(&acme.config_path, "php: \"8.5\"\nroot: web\n")?;
+    write_fixture(&acme.config_path, "php: \"8.5\"\nroot: web\n")?;
     // System reconciliation releases undesired workers' assignments. Seed the new
     // worker's test port at the transition, rather than racing other tests for 45000.
     let worker_85_port = pv_fake::port()?;
@@ -1892,7 +1892,7 @@ env:
     );
 
     let original_key = fs::read_to_string(&paths.ca_private_key())?;
-    fs::write_sensitive_file(&paths.ca_private_key(), "invalid replacement key\n")?;
+    write_fixture(&paths.ca_private_key(), "invalid replacement key\n")?;
     write_failing_validator(&caddy_release.join("bin/caddy"))?;
     let changed_root =
         reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id).await;
@@ -1903,9 +1903,9 @@ env:
         ),
         "expected changed CA key to reach validation: {changed_root:?}"
     );
-    fs::write_sensitive_file(&paths.ca_private_key(), &original_key)?;
+    write_fixture(&paths.ca_private_key(), &original_key)?;
     write_fake_caddy(&caddy_release.join("bin/caddy"))?;
-    fs::write_sensitive_file(&unrelated.join("pv.yml"), "php: \"8.3\"\n")?;
+    write_fixture(&unrelated.join("pv.yml"), "php: \"8.3\"\n")?;
 
     for (delete_gateway, delete_worker) in [(true, false), (false, true), (true, true)] {
         let gateway_loads_before_removal =
@@ -1916,7 +1916,7 @@ env:
         let worker_fragment = paths
             .worker_projects_config_dir("8.5")
             .join(format!("{}.Caddyfile", acme.id));
-        fs::write_sensitive_file(&acme.config_path, "serve: false\nphp: \"8.5\"\n")?;
+        write_fixture(&acme.config_path, "serve: false\nphp: \"8.5\"\n")?;
         let mut database = Database::open(&paths)?;
         database.link_project_with_mode(
             LinkProjectInput {
@@ -1943,7 +1943,7 @@ env:
         assert!(!paths.worker_runtime_metadata("8.5").exists());
         assert!(!gateway_fragment.exists());
         assert!(!worker_fragment.exists());
-        fs::write_sensitive_file(&acme.config_path, "php: \"8.5\"\n")?;
+        write_fixture(&acme.config_path, "php: \"8.5\"\n")?;
         // Stopping the undemanded worker releases its seeded port. Seed a
         // fresh one for each restart instead of racing parallel tests on defaults.
         let worker_port = pv_fake::port()?;
@@ -2016,7 +2016,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     let frankenphp_85_release = tempdir.path().join("fake-frankenphp-85-release");
     write_fake_caddy(&caddy_release.join("bin/caddy"))?;
     write_fake_frankenphp(&frankenphp_84_release.join("bin/frankenphp"))?;
-    fs::write_sensitive_file(
+    write_fixture(
         &frankenphp_85_release.join("bin/frankenphp"),
         "#!/bin/sh\nif [ \"$1\" = validate ]; then exit 0; fi\nexit 1\n",
     )?;
@@ -2065,7 +2065,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     let old_worker_root = fs::read_to_string(&paths.worker_root_config("8.4"))?;
     let gateway_loads = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
 
-    fs::write_sensitive_file(&project.config_path, "php: \"8.5\"\nroot: public\n")?;
+    write_fixture(&project.config_path, "php: \"8.5\"\nroot: public\n")?;
     let mut database = Database::open(&paths)?;
     database.replace_project_php_runtime(
         &project.id,
@@ -2124,7 +2124,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     let worker_fragment_path = paths
         .worker_projects_config_dir("8.5")
         .join(format!("{}.Caddyfile", project.id));
-    fs::write_sensitive_file(&project.config_path, "serve: false\nphp: \"8.5\"\n")?;
+    write_fixture(&project.config_path, "serve: false\nphp: \"8.5\"\n")?;
     let mut database = Database::open(&paths)?;
     database.link_project_with_mode(
         LinkProjectInput {
@@ -2205,7 +2205,7 @@ async fn gateway_reconciliation_takes_full_path_when_applied_fingerprint_is_miss
         bail!("runtime metadata must be an object");
     };
     metadata.remove("applied_config_fingerprint");
-    fs::write_sensitive_file(
+    write_fixture(
         &paths.gateway_runtime_metadata(),
         &serde_json::to_string(metadata)?,
     )?;
@@ -2272,7 +2272,7 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
     let mut outcomes = Vec::new();
     for replacement in [Some("invalid replacement key\n"), None] {
         if let Some(replacement) = replacement {
-            fs::write_sensitive_file(&paths.ca_private_key(), replacement)?;
+            write_fixture(&paths.ca_private_key(), replacement)?;
         } else {
             fs::remove_file(&paths.ca_private_key())?;
         }
@@ -2361,7 +2361,7 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
     seed_runtime_ports(&paths, &mut database, &[])?;
     drop(database);
 
-    fs::write_sensitive_file(
+    write_fixture(
         &paths.gateway_root_config(),
         &format!("{{\n    admin off\n    http_port {}\n}}\n", ports[0]),
     )?;
@@ -2539,7 +2539,7 @@ async fn frankenphp_config_validation_timeout_stops_validator_process_group() ->
     let config_path = tempdir.path().join("Caddyfile");
 
     write_hanging_frankenphp_validator(&validator, &validator_child_pid)?;
-    fs::write_sensitive_file(&config_path, "{}\n")?;
+    write_fixture(&config_path, "{}\n")?;
 
     let command = CaddyCliCommand::frankenphp(&validator);
     let environment = BTreeMap::new();
@@ -2577,7 +2577,7 @@ async fn config_validation_stops_descendant_that_retains_output_after_leader_exi
     let validator_child_pid = tempdir.path().join("validator-child.pid");
     let config_path = tempdir.path().join("Caddyfile");
 
-    fs::write_sensitive_file(
+    write_fixture(
         &validator,
         &format!(
             r#"#!/bin/sh
@@ -2595,7 +2595,7 @@ exit 2
         ),
     )?;
     set_executable(&validator)?;
-    fs::write_sensitive_file(&config_path, "{}\n")?;
+    write_fixture(&config_path, "{}\n")?;
 
     real::timeout(
         Duration::from_secs(5),
@@ -2816,7 +2816,7 @@ root: public
     let gateway_fragment = fs::read_to_string(&gateway_fragment_path)?;
     let worker_fragment = fs::read_to_string(&worker_fragment_path)?;
 
-    fs::write_sensitive_file(&project_root.join("pv.yml"), "php: [\n")?;
+    write_fixture(&project_root.join("pv.yml"), "php: [\n")?;
     let validation_error = project_config_error(&project_root)?;
 
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
@@ -2843,11 +2843,11 @@ root: public
     let edited_gateway_fragment =
         format!("# edited preserved Gateway fragment\n{gateway_fragment}");
     let edited_worker_fragment = format!("# edited preserved worker fragment\n{worker_fragment}");
-    fs::write_sensitive_file(
+    write_fixture(
         &gateway_fragment_path,
         &edited_gateway_fragment.replace("bind fd/4", "bind 127.0.0.1 ::1"),
     )?;
-    fs::write_sensitive_file(
+    write_fixture(
         &worker_fragment_path,
         &edited_worker_fragment.replace("bind 127.0.0.1", "bind 127.0.0.1 ::1"),
     )?;
@@ -2895,7 +2895,7 @@ root: public
     );
 
     fs::delete_dir_all(&project_root.join("pv.yml"))?;
-    fs::write_sensitive_file(&project_root.join("pv.yml"), "php: [\n")?;
+    write_fixture(&project_root.join("pv.yml"), "php: [\n")?;
     let site_body = gateway_fragment
         .strip_suffix("}\n")
         .context("missing site closing brace")?;
@@ -2929,8 +2929,8 @@ root: public
             |_| true,
         )?;
         drop(database);
-        fs::write_sensitive_file(&gateway_fragment_path, &unrecognised)?;
-        fs::write_sensitive_file(&worker_fragment_path, &worker_fragment)?;
+        write_fixture(&gateway_fragment_path, &unrecognised)?;
+        write_fixture(&worker_fragment_path, &worker_fragment)?;
         reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
 
         if gateway_fragment_path.exists() || worker_fragment_path.exists() {
@@ -3077,7 +3077,7 @@ root: public
     let worker_84_pid = runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?
         .ok_or_else(|| anyhow::anyhow!("expected 8.4 worker metadata"))?;
 
-    fs::write_sensitive_file(
+    write_fixture(
         &project_root.join("pv.yml"),
         r#"php: "8.3"
 root: public
@@ -3090,7 +3090,7 @@ root: public
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
     wait_for_process_exit(worker_84_pid).await?;
 
-    fs::write_sensitive_file(&project_root.join("pv.yml"), "php: [\n")?;
+    write_fixture(&project_root.join("pv.yml"), "php: [\n")?;
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
 
     let worker_83_pid = runtime_metadata_pid(&paths.worker_runtime_metadata("8.3"))?
@@ -3181,7 +3181,7 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
         .join(format!("{}.Caddyfile", sql_project.id));
     let saved_route = fs::read_to_string(&sql_route)?;
 
-    fs::write_sensitive_file(&sql.join("pv.yml"), "php: [\n")?;
+    write_fixture(&sql.join("pv.yml"), "php: [\n")?;
     let new_release = tempdir.path().join("new-frankenphp-84-release");
     seed_installed_frankenphp_with_extensions(&paths, "8.4", &new_release, &["redis"])?;
     write_fake_frankenphp(&new_release.join("bin/frankenphp"))?;
@@ -3259,7 +3259,7 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
     assert_project_error(&paths, &project.project.id, &validation_error)?;
 
     // A valid config waiting to be applied still runs on the persisted runtime.
-    fs::write_sensitive_file(&project.project.config_path, "serve: false\n")?;
+    write_fixture(&project.project.config_path, "serve: false\n")?;
     let plan = build_runtime_plan(&paths)?;
     let [worker] = plan.workers.as_slice() else {
         bail!("expected a single worker for the persisted PHP runtime");
@@ -3274,7 +3274,7 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
         Some(php_track_defaults(&paths, "8.4")?.conf_dir().as_str()),
     );
 
-    fs::write_sensitive_file(
+    write_fixture(
         &release.join("share/pv/php-extensions.json"),
         "invalid JSON",
     )?;
@@ -3379,7 +3379,7 @@ root: public
     let worker_fragment = fs::read_to_string(&worker_fragment_path)?;
 
     write_failing_config_validator(&fake_frankenphp)?;
-    fs::write_sensitive_file(
+    write_fixture(
         &project_root.join("pv.yml"),
         r#"php: "8.4"
 root: .
@@ -3676,7 +3676,7 @@ async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<(
         };
 
         let validation_error = if peer_track == "8.4" {
-            fs::write_sensitive_file(&parent_record.config_path, "php: [\n")?;
+            write_fixture(&parent_record.config_path, "php: [\n")?;
             project_config_error(&parent)?
         } else {
             write_malformed_project_env(&parent)?
@@ -3694,7 +3694,7 @@ async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<(
         assert_project_error(&paths, &parent_record.id, &validation_error)?;
 
         fs::remove_file_if_exists(&parent.join(".env"))?;
-        fs::write_sensitive_file(&parent_record.config_path, parent_config)?;
+        write_fixture(&parent_record.config_path, parent_config)?;
         reconcile_gateway_runtimes(&paths, &listeners).await?;
         assert_routes(Some("new.test"), Some("old.test"), Some("next.test"))?;
 
@@ -3714,7 +3714,7 @@ async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<(
 
         // Retire a stale route even when no Project claims the released hostname.
         link_project_record(&paths, &parent, "unclaimed.test", Some("8.4"))?;
-        fs::write_sensitive_file(&parent_record.config_path, "php: [\n")?;
+        write_fixture(&parent_record.config_path, "php: [\n")?;
         let validation_error = project_config_error(&parent)?;
         reconcile_gateway_runtimes(&paths, &listeners).await?;
         assert_routes(None, Some("old.test"), Some("next.test"))?;
@@ -3806,7 +3806,7 @@ async fn hostname_takeover_recovers_worker_sites_after_gateway_rejection() -> Re
         link_project_record(&paths, &peer, "old.test", Some("8.4"))?;
         link_project_record(&paths, &claimant, "worker-only.test", Some("8.4"))?;
         let validation_error = if let Some(config_change) = config_change {
-            fs::write_sensitive_file(&peer_record.config_path, config_change)?;
+            write_fixture(&peer_record.config_path, config_change)?;
             let validation_error = if malformed_env {
                 Some(write_malformed_project_env(&peer)?)
             } else if !pending_disable {
@@ -3895,7 +3895,7 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
     let original = fs::read_to_string(&fragment_path)?;
     assert_eq!(original.lines().next(), Some("proxy.test {"));
 
-    fs::write_sensitive_file(&proxy.join("pv.yml"), "proxy: 0\n")?;
+    write_fixture(&proxy.join("pv.yml"), "proxy: 0\n")?;
     let validation_error = project_config_error(&proxy)?;
     reconcile_gateway_runtimes(&paths, &listeners).await?;
     assert_eq!(fs::read_to_string(&fragment_path)?, original);
@@ -3906,13 +3906,13 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
     assert!(!fragment_path.exists());
     assert_project_error(&paths, &project_id, &validation_error)?;
 
-    fs::write_sensitive_file(&proxy.join("pv.yml"), &format!("proxy: {port}\n"))?;
+    write_fixture(&proxy.join("pv.yml"), &format!("proxy: {port}\n"))?;
     reconcile_gateway_runtimes(&paths, &listeners).await?;
     assert_eq!(
         fs::read_to_string(&fragment_path)?.lines().next(),
         Some("new-proxy.test {")
     );
-    fs::write_sensitive_file(
+    write_fixture(
         &proxy.join("pv.yml"),
         &format!("serve: false\nproxy: {port}\n"),
     )?;
@@ -3966,7 +3966,7 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
 
     stop_recorded_runtime_preserving_files(&paths, &paths.gateway_runtime_metadata()).await?;
     link_project_record(&paths, &previous, "renamed.test", Some("8.4"))?;
-    fs::write_sensitive_file(&previous_record.config_path, "php: [\n")?;
+    write_fixture(&previous_record.config_path, "php: [\n")?;
     let validation_error = project_config_error(&previous)?;
     let peer_error = write_malformed_project_env(&peer)?;
     link_project_record(&paths, &claimant, "old.test", Some("8.5"))?;
@@ -4026,7 +4026,7 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
 }
 
 fn write_malformed_project_env(root: &Utf8Path) -> Result<String> {
-    fs::write_sensitive_file(&root.join(".env"), "# >>> PV MANAGED\n")?;
+    write_fixture(&root.join(".env"), "# >>> PV MANAGED\n")?;
     Ok(DaemonError::from(ConfigError::MalformedManagedEnvBlock {
         reason: "start marker without end marker",
     })
@@ -4119,7 +4119,7 @@ fn write_saved_php_fragments(
         .as_deref()
         .context("missing Project hostname")?;
     let filename = format!("{}.Caddyfile", project.id);
-    fs::write_sensitive_file(
+    write_fixture(
         &paths.gateway_projects_config_dir().join(&filename),
         &render_gateway_project_config(&GatewayProjectRoute {
             id: project.id.clone(),
@@ -4129,7 +4129,7 @@ fn write_saved_php_fragments(
             access_log_path: paths.gateway_access_log(),
         })?,
     )?;
-    fs::write_sensitive_file(
+    write_fixture(
         &paths.worker_projects_config_dir(runtime_key).join(filename),
         &render_php_worker_project_config(
             &PhpWorkerProject {
@@ -4303,7 +4303,7 @@ async fn gateway_reconciliation_confirms_reverted_desired_config_without_reload(
     let mut metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
     metadata["desired_config_fingerprint"] = json!("sha256:v1:unapplied");
-    fs::write_sensitive_file(
+    write_fixture(
         &paths.gateway_runtime_metadata(),
         &serde_json::to_string(&metadata)?,
     )?;
@@ -4532,7 +4532,7 @@ async fn runtime_plan_preserves_served_project_while_resource_only_transition_is
         .project;
     seed_stable_runtime_plan_ports(&mut database, &["8.4"])?;
     drop(database);
-    fs::write_sensitive_file(&project_root.join("pv.yml"), "serve: false\nphp: \"8.4\"\n")?;
+    write_fixture(&project_root.join("pv.yml"), "serve: false\nphp: \"8.4\"\n")?;
 
     let plan = build_runtime_plan(&paths)?;
     let planned_project = plan
@@ -4759,7 +4759,7 @@ async fn runtime_plan_uses_project_root_not_original_or_config_path() -> Result<
 root: public
 "#,
     )?;
-    fs::write_sensitive_file(
+    write_fixture(
         &stored_config_path,
         r#"php: "8.3"
 root: other-public
@@ -4796,7 +4796,7 @@ async fn gateway_config_validation_failure_preserves_active_config_and_cleans_ca
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut runtime_guard = GatewayRuntimeGuard::standard(paths.clone())?;
     fs::ensure_layout(&paths)?;
-    fs::write_sensitive_file(&paths.gateway_root_config(), "previous config\n")?;
+    write_fixture(&paths.gateway_root_config(), "previous config\n")?;
     let mut candidate_path = None;
 
     let result = promote_validated_config_for_test(
@@ -4833,7 +4833,7 @@ async fn frankenphp_config_validation_reports_process_failures() -> Result<()> {
     let tempdir = tempdir()?;
     let validator = write_failing_validator(&tempdir.path().join("validator"))?;
     let config_path = tempdir.path().join("Caddyfile");
-    fs::write_sensitive_file(&config_path, "invalid config\n")?;
+    write_fixture(&config_path, "invalid config\n")?;
 
     let result = validate_config(
         &CaddyCliCommand::frankenphp(validator),
@@ -4935,7 +4935,7 @@ async fn frankenphp_config_validation_receives_xdg_environment() -> Result<()> {
     let observed_data_home = tempdir.path().join("observed-data-home");
     let observed_phprc = tempdir.path().join("observed-phprc");
     let observed_scan_dir = tempdir.path().join("observed-scan-dir");
-    fs::write_sensitive_file(
+    write_fixture(
         &validator,
         &format!(
             r#"#!/bin/sh
@@ -4953,7 +4953,7 @@ exit 0
         ),
     )?;
     set_executable(&validator)?;
-    fs::write_sensitive_file(&config_path, "{}\n")?;
+    write_fixture(&config_path, "{}\n")?;
     let private_environment = BTreeMap::from([
         (
             "XDG_CONFIG_HOME".to_owned(),
@@ -5020,7 +5020,7 @@ async fn gateway_config_validation_strips_parent_php_ini_env_inner() -> Result<(
     let config_path = root.join("Caddyfile");
     let observed_phprc = root.join("observed-phprc");
     let observed_scan_dir = root.join("observed-scan-dir");
-    fs::write_sensitive_file(
+    write_fixture(
         &validator,
         &format!(
             r#"#!/bin/sh
@@ -5034,7 +5034,7 @@ exit 0
         ),
     )?;
     set_executable(&validator)?;
-    fs::write_sensitive_file(&config_path, "{}\n")?;
+    write_fixture(&config_path, "{}\n")?;
     let command = CaddyCliCommand::caddy(&validator);
     let paths = PvPaths::for_home(root.join("home"));
     let mut runtime_guard = GatewayRuntimeGuard::standard(paths.clone())?;
@@ -5070,7 +5070,7 @@ async fn worker_config_validation_keeps_private_php_ini_env_after_parent_removal
     let config_path = root.join("Caddyfile");
     let observed_phprc = root.join("observed-phprc");
     let observed_scan_dir = root.join("observed-scan-dir");
-    fs::write_sensitive_file(
+    write_fixture(
         &validator,
         &format!(
             r#"#!/bin/sh
@@ -5084,7 +5084,7 @@ exit 0
         ),
     )?;
     set_executable(&validator)?;
-    fs::write_sensitive_file(&config_path, "{}\n")?;
+    write_fixture(&config_path, "{}\n")?;
     let command = CaddyCliCommand::frankenphp(&validator);
     let paths = PvPaths::for_home(root.join("home"));
     let mut runtime_guard = GatewayRuntimeGuard::standard(paths.clone())?;
@@ -5111,8 +5111,8 @@ exit 0
 }
 
 fn create_project(project_root: &Utf8Path, config_source: &str) -> Result<()> {
-    fs::write_sensitive_file(&project_root.join("public/index.php"), "<?php\n")?;
-    fs::write_sensitive_file(&project_root.join("pv.yml"), config_source)?;
+    write_fixture(&project_root.join("public/index.php"), "<?php\n")?;
+    write_fixture(&project_root.join("pv.yml"), config_source)?;
 
     Ok(())
 }
@@ -5135,7 +5135,7 @@ fn create_project_without_config(project_root: &Utf8Path, public_directory: bool
     } else {
         project_root.join("index.php")
     };
-    fs::write_sensitive_file(&index_path, "<?php\n")?;
+    write_fixture(&index_path, "<?php\n")?;
 
     Ok(())
 }
@@ -5151,7 +5151,7 @@ fn php_worker_plan(runtime_key: &str) -> daemon::gateway::PhpWorkerRuntimePlan {
 }
 
 fn write_failing_validator(path: &Utf8Path) -> Result<camino::Utf8PathBuf> {
-    fs::write_sensitive_file(
+    write_fixture(
         path,
         "#!/bin/sh\necho validator stdout\necho validator stderr >&2\nexit 42\n",
     )?;
@@ -5161,7 +5161,7 @@ fn write_failing_validator(path: &Utf8Path) -> Result<camino::Utf8PathBuf> {
 }
 
 fn write_failing_config_validator(path: &Utf8Path) -> Result<()> {
-    fs::write_sensitive_file(
+    write_fixture(
         path,
         r#"#!/bin/sh
 set -eu
@@ -5180,7 +5180,7 @@ exit 2
 }
 
 fn write_hanging_frankenphp_validator(path: &Utf8Path, child_pid_path: &Utf8Path) -> Result<()> {
-    fs::write_sensitive_file(
+    write_fixture(
         path,
         &format!(
             r#"#!/bin/sh
@@ -5246,7 +5246,7 @@ async fn release_fast_exit_runtime(metadata_path: &Utf8Path, go: &Utf8Path) -> R
         if let Ok(metadata) = fs::read_to_string(metadata_path)
             && serde_json::from_str::<Value>(&metadata)?["replacement_required"] == true
         {
-            fs::write_sensitive_file(go, "")?;
+            write_fixture(go, "")?;
             return Ok(());
         }
         clock::poll(Duration::from_millis(5)).await;
@@ -5255,7 +5255,7 @@ async fn release_fast_exit_runtime(metadata_path: &Utf8Path, go: &Utf8Path) -> R
 
 /// Writes a runtime that exits once `go` exists; see [`release_fast_exit_runtime`].
 fn write_fast_exit_runtime(path: &Utf8Path, go: &Utf8Path) -> Result<()> {
-    fs::write_sensitive_file(
+    write_fixture(
         path,
         &format!(
             r#"#!/bin/sh
@@ -5431,10 +5431,10 @@ fn seed_installed_php_with_extensions(
     let metadata = extension_metadata(extensions, directory)?;
     let mut database = Database::open(paths)?;
 
-    fs::write_sensitive_file(&release.join("bin/php"), "#!/bin/sh\n")?;
-    fs::write_sensitive_file(&release.join("share/pv/php-extensions.json"), &metadata)?;
+    write_fixture(&release.join("bin/php"), "#!/bin/sh\n")?;
+    write_fixture(&release.join("share/pv/php-extensions.json"), &metadata)?;
     for extension in extensions {
-        fs::write_sensitive_file(&release.join(format!("{directory}/{extension}.so")), "")?;
+        write_fixture(&release.join(format!("{directory}/{extension}.so")), "")?;
     }
     database.record_managed_resource_track_installed("php", track, "8.4.8-pv1", &release)?;
 
@@ -5451,10 +5451,10 @@ fn seed_installed_frankenphp_with_extensions(
     let metadata = extension_metadata(extensions, directory)?;
     let mut database = Database::open(paths)?;
 
-    fs::write_sensitive_file(&release.join("bin/frankenphp"), "#!/bin/sh\n")?;
-    fs::write_sensitive_file(&release.join("share/pv/php-extensions.json"), &metadata)?;
+    write_fixture(&release.join("bin/frankenphp"), "#!/bin/sh\n")?;
+    write_fixture(&release.join("share/pv/php-extensions.json"), &metadata)?;
     for extension in extensions {
-        fs::write_sensitive_file(&release.join(format!("{directory}/{extension}.so")), "")?;
+        write_fixture(&release.join(format!("{directory}/{extension}.so")), "")?;
     }
     database.record_managed_resource_track_installed("frankenphp", track, "8.4.8-pv1", release)?;
 
@@ -5481,21 +5481,13 @@ fn seed_runtime_ports(
     database: &mut Database,
     php_workers: &[(&str, u16)],
 ) -> Result<()> {
-    seed_gateway_test_tls(paths)?;
+    pv_fake::seed_local_ca(paths)?;
     for (php_track, port) in php_workers {
         database.assign_port(
             PortRequest::php_worker(*php_track, *port, *port, *port),
             |_port| true,
         )?;
     }
-
-    Ok(())
-}
-
-fn seed_gateway_test_tls(paths: &PvPaths) -> Result<()> {
-    let local_ca = platform::generate_local_ca()?;
-    fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
 
     Ok(())
 }
@@ -5728,7 +5720,7 @@ fn process_is_alive(pid: u32) -> Result<bool> {
 }
 
 fn seed_php_manifest(paths: &PvPaths, default_track: &str) -> Result<()> {
-    fs::write_sensitive_file(
+    write_fixture(
         &paths.downloads().join("manifest.json"),
         &json!({
             "schema_version": 1,
@@ -5909,7 +5901,7 @@ async fn targeted_inspection_promotes_only_recoverable_uncertainty() -> Result<(
         let gateway_loads = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
         let worker_loads = fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len();
 
-        fs::write_sensitive_file(&project_root.join("pv.yml"), "php: [\n")?;
+        write_fixture(&project_root.join("pv.yml"), "php: [\n")?;
         let invalid =
             reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id)
                 .await;

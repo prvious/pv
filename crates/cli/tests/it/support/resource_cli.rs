@@ -13,7 +13,7 @@ use state::{
     RuntimeSubject, fs,
 };
 
-const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
+pub(crate) const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResourceCliSpec {
@@ -346,11 +346,11 @@ impl ScriptedClient {
         self
     }
 
-    fn text_request_count(&self) -> usize {
+    pub(crate) fn text_request_count(&self) -> usize {
         self.text_request_count.get()
     }
 
-    fn byte_request_count(&self) -> usize {
+    pub(crate) fn byte_request_count(&self) -> usize {
         self.byte_request_count.get()
     }
 }

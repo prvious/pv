@@ -12,10 +12,12 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 camino = { workspace = true }
+camino-tempfile = { workspace = true }
 futures-util = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true }
+notify = { workspace = true }
 pgwire = { workspace = true }
 platform = { path = "../platform" }
 rcgen = { workspace = true }
@@ -34,7 +36,6 @@ tokio-rustls = { workspace = true }
 rustix = { workspace = true, features = ["pipe"] }
 
 [dev-dependencies]
-camino-tempfile = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }
 
 [target.'cfg(unix)'.dev-dependencies]

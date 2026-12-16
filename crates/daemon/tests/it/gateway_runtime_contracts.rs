@@ -24,7 +24,7 @@ use daemon::{
 };
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
-use pv_fake::Persona;
+use pv_fake::{Persona, real_artifact_manifest_url};
 use resources::{
     ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
     php_adapter,
@@ -104,7 +104,7 @@ async fn real_frankenphp_satisfies_the_worker_contract() -> Result<()> {
 /// Start PV's rendered config with inherited listeners, then load a Project and check that
 /// the Gateway still serves its identity routes without opening Caddy's default ports.
 async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> {
-    seed_local_ca(paths)?;
+    pv_fake::seed_local_ca(paths)?;
     let [
         http_port,
         https_port,
@@ -308,14 +308,6 @@ fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
     Ok((tempdir, paths))
 }
 
-fn seed_local_ca(paths: &PvPaths) -> Result<()> {
-    let local_ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
-
-    Ok(())
-}
-
 /// Adds `options` to the rendered global options block.
 fn with_test_global_options(config: &str, options: &[String]) -> Result<String> {
     let Some(global_options) = config.strip_prefix("{\n") else {
@@ -332,19 +324,4 @@ fn with_test_global_options(config: &str, options: &[String]) -> Result<String> 
 fn runtime_log(path: &Utf8Path) -> String {
     let log = state::fs::read_to_string(path).unwrap_or_default();
     format!("runtime log {path}:\n{log}")
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact contracts use environment variables as an explicit opt-in gate"
-)]
-fn real_artifact_manifest_url() -> Result<Option<String>> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
-        return Ok(None);
-    }
-
-    match std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL") {
-        Ok(url) => Ok(Some(url)),
-        Err(error) => bail!("PV_E2E_ARTIFACT_MANIFEST_URL is required: {error}"),
-    }
 }

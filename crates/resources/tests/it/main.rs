@@ -4,6 +4,7 @@
 
 mod artifact_cache_download;
 mod artifact_install;
+mod download;
 mod managed_resource_commands;
 mod manifest_foundation;
 mod php_defaults;

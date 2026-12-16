@@ -1,29 +1,21 @@
-use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use futures_util::StreamExt;
 use platform::clock::real;
-use protocol::{
-    DaemonCommand, DaemonRequest, DaemonResponse, PROTOCOL_VERSION, ResponseStatus, write_line,
-};
+use pv_fake::real_artifact_manifest_url;
 use resources::{
     ArtifactManifestCache, ManagedResourceCommands, ResourceAdapter, RuntimeArtifactAdapter,
     TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter,
     mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };
-use serde_json::Value;
 use state::{
     Database, LinkProjectInput, ProjectRecord, PvPaths, ResourceAllocationStatus,
     RuntimeObservedStatus, RuntimeSubject,
 };
-use tokio::net::UnixStream;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(600);
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-const EVENT_TIMEOUT: Duration = Duration::from_secs(180);
 const SETUP_DEFAULTS: &[SetupDefault] = &[
     SetupDefault {
         resource: "composer",
@@ -143,11 +135,10 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
         &client,
     )?;
     let rustfs = commands.install(&rustfs_adapter()?, setup_track_selector("rustfs")?, &client)?;
-    let composer = if TargetPlatform::current()? != TargetPlatform::DarwinAmd64 {
-        Some(commands.install_composer_with_php_pair(setup_track_selector("php")?, &client)?)
-    } else {
-        None
-    };
+    let with_composer = TargetPlatform::current()? != TargetPlatform::DarwinAmd64;
+    if with_composer {
+        commands.install_composer_with_php_pair(setup_track_selector("php")?, &client)?;
+    }
 
     let project = link_resource_matrix_project(
         &paths,
@@ -158,14 +149,14 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
         mailpit.track().as_str(),
         rustfs.track().as_str(),
     )?;
-    seed_local_ca(&paths)?;
+    pv_fake::seed_local_ca(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
+    pv_fake::file_events::wait_for_file_events_before_now().await?;
+    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::test_host()?).await?;
     let result = real::timeout(TEST_TIMEOUT, async {
         run_reconciliation_job(&paths, &format!("project:{}", project.id)).await?;
         assert_resource_matrix_evidence(&paths, &project)?;
-        if composer.is_some() {
+        if with_composer {
             run_composer_shim(&paths).await?;
         }
         Ok::<(), anyhow::Error>(())
@@ -181,11 +172,12 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
   APP_URL: "${url}"
 "#,
         )?;
-        await_cleanup_reconciliation(run_reconciliation_job(
-            &paths,
-            &format!("project:{}", project.id),
-        ))
-        .await?;
+        real::timeout(
+            TEST_TIMEOUT,
+            run_reconciliation_job(&paths, &format!("project:{}", project.id)),
+        )
+        .await
+        .context("cleanup reconciliation timed out")??;
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -200,13 +192,7 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
                 daemon_cleanup.map_err(anyhow::Error::from),
             ),
         ],
-    )?;
-
-    if let Some(composer) = composer {
-        assert_eq!(composer.composer().track().as_str(), "2");
-    }
-
-    Ok(())
+    )
 }
 
 fn preserve_primary_result_with_cleanup<const N: usize>(
@@ -234,46 +220,6 @@ fn cleanup_failure_context<const N: usize>(
     } else {
         Some(format!("cleanup also failed:\n{}", failures.join("\n")))
     }
-}
-
-async fn await_cleanup_reconciliation(
-    reconciliation: impl Future<Output = Result<String>>,
-) -> Result<()> {
-    await_cleanup_reconciliation_with_timeout(reconciliation, TEST_TIMEOUT).await
-}
-
-async fn await_cleanup_reconciliation_with_timeout(
-    reconciliation: impl Future<Output = Result<String>>,
-    duration: Duration,
-) -> Result<()> {
-    real::timeout(duration, reconciliation)
-        .await
-        .context("cleanup reconciliation timed out")??;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact E2E uses environment variables as an explicit opt-in gate"
-)]
-fn real_artifact_manifest_url() -> Result<Option<String>> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
-        return Ok(None);
-    }
-
-    match std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL") {
-        Ok(url) => Ok(Some(url)),
-        Err(error) => bail!("PV_E2E_ARTIFACT_MANIFEST_URL is required: {error}"),
-    }
-}
-
-fn seed_local_ca(paths: &PvPaths) -> Result<()> {
-    let local_ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
-
-    Ok(())
 }
 
 fn skip_unstable_darwin_amd64_default(default: &SetupDefault, target: TargetPlatform) -> bool {
@@ -457,77 +403,12 @@ fn assert_ready_allocations(
     Ok(())
 }
 
-async fn run_reconciliation_job(paths: &PvPaths, scope: &str) -> Result<String> {
-    let stream = UnixStream::connect(paths.daemon_socket()).await?;
-    let mut transport = protocol::transport(stream);
-    let request = DaemonRequest {
-        protocol_version: PROTOCOL_VERSION,
-        command: DaemonCommand::RunJob {
-            kind: "reconcile".to_string(),
-            scope: scope.to_string(),
-        },
-    };
-
-    write_line(&mut transport, &request).await?;
-    let response = read_response(&mut transport).await?;
-    if response.status() != ResponseStatus::Accepted {
-        bail!("daemon rejected reconciliation: {}", response.message());
-    }
-    let Some(job_id) = response.job_id() else {
-        bail!("daemon accepted reconciliation without a job id");
-    };
-    let job_id = job_id.to_string();
-
-    loop {
-        let Some(line_result) = real::timeout(EVENT_TIMEOUT, transport.next()).await? else {
-            bail!("daemon closed before completing job `{job_id}`");
-        };
-        let line = line_result?;
-        if let Some(summary) = parse_job_event(&line, &job_id)? {
-            return Ok(summary);
-        }
-    }
-}
-
-async fn read_response(
-    transport: &mut protocol::DaemonTransport<UnixStream>,
-) -> Result<DaemonResponse> {
-    let Some(line_result) = real::timeout(RESPONSE_TIMEOUT, transport.next()).await? else {
-        bail!("daemon closed before sending a response");
-    };
-    let line = line_result?;
-
-    Ok(serde_json::from_str(&line)?)
-}
-
-fn parse_job_event(line: &str, expected_job_id: &str) -> Result<Option<String>> {
-    let value = serde_json::from_str::<Value>(line)?;
-    let Some(line_type) = value.get("type").and_then(Value::as_str) else {
-        bail!("daemon sent event without a type: {line}");
-    };
-    let Some(job_id) = value.get("job_id").and_then(Value::as_str) else {
-        bail!("daemon sent job event without a job_id: {line}");
-    };
-    if job_id != expected_job_id {
-        bail!("daemon sent event for job `{job_id}` while waiting for `{expected_job_id}`");
-    }
-
-    match line_type {
-        "job_started" | "progress" | "log" => Ok(None),
-        "job_completed" => {
-            let Some(summary) = value.get("summary").and_then(Value::as_str) else {
-                bail!("daemon sent job_completed without a summary: {line}");
-            };
-            Ok(Some(summary.to_string()))
-        }
-        "job_failed" => {
-            let Some(error) = value.get("error").and_then(Value::as_str) else {
-                bail!("daemon sent job_failed without an error: {line}");
-            };
-            bail!("daemon job failed: {error}");
-        }
-        _ => bail!("daemon sent unexpected `{line_type}` line: {line}"),
-    }
+async fn run_reconciliation_job(paths: &PvPaths, scope: &str) -> Result<()> {
+    let paths = paths.clone();
+    let scope = scope.to_owned();
+    tokio::task::spawn_blocking(move || daemon::run_job_blocking(paths, "reconcile", &scope))
+        .await??;
+    Ok(())
 }
 
 #[expect(
@@ -535,19 +416,9 @@ fn parse_job_event(line: &str, expected_job_id: &str) -> Result<Option<String>> 
     reason = "ignored real-artifact E2E shells out to PV's CLI to exercise the Composer shim"
 )]
 async fn run_composer_shim(paths: &PvPaths) -> Result<()> {
-    let workspace_root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let output = tokio::process::Command::new("cargo")
-        .args([
-            "run",
-            "--quiet",
-            "-p",
-            "pv",
-            "--",
-            "shim:composer",
-            "--version",
-        ])
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_pv"))
+        .args(["shim:composer", "--version"])
         .env("HOME", paths.home())
-        .current_dir(workspace_root)
         .output()
         .await?;
 

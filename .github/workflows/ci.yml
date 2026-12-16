@@ -129,7 +129,8 @@ jobs:
 
       - name: Run tests
         id: tests
-        run: cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked
+        # Overlap tests waiting on subprocesses and filesystem updates.
+        run: cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked --test-threads 6
 
       - name: Export test recording
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}

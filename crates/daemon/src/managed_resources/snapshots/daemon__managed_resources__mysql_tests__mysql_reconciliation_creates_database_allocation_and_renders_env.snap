@@ -161,5 +161,4 @@ expression: snapshot
         "started_at": String("<timestamp>"),
         "track": String("8.0"),
     },
-    true,
 )

@@ -1,5 +1,6 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod daemon_fixture;
+pub(crate) mod php_cli;
 pub(crate) mod prompts;
 pub(crate) mod resource_cli;
 #[cfg(target_os = "macos")]

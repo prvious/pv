@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod artifact_fixture;
 pub mod caddy_admin;
 mod client;
 mod dns;

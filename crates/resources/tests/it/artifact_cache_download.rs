@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::io::{Error, Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -11,11 +9,12 @@ use insta::assert_debug_snapshot;
 use platform::clock;
 use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
-    DOWNLOAD_RETRY_BACKOFF, DownloadProgress, DownloadProgressEvent, ManifestArtifact,
-    ResourceHttpClient, ResourceName, ResourcesError, TargetPlatform, TrackName,
-    UreqResourceHttpClient,
+    DOWNLOAD_RETRY_BACKOFF, ManifestArtifact, ResourceHttpClient, ResourceName, ResourcesError,
+    TargetPlatform, TrackName, UreqResourceHttpClient,
 };
 use state::fs::read_dir_paths;
+
+use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
 #[test]
 fn manifest_cache_fetches_latest_and_falls_back_to_cached_manifest() -> Result<()> {
@@ -393,78 +392,6 @@ fn redis_artifact() -> Result<ManifestArtifact> {
     Ok(selected.artifact().clone())
 }
 
-#[derive(Debug)]
-struct ScriptedClient {
-    text_responses: RefCell<VecDeque<Result<String, ResourcesError>>>,
-    byte_responses: RefCell<VecDeque<Result<Vec<u8>, ResourcesError>>>,
-}
-
-impl ScriptedClient {
-    fn new() -> Self {
-        Self {
-            text_responses: RefCell::new(VecDeque::new()),
-            byte_responses: RefCell::new(VecDeque::new()),
-        }
-    }
-
-    fn with_text(self, text: &str) -> Self {
-        self.text_responses
-            .borrow_mut()
-            .push_back(Ok(text.to_string()));
-        self
-    }
-
-    fn with_bytes(self, bytes: &[u8]) -> Self {
-        self.byte_responses
-            .borrow_mut()
-            .push_back(Ok(bytes.to_vec()));
-        self
-    }
-
-    fn with_text_error(self, error: ResourcesError) -> Self {
-        self.text_responses.borrow_mut().push_back(Err(error));
-        self
-    }
-
-    fn with_download_error(self, error: ResourcesError) -> Self {
-        self.byte_responses.borrow_mut().push_back(Err(error));
-        self
-    }
-}
-
-impl ResourceHttpClient for ScriptedClient {
-    fn get_text(&self, url: &str) -> resources::Result<String> {
-        self.text_responses
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| {
-                Err(ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "no scripted text response".to_string(),
-                })
-            })
-    }
-
-    fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-        let bytes = self
-            .byte_responses
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| {
-                Err(ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "no scripted byte response".to_string(),
-                })
-            })?;
-        writer
-            .write_all(&bytes)
-            .map_err(|source| ResourcesError::DownloadWriteFailed {
-                url: url.to_string(),
-                reason: source.to_string(),
-            })
-    }
-}
-
 struct FailingWriter;
 
 impl Write for FailingWriter {
@@ -474,59 +401,6 @@ impl Write for FailingWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-#[derive(Default)]
-struct RecordingDownloadProgress {
-    events: RefCell<Vec<String>>,
-}
-
-impl RecordingDownloadProgress {
-    fn events(&self) -> Vec<String> {
-        self.events.borrow().clone()
-    }
-}
-
-impl DownloadProgress for RecordingDownloadProgress {
-    fn report(&self, event: DownloadProgressEvent<'_>) {
-        self.events.borrow_mut().push(match event {
-            DownloadProgressEvent::Started { artifact } => {
-                format!(
-                    "started {} {} {} total={}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    artifact.size()
-                )
-            }
-            DownloadProgressEvent::Advanced {
-                artifact,
-                downloaded_bytes,
-            } => {
-                format!(
-                    "advanced {} {} {} downloaded={}/{}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    downloaded_bytes,
-                    artifact.size()
-                )
-            }
-            DownloadProgressEvent::Finished {
-                artifact,
-                downloaded_bytes,
-            } => {
-                format!(
-                    "finished {} {} {} downloaded={}/{}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    downloaded_bytes,
-                    artifact.size()
-                )
-            }
-        });
     }
 }
 

@@ -117,7 +117,7 @@ fn config_renderers_reject_control_characters_in_path_tokens() {
 
 #[test]
 fn gateway_project_config_renderer_outputs_project_caddyfile() -> Result<()> {
-    let route = GatewayProjectRoute {
+    let mut route = GatewayProjectRoute {
         id: "project_acme".to_owned(),
         render_config: true,
         primary_hostname: "acme.test".to_owned(),
@@ -126,6 +126,11 @@ fn gateway_project_config_renderer_outputs_project_caddyfile() -> Result<()> {
     };
 
     assert_snapshot!(render_gateway_project_config(&route)?);
+    route.upstream = GatewayUpstream::Proxy(3000);
+    assert_snapshot!(
+        "gateway_proxy_project_caddyfile",
+        render_gateway_project_config(&route)?
+    );
 
     Ok(())
 }

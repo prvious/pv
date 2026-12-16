@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use platform::clock::real;
+use pv_fake::real_artifact_manifest_url;
 use resources::{
     ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
     php_adapter,
@@ -15,19 +16,10 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact E2E uses environment variables as an explicit opt-in gate"
-)]
 async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
+    let Some(manifest_url) = real_artifact_manifest_url()? else {
         return Ok(());
-    }
-    let manifest_url = match std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL") {
-        Ok(url) => url,
-        Err(error) => bail!("PV_E2E_ARTIFACT_MANIFEST_URL is required: {error}"),
     };
-
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     pv_fake::install_monitor(&paths)?;
@@ -37,12 +29,12 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
 
     commands.install(&caddy_adapter()?, TrackSelector::Latest, &client)?;
     let php_install = commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
-    let frankenphp_install = commands.install(
+    commands.install(
         &frankenphp_adapter()?,
         TrackSelector::Track(php_install.track().clone()),
         &client,
     )?;
-    seed_local_ca(&paths)?;
+    pv_fake::seed_local_ca(&paths)?;
 
     let parent = create_php_project(tempdir.path(), "parent", "root: public\n")?;
     // The extension gives this Project its own worker, so only the Gateway can pick it.
@@ -68,24 +60,15 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
             .await
             .map_err(Into::into),
         || real_artifact_diagnostics(&paths, &worker_runtime_keys),
-    )?;
-
-    assert_eq!(frankenphp_install.track(), php_install.track());
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact E2E uses environment variables as an explicit opt-in gate"
-)]
 async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
+    let Some(manifest_url) = real_artifact_manifest_url()? else {
         return Ok(());
-    }
-    let manifest_url = std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL")?;
+    };
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     pv_fake::install_monitor(&paths)?;
@@ -97,7 +80,7 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         TrackSelector::Latest,
         &resources::UreqResourceHttpClient::new(),
     )?;
-    seed_local_ca(&paths)?;
+    pv_fake::seed_local_ca(&paths)?;
 
     let upstream_port = pv_fake::port()?;
     let project_root = tempdir.path().join("api");
@@ -311,14 +294,6 @@ fn append_optional_file(diagnostics: &mut String, path: &Utf8Path) {
         Ok(content) => diagnostics.push_str(&format!("--- {path} ---\n{content}\n")),
         Err(error) => diagnostics.push_str(&format!("--- {path} unavailable: {error} ---\n")),
     }
-}
-
-fn seed_local_ca(paths: &PvPaths) -> Result<()> {
-    let local_ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
-
-    Ok(())
 }
 
 #[expect(

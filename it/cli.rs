@@ -49,6 +49,8 @@ use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput, 
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
 use support::{create_dir, create_laravel_init_fixture, run_pv_in, write_file};
 
+#[cfg(unix)]
+mod real_artifact_resource_matrix;
 mod support;
 
 #[derive(Debug)]

@@ -1,0 +1,25 @@
+---
+source: crates/daemon/tests/it/gateway_config.rs
+expression: render_gateway_project_config(&route)?
+---
+acme.test {
+    bind fd/4
+    log {
+        output file "/Users/alice/.pv/logs/gateway/access.log" {
+            roll_size 10MiB
+            roll_uncompressed
+            roll_keep 5
+            roll_keep_for 720h
+        }
+        format json
+    }
+    tls {
+        issuer internal {
+            ca local
+        }
+    }
+    reverse_proxy 127.0.0.1:3000
+    handle_errors 502 {
+        respond "PV could not reach http://127.0.0.1:3000. Start your app and check that it listens on this address." 502
+    }
+}

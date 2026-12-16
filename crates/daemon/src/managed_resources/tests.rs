@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Debug;
 use std::io::Write as _;
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
+use crate::artifact_fixture::{TestArtifact, manifest, write_stub};
 use crate::{
     DaemonError, ProcessSpec, ProcessSupervisor,
     jobs::{DaemonDownloadProgress, enqueue_reconciliation_job},
@@ -31,7 +31,7 @@ use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 use platform::loopback_tcp_port_available;
 use protocol::{DaemonResponse, ResponseStatus};
-use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona};
+use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
@@ -155,80 +155,60 @@ impl Drop for ManagedResourceFixtureGuard {
     }
 }
 
-const SETUP_DEFAULT_POSTGRES_SUPPORT_FILES: &[(&str, &str)] =
-    &[("bin/initdb", "#!/bin/sh\nexit 0\n")];
 const SETUP_DEFAULT_FIXTURES: &[SetupDefaultFixture] = &[
     SetupDefaultFixture {
         resource_name: "caddy",
         track: SETUP_DEFAULT_CADDY_TRACK,
         artifact_version: SETUP_DEFAULT_CADDY_ARTIFACT_VERSION,
-        archive_file_name: "caddy-2.11.4-pv1-any.tar.gz",
         executable_relative_path: "bin/caddy",
-        support_files: &[],
     },
     SetupDefaultFixture {
         resource_name: "composer",
         track: SETUP_DEFAULT_COMPOSER_TRACK,
         artifact_version: SETUP_DEFAULT_COMPOSER_ARTIFACT_VERSION,
-        archive_file_name: "composer-2.8.0-pv1-any.tar.gz",
         executable_relative_path: "composer.phar",
-        support_files: &[],
     },
     SetupDefaultFixture {
         resource_name: "frankenphp",
         track: SETUP_DEFAULT_PHP_TRACK,
         artifact_version: SETUP_DEFAULT_PHP_ARTIFACT_VERSION,
-        archive_file_name: "frankenphp-8.5.0-pv1-any.tar.gz",
         executable_relative_path: "bin/frankenphp",
-        support_files: &[],
     },
     SetupDefaultFixture {
         resource_name: "mailpit",
         track: SETUP_DEFAULT_MAILPIT_TRACK,
         artifact_version: SETUP_DEFAULT_MAILPIT_ARTIFACT_VERSION,
-        archive_file_name: "mailpit-1.27.0-pv1-any.tar.gz",
         executable_relative_path: "bin/mailpit",
-        support_files: &[],
     },
     SetupDefaultFixture {
         resource_name: "mysql",
         track: SETUP_DEFAULT_MYSQL_TRACK,
         artifact_version: SETUP_DEFAULT_MYSQL_ARTIFACT_VERSION,
-        archive_file_name: "mysql-8.4.0-pv1-any.tar.gz",
         executable_relative_path: "bin/mysqld",
-        support_files: &[],
     },
     SetupDefaultFixture {
         resource_name: "php",
         track: SETUP_DEFAULT_PHP_TRACK,
         artifact_version: SETUP_DEFAULT_PHP_ARTIFACT_VERSION,
-        archive_file_name: "php-8.5.0-pv1-any.tar.gz",
         executable_relative_path: "bin/php",
-        support_files: &[],
     },
     SetupDefaultFixture {
         resource_name: "postgres",
         track: SETUP_DEFAULT_POSTGRES_TRACK,
         artifact_version: SETUP_DEFAULT_POSTGRES_ARTIFACT_VERSION,
-        archive_file_name: "postgres-18.0-pv1-any.tar.gz",
         executable_relative_path: "bin/postgres",
-        support_files: SETUP_DEFAULT_POSTGRES_SUPPORT_FILES,
     },
     SetupDefaultFixture {
         resource_name: "redis",
         track: SETUP_DEFAULT_REDIS_TRACK,
         artifact_version: SETUP_DEFAULT_REDIS_ARTIFACT_VERSION,
-        archive_file_name: "redis-8.8.0-pv1-any.tar.gz",
         executable_relative_path: "bin/redis-server",
-        support_files: &[],
     },
     SetupDefaultFixture {
         resource_name: "rustfs",
         track: SETUP_DEFAULT_RUSTFS_TRACK,
         artifact_version: SETUP_DEFAULT_RUSTFS_ARTIFACT_VERSION,
-        archive_file_name: "rustfs-1.0.0-pv1-any.tar.gz",
         executable_relative_path: "bin/rustfs",
-        support_files: &[],
     },
 ];
 #[derive(Clone, Copy, Debug)]
@@ -236,9 +216,7 @@ struct SetupDefaultFixture {
     resource_name: &'static str,
     track: &'static str,
     artifact_version: &'static str,
-    archive_file_name: &'static str,
     executable_relative_path: &'static str,
-    support_files: &'static [(&'static str, &'static str)],
 }
 
 #[test]
@@ -507,9 +485,9 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
             .join("postgresql.conf");
         let old_config = state::fs::read_to_string(&data_config)?;
         let untouched_config = format!("{old_config}\n# PV must leave this alone until the stop\n");
-        state::fs::write_sensitive_file(&data_config, &untouched_config)?;
+        write_fixture(&data_config, &untouched_config)?;
         let incompatible_metadata = format!(r#"{{"pid":{original_pid},"name":[]}}"#);
-        state::fs::write_sensitive_file(&metadata, &incompatible_metadata)?;
+        write_fixture(&metadata, &incompatible_metadata)?;
         let assigned_ports = Database::open(&paths)?.assigned_ports()?;
 
         let monitor_dir = paths.monitor_dir(&format!("resources/postgres/{POSTGRES_TRACK}"));
@@ -667,7 +645,7 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
 
 fn write_postgres_lock(paths: &PvPaths, pid: u32, started_at: u64) -> Result<()> {
     let data_dir = paths.resource_data_dir("postgres", POSTGRES_TRACK);
-    state::fs::write_sensitive_file(
+    write_fixture(
         &data_dir.join("postmaster.pid"),
         &format!("{pid}\n{data_dir}\n{started_at}\n"),
     )?;
@@ -827,14 +805,14 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
         "pg_stat_statements.track = 'invalid'\n",
         "shared_preload_libraries = 'pg_stat_statements'\n",
     );
-    state::fs::write_sensitive_file(&config, edits)?;
+    write_fixture(&config, edits)?;
     crate::project_env::reconcile_project_env(&paths, &project.id).await?;
     assert_eq!(state::fs::read_to_string(&config)?, edits);
     assert_eq!(
         resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
         original_pid
     );
-    state::fs::write_sensitive_file(&auto_config, "max_locks_per_transaction = '9000'\n")?;
+    write_fixture(&auto_config, "max_locks_per_transaction = '9000'\n")?;
     let interrupted =
         database.start_job("restart", &format!("resource:postgres:{POSTGRES_TRACK}"))?;
     database.fail_running_jobs("daemon was interrupted before job completed")?;
@@ -849,9 +827,9 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     connect_postgres_admin(port).await?.close().await;
     assert_eq!(state::fs::read_to_string(&config)?, edits);
 
-    state::fs::write_sensitive_file(&auto_config, "")?;
+    write_fixture(&auto_config, "")?;
     let invalid_config = "max_locks_per_transaction = 3\n";
-    state::fs::write_sensitive_file(&config, invalid_config)?;
+    write_fixture(&config, invalid_config)?;
     let failed = postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await?;
     assert_eq!(database.unresolved_job_failures()?.len(), 1);
     let reconciled = postgres_job_events(&paths, &queue, "reconcile", POSTGRES_TRACK).await?;
@@ -996,7 +974,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
                 postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await
             })
             .await;
-            state::fs::write_sensitive_file(&monitor_clock.join("stop-grace"), "")?;
+            write_fixture(&monitor_clock.join("stop-grace"), "")?;
             duplicate?
         },
     );
@@ -1033,7 +1011,7 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
     // Reading a named pipe nobody writes to never finishes.
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     state::fs::delete_file(&config)?;
-    run_fixture_command("/usr/bin/mkfifo", &[config.as_str()])?;
+    make_fifo(&config)?;
     let clock = clock::install_fake_for_test();
     let queue = ReconciliationQueue::new();
 
@@ -1101,7 +1079,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
             .join(track)
             .join("releases/1.0.0-pv1");
         let gate = tempdir.path().join("start");
-        state::fs::write_sensitive_file(&gate, "")?;
+        write_fixture(&gate, "")?;
         let fake = pv_fake::install_with_settings(
             &release.join(executable),
             persona,
@@ -1162,7 +1140,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
                     job_events(&paths, &queue, "restart", &scope, Some(&catalog)).await
                 })
                 .await;
-                state::fs::write_sensitive_file(&gate, "")?;
+                write_fixture(&gate, "")?;
                 duplicate?
             },
         );
@@ -1723,8 +1701,8 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         DATABASE_URL: "${url}"
 "#,
     )?;
-    state::fs::write_sensitive_file(&broken.path.join(".env"), "EXISTING=broken\n")?;
-    state::fs::write_sensitive_file(&healthy.path.join(".env"), "EXISTING=healthy\n")?;
+    write_fixture(&broken.path.join(".env"), "EXISTING=broken\n")?;
+    write_fixture(&healthy.path.join(".env"), "EXISTING=healthy\n")?;
     let desired_resource = ProjectManagedResourceInput {
         resource_name: "mysql".to_owned(),
         track: FAKE_SQL_TRACK.to_owned(),
@@ -2919,7 +2897,7 @@ async fn rustfs_allocation_failure_preserves_project_env_and_records_failed_runt
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
-    state::fs::write_sensitive_file(&project.path.join(".env"), "EXISTING=value\n")?;
+    write_fixture(&project.path.join(".env"), "EXISTING=value\n")?;
     seed_auth_rejecting_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
@@ -3425,11 +3403,9 @@ mailpit:
     )?;
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     let dotenv_before = "USER_VALUE=preserved\n";
-    state::fs::write_sensitive_file(&project.path.join(".env"), dotenv_before)?;
+    write_fixture(&project.path.join(".env"), dotenv_before)?;
     let config_before = state::fs::read_to_string(&project.config_path)?;
-    let local_ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
+    let local_ca = pv_fake::seed_local_ca(&paths)?;
     write_expiring_project_certificate(&paths, &project, &local_ca)?;
     seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
@@ -4600,7 +4576,7 @@ fn link_project(
 ) -> Result<ProjectRecord> {
     let config_path = project_path.join("pv.yml");
 
-    state::fs::write_sensitive_file(&config_path, config_source)?;
+    write_fixture(&config_path, config_source)?;
 
     let mut database = Database::open(paths)?;
     let result = database.link_project(LinkProjectInput {
@@ -4677,7 +4653,7 @@ fn link_project_with_postgres_track(
 }
 
 fn write_project_config(project: &ProjectRecord, config_source: &str) -> Result<()> {
-    state::fs::write_sensitive_file(&project.config_path, config_source)?;
+    write_fixture(&project.config_path, config_source)?;
 
     Ok(())
 }
@@ -4706,11 +4682,11 @@ fn write_expiring_project_certificate(
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let certificate = params.signed_by(&key_pair, &issuer)?;
 
-    state::fs::write_sensitive_file(
+    write_fixture(
         &paths.project_tls_certificate(&project.id),
         &format!("{}{}", certificate.pem(), local_ca.certificate_pem),
     )?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         &paths.project_tls_private_key(&project.id),
         &key_pair.serialize_pem(),
     )?;
@@ -5019,29 +4995,16 @@ fn seed_setup_default_cached_fixture(
     fixtures: &[SetupDefaultFixture],
 ) -> Result<()> {
     pv_fake::install_monitor(paths)?;
-    let mut cached_fixtures = Vec::new();
-
+    let mut resources = Vec::new();
     for fixture in fixtures {
-        let archive_path = tempdir.join(fixture.archive_file_name);
-
-        create_setup_default_archive(tempdir, &archive_path, fixture)?;
-        let sha256 = sha256_file(&archive_path)?;
-        let cache_path = paths
-            .downloads()
-            .join(format!("{sha256}-{}", fixture.archive_file_name));
-
-        copy_file(&archive_path, &cache_path)?;
-        cached_fixtures.push(CachedSetupDefaultFixture {
-            fixture: *fixture,
-            sha256,
-            size: file_size(&cache_path)?,
-        });
+        let artifact = setup_default_artifact(tempdir, fixture)?;
+        artifact.cache(paths)?;
+        resources.push(artifact.resource);
     }
-
-    let manifest = setup_default_manifest(&cached_fixtures);
-
-    state::fs::write_sensitive_file(&paths.downloads().join("manifest.json"), &manifest)?;
-
+    write_fixture(
+        &paths.downloads().join("manifest.json"),
+        &manifest(&resources),
+    )?;
     Ok(())
 }
 
@@ -5049,119 +5012,32 @@ fn remote_setup_default_fixtures(
     tempdir: &Utf8Path,
     fixtures: &[SetupDefaultFixture],
 ) -> Result<(String, BTreeMap<String, Vec<u8>>)> {
-    let mut manifest_fixtures = Vec::new();
+    let mut resources = Vec::new();
     let mut archives = BTreeMap::new();
-
     for fixture in fixtures {
-        let archive_path = tempdir.join(format!("remote-{}", fixture.archive_file_name));
-        create_setup_default_archive(tempdir, &archive_path, fixture)?;
-        let bytes = read_fixture_bytes(&archive_path)?;
-        let sha256 = sha256_file(&archive_path)?;
-        manifest_fixtures.push(CachedSetupDefaultFixture {
-            fixture: *fixture,
-            sha256,
-            size: u64::try_from(bytes.len())?,
-        });
-        archives.insert(
-            format!(
-                "https://artifacts.example.test/{}",
-                fixture.archive_file_name
-            ),
-            bytes,
-        );
+        let artifact = setup_default_artifact(tempdir, fixture)?;
+        resources.push(artifact.resource);
+        archives.insert(artifact.url, artifact.archive);
     }
-
-    Ok((setup_default_manifest(&manifest_fixtures), archives))
+    Ok((manifest(&resources), archives))
 }
 
-#[derive(Clone, Debug)]
-struct CachedSetupDefaultFixture {
-    fixture: SetupDefaultFixture,
-    sha256: String,
-    size: u64,
-}
-
-fn create_setup_default_archive(
+fn setup_default_artifact(
     tempdir: &Utf8Path,
-    archive_path: &Utf8Path,
     fixture: &SetupDefaultFixture,
-) -> Result<()> {
-    let archive_parent = tempdir.join(format!("{}-setup-default-archive", fixture.resource_name));
-    let root_name = format!("{}-{}", fixture.resource_name, fixture.artifact_version);
-    let root = archive_parent.join(&root_name);
-    let executable = root.join(fixture.executable_relative_path);
-
-    state::fs::write_sensitive_file(&executable, setup_default_executable())?;
-    set_executable(&executable)?;
-    for (relative_path, content) in fixture.support_files {
-        state::fs::write_sensitive_file(&root.join(relative_path), content)?;
-    }
+) -> Result<TestArtifact> {
+    let root = tempdir.join(format!("{}-setup-default-archive", fixture.resource_name));
+    write_stub(&root.join(fixture.executable_relative_path))?;
     if fixture.resource_name == "postgres" {
+        write_fixture(&root.join("bin/initdb"), "#!/bin/sh\nexit 0\n")?;
         write_postgres_support_files(&root)?;
     }
-
-    create_archive(&archive_parent, archive_path, &root_name)
-}
-
-fn setup_default_manifest(fixtures: &[CachedSetupDefaultFixture]) -> String {
-    let resources = fixtures
-        .iter()
-        .map(setup_default_manifest_resource)
-        .collect::<Vec<_>>()
-        .join(",\n");
-
-    format!(
-        r#"{{
-  "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
-  "resources": [
-{resources}
-  ]
-}}
-"#
+    TestArtifact::from_directory(
+        fixture.resource_name,
+        fixture.track,
+        fixture.artifact_version,
+        &root,
     )
-}
-
-fn setup_default_manifest_resource(cached: &CachedSetupDefaultFixture) -> String {
-    let fixture = cached.fixture;
-    let upstream_version = fixture
-        .artifact_version
-        .rsplit_once("-pv")
-        .map_or(fixture.artifact_version, |(version, _)| version);
-
-    format!(
-        r#"    {{
-      "name": "{resource_name}",
-      "default_track": "{track}",
-      "tracks": [
-        {{
-          "name": "{track}",
-          "artifacts": [
-            {{
-              "artifact_version": "{artifact_version}",
-              "upstream_version": "{upstream_version}",
-              "pv_build_revision": "1",
-              "platform": "any",
-              "url": "https://artifacts.example.test/{archive_file_name}",
-              "sha256": "{sha256}",
-              "size": {size},
-              "published_at": "2026-06-08T00:00:00Z"
-            }}
-          ]
-        }}
-      ]
-    }}"#,
-        resource_name = fixture.resource_name,
-        track = fixture.track,
-        artifact_version = fixture.artifact_version,
-        archive_file_name = fixture.archive_file_name,
-        sha256 = cached.sha256,
-        size = cached.size,
-    )
-}
-
-fn setup_default_executable() -> &'static str {
-    "#!/bin/sh\nexit 0\n"
 }
 
 /// Installs a fake as the `bin/pv-fake-mailpit` that PV's fake Mailpit adapter starts.
@@ -5358,27 +5234,6 @@ fn seed_redis_runtime_port(paths: &PvPaths) -> Result<u16> {
     Ok(port)
 }
 
-fn create_archive(
-    archive_parent: &Utf8Path,
-    archive_path: &Utf8Path,
-    root_name: &str,
-) -> Result<()> {
-    run_fixture_command(
-        "/usr/bin/tar",
-        &[
-            "--use-compress-program",
-            "gzip -1",
-            "-cf",
-            archive_path.as_str(),
-            "-C",
-            archive_parent.as_str(),
-            root_name,
-        ],
-    )?;
-
-    Ok(())
-}
-
 /// The fakes and their scenario files, which an archive carries and PV extracts together.
 fn install_postgres_fakes(release_path: &Utf8Path, postgres: Persona) -> Result<InstalledFake> {
     pv_fake::install(&release_path.join("bin/initdb"), Persona::Initdb)?;
@@ -5386,10 +5241,10 @@ fn install_postgres_fakes(release_path: &Utf8Path, postgres: Persona) -> Result<
 }
 
 fn write_postgres_support_files(release_path: &Utf8Path) -> Result<()> {
-    state::fs::write_sensitive_file(&release_path.join("share/postgres.bki"), "postgres catalog")?;
+    write_fixture(&release_path.join("share/postgres.bki"), "postgres catalog")?;
     let target_platform = TargetPlatform::current()?;
     for library in target_platform.openssl_library_names() {
-        state::fs::write_sensitive_file(
+        write_fixture(
             &release_path.join("lib").join(library),
             "postgres pv2 support file",
         )?;
@@ -5402,7 +5257,7 @@ fn write_postgres_support_files(release_path: &Utf8Path) -> Result<()> {
             ),
             format!("share/extension/{library}.control"),
         ] {
-            state::fs::write_sensitive_file(
+            write_fixture(
                 &release_path.join(relative_path),
                 "postgres pv2 support file",
             )?;
@@ -6031,73 +5886,17 @@ fn path_exists(path: &Utf8Path) -> Result<bool> {
     }
 }
 
-fn sha256_file(path: &Utf8Path) -> Result<String> {
-    let output = run_fixture_command("/usr/bin/shasum", &["-a", "256", path.as_str()])?;
-    let text = String::from_utf8(output)?;
-    let Some((sha256, _path)) = text.split_once(' ') else {
-        bail!("shasum output did not include a sha256 digest");
-    };
-
-    Ok(sha256.to_string())
-}
-
 #[expect(
     clippy::disallowed_types,
-    reason = "daemon runtime tests shell out to build archive fixtures without extra dev-dependencies"
+    reason = "the restart test needs a pipe with no writer to stall the config check"
 )]
-fn run_fixture_command(program: &str, args: &[&str]) -> Result<Vec<u8>> {
-    let output = std::process::Command::new(program)
-        .env("COPYFILE_DISABLE", "1")
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        bail!(
-            "fixture command `{program}` failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+fn make_fifo(path: &Utf8Path) -> Result<()> {
+    let status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(path)
+        .status()?;
+    if !status.success() {
+        bail!("mkfifo failed for {path}: {status}");
     }
-
-    Ok(output.stdout)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon runtime tests seed cached artifact fixtures directly"
-)]
-fn copy_file(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::copy(from, to)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon runtime tests read generated artifact archives into scripted clients"
-)]
-fn read_fixture_bytes(path: &Utf8Path) -> Result<Vec<u8>> {
-    Ok(std::fs::read(path)?)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon runtime tests read fixture archive metadata for manifest size"
-)]
-fn file_size(path: &Utf8Path) -> Result<u64> {
-    Ok(std::fs::metadata(path)?.len())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon runtime tests set fixture executable bits directly"
-)]
-fn set_executable(path: &Utf8Path) -> Result<()> {
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions)?;
-
     Ok(())
 }
 

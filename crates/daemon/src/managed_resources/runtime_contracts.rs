@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::future;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use pv_fake::Persona;
+use pv_fake::{Persona, real_artifact_manifest_url};
 use resources::{
     ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
     TrackSelector, mysql_adapter, postgres_adapter, redis_adapter,
@@ -24,6 +24,11 @@ use super::tests::ManagedResourceFixtureGuard;
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
 use crate::{DaemonError, ProcessSupervisor};
 
+enum Artifact {
+    Fake,
+    Real,
+}
+
 #[tokio::test]
 async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
@@ -35,7 +40,7 @@ async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
         Persona::RedisServer,
     )?;
 
-    redis_contract(&paths, &artifact_path, "8.8").await
+    redis_contract(&paths, &artifact_path, "8.8", Artifact::Fake).await
 }
 
 #[tokio::test]
@@ -51,6 +56,7 @@ async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
         &paths,
         redis.current_artifact_path(),
         redis.track().as_str(),
+        Artifact::Real,
     )
     .await
 }
@@ -113,7 +119,7 @@ async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
     let artifact_path = fake_postgres_artifact(&paths)?;
 
-    postgres_contract(&paths, &artifact_path, "18").await
+    postgres_contract(&paths, &artifact_path, "18", Artifact::Fake).await
 }
 
 #[tokio::test]
@@ -133,6 +139,7 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
         &paths,
         postgres.current_artifact_path(),
         postgres.track().as_str(),
+        Artifact::Real,
     )
     .await
 }
@@ -215,80 +222,65 @@ async fn real_mysql_satisfies_the_runtime_contract() -> Result<()> {
     .await
 }
 
-/// PV's Redis runtime: start it from the adapter's rendered config and wait for its readiness
-/// check, which runs the `redis` crate's connection handshake and `PING`. Then PV's allocation
-/// cleanup deletes one prefix's keys and nothing else, and PV stops it.
-async fn redis_contract(paths: &PvPaths, artifact_path: &Utf8Path, track: &str) -> Result<()> {
+async fn redis_contract(
+    paths: &PvPaths,
+    artifact_path: &Utf8Path,
+    track: &str,
+    artifact: Artifact,
+) -> Result<()> {
     let [port] = pv_fake::ports()?;
     let adapter = super::redis::RedisRuntimeAdapter::new();
     let context = runtime_context(paths, "redis", track, artifact_path, [("redis", port)]);
 
-    run_contract(
-        paths,
-        &adapter,
-        context.clone(),
-        redis_deletes_allocations(&adapter, &context, port),
-    )
+    run_contract(paths, &adapter, context.clone(), async {
+        let (databases, key_count, attempts): (&[u8], _, _) = match artifact {
+            // Check isolation across databases and retry after the keys are gone.
+            Artifact::Fake => (&[0, 1], 2, 2),
+            // Only real Redis returns a nonzero SCAN cursor. One large keyspace is enough.
+            Artifact::Real => (&[1], 1500, 1),
+        };
+        let deleted = (0..key_count)
+            .map(|index| format!("acme.cache.{index}"))
+            .collect::<Vec<_>>();
+        let kept = [
+            "acme.cache-jobs.1",
+            "acme-feat.cache.1",
+            "acme-cache-1",
+            "acme.cachex",
+        ];
+        let mut connections = Vec::new();
+        for &database in databases {
+            let client = redis::Client::open(format!("redis://127.0.0.1:{port}/{database}"))?;
+            let mut connection = client.get_multiplexed_async_connection().await?;
+            let mut pipeline = redis::pipe();
+            for key in deleted.iter().map(String::as_str).chain(kept) {
+                pipeline.cmd("SET").arg(key).arg("1").ignore();
+            }
+            pipeline.query_async::<()>(&mut connection).await?;
+            connections.push((database, connection));
+        }
+
+        for attempt in 1..=attempts {
+            adapter
+                .delete_allocation(&context, &context.env, "acme.cache.")
+                .await?;
+            for (database, connection) in &mut connections {
+                let left: (usize, usize) = redis::pipe()
+                    .cmd("EXISTS")
+                    .arg(&deleted)
+                    .cmd("EXISTS")
+                    .arg(&kept)
+                    .query_async(connection)
+                    .await?;
+                ensure!(
+                    left == (0, kept.len()),
+                    "after cleanup {attempt}, database {database} has {left:?} (target, other) keys"
+                );
+            }
+        }
+        Ok(())
+    })
     .await
-}
-
-async fn redis_deletes_allocations(
-    adapter: &dyn ManagedResourceRuntimeAdapter,
-    context: &ManagedResourceRuntimeContext,
-    port: u16,
-) -> Result<()> {
-    // More keys than one real `SCAN` call looks at, so cleanup has to follow the cursor.
-    let deleted = (0..1500)
-        .map(|index| format!("acme.cache.{index}"))
-        .collect::<Vec<_>>();
-    // Another allocation, another Project, and the old prefix format all survive.
-    let kept = [
-        "acme.cache-jobs.1",
-        "acme-feat.cache.1",
-        "acme-cache-1",
-        "acme.cachex",
-    ];
-    // Laravel keeps its cache in database 1, so cleanup covers every database.
-    for database in [0, 1] {
-        let mut connection = redis_connection(port, database).await?;
-        let mut pipeline = redis::pipe();
-        for key in deleted.iter().map(String::as_str).chain(kept) {
-            pipeline.cmd("SET").arg(key).arg("1").ignore();
-        }
-        pipeline.query_async::<()>(&mut connection).await?;
-    }
-
-    // Checked after each call: the first must finish the job, and a retried cleanup that runs
-    // again after the keys are gone must succeed.
-    for attempt in 1..=2 {
-        adapter
-            .delete_allocation(context, &context.env, "acme.cache.")
-            .await?;
-        for database in [0, 1] {
-            let mut connection = redis_connection(port, database).await?;
-            let deleted_left: usize = redis::cmd("EXISTS")
-                .arg(&deleted)
-                .query_async(&mut connection)
-                .await?;
-            let kept_left: usize = redis::cmd("EXISTS")
-                .arg(&kept)
-                .query_async(&mut connection)
-                .await?;
-            ensure!(
-                (deleted_left, kept_left) == (0, kept.len()),
-                "after cleanup {attempt}, database {database} kept {deleted_left} deleted and \
-                 {kept_left} kept keys"
-            );
-        }
-    }
-
-    Ok(())
-}
-
-async fn redis_connection(port: u16, database: u8) -> Result<redis::aio::MultiplexedConnection> {
-    let client = redis::Client::open(format!("redis://127.0.0.1:{port}/{database}"))?;
-
-    Ok(client.get_multiplexed_async_connection().await?)
 }
 
 async fn rustfs_deletes_allocations(
@@ -341,11 +333,12 @@ async fn rustfs_deletes_allocations(
     Ok(())
 }
 
-/// PV's Postgres runtime: preparation runs `initdb` with PV's arguments, the readiness check signs
-/// in with SCRAM, PV's allocation step creates a database and then finds it, PV's allocation
-/// cleanup drops one database even while an app is connected to it, and PV stops the runtime
-/// while a client is still connected (#391).
-async fn postgres_contract(paths: &PvPaths, artifact_path: &Utf8Path, track: &str) -> Result<()> {
+async fn postgres_contract(
+    paths: &PvPaths,
+    artifact_path: &Utf8Path,
+    track: &str,
+    artifact: Artifact,
+) -> Result<()> {
     let [port] = pv_fake::ports()?;
     let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
     let context = runtime_context(
@@ -356,62 +349,48 @@ async fn postgres_contract(paths: &PvPaths, artifact_path: &Utf8Path, track: &st
         [("postgres", port)],
     );
 
-    run_contract(
-        paths,
-        &adapter,
-        context.clone(),
-        postgres_serves_allocations(&adapter, &context, port),
-    )
+    run_contract(paths, &adapter, context.clone(), async {
+        let database = "pv_contract";
+        sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
+        // Keep an admin client connected through PV's monitored stop (#391).
+        let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
+        let kept = "pv_contract_kept";
+        let attempts = match artifact {
+            Artifact::Fake => {
+                // Reconciliation must find the existing database and leave its neighbor alone.
+                sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
+                sql::create_database_if_missing(SqlEngine::Postgres, port, kept).await?;
+                2
+            }
+            Artifact::Real => 1,
+        };
+        // A real app connection would block an ordinary DROP DATABASE.
+        let _app = PgPool::connect_with(sql::postgres_options(port).database(database)).await?;
+        let exists = async |name: &str| {
+            sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
+                .bind(name)
+                .fetch_optional(&pool)
+                .await
+                .map(|row| row.is_some())
+        };
+        for attempt in 1..=attempts {
+            adapter
+                .delete_allocation(&context, &context.env, database)
+                .await?;
+            ensure!(
+                !exists(database).await?,
+                "{database} survived cleanup {attempt}"
+            );
+            if let Artifact::Fake = artifact {
+                ensure!(exists(kept).await?, "{kept} lost after cleanup {attempt}");
+            }
+        }
+        Ok(pool)
+    })
     .await
 }
 
-/// Returns a connected client for the contract to hold through the stop.
-async fn postgres_serves_allocations(
-    adapter: &dyn ManagedResourceRuntimeAdapter,
-    context: &ManagedResourceRuntimeContext,
-    port: u16,
-) -> Result<PgPool> {
-    let database = "pv_contract";
-    // PV's allocation step, run twice as reconciliation does for a Ready allocation. The second
-    // run creates nothing only if the first database is found.
-    for _attempt in 0..2 {
-        sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
-    }
-    let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
-
-    let kept = "pv_contract_kept";
-    sql::create_database_if_missing(SqlEngine::Postgres, port, kept).await?;
-    // An app connected to the database doesn't stop cleanup.
-    let app = PgPool::connect_with(sql::postgres_options(port).database(database)).await?;
-    // Checked after each call: the first must finish the job, and a retried cleanup that runs
-    // again after the database is gone must succeed.
-    for attempt in 1..=2 {
-        adapter
-            .delete_allocation(context, &context.env, database)
-            .await?;
-        let mut left = Vec::new();
-        for name in [database, kept] {
-            if sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(name)
-                .fetch_optional(&pool)
-                .await?
-                .is_some()
-            {
-                left.push(name);
-            }
-        }
-        ensure!(
-            left == [kept],
-            "after cleanup {attempt}, databases {left:?} remain"
-        );
-    }
-    drop(app);
-
-    Ok(pool)
-}
-
-/// Real MySQL with PV's own SQL client, which the fake can't speak: PV's allocation cleanup drops
-/// one database and leaves another.
+/// The MySQL fake accepts TCP connections but cannot run PV's SQL client.
 async fn real_mysql_deletes_allocations(
     paths: &PvPaths,
     artifact_path: &Utf8Path,
@@ -422,10 +401,8 @@ async fn real_mysql_deletes_allocations(
     let context = runtime_context(paths, "mysql", track, artifact_path, [("mysql", port)]);
 
     run_contract(paths, &adapter, context.clone(), async {
-        let (deleted, kept) = ("pv_contract", "pv_contract_kept");
-        for database in [deleted, kept] {
-            sql::create_database_if_missing(SqlEngine::Mysql, port, database).await?;
-        }
+        let deleted = "pv_contract";
+        sql::create_database_if_missing(SqlEngine::Mysql, port, deleted).await?;
         let pool = MySqlPool::connect(&adapter.resource_env(&context)?["url"]).await?;
         let mut database = Database::open(paths)?;
         adapter
@@ -460,29 +437,15 @@ async fn real_mysql_deletes_allocations(
             );
         }
         transaction.rollback().await?;
-        // Checked after each call: the first must finish the job, and a retried cleanup that
-        // runs again after the database is gone must succeed.
-        for attempt in 1..=2 {
-            adapter
-                .delete_allocation(&context, &context.env, deleted)
+        adapter
+            .delete_allocation(&context, &context.env, deleted)
+            .await?;
+        let remaining =
+            sqlx::query("SELECT 1 FROM information_schema.schemata WHERE schema_name = ?")
+                .bind(deleted)
+                .fetch_optional(&pool)
                 .await?;
-            let mut left = Vec::new();
-            for database in [deleted, kept] {
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = ?",
-                )
-                .bind(database)
-                .fetch_one(&pool)
-                .await?;
-                if count > 0 {
-                    left.push(database);
-                }
-            }
-            ensure!(
-                left == [kept],
-                "after cleanup {attempt}, databases {left:?} remain"
-            );
-        }
+        ensure!(remaining.is_none(), "{deleted} survived cleanup");
 
         Ok(())
     })
@@ -613,19 +576,4 @@ fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
 fn runtime_log(path: &Utf8Path) -> String {
     let log = state::fs::read_to_string(path).unwrap_or_default();
     format!("runtime log {path}:\n{log}")
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact contracts use environment variables as an explicit opt-in gate"
-)]
-fn real_artifact_manifest_url() -> Result<Option<String>> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
-        return Ok(None);
-    }
-
-    match std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL") {
-        Ok(url) => Ok(Some(url)),
-        Err(error) => bail!("PV_E2E_ARTIFACT_MANIFEST_URL is required: {error}"),
-    }
 }

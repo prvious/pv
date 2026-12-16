@@ -106,7 +106,7 @@ esac
     );
     assert_eq!(
         read_file(&caddy_log)?,
-        "version\nlist-modules\nvalidate\nrun\nhealth\nstop\n"
+        "version\nlist-modules\nrun\nhealth\nstop\n"
     );
 
     Ok(())
@@ -228,26 +228,11 @@ fn php_smoke_requires_frankenphp_optional_metadata_names_to_load() -> Result<()>
     let artifact_root = tempdir.path().join("artifact");
     let artifact_bin = artifact_root.join("bin");
     let command_bin = tempdir.path().join("commands");
-    let metadata_dir = artifact_root.join("share/pv");
-    let extension_dir = artifact_root.join("lib/php/extensions");
     let frankenphp_log = tempdir.path().join("frankenphp.log");
 
     create_dir_all(&artifact_bin)?;
     create_dir_all(&command_bin)?;
-    create_dir_all(&metadata_dir)?;
-    create_dir_all(&extension_dir)?;
-    write_file(&extension_dir.join("redis.so"), "redis module\n")?;
-    write_file(
-        &metadata_dir.join("php-extensions.json"),
-        r#"[
-  {
-    "name": "redis",
-    "load_kind": "extension",
-    "path": "lib/php/extensions/redis.so"
-  }
-]
-"#,
-    )?;
+    write_optional_modules(&artifact_root, &[("redis", "extension")])?;
     write_file(&frankenphp_log, "")?;
     write_executable(
         &artifact_bin.join("frankenphp"),
@@ -303,451 +288,180 @@ exit 28
         .env("PV_UPSTREAM_VERSION", "8.4.20-frankenphp1.12.3")
         .output()?;
 
-    assert!(
-        !output.status.success(),
-        "smoke hook should require FrankenPHP metadata extension names: {}",
-        command_output_debug(&output)
-    );
-    assert_eq!(output.status.code(), Some(43));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("missing PHP extension: redis"),
-        "smoke hook should report the missing metadata extension: {}",
-        command_output_debug(&output)
-    );
-
+    assert_php_smoke_failure(&output, 43, "missing PHP extension: redis");
     Ok(())
+}
+
+fn run_php_cli_smoke(required: &str, optional: &[(&str, &str)], responses: &str) -> Result<Output> {
+    let tempdir = tempdir()?;
+    let artifact = tempdir.path().join("artifact");
+    create_dir_all(&artifact.join("bin"))?;
+    write_optional_modules(&artifact, optional)?;
+    write_executable(
+        &artifact.join("bin/php"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+  -v) printf '%s\n' 'PHP 8.4.20 (cli)' ;;
+  {responses}
+  -m) printf '%s\n' json ;;
+  --ini) printf '%s\n' 'Configuration File (php.ini) Path: /var/empty/com.prvious.pv/php' ;;
+  -r) exit 0 ;;
+  *) exit 99 ;;
+esac
+"#
+        ),
+    )?;
+
+    Ok(StdCommand::new(php_smoke_hook())
+        .arg(&artifact)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env_remove("PHP_INI_SCAN_DIR")
+        .env("PV_TEST_ARTIFACT_ROOT", &artifact)
+        .env("PV_EXPECTED_EXTENSIONS", required)
+        .env("PV_UPSTREAM_VERSION", "8.4.20")
+        .output()?)
+}
+
+fn write_optional_modules(artifact: &Utf8Path, modules: &[(&str, &str)]) -> Result<()> {
+    if modules.is_empty() {
+        return Ok(());
+    }
+    create_dir_all(&artifact.join("share/pv"))?;
+    create_dir_all(&artifact.join("lib/php/extensions"))?;
+    let mut metadata = Vec::new();
+    for (name, kind) in modules {
+        let path = format!("lib/php/extensions/{name}.so");
+        write_file(&artifact.join(&path), &format!("{name} module\n"))?;
+        metadata.push(serde_json::json!({"name": name, "load_kind": kind, "path": path}));
+    }
+    write_file(
+        &artifact.join("share/pv/php-extensions.json"),
+        &serde_json::to_string(&metadata)?,
+    )
+}
+
+fn assert_php_smoke_failure(output: &Output, code: i32, diagnostic: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{}",
+        command_output_debug(output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+        "{}",
+        command_output_debug(output)
+    );
 }
 
 #[test]
 fn php_smoke_normalizes_realistic_module_output() -> Result<()> {
-    let tempdir = tempdir()?;
-    let artifact_root = tempdir.path().join("artifact");
-    let artifact_bin = artifact_root.join("bin");
-
-    create_dir_all(&artifact_bin)?;
-    write_executable(
-        &artifact_bin.join("php"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-  -v) printf '%s\n' 'PHP 8.4.20 (cli)' ;;
-  --ini) printf '%s\n' 'Configuration File (php.ini) Path: /var/empty/com.prvious.pv/php' ;;
-  -m)
-    printf '%s\n' \
-      '[PHP Modules]' \
-      'Core' \
-      'date' \
-      'PDO' \
-      'Phar' \
-      'SimpleXML' \
-      'SPL' \
-      'Reflection' \
-      'standard' \
-      'json' \
-      '[Zend Modules]' \
-      'Zend OPcache'
-    ;;
-  -r) exit 0 ;;
-  *) exit 99 ;;
-esac
-"#,
+    let output = run_php_cli_smoke(
+        "json,opcache,pdo,phar,simplexml",
+        &[],
+        r#"-m)
+    printf '%s\n' '[PHP Modules]' Core date PDO Phar SimpleXML SPL Reflection \
+      standard json '[Zend Modules]' 'Zend OPcache'
+    ;;"#,
     )?;
-
-    let smoke_hook = php_smoke_hook();
-    let output = StdCommand::new(smoke_hook)
-        .arg(&artifact_root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json,opcache,pdo,phar,simplexml")
-        .env("PV_UPSTREAM_VERSION", "8.4.20")
-        .output()?;
-
-    assert!(
-        output.status.success(),
-        "smoke hook failed: {}",
-        command_output_debug(&output)
-    );
-
+    assert!(output.status.success(), "{}", command_output_debug(&output));
     Ok(())
 }
 
 #[test]
 fn php_smoke_requires_mb_split() -> Result<()> {
-    let tempdir = tempdir()?;
-    let artifact_root = tempdir.path().join("artifact");
-    let artifact_bin = artifact_root.join("bin");
-
-    create_dir_all(&artifact_bin)?;
-    write_executable(
-        &artifact_bin.join("php"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-  -v) printf '%s\n' 'PHP 8.4.20 (cli)' ;;
-  --ini) printf '%s\n' 'Configuration File (php.ini) Path: /var/empty/com.prvious.pv/php' ;;
-  -m) printf '%s\n' 'json' ;;
-  -r) exit 1 ;;
-  *) exit 99 ;;
-esac
-"#,
-    )?;
-
-    let output = StdCommand::new(php_smoke_hook())
-        .arg(&artifact_root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_UPSTREAM_VERSION", "8.4.20")
-        .output()?;
-
-    assert!(
-        !output.status.success(),
-        "smoke hook should require mb_split(): {}",
-        command_output_debug(&output)
-    );
-    assert_eq!(output.status.code(), Some(47));
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("missing mbstring regex function: mb_split"),
-        "smoke hook should identify the missing mbstring regex function: {}",
-        command_output_debug(&output)
-    );
-
+    let output = run_php_cli_smoke("json", &[], "-r) exit 1 ;;")?;
+    assert_php_smoke_failure(&output, 47, "missing mbstring regex function: mb_split");
     Ok(())
 }
 
 #[test]
 fn php_smoke_requires_default_runtime_capabilities() -> Result<()> {
-    let tempdir = tempdir()?;
-    let artifact_root = tempdir.path().join("artifact");
-    let artifact_bin = artifact_root.join("bin");
-
-    create_dir_all(&artifact_bin)?;
-    write_executable(
-        &artifact_bin.join("php"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-  -v) printf '%s\n' 'PHP 8.4.20 (cli)' ;;
-  -m) printf '%s\n' 'json' ;;
-  -r)
-    [ "${2:-}" = 'exit(function_exists("mb_split") ? 0 : 1);' ] || exit 1
-    ;;
-  *) exit 99 ;;
-esac
-"#,
+    let output = run_php_cli_smoke(
+        "json",
+        &[],
+        r#"-r) [ "$2" = 'exit(function_exists("mb_split") ? 0 : 1);' ] || exit 1 ;;"#,
     )?;
-
-    let output = StdCommand::new(php_smoke_hook())
-        .arg(&artifact_root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_UPSTREAM_VERSION", "8.4.20")
-        .output()?;
-
-    assert!(
-        !output.status.success(),
-        "smoke hook should require default runtime capabilities: {}",
-        command_output_debug(&output)
+    assert_php_smoke_failure(
+        &output,
+        48,
+        "missing required PHP runtime capability: SQLite3, FTP, or GD codecs",
     );
-    assert_eq!(output.status.code(), Some(48));
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("missing required PHP runtime capability: SQLite3, FTP, or GD codecs"),
-        "smoke hook should identify the missing runtime capability: {}",
-        command_output_debug(&output)
-    );
-
     Ok(())
 }
 
 #[test]
 fn php_smoke_requires_rar_archive_capability() -> Result<()> {
-    let tempdir = tempdir()?;
-    let artifact_root = tempdir.path().join("artifact");
-    let artifact_bin = artifact_root.join("bin");
-    let metadata_dir = artifact_root.join("share/pv");
-    let extension_dir = artifact_root.join("lib/php/extensions");
-
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&metadata_dir)?;
-    create_dir_all(&extension_dir)?;
-    write_file(
-        &artifact_root.join("share/pv/php-extensions.json"),
-        r#"[{"name":"rar","load_kind":"extension","path":"lib/php/extensions/rar.so"}]"#,
-    )?;
-    write_file(
-        &artifact_root.join("lib/php/extensions/rar.so"),
-        "rar module\n",
-    )?;
-    write_executable(
-        &artifact_bin.join("php"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-  -v) printf '%s\n' 'PHP 8.4.20 (cli)' ;;
-  -m) printf '%s\n' 'json' ;;
-  -r)
-    code=${2:-}
-    case "$code" in
+    let output = run_php_cli_smoke(
+        "json",
+        &[("rar", "extension")],
+        r#"-r)
+    case "$2" in
       'foreach (get_loaded_extensions() as $extension) { echo $extension, PHP_EOL; }')
-        printf '%s\n' 'json' 'rar'
-        ;;
-      'exit(class_exists("RarArchive") ? 0 : 1);')
-        exit 1
-        ;;
+        printf '%s\n' json rar ;;
+      'exit(class_exists("RarArchive") ? 0 : 1);') exit 1 ;;
     esac
-    ;;
-  *) exit 99 ;;
-esac
-"#,
+    ;;"#,
     )?;
-
-    let output = StdCommand::new(php_smoke_hook())
-        .arg(&artifact_root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_UPSTREAM_VERSION", "8.4.20")
-        .output()?;
-
-    assert!(
-        !output.status.success(),
-        "smoke hook should require RarArchive: {}",
-        command_output_debug(&output)
+    assert_php_smoke_failure(
+        &output,
+        49,
+        "missing optional PHP runtime capability: RarArchive",
     );
-    assert_eq!(output.status.code(), Some(49));
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("missing optional PHP runtime capability: RarArchive"),
-        "smoke hook should identify the missing RAR capability: {}",
-        command_output_debug(&output)
-    );
-
     Ok(())
 }
 
 #[test]
 fn php_smoke_allows_extra_extensions() -> Result<()> {
-    let tempdir = tempdir()?;
-    let artifact_root = tempdir.path().join("artifact");
-    let artifact_bin = artifact_root.join("bin");
-
-    create_dir_all(&artifact_bin)?;
-    write_executable(
-        &artifact_bin.join("php"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-  -v) printf '%s\n' 'PHP 8.4.20 (cli)' ;;
-  --ini) printf '%s\n' 'Configuration File (php.ini) Path: /var/empty/com.prvious.pv/php' ;;
-  -m) printf '%s\n' 'json' 'xdebug' ;;
-  -r) exit 0 ;;
-  *) exit 99 ;;
-esac
-"#,
-    )?;
-
-    let smoke_hook = php_smoke_hook();
-    let output = StdCommand::new(smoke_hook)
-        .arg(&artifact_root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_UPSTREAM_VERSION", "8.4.20")
-        .output()?;
-
-    assert!(
-        output.status.success(),
-        "smoke hook failed: {}",
-        command_output_debug(&output)
-    );
-
+    let output = run_php_cli_smoke("json", &[], r"-m) printf '%s\n' json xdebug ;;")?;
+    assert!(output.status.success(), "{}", command_output_debug(&output));
     Ok(())
 }
 
 #[test]
 fn php_smoke_loads_optional_extensions_from_metadata() -> Result<()> {
-    let tempdir = tempdir()?;
-    let artifact_root = tempdir.path().join("artifact");
-    let artifact_bin = artifact_root.join("bin");
-    let metadata_dir = artifact_root.join("share/pv");
-    let extension_dir = artifact_root.join("lib/php/extensions");
-    let smoke_log = tempdir.path().join("php-smoke.log");
-
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&metadata_dir)?;
-    create_dir_all(&extension_dir)?;
-    write_file(&extension_dir.join("redis.so"), "redis module\n")?;
-    write_file(&extension_dir.join("xdebug.so"), "xdebug module\n")?;
-    write_file(
-        &metadata_dir.join("php-extensions.json"),
-        r#"[
-  {
-    "name": "redis",
-    "load_kind": "extension",
-    "path": "lib/php/extensions/redis.so"
-  },
-  {
-    "name": "xdebug",
-    "load_kind": "zend_extension",
-    "path": "lib/php/extensions/xdebug.so"
-  }
-]
-"#,
-    )?;
-    write_file(&smoke_log, "")?;
-    write_executable(
-        &artifact_bin.join("php"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-  -v)
-    printf '%s\n' 'PHP 8.4.20 (cli)'
-    ;;
-  --ini)
-    [ -z "${PHP_INI_SCAN_DIR:-}" ] || exit 70
-    printf '%s\n' 'Configuration File (php.ini) Path: /var/empty/com.prvious.pv/php'
-    ;;
-  -m)
-    if [ -n "${PHP_INI_SCAN_DIR:-}" ] \
-      && grep -R -F "extension=$PV_TEST_ARTIFACT_ROOT/lib/php/extensions/redis.so" "$PHP_INI_SCAN_DIR" >/dev/null \
-      && grep -R -F "zend_extension=$PV_TEST_ARTIFACT_ROOT/lib/php/extensions/xdebug.so" "$PHP_INI_SCAN_DIR" >/dev/null; then
-      printf '%s\n' optional >>"$PV_TEST_PHP_SMOKE_LOG"
-      printf '%s\n' 'json' 'redis' 'xdebug'
-    else
-      printf '%s\n' default >>"$PV_TEST_PHP_SMOKE_LOG"
-      printf '%s\n' 'json'
+    let output = run_php_cli_smoke(
+        "json",
+        &[("redis", "extension"), ("xdebug", "zend_extension")],
+        r#"--ini) [ -z "${PHP_INI_SCAN_DIR:-}" ] || echo /usr/local/etc/php ;;
+  -m|-r)
+    if [ -n "${PHP_INI_SCAN_DIR:-}" ]; then
+      modules=$PV_TEST_ARTIFACT_ROOT/lib/php/extensions
+      grep -Fx "extension=$modules/redis.so" "$PHP_INI_SCAN_DIR"/*.ini >/dev/null
+      grep -Fx "zend_extension=$modules/xdebug.so" "$PHP_INI_SCAN_DIR"/*.ini >/dev/null
+      printf '%s\n' optional >&2
+      printf '%s\n' json redis xdebug
+    elif [ "$1" = -m ]; then
+      printf '%s\n' json
     fi
-    ;;
-  -r)
-    if [ -n "${PHP_INI_SCAN_DIR:-}" ] \
-      && grep -R -F "extension=$PV_TEST_ARTIFACT_ROOT/lib/php/extensions/redis.so" "$PHP_INI_SCAN_DIR" >/dev/null \
-      && grep -R -F "zend_extension=$PV_TEST_ARTIFACT_ROOT/lib/php/extensions/xdebug.so" "$PHP_INI_SCAN_DIR" >/dev/null; then
-      printf '%s\n' optional >>"$PV_TEST_PHP_SMOKE_LOG"
-      printf '%s\n' 'json' 'redis' 'xdebug'
-    fi
-    ;;
-  *) exit 99 ;;
-esac
-"#,
+    ;;"#,
     )?;
-
-    let smoke_hook = php_smoke_hook();
-    let output = StdCommand::new(smoke_hook)
-        .arg(&artifact_root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_TEST_ARTIFACT_ROOT", &artifact_root)
-        .env("PV_TEST_PHP_SMOKE_LOG", &smoke_log)
-        .env("PV_UPSTREAM_VERSION", "8.4.20")
-        .output()?;
-
+    assert!(output.status.success(), "{}", command_output_debug(&output));
     assert!(
-        output.status.success(),
-        "smoke hook failed: {}",
-        command_output_debug(&output)
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line == "optional")
     );
-    let smoke_log = read_file(&smoke_log)?;
-    assert!(
-        smoke_log.contains("optional\n"),
-        "smoke hook should check optional extension metadata: {smoke_log}"
-    );
-
     Ok(())
 }
 
 #[test]
 fn php_smoke_rejects_optional_metadata_names_that_do_not_load() -> Result<()> {
-    let tempdir = tempdir()?;
-    let artifact_root = tempdir.path().join("artifact");
-    let artifact_bin = artifact_root.join("bin");
-    let metadata_dir = artifact_root.join("share/pv");
-    let extension_dir = artifact_root.join("lib/php/extensions");
-
-    create_dir_all(&artifact_bin)?;
-    create_dir_all(&metadata_dir)?;
-    create_dir_all(&extension_dir)?;
-    write_file(&extension_dir.join("redis.so"), "redis module\n")?;
-    write_file(
-        &metadata_dir.join("php-extensions.json"),
-        r#"[
-  {
-    "name": "redis",
-    "load_kind": "extension",
-    "path": "lib/php/extensions/redis.so"
-  }
-]
-"#,
-    )?;
-    write_executable(
-        &artifact_bin.join("php"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-  -v) printf '%s\n' 'PHP 8.4.20 (cli)' ;;
-  --ini) printf '%s\n' 'Configuration File (php.ini) Path: /var/empty/com.prvious.pv/php' ;;
-  -m) printf '%s\n' 'json' ;;
-  -r) exit 0 ;;
-  *) exit 99 ;;
-esac
-"#,
-    )?;
-
-    let output = StdCommand::new(php_smoke_hook())
-        .arg(&artifact_root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_UPSTREAM_VERSION", "8.4.20")
-        .output()?;
-
-    assert!(
-        !output.status.success(),
-        "smoke hook should require metadata extension names: {}",
-        command_output_debug(&output)
-    );
-    assert_eq!(output.status.code(), Some(43));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("missing PHP extension: redis"),
-        "smoke hook should report the missing metadata extension: {}",
-        command_output_debug(&output)
-    );
-
+    let output = run_php_cli_smoke("json", &[("redis", "extension")], "")?;
+    assert_php_smoke_failure(&output, 43, "missing PHP extension: redis");
     Ok(())
 }
 
 #[test]
 fn php_smoke_rejects_usr_local_ini_path_from_php_ini_output() -> Result<()> {
-    let tempdir = tempdir()?;
-    let artifact_root = tempdir.path().join("artifact");
-    let artifact_bin = artifact_root.join("bin");
-
-    create_dir_all(&artifact_bin)?;
-    write_executable(
-        &artifact_bin.join("php"),
-        r#"#!/bin/sh
-set -eu
-case "$1" in
-  -v) printf '%s\n' 'PHP 8.4.20 (cli)' ;;
-  -m) printf '%s\n' 'json' ;;
-  --ini) printf '%s\n' 'Configuration File (php.ini) Path: /usr/local/etc/php' ;;
-  -r) exit 0 ;;
-  *) exit 99 ;;
-esac
-"#,
+    let output = run_php_cli_smoke(
+        "json",
+        &[],
+        r#"--ini) printf '%s\n' 'Configuration File (php.ini) Path: /usr/local/etc/php' ;;"#,
     )?;
-
-    let smoke_hook = php_smoke_hook();
-    let output = StdCommand::new(smoke_hook)
-        .arg(&artifact_root)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_UPSTREAM_VERSION", "8.4.20")
-        .output()?;
-
-    assert!(
-        !output.status.success(),
-        "smoke hook should reject unsafe PHP ini fallback: {}",
-        command_output_debug(&output)
-    );
-    assert_eq!(output.status.code(), Some(46));
-
+    assert_php_smoke_failure(&output, 46, "unsafe /usr/local/etc/php ini fallback");
     Ok(())
 }
 
@@ -1713,6 +1427,7 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
     let artifact_root = tempdir.path().join("artifact");
     let artifact_bin = artifact_root.join("bin");
     let command_bin = tempdir.path().join("commands");
+    let query_log = tempdir.path().join("query.log");
 
     create_dir_all(&artifact_bin)?;
     create_dir_all(&command_bin)?;
@@ -1723,6 +1438,7 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
 
     let output = StdCommand::new(mysql_smoke_hook())
         .arg(&artifact_root)
+        .env("PV_TEST_MYSQL_QUERY_LOG", &query_log)
         .env(
             "PATH",
             format!("{command_bin}:/usr/bin:/bin:/usr/sbin:/sbin"),
@@ -1734,6 +1450,7 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
         "MySQL smoke should validate TCP readiness and SELECT 1: {}",
         command_output_debug(&output)
     );
+    assert_eq!(read_file(&query_log)?, "SELECT 1\n");
 
     Ok(())
 }
@@ -1987,6 +1704,7 @@ fn postgres_smoke_uses_pv_auth_and_validates_supplied_extensions() -> Result<()>
         .filter(|line| line.starts_with("CREATE EXTENSION"))
         .count();
 
+    assert_eq!(psql_log.lines().next(), Some("SELECT 1"));
     assert_eq!(extension_creates, expected_extension_creates);
     assert!(psql_log.contains("CREATE EXTENSION earthdistance CASCADE"));
     assert!(psql_log.contains("gen_salt('md5')"));
@@ -2064,14 +1782,6 @@ fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Res
         run.openssl_build_log
             .contains("ldflags=-Wl,-headerpad_max_install_names")
     );
-    assert!(
-        run.record_arguments_log
-            .contains("[--license-file][OPENSSL-LICENSE]")
-    );
-    assert!(
-        run.record_arguments_log
-            .contains("[--notice-file][THIRD-PARTY-NOTICES]")
-    );
     assert!(run.deleted_rpaths_log.contains("openssl-3.5.8/lib"));
     assert!(run.codesign_log.contains("lib/postgresql/pgcrypto.dylib"));
     assert!(!run.codesign_log.contains("libpgcommon.a"));
@@ -2106,6 +1816,19 @@ fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Res
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Postgres release record was not written"))?,
     )?;
+    assert_eq!(
+        record["license_files"],
+        serde_json::json!([
+            "LICENSE",
+            "OPENSSL-LICENSE",
+            "ZLIB-LICENSE",
+            "PGVECTOR-LICENSE"
+        ])
+    );
+    assert_eq!(
+        record["notice_files"],
+        serde_json::json!(["NOTICE", "THIRD-PARTY-NOTICES"])
+    );
     assert_debug_snapshot!(record["provenance"]["source_inputs"]);
 
     Ok(())
@@ -2883,7 +2606,6 @@ struct PostgresBuildRecipeRun {
     configure_log: String,
     make_log: String,
     openssl_build_log: String,
-    record_arguments_log: String,
     validate_log: String,
     deleted_rpaths_log: String,
     codesign_log: String,
@@ -3092,7 +2814,7 @@ fn run_redis_build_recipe_smoke(options: RedisBuildRecipeOptions) -> Result<Redi
         options.include_fast_float_legal_header,
         false,
     )?;
-    write_fake_redis_cargo(&fake_bin.join("cargo"))?;
+    write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
     write_fake_lipo(&fake_bin.join("lipo"))?;
     write_fake_otool(&fake_bin.join("otool"))?;
@@ -3107,21 +2829,21 @@ fn run_redis_build_recipe_smoke(options: RedisBuildRecipeOptions) -> Result<Redi
 
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../release/artifacts/recipes/redis/build.sh");
-    let output = StdCommand::new(build_script)
-        .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
-        .env("PV_ARTIFACT_OUT_DIR", &out_dir)
-        .env("PV_ARTIFACT_RECORD_DIR", &record_dir)
-        .env("PV_BUILD_RUN_ID", "local-test")
-        .env("PV_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+    let output = recipe_command(&build_script, &fake_bin, &out_dir, &record_dir)
         .env("PV_RECIPE_PLATFORM", "darwin-arm64")
         .env("PV_RECIPE_TRACK", "8.2")
+        .env("PV_TEST_UPSTREAM_VERSION", "8.2.7")
+        .env(
+            "PV_TEST_SOURCE_URL",
+            "https://sources.example.test/redis.tar.gz",
+        )
         .env("PV_TEST_CURL_LOG", &curl_log)
         .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
         .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
         .env(
-            "PV_TEST_VALIDATE_ARCHIVE_FAILURE",
+            "PV_TEST_VALIDATE_ARCHIVE_FAILURE_RESOURCE",
             if options.validate_archive_failure {
-                "1"
+                "redis"
             } else {
                 ""
             },
@@ -3340,7 +3062,6 @@ fn run_postgres_build_recipe_smoke_with_options(
     let install_name_log = tempdir.path().join("install-name.log");
     let deleted_rpaths_log = tempdir.path().join("deleted-rpaths.log");
     let removed_rpaths_log = tempdir.path().join("removed-rpaths.log");
-    let record_arguments_log = tempdir.path().join("record-arguments.log");
     let workspace_root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let extension_catalog_17 =
         workspace_root.join("release/artifacts/recipes/postgres/catalogs/17.txt");
@@ -3350,7 +3071,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     write_openssl_source_archive(&openssl_source_archive)?;
     write_zlib_source_archive(&zlib_source_archive)?;
     write_pgvector_source_archive(&pgvector_source_archive)?;
-    write_fake_backing_cargo(&fake_bin.join("cargo"))?;
+    write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
     if !options.platform.starts_with("linux-") {
         write_fake_install_name_tool(&fake_bin.join("install_name_tool"))?;
@@ -3380,7 +3101,6 @@ fn run_postgres_build_recipe_smoke_with_options(
         &install_name_log,
         &deleted_rpaths_log,
         &removed_rpaths_log,
-        &record_arguments_log,
     ] {
         write_file(log, "")?;
     }
@@ -3445,15 +3165,10 @@ fn run_postgres_build_recipe_smoke_with_options(
             .join("work")
             .join(format!("postgres-{track}-{build_artifact_basename}"))
             .join("openssl-3.5.8");
-        let mut command = StdCommand::new(&build_script);
+        let mut command = recipe_command(&build_script, &fake_bin, &out_dir, &record_dir);
         command
             .env("CC", &compiler)
-            .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
-            .env("PV_ARTIFACT_OUT_DIR", &out_dir)
-            .env("PV_ARTIFACT_RECORD_DIR", &record_dir)
             .env("PV_BUILD_JOBS", "1")
-            .env("PV_BUILD_RUN_ID", "local-test")
-            .env("PV_COMMIT", "0123456789abcdef0123456789abcdef01234567")
             .env("PV_POSTGRES_SOURCE_CACHE_DIR", &source_cache_dir)
             .env("PV_RECIPE_PLATFORM", options.platform)
             .env("PV_RECIPE_TRACK", track)
@@ -3482,13 +3197,11 @@ fn run_postgres_build_recipe_smoke_with_options(
             )
             .env("PV_TEST_PV_BUILD_REVISION", "pv1")
             .env("PV_TEST_PGVECTOR_SOURCE_ARCHIVE", &pgvector_source_archive)
-            .env("PV_TEST_RECORD_ARGUMENTS_LOG", &record_arguments_log)
             .env("PV_TEST_REMOVED_RPATHS_LOG", &removed_rpaths_log)
             .env(
                 "PV_TEST_POSTGRES_INVALID_ELF",
                 if options.invalid_elf { "1" } else { "" },
             )
-            .env("PV_TEST_RESOURCE", "postgres")
             .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
             .env("PV_TEST_ZLIB_SOURCE_ARCHIVE", &zlib_source_archive)
             .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
@@ -3585,7 +3298,6 @@ fn run_postgres_build_recipe_smoke_with_options(
         configure_log: read_file(&configure_log)?,
         make_log: read_file(&make_log)?,
         openssl_build_log: read_file(&openssl_build_log)?,
-        record_arguments_log: read_file(&record_arguments_log)?,
         validate_log: read_file(&validate_log)?,
         deleted_rpaths_log: read_file(&deleted_rpaths_log)?,
         codesign_log: read_file(&codesign_log)?,
@@ -3676,7 +3388,7 @@ fn run_mysql_build_recipe_smoke_with_options(
         "Boost fixture compression failed: {}",
         command_output_debug(&compressed)
     );
-    write_fake_backing_cargo(&fake_bin.join("cargo"))?;
+    write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_brew(&fake_bin.join("brew"))?;
     write_fake_mysql_cmake(&fake_bin.join("cmake"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
@@ -3696,12 +3408,7 @@ fn run_mysql_build_recipe_smoke_with_options(
 
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../release/artifacts/recipes/mysql/build.sh");
-    let output = StdCommand::new(build_script)
-        .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
-        .env("PV_ARTIFACT_OUT_DIR", &out_dir)
-        .env("PV_ARTIFACT_RECORD_DIR", &record_dir)
-        .env("PV_BUILD_RUN_ID", "local-test")
-        .env("PV_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+    let output = recipe_command(&build_script, &fake_bin, &out_dir, &record_dir)
         .env("PV_RECIPE_PLATFORM", "darwin-arm64")
         .env("PV_RECIPE_TRACK", options.track)
         .env("PV_TEST_CMAKE_LOG", &cmake_log)
@@ -3749,7 +3456,6 @@ fn run_mysql_build_recipe_smoke_with_options(
         .env("PV_TEST_BOOST_SOURCE_ARCHIVE", &boost_source_archive)
         .env("PV_TEST_OPENSSL_PREFIX", &openssl_prefix)
         .env("PV_TEST_OPENSSL_SOURCE_ARCHIVE", &openssl_source_archive)
-        .env("PV_TEST_RESOURCE", "mysql")
         .env("PV_TEST_PV_BUILD_REVISION", "pv2")
         .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
         .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
@@ -3822,7 +3528,7 @@ fn run_backing_build_recipe_smoke(
         "zip" => write_file(&source_archive, "zip fixture\n")?,
         _ => anyhow::bail!("unsupported source extension: {source_extension}"),
     }
-    write_fake_backing_cargo(&fake_bin.join("cargo"))?;
+    write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
     write_fake_lipo(&fake_bin.join("lipo"))?;
     write_fake_otool(&fake_bin.join("otool"))?;
@@ -3836,18 +3542,12 @@ fn run_backing_build_recipe_smoke(
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../release/artifacts/recipes/{resource}/build.sh"
     ));
-    let output = StdCommand::new(build_script)
-        .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
-        .env("PV_ARTIFACT_OUT_DIR", &out_dir)
-        .env("PV_ARTIFACT_RECORD_DIR", &record_dir)
-        .env("PV_BUILD_RUN_ID", "local-test")
-        .env("PV_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+    let output = recipe_command(&build_script, &fake_bin, &out_dir, &record_dir)
         .env("PV_RECIPE_PLATFORM", "darwin-arm64")
         .env("PV_RECIPE_TRACK", "1")
         .env("PV_TEST_BINARY_NAME", binary_name)
         .env("PV_TEST_CURL_LOG", &curl_log)
         .env("PV_TEST_CODESIGN_LOG", &codesign_log)
-        .env("PV_TEST_RESOURCE", resource)
         .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
         .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
         .env("PV_TEST_UPSTREAM_VERSION", upstream_version)
@@ -3889,21 +3589,21 @@ fn run_composer_build_recipe_smoke() -> Result<ComposerBuildRecipeRun> {
 
     create_dir_all(&fake_bin)?;
     write_file(&source_file, "composer fixture\n")?;
-    write_fake_composer_cargo(&fake_bin.join("cargo"))?;
+    write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
     write_file(&curl_log, "")?;
     write_file(&validate_log, "")?;
 
     let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../release/artifacts/recipes/composer/build.sh");
-    let output = StdCommand::new(build_script)
-        .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
-        .env("PV_ARTIFACT_OUT_DIR", &out_dir)
-        .env("PV_ARTIFACT_RECORD_DIR", &record_dir)
-        .env("PV_BUILD_RUN_ID", "local-test")
-        .env("PV_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+    let output = recipe_command(&build_script, &fake_bin, &out_dir, &record_dir)
         .env("PV_RECIPE_PLATFORM", "any")
         .env("PV_RECIPE_TRACK", "2")
+        .env("PV_TEST_UPSTREAM_VERSION", "2.11.4")
+        .env(
+            "PV_TEST_SOURCE_URL",
+            "https://sources.example.test/composer.phar",
+        )
         .env("PV_TEST_CURL_LOG", &curl_log)
         .env("PV_TEST_SOURCE_ARCHIVE", &source_file)
         .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_file)?)
@@ -3947,7 +3647,7 @@ fn run_backing_build_recipe_payload_smoke(
 
     create_dir_all(&fake_bin)?;
     write_backing_source_archive(&source_archive, recipe, invalid_elf_rpath)?;
-    write_fake_backing_cargo(&fake_bin.join("cargo"))?;
+    write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
     write_fake_cpu_tools(&fake_bin)?;
     if !recipe.platform.starts_with("linux-") {
@@ -3967,22 +3667,15 @@ fn run_backing_build_recipe_payload_smoke(
         .join("../../release/artifacts/recipes")
         .join(recipe.resource)
         .join("build.sh");
-    let output = StdCommand::new(build_script)
-        .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
-        .env("PV_ARTIFACT_OUT_DIR", &out_dir)
-        .env("PV_ARTIFACT_RECORD_DIR", &record_dir)
-        .env("PV_BUILD_RUN_ID", "local-test")
-        .env("PV_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+    let output = recipe_command(&build_script, &fake_bin, &out_dir, &record_dir)
         .env("PV_RECIPE_PLATFORM", recipe.platform)
         .env("PV_RECIPE_TRACK", recipe.track)
-        .env("PV_TEST_ARTIFACT_VERSION", recipe.artifact_version)
         .env("PV_TEST_CODESIGN_LOG", &sign_log)
         .env("PV_TEST_CURL_LOG", &curl_log)
         .env("PV_TEST_LIPO_ARCHS", "arm64")
         .env("PV_TEST_MACHO_LIBRARIES", "")
         .env("PV_TEST_MACHO_MINOS", "13.0")
         .env("PV_TEST_MACHO_RPATHS", "")
-        .env("PV_TEST_RESOURCE", recipe.resource)
         .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
         .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
         .env("PV_TEST_UPSTREAM_VERSION", recipe.upstream_version)
@@ -4121,13 +3814,8 @@ fn run_php_build_recipe_smoke_with_options(
         ),
     )?;
     let build_script = fixture_recipe.join("build.sh");
-    let mut command = StdCommand::new(build_script);
+    let mut command = recipe_command(&build_script, &fake_bin, &out_dir, &record_dir);
     command
-        .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
-        .env("PV_ARTIFACT_OUT_DIR", &out_dir)
-        .env("PV_ARTIFACT_RECORD_DIR", &record_dir)
-        .env("PV_BUILD_RUN_ID", "local-test")
-        .env("PV_COMMIT", "0123456789abcdef0123456789abcdef01234567")
         .env("PV_RECIPE_PLATFORM", options.platform)
         .env(
             "PV_TEST_PHP_INVALID_ELF",
@@ -4372,598 +4060,110 @@ fn command_output_debug(output: &Output) -> String {
     format!("{:#?}", command_output_summary(output))
 }
 
+fn recipe_command(
+    script: &Utf8Path,
+    fake_bin: &Utf8Path,
+    out_dir: &Utf8Path,
+    record_dir: &Utf8Path,
+) -> StdCommand {
+    let mut command = StdCommand::new(script);
+    command
+        .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
+        .env("PV_ARTIFACT_OUT_DIR", out_dir)
+        .env("PV_ARTIFACT_RECORD_DIR", record_dir)
+        .env("PV_BUILD_RUN_ID", "local-test")
+        .env("PV_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+        .env("PV_TEST_RELEASE", env!("CARGO_BIN_EXE_pv-release"));
+    command
+}
+
+// Feed the recipes local source fixtures and record validation requests. PV's own
+// CLI can write and check the release records for these archives.
 fn write_fake_cargo(path: &Utf8Path) -> Result<()> {
     write_executable(
         path,
         r#"#!/bin/sh
 set -eu
-
-php_version=${PV_TEST_PHP_VERSION:-8.4.20}
-frankenphp_version=${PV_TEST_FRANKENPHP_VERSION:-1.12.3}
-
-if [ "$#" -ge 5 ] && [ "$1" = "run" ] && [ "$2" = "-p" ] && [ "$3" = "pv-release" ] && [ "$4" = "--" ]; then
-  case "$5" in
-    print-recipe-env)
-      resource=
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --resource)
-            shift
-            resource=${1:-}
-            ;;
-        esac
-        shift
-      done
-      case "$resource" in
-        php)
-          upstream_version=$php_version
-          artifact_version=$php_version-pv1
-          source_url=https://sources.example.test/php.tar.gz
-          source_sha256=$PV_TEST_PHP_SOURCE_SHA256
-          php_source_env=
-          ;;
-        frankenphp)
-          upstream_version=$php_version-frankenphp$frankenphp_version
-          artifact_version=$php_version-frankenphp$frankenphp_version-pv1
-          source_url=https://sources.example.test/frankenphp.tar.gz
-          source_sha256=$PV_TEST_SOURCE_SHA256
-          php_source_env="PV_PHP_SOURCE_URL=https://sources.example.test/php.tar.gz
-PV_PHP_SOURCE_SHA256=$PV_TEST_PHP_SOURCE_SHA256"
-          ;;
-        *) exit 77 ;;
-      esac
-      cat <<EOF
-PV_RESOURCE=$resource
-PV_TRACK=$PV_RECIPE_TRACK
-PV_PLATFORM=$PV_RECIPE_PLATFORM
-PV_PHP_VERSION=$php_version
-PV_UPSTREAM_VERSION=$upstream_version
-PV_ARTIFACT_VERSION=$artifact_version
-PV_SOURCE_URL=$source_url
-PV_SOURCE_SHA256=$source_sha256
-$php_source_env
+[ "$#" -ge 5 ] && [ "$1" = run ] && [ "$2" = -p ] && [ "$3" = pv-release ] && [ "$4" = -- ] || exit 77
+shift 4
+case "$1" in
+  write-release-record)
+    exec "$PV_TEST_RELEASE" "$@"
+    ;;
+  print-recipe-env)
+    shift
+    while [ "$#" -gt 0 ] && [ "$1" != --resource ]; do shift; done
+    resource=$2
+    revision=${PV_TEST_PV_BUILD_REVISION:-pv1}
+    digest=$PV_TEST_SOURCE_SHA256
+    source=${PV_TEST_SOURCE_URL:-https://sources.example.test/$resource}
+    case "$resource" in
+      php|frankenphp)
+        version=$PV_TEST_PHP_VERSION
+        source=https://sources.example.test/$resource.tar.gz
+        if [ "$resource" = php ]; then
+          digest=$PV_TEST_PHP_SOURCE_SHA256
+        else
+          version=$version-frankenphp$PV_TEST_FRANKENPHP_VERSION
+          echo "PV_PHP_SOURCE_URL=https://sources.example.test/php.tar.gz"
+          echo "PV_PHP_SOURCE_SHA256=$PV_TEST_PHP_SOURCE_SHA256"
+        fi
+        cat <<EOF
+PV_PHP_VERSION=$PV_TEST_PHP_VERSION
 PV_RAR_SOURCE_REVISION=0123456789abcdef0123456789abcdef01234567
 PV_RAR_SOURCE_URL=https://sources.example.test/php-rar.tar.gz
 PV_RAR_SOURCE_SHA256=$PV_TEST_RAR_SOURCE_SHA256
 PV_EXPECTED_EXTENSIONS=json
 PV_DEFAULT_EXTENSIONS=json
-PV_OPTIONAL_EXTENSIONS=${PV_TEST_PHP_OPTIONAL_EXTENSIONS:-redis,xdebug}
+PV_OPTIONAL_EXTENSIONS=$PV_TEST_PHP_OPTIONAL_EXTENSIONS
 PV_BUILD_EXTENSIONS=json
 PV_DEPLOYMENT_TARGET=13.0
-PV_PV_BUILD_REVISION=pv1
+EOF
+        ;;
+      *) version=$PV_TEST_UPSTREAM_VERSION ;;
+    esac
+    cat <<EOF
+PV_RESOURCE=$resource
+PV_TRACK=$PV_RECIPE_TRACK
+PV_PLATFORM=$PV_RECIPE_PLATFORM
+PV_UPSTREAM_VERSION=$version
+PV_ARTIFACT_VERSION=$version-$revision
+PV_SOURCE_URL=$source
+PV_SOURCE_SHA256=$digest
+PV_PV_BUILD_REVISION=$revision
 PV_MINIMUM_PV_VERSION=0.1.0
 EOF
-      ;;
-    write-release-record)
-      record=
-      object_key=
-      source_url=
-      source_sha256=
-      recipe=
-      pv_commit=
-      build_run_id=
-      source_inputs_json=
-      source_input_count=0
-      php_extensions_json=
-      php_extension_count=0
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --record)
-            shift
-            record=${1:-}
-            ;;
-          --object-key)
-            shift
-            object_key=${1:-}
-            ;;
-          --source-url)
-            shift
-            source_url=${1:-}
-            ;;
-          --source-sha256)
-            shift
-            source_sha256=${1:-}
-            ;;
-          --recipe)
-            shift
-            recipe=${1:-}
-            ;;
-          --pv-commit)
-            shift
-            pv_commit=${1:-}
-            ;;
-          --build-run-id)
-            shift
-            build_run_id=${1:-}
-            ;;
-          --php-extension)
-            shift
-            extension_name=${1:-}
-            shift
-            extension_load_kind=${1:-}
-            shift
-            extension_path=${1:-}
-            extension_json="    {\"name\": \"$extension_name\", \"load_kind\": \"$extension_load_kind\", \"path\": \"$extension_path\"}"
-            if [ "$php_extension_count" -eq 0 ]; then
-              php_extensions_json=$extension_json
-            else
-              php_extensions_json="$php_extensions_json,
-$extension_json"
-            fi
-            php_extension_count=$((php_extension_count + 1))
-            ;;
-          --source-input)
-            shift
-            input_name=${1:-}
-            shift
-            input_url=${1:-}
-            shift
-            input_sha256=${1:-}
-            input_json="      {\"name\": \"$input_name\", \"source_url\": \"$input_url\", \"source_sha256\": \"$input_sha256\"}"
-            if [ "$source_input_count" -eq 0 ]; then
-              source_inputs_json=$input_json
-            else
-              source_inputs_json="$source_inputs_json,
-$input_json"
-            fi
-            source_input_count=$((source_input_count + 1))
-            ;;
-        esac
-        shift
-      done
-      mkdir -p "$(dirname "$record")"
-      {
-        printf '{\n  "object_key": "%s",\n' "$object_key"
-        if [ "$php_extension_count" -gt 0 ]; then
-          printf '  "php_extensions": [\n%s\n  ],\n' "$php_extensions_json"
-        fi
-        printf '  "provenance": {\n'
-        printf '    "source_url": "%s",\n' "$source_url"
-        printf '    "source_sha256": "%s",\n' "$source_sha256"
-        if [ "$source_input_count" -gt 0 ]; then
-          printf '    "source_inputs": [\n%s\n    ],\n' "$source_inputs_json"
-        fi
-        printf '    "recipe": "%s",\n' "$recipe"
-        printf '    "pv_commit": "%s",\n' "$pv_commit"
-        printf '    "build_run_id": "%s"\n' "$build_run_id"
-        printf '  }\n}\n'
-      } >"$record"
-      ;;
-    validate-archive)
-      archive=
-      record=
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --archive)
-            shift
-            archive=${1:-}
-            ;;
-          --record)
-            shift
-            record=${1:-}
-            ;;
-        esac
-        shift
-      done
-      archive_basename=${archive##*/}
-      record_basename=${record##*/}
-      printf 'archive=%s record=%s upstream=%s php=%s expected=%s deployment=%s\n' \
-        "$archive_basename" \
-        "$record_basename" \
-        "$PV_UPSTREAM_VERSION" \
-        "$PV_PHP_VERSION" \
-        "$PV_EXPECTED_EXTENSIONS" \
-        "$PV_DEPLOYMENT_TARGET" >>"$PV_TEST_VALIDATE_LOG"
-      case "$archive_basename" in
-        "$PV_TEST_VALIDATE_ARCHIVE_FAILURE_RESOURCE"-*)
-          printf 'validate-archive failed for %s\n' "$archive_basename" >&2
-          exit 79
-          ;;
+    ;;
+  validate-archive)
+    shift
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --archive) archive=${2##*/} ;;
+        --record) record=${2##*/} ;;
+        --smoke-hook) smoke=${2##*/} ;;
+        *) exit 77 ;;
       esac
-      exit 0
-      ;;
-    *) exit 77 ;;
-  esac
-else
-  exit 77
-fi
-"#,
-    )
-}
-
-fn write_fake_redis_cargo(path: &Utf8Path) -> Result<()> {
-    write_executable(
-        path,
-        r#"#!/bin/sh
-set -eu
-
-json_array() {
-  first=true
-  printf '['
-  for value in "$@"; do
-    if [ "$first" = true ]; then
-      first=false
-    else
-      printf ', '
-    fi
-    printf '"%s"' "$value"
-  done
-  printf ']'
-}
-
-if [ "$#" -ge 5 ] && [ "$1" = "run" ] && [ "$2" = "-p" ] && [ "$3" = "pv-release" ] && [ "$4" = "--" ]; then
-  case "$5" in
-    print-recipe-env)
-      cat <<EOF
-PV_RESOURCE=redis
-PV_TRACK=$PV_RECIPE_TRACK
-PV_PLATFORM=$PV_RECIPE_PLATFORM
-PV_UPSTREAM_VERSION=8.2.7
-PV_ARTIFACT_VERSION=8.2.7-pv1
-PV_SOURCE_URL=https://sources.example.test/redis.tar.gz
-PV_SOURCE_SHA256=$PV_TEST_SOURCE_SHA256
-PV_PV_BUILD_REVISION=pv1
-PV_MINIMUM_PV_VERSION=0.1.0
-EOF
-      ;;
-    write-release-record)
-      record=
-      object_key=
-      source_url=
-      source_sha256=
-      recipe=
-      pv_commit=
-      build_run_id=
-      license_files=
-      notice_files=
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --record)
-            shift
-            record=${1:-}
-            ;;
-          --object-key)
-            shift
-            object_key=${1:-}
-            ;;
-          --source-url)
-            shift
-            source_url=${1:-}
-            ;;
-          --source-sha256)
-            shift
-            source_sha256=${1:-}
-            ;;
-          --recipe)
-            shift
-            recipe=${1:-}
-            ;;
-          --pv-commit)
-            shift
-            pv_commit=${1:-}
-            ;;
-          --build-run-id)
-            shift
-            build_run_id=${1:-}
-            ;;
-          --license-file)
-            shift
-            license_files="${license_files}${license_files:+
-}${1:-}"
-            ;;
-          --notice-file)
-            shift
-            notice_files="${notice_files}${notice_files:+
-}${1:-}"
-            ;;
-        esac
-        shift
-      done
-      [ -n "$license_files" ] || license_files=LICENSE
-      [ -n "$notice_files" ] || notice_files=NOTICE
-      set -- $license_files
-      license_json=$(json_array "$@")
-      set -- $notice_files
-      notice_json=$(json_array "$@")
-      mkdir -p "$(dirname "$record")"
-      {
-        printf '{\n'
-        printf '  "object_key": "%s",\n' "$object_key"
-        printf '  "license_files": %s,\n' "$license_json"
-        printf '  "notice_files": %s,\n' "$notice_json"
-        printf '  "provenance": {\n'
-        printf '    "source_url": "%s",\n' "$source_url"
-        printf '    "source_sha256": "%s",\n' "$source_sha256"
-        printf '    "recipe": "%s",\n' "$recipe"
-        printf '    "pv_commit": "%s",\n' "$pv_commit"
-        printf '    "build_run_id": "%s"\n' "$build_run_id"
-        printf '  }\n}\n'
-      } >"$record"
-      ;;
-    validate-archive)
-      archive=
-      record=
-      smoke_hook=
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --archive)
-            shift
-            archive=${1:-}
-            ;;
-          --record)
-            shift
-            record=${1:-}
-            ;;
-          --smoke-hook)
-            shift
-            smoke_hook=${1:-}
-            ;;
-        esac
-        shift
-      done
-      printf 'archive=%s record=%s smoke=%s\n' \
-        "${archive##*/}" \
-        "${record##*/}" \
-        "${smoke_hook##*/}" >>"$PV_TEST_VALIDATE_LOG"
-      if [ -n "$PV_TEST_VALIDATE_ARCHIVE_FAILURE" ]; then
-        printf 'validate-archive failed for %s\n' "${archive##*/}" >&2
+      shift 2
+    done
+    case "$archive" in
+      php-*|frankenphp-*)
+        printf 'archive=%s record=%s upstream=%s php=%s expected=%s deployment=%s\n' \
+          "$archive" "$record" "$PV_UPSTREAM_VERSION" "$PV_PHP_VERSION" \
+          "$PV_EXPECTED_EXTENSIONS" "$PV_DEPLOYMENT_TARGET" >>"$PV_TEST_VALIDATE_LOG"
+        ;;
+      *)
+        printf 'archive=%s record=%s smoke=%s\n' "$archive" "$record" "$smoke" >>"$PV_TEST_VALIDATE_LOG"
+        ;;
+    esac
+    case "$archive" in
+      "${PV_TEST_VALIDATE_ARCHIVE_FAILURE_RESOURCE:-}"-*)
+        printf 'validate-archive failed for %s\n' "$archive" >&2
         exit 79
-      fi
-      ;;
-    *) exit 77 ;;
-  esac
-else
-  exit 77
-fi
-"#,
-    )
-}
-
-fn write_fake_backing_cargo(path: &Utf8Path) -> Result<()> {
-    write_executable(
-        path,
-        r#"#!/bin/sh
-set -eu
-
-pv_build_revision=${PV_TEST_PV_BUILD_REVISION:-pv1}
-
-if [ "$#" -ge 5 ] && [ "$1" = "run" ] && [ "$2" = "-p" ] && [ "$3" = "pv-release" ] && [ "$4" = "--" ]; then
-  case "$5" in
-    print-recipe-env)
-      cat <<EOF
-PV_RESOURCE=$PV_TEST_RESOURCE
-PV_TRACK=$PV_RECIPE_TRACK
-PV_PLATFORM=$PV_RECIPE_PLATFORM
-PV_UPSTREAM_VERSION=$PV_TEST_UPSTREAM_VERSION
-PV_ARTIFACT_VERSION=$PV_TEST_UPSTREAM_VERSION-$pv_build_revision
-PV_SOURCE_URL=https://sources.example.test/$PV_TEST_RESOURCE
-PV_SOURCE_SHA256=$PV_TEST_SOURCE_SHA256
-PV_PV_BUILD_REVISION=$pv_build_revision
-PV_MINIMUM_PV_VERSION=0.1.0
-EOF
-      ;;
-    write-release-record)
-      if [ -n "${PV_TEST_RECORD_ARGUMENTS_LOG:-}" ]; then
-        printf 'argv=' >"$PV_TEST_RECORD_ARGUMENTS_LOG"
-        for argument in "$@"; do
-          printf '[%s]' "$argument" >>"$PV_TEST_RECORD_ARGUMENTS_LOG"
-        done
-        printf '\n' >>"$PV_TEST_RECORD_ARGUMENTS_LOG"
-      fi
-      record=
-      object_key=
-      source_url=
-      source_sha256=
-      recipe=
-      pv_commit=
-      build_run_id=
-      source_inputs_json=
-      source_input_count=0
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --record)
-            shift
-            record=${1:-}
-            ;;
-          --object-key)
-            shift
-            object_key=${1:-}
-            ;;
-          --source-url)
-            shift
-            source_url=${1:-}
-            ;;
-          --source-sha256)
-            shift
-            source_sha256=${1:-}
-            ;;
-          --recipe)
-            shift
-            recipe=${1:-}
-            ;;
-          --pv-commit)
-            shift
-            pv_commit=${1:-}
-            ;;
-          --build-run-id)
-            shift
-            build_run_id=${1:-}
-            ;;
-          --source-input)
-            shift
-            input_name=${1:-}
-            shift
-            input_url=${1:-}
-            shift
-            input_sha256=${1:-}
-            input_json="      {\"name\": \"$input_name\", \"source_url\": \"$input_url\", \"source_sha256\": \"$input_sha256\"}"
-            if [ "$source_input_count" -eq 0 ]; then
-              source_inputs_json=$input_json
-            else
-              source_inputs_json="$source_inputs_json,
-$input_json"
-            fi
-            source_input_count=$((source_input_count + 1))
-            ;;
-        esac
-        shift
-      done
-      mkdir -p "$(dirname "$record")"
-      {
-        printf '{\n  "object_key": "%s",\n  "provenance": {\n' "$object_key"
-        printf '    "source_url": "%s",\n' "$source_url"
-        printf '    "source_sha256": "%s",\n' "$source_sha256"
-        if [ "$source_input_count" -gt 0 ]; then
-          printf '    "source_inputs": [\n%s\n    ],\n' "$source_inputs_json"
-        fi
-        printf '    "recipe": "%s",\n' "$recipe"
-        printf '    "pv_commit": "%s",\n' "$pv_commit"
-        printf '    "build_run_id": "%s"\n' "$build_run_id"
-        printf '  }\n}\n'
-      } >"$record"
-      ;;
-    validate-archive)
-      archive=
-      record=
-      smoke_hook=
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --archive)
-            shift
-            archive=${1:-}
-            ;;
-          --record)
-            shift
-            record=${1:-}
-            ;;
-          --smoke-hook)
-            shift
-            smoke_hook=${1:-}
-            ;;
-        esac
-        shift
-      done
-      printf 'archive=%s record=%s smoke=%s\n' \
-        "${archive##*/}" \
-        "${record##*/}" \
-        "${smoke_hook##*/}" >>"$PV_TEST_VALIDATE_LOG"
-      ;;
-    *) exit 77 ;;
-  esac
-else
-  exit 77
-fi
-"#,
-    )
-}
-
-fn write_fake_composer_cargo(path: &Utf8Path) -> Result<()> {
-    write_executable(
-        path,
-        r#"#!/bin/sh
-set -eu
-
-if [ "$#" -ge 5 ] && [ "$1" = "run" ] && [ "$2" = "-p" ] && [ "$3" = "pv-release" ] && [ "$4" = "--" ]; then
-  case "$5" in
-    print-recipe-env)
-      cat <<EOF
-PV_RESOURCE=composer
-PV_TRACK=2
-PV_PLATFORM=any
-PV_UPSTREAM_VERSION=2.11.4
-PV_ARTIFACT_VERSION=2.11.4-pv1
-PV_SOURCE_URL=https://sources.example.test/composer.phar
-PV_SOURCE_SHA256=$PV_TEST_SOURCE_SHA256
-PV_MINIMUM_PV_VERSION=0.1.0
-PV_PV_BUILD_REVISION=pv1
-EOF
-      ;;
-    write-release-record)
-      record=
-      object_key=
-      source_url=
-      source_sha256=
-      recipe=
-      pv_commit=
-      build_run_id=
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --record)
-            shift
-            record=${1:-}
-            ;;
-          --object-key)
-            shift
-            object_key=${1:-}
-            ;;
-          --source-url)
-            shift
-            source_url=${1:-}
-            ;;
-          --source-sha256)
-            shift
-            source_sha256=${1:-}
-            ;;
-          --recipe)
-            shift
-            recipe=${1:-}
-            ;;
-          --pv-commit)
-            shift
-            pv_commit=${1:-}
-            ;;
-          --build-run-id)
-            shift
-            build_run_id=${1:-}
-            ;;
-        esac
-        shift
-      done
-      mkdir -p "$(dirname "$record")"
-      cat >"$record" <<EOF
-{
-  "object_key": "$object_key",
-  "provenance": {
-    "source_url": "$source_url",
-    "source_sha256": "$source_sha256",
-    "recipe": "$recipe",
-    "pv_commit": "$pv_commit",
-    "build_run_id": "$build_run_id"
-  }
-}
-EOF
-      ;;
-    validate-archive)
-      archive=
-      record=
-      smoke_hook=
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --archive)
-            shift
-            archive=${1:-}
-            ;;
-          --record)
-            shift
-            record=${1:-}
-            ;;
-          --smoke-hook)
-            shift
-            smoke_hook=${1:-}
-            ;;
-        esac
-        shift
-      done
-      printf 'archive=%s record=%s smoke=%s\n' \
-        "${archive##*/}" \
-        "${record##*/}" \
-        "${smoke_hook##*/}" >>"$PV_TEST_VALIDATE_LOG"
-      ;;
-    *) exit 77 ;;
-  esac
-else
-  exit 77
-fi
+        ;;
+    esac
+    ;;
+  *) exit 77 ;;
+esac
 "#,
     )
 }
@@ -5093,19 +4293,17 @@ case "${1:-}" in
     printf '%s\n' list-modules >>"$log"
     printf '%s\n' http.handlers.reverse_proxy
     ;;
-  validate | run)
+  run)
     [ "$2" = --config ] && [ -s "$3" ] || exit 78
     trap 'echo stop >>"$log"; exit 0' TERM INT
-    printf '%s\n' "$1" >>"$log"
-    if [ "$1" = run ]; then
-      # Outlive the test timeout but exit even if the hook dies before cleanup.
-      remaining=1500
-      while [ "$remaining" -gt 0 ]; do
-        sleep 0.1
-        remaining=$((remaining - 1))
-      done
-      exit 1
-    fi
+    printf '%s\n' run >>"$log"
+    # Outlive the test timeout but exit even if the hook dies before cleanup.
+    remaining=1500
+    while [ "$remaining" -gt 0 ]; do
+      sleep 0.1
+      remaining=$((remaining - 1))
+    done
+    exit 1
     ;;
   *) exit 78 ;;
 esac
@@ -5180,13 +4378,15 @@ for arg in "$@"; do
     --port=*)
       port=${arg#--port=}
       ;;
+    --execute=*)
+      printf '%s\n' "${arg#--execute=}" >>"$PV_TEST_MYSQL_QUERY_LOG"
+      ;;
   esac
 done
 
 [ "$protocol" = "tcp" ] || exit 70
 [ "$host" = "127.0.0.1" ] || exit 71
 [ -n "$port" ] || exit 72
-printf '%s\n' 1
 "#,
     )
 }
@@ -5698,9 +4898,6 @@ printf '%s\n' "$sql" >>"$PV_TEST_POSTGRES_PSQL_LOG"
 case "$sql" in
   "DROP DATABASE \"$database\"")
     exit 79
-    ;;
-  'SELECT 1')
-    printf '%s\n' 1
     ;;
   'COPY (SELECT name FROM pg_available_extensions ORDER BY name) TO STDOUT')
     cat "$PV_POSTGRES_EXTENSION_CATALOG"

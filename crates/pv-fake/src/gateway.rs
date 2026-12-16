@@ -40,7 +40,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::events::{EventKind, EventLog};
 use crate::fake::hold;
-use crate::{FakeSettings, GatewayListeners};
+use crate::{FakeSettings, GatewayListeners, write_fixture};
 
 mod control;
 
@@ -779,7 +779,7 @@ impl Runtime {
             std::process::exit(1);
         }
         if state::fs::path_entry_exists(&self.readiness_gate).unwrap_or(false) {
-            let _probe_result = state::fs::write_sensitive_file(&self.readiness_probed, "probed\n");
+            let _probe_result = write_fixture(&self.readiness_probed, "probed\n");
             while state::fs::path_entry_exists(&self.readiness_gate).unwrap_or(false) {
                 clock::poll(GATE_POLL_INTERVAL).await;
             }
