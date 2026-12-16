@@ -3,7 +3,9 @@ use std::ops::Range;
 use squonk::ast::Resolver;
 use squonk::ast::generated::Visit;
 use squonk::ast::generated::visit::walk_expr;
-use squonk::ast::{Definer, Expr, Ident, ObjectName, Statement, UpdateAssignment};
+use squonk::ast::{
+    Definer, Expr, Ident, ObjectName, SetVariableAssignment, Statement, UpdateAssignment,
+};
 use squonk::dialect::MySql;
 use thiserror::Error;
 
@@ -148,6 +150,17 @@ impl<'ast> Visit<'ast> for ReferenceCollector<'_> {
                 }
                 self.visit_update_tuple_source(source);
             }
+        }
+    }
+
+    fn visit_set_variable_assignment(&mut self, assignment: &'ast SetVariableAssignment) {
+        // A SET target is a variable or, in a trigger, `NEW.column`; MySQL
+        // never qualifies it with a database. Only the value can refer to one.
+        match assignment {
+            SetVariableAssignment::SystemVariable { value, .. } => {
+                self.visit_set_variable_value(value);
+            }
+            SetVariableAssignment::UserVariable { value, .. } => self.visit_expr(value),
         }
     }
 
