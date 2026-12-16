@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Stdio;
@@ -27,6 +27,7 @@ use crate::prompt;
 use super::{current_dir, project, pv_paths};
 
 const MYSQL_CONNECT_LIMIT: Limit = Limit::new("MySQL import connection", Duration::from_secs(30));
+const MYSQL_QUERY_LIMIT: Limit = Limit::new("MySQL import admin step", Duration::from_secs(60));
 
 struct Target {
     physical: String,
@@ -184,14 +185,11 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         } else {
             resources::generated_allocation_name("mysql", &project.slug, allocation)?
         };
-        if !managed
-            && declared.iter().any(|record| {
-                record.track == requirement.track
-                    && record.generated_name.eq_ignore_ascii_case(&physical)
-            })
-        {
+        // An undeclared target must not land in a database PV already records
+        // for any Project, including retired allocations and pending cleanups.
+        if !managed && database.generated_name_recorded("mysql", &requirement.track, &physical)? {
             return Err(fail(format!(
-                "target {physical} is a Project allocation; use --map to select a declared allocation"
+                "target {physical} belongs to a PV allocation; pass --map {source}=<allocation> to import it under another name"
             )));
         }
         targets.insert(
@@ -203,7 +201,6 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             },
         );
     }
-    reject_other_project_targets(&database, &project.id, &requirement.track, &targets)?;
     let physical = targets
         .iter()
         .map(|(source, target)| (source.clone(), target.physical.clone()))
@@ -220,6 +217,14 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     check_cancelled(&cancel)?;
     if plan.used_source_databases.is_empty() {
         return Err(fail("dump has no user database statements to import"));
+    }
+    if let Some((source, allocation)) = mappings
+        .iter()
+        .find(|(source, _)| !plan.used_source_databases.contains(*source))
+    {
+        return Err(fail(format!(
+            "--map {source}={allocation} names a database the dump does not use"
+        )));
     }
     let used_targets = plan
         .used_source_databases
@@ -249,8 +254,19 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .port(port)
         .username(username)
         .password(password);
-    let nonempty = runtime.block_on(check_nonempty_targets(&options, &used_targets))?;
+    let target_names = used_targets
+        .iter()
+        .map(|(_, target)| target.physical.clone())
+        .collect::<Vec<_>>();
+    let (nonempty, packet_limit) =
+        runtime.block_on(bounded(&cancel, inspect_targets(&options, &target_names)))?;
     check_cancelled(&cancel)?;
+    if plan.largest_statement >= packet_limit {
+        return Err(fail(format!(
+            "the dump's largest statement is {} bytes, over the MySQL track's max_allowed_packet of {packet_limit} bytes",
+            plan.largest_statement
+        )));
+    }
     context.out.line(&format!(
         "MySQL import plan for {} (MySQL {})",
         project.slug, requirement.track
@@ -331,13 +347,12 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         option_contents.push_str(&format!("database={}\n", default_database.physical));
     }
     state::fs::write_sensitive_file(&option_file, &option_contents)?;
-    let target_names = used_targets
-        .iter()
-        .map(|(_, target)| target.physical.clone())
-        .collect::<Vec<_>>();
+    let accepted_nonempty = if args.force { None } else { Some(&nonempty) };
+    runtime.block_on(bounded(
+        &cancel,
+        create_targets(&options, &target_names, accepted_nonempty),
+    ))?;
     let result = runtime.block_on(execute_import(
-        &options,
-        &target_names,
         &client,
         &option_file,
         &transformed,
@@ -417,34 +432,6 @@ fn parse_routine_skips(values: &[String]) -> Result<Vec<RoutineName>, ExecuteErr
         .collect()
 }
 
-fn reject_other_project_targets(
-    database: &Database,
-    project_id: &str,
-    track: &str,
-    targets: &BTreeMap<String, Target>,
-) -> Result<(), ExecuteError> {
-    let names = targets
-        .values()
-        .map(|target| target.physical.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    for other in database.projects()? {
-        if other.id == project_id {
-            continue;
-        }
-        for allocation in database.resource_allocations(&other.id, "mysql")? {
-            if allocation.track == track
-                && names.contains(&allocation.generated_name.to_ascii_lowercase())
-            {
-                return Err(fail(format!(
-                    "target {} belongs to another Project",
-                    allocation.generated_name
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 // The private snapshot makes each pass stable. Check cancellation as it streams,
 // including inside a statement too large for the in-memory parser.
 fn open_for_preflight<'a>(
@@ -494,29 +481,52 @@ async fn connect(options: &MySqlConnectOptions) -> Result<MySqlConnection, Execu
         .map_err(|error| fail(format!("connecting to the MySQL track: {error}")))
 }
 
-async fn check_nonempty_targets(
+/// Run one admin step, giving up when MySQL stops answering or the user cancels.
+async fn bounded<T>(
+    cancel: &watch::Receiver<bool>,
+    step: impl Future<Output = ExecuteResult<T>>,
+) -> ExecuteResult<T> {
+    let mut cancel = cancel.clone();
+    tokio::select! {
+        biased;
+        Ok(_) = cancel.wait_for(|cancelled| *cancelled) => Err(fail("import cancelled")),
+        result = clock::timeout(&MYSQL_QUERY_LIMIT, step) => {
+            result.map_err(|error| fail(format!("MySQL track stopped answering: {error}")))?
+        }
+    }
+}
+
+/// Targets that already hold objects, and the largest statement the server accepts.
+async fn inspect_targets(
     options: &MySqlConnectOptions,
-    targets: &[(String, &Target)],
-) -> Result<Vec<String>, ExecuteError> {
+    targets: &[String],
+) -> ExecuteResult<(Vec<String>, u64)> {
     let mut connection = connect(options).await?;
+    let nonempty = nonempty_targets(&mut connection, targets).await?;
+    let packet_limit: u64 = sqlx::query_scalar("SELECT @@max_allowed_packet")
+        .fetch_one(&mut connection)
+        .await
+        .map_err(|error| fail(format!("reading max_allowed_packet: {error}")))?;
+    Ok((nonempty, packet_limit))
+}
+
+async fn nonempty_targets(
+    connection: &mut MySqlConnection,
+    targets: &[String],
+) -> ExecuteResult<Vec<String>> {
     let mut nonempty = Vec::new();
-    for (_, target) in targets {
+    for target in targets {
         let count: i64 = sqlx::query_scalar(
             "SELECT CAST((SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=?) + (SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema=?) + (SELECT COUNT(*) FROM information_schema.events WHERE event_schema=?) AS SIGNED)",
         )
-        .bind(&target.physical)
-        .bind(&target.physical)
-        .bind(&target.physical)
-        .fetch_one(&mut connection)
+        .bind(target)
+        .bind(target)
+        .bind(target)
+        .fetch_one(&mut *connection)
         .await
-        .map_err(|error| {
-            fail(format!(
-                "checking whether target {} contains objects: {error}",
-                target.physical
-            ))
-        })?;
+        .map_err(|error| fail(format!("checking whether target {target} contains objects: {error}")))?;
         if count > 0 {
-            nonempty.push(target.physical.clone());
+            nonempty.push(target.clone());
         }
     }
     Ok(nonempty)
@@ -527,43 +537,12 @@ async fn check_nonempty_targets(
     reason = "the import owns the mysql client child and reaps it on exit or cancellation"
 )]
 async fn execute_import(
-    options: &MySqlConnectOptions,
-    targets: &[String],
     client: &Utf8Path,
     option_file: &Utf8Path,
     transformed: &Utf8Path,
     temporary: &Utf8Path,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<(), ExecuteError> {
-    if *cancel.borrow() {
-        return Err(fail("import cancelled"));
-    }
-    let mut connection = connect(options).await?;
-    for target in targets {
-        if *cancel.borrow() {
-            return Err(fail("import cancelled"));
-        }
-        if target.is_empty()
-            || target.len() > 63
-            || !target
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            return Err(fail("invalid physical MySQL target database name"));
-        }
-        // MySQL cannot bind identifiers; preflight and this boundary both
-        // constrain target names before constructing SQL.
-        sqlx::query(AssertSqlSafe(format!(
-            "CREATE DATABASE IF NOT EXISTS `{target}`"
-        )))
-        .execute(&mut connection)
-        .await
-        .map_err(|error| fail(format!("creating target database {target}: {error}")))?;
-    }
-    if *cancel.borrow() {
-        return Err(fail("import cancelled"));
-    }
-    drop(connection);
     let stderr_path = temporary.join("client.stderr");
     let stderr = state::fs::create_new_file(&stderr_path)?;
     state::fs::secure_sensitive_file(&stderr_path)?;
@@ -573,6 +552,8 @@ async fn execute_import(
         .arg("--binary-mode")
         .arg("--skip-reconnect")
         .arg("--local-infile=0")
+        // The client's own limit is 16 MiB; the server's limit was checked above.
+        .arg("--max-allowed-packet=1073741824")
         .stdin(Stdio::from(open_required(transformed)?))
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr))
@@ -595,6 +576,45 @@ async fn execute_import(
             .read_to_end(&mut prefix)?;
         let detail = mysql_error_summary(&prefix);
         return Err(fail(format!("mysql client exited with {status}{detail}")));
+    }
+    Ok(())
+}
+
+/// Create every target, first refusing one that gained objects after the user
+/// accepted the plan, unless `--force` accepted any existing objects.
+async fn create_targets(
+    options: &MySqlConnectOptions,
+    targets: &[String],
+    accepted_nonempty: Option<&Vec<String>>,
+) -> ExecuteResult<()> {
+    let mut connection = connect(options).await?;
+    if let Some(accepted) = accepted_nonempty
+        && let Some(target) = nonempty_targets(&mut connection, targets)
+            .await?
+            .into_iter()
+            .find(|target| !accepted.contains(target))
+    {
+        return Err(fail(format!(
+            "target {target} gained objects after the plan; no SQL was run, so run the import again"
+        )));
+    }
+    for target in targets {
+        if target.is_empty()
+            || target.len() > 63
+            || !target
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(fail("invalid physical MySQL target database name"));
+        }
+        // MySQL cannot bind identifiers; preflight and this boundary both
+        // constrain target names before constructing SQL.
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE DATABASE IF NOT EXISTS `{target}`"
+        )))
+        .execute(&mut connection)
+        .await
+        .map_err(|error| fail(format!("creating target database {target}: {error}")))?;
     }
     Ok(())
 }

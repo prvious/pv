@@ -40,6 +40,9 @@ pub struct ImportPlan {
     pub skipped_routines: Vec<RoutineName>,
     pub truncating_routines: Vec<RoutineName>,
     pub skipped_system_databases: BTreeSet<String>,
+    /// Size of the largest statement in bytes, to compare with the server's
+    /// packet limit before anything runs.
+    pub largest_statement: u64,
 }
 
 #[derive(Debug, Error)]
@@ -115,12 +118,14 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         skipped_routines: Vec::new(),
         truncating_routines: Vec::new(),
         skipped_system_databases: BTreeSet::new(),
+        largest_statement: 0,
     };
     scan_with(scan_source, |frame| {
         let Frame::Sql { range, delimiter } = frame else {
             return Ok(());
         };
         let length = range.end - range.start;
+        plan.largest_statement = plan.largest_statement.max(length);
         if length > MAX_STATEMENT_BYTES {
             let (prefix, references) =
                 large_insert_references(inspect_source, range.clone(), &delimiter)
