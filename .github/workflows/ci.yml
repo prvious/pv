@@ -32,8 +32,10 @@ jobs:
         run: rustc --version
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-shear
@@ -67,7 +69,7 @@ jobs:
           esac
 
       - name: Check artifact recipe scripts
-        run: shellcheck scripts/linux/*.sh release/artifacts/recipes/common.sh release/artifacts/recipes/php/*.sh release/artifacts/recipes/php/darwin/nm release/artifacts/recipes/composer/*.sh release/artifacts/recipes/redis/*.sh release/artifacts/recipes/mysql/*.sh release/artifacts/recipes/postgres/*.sh release/artifacts/recipes/mailpit/*.sh release/artifacts/recipes/rustfs/*.sh
+        run: shellcheck scripts/test.sh scripts/linux/*.sh release/artifacts/recipes/common.sh release/artifacts/recipes/php/*.sh release/artifacts/recipes/php/darwin/nm release/artifacts/recipes/composer/*.sh release/artifacts/recipes/redis/*.sh release/artifacts/recipes/mysql/*.sh release/artifacts/recipes/postgres/*.sh release/artifacts/recipes/mailpit/*.sh release/artifacts/recipes/rustfs/*.sh
 
   rust:
     name: Rust (${{ matrix.lane.name }})
@@ -107,8 +109,10 @@ jobs:
         run: rustc --version
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           key: ${{ matrix.lane.runner }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -180,8 +184,10 @@ jobs:
       - name: Install Rust
         run: rustc --version
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           key: linux-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Clippy including Linux implementations
@@ -206,8 +212,10 @@ jobs:
         run: rustc --version
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           key: ${{ matrix.runner }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -243,7 +251,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --all-features -p pv -p daemon -p pv-privileged-helper --examples --bins
+          # The same packages and features as the workspace tests, so this reuses their build.
+          cargo build --locked --workspace --all-features --examples --bins
           runner_account=$(id -un)
           runner_uid=$(id -u)
           sudo -n loginctl enable-linger "$runner_account"
@@ -266,7 +275,7 @@ jobs:
           PV_LINUX_SYSTEM_HELPER: ${{ github.workspace }}/target/debug/pv-helper
         run: |
           cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" \
-            --run-ignored only -p cli -p daemon --all-features --locked --test-threads 1 \
+            --run-ignored only --workspace --all-features --locked --test-threads 1 \
             -E 'test(/^linux_(daemon_registration|helper)_system::/)'
 
       - name: Export Linux system test recording
@@ -302,8 +311,10 @@ jobs:
         run: rustc --version
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Compile installed runtime
