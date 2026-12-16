@@ -8,7 +8,7 @@ use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::{Settings, assert_debug_snapshot};
 use resources::testing::{
     FixtureArtifact, MANIFEST_URL, ObservedClient, Request, TarEntry, archive_bytes,
-    manifest_resource, manifest_track, manifest_with_resources, single_track,
+    manifest_document, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
 use resources::{
     ArtifactManifest, COMPOSER_TRACK, ManagedResourceCommandError, ManagedResourceCommands,
@@ -20,7 +20,7 @@ use resources::{
 };
 use serde_json::json;
 use state::testing::{execute, execute_batch, test_home};
-use state::{Database, ManagedResourceDesiredState, PvPaths, fs};
+use state::{Database, ManagedResourceDesiredState, PvPaths, ReleaseChannel, fs};
 
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
@@ -1173,6 +1173,72 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
         state_after_uninstall
     ));
 
+    Ok(())
+}
+
+#[test]
+fn switching_to_stable_waits_for_a_newer_build_and_never_uses_betas_cache() -> Result<()> {
+    let (_tempdir, paths, _) = test_commands()?;
+    let redis = ResourceAdapter::for_target("redis", TARGET)?;
+    let old = fixture_artifact("7.2.5-pv1", "stable")?;
+    let beta = fixture_artifact("7.2.6-pv1", "beta")?;
+    let next = fixture_artifact("7.2.7-pv1", "next")?;
+    let mut beta_manifest = manifest_document(&[single_track("redis", "7.2", &[&beta])]);
+    beta_manifest["channel"] = json!("beta");
+    let stable_manifest = manifest_with_artifacts(&[&old]);
+    let client = ScriptedClient::default()
+        .with_text(&beta_manifest.to_string())
+        .with_bytes(&beta.bytes)
+        .with_text_error(ResourcesError::HttpStatusFailed {
+            url: MANIFEST_URL.to_owned(),
+            status_code: 503,
+        })
+        .with_text(&beta_manifest.to_string())
+        .with_text(&stable_manifest)
+        .with_text(&stable_manifest)
+        .with_text(&stable_manifest)
+        .with_text(&manifest_with_artifacts(&[&next]))
+        .with_bytes(&next.bytes);
+    ReleaseChannel::Beta.save(&paths)?;
+    let commands = ManagedResourceCommands::for_machine(paths.clone(), TARGET)?;
+    commands.install(&redis, TrackSelector::Latest, &client)?;
+    ReleaseChannel::Stable.save(&paths)?;
+    let commands = ManagedResourceCommands::for_machine(paths, TARGET)?;
+    assert!(matches!(
+        commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress),
+        Err(ResourcesError::ManifestUnavailable { .. })
+    ));
+    assert!(matches!(
+        commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress),
+        Err(ResourcesError::InvalidManifest { .. })
+    ));
+    assert_eq!(
+        commands.check_updates(&client)?.tracks[0].status,
+        ManagedResourceUpdateStatus::Current
+    );
+    assert!(
+        commands
+            .update(&redis, &client, &NoDownloadProgress)?
+            .installs
+            .is_empty()
+    );
+    assert!(matches!(
+        commands.install(&redis, TrackSelector::Latest, &client),
+        Err(ManagedResourceCommandError::Resources(
+            ResourcesError::Downgrade { .. }
+        ))
+    ));
+    assert_eq!(
+        commands.list(None)?[0].installed_version.as_str(),
+        beta.version
+    );
+    assert_eq!(client.byte_request_count(), 1);
+    commands.update(&redis, &client, &NoDownloadProgress)?;
+    assert_eq!(
+        commands.list(None)?[0].installed_version.as_str(),
+        next.version
+    );
+    assert_eq!(client.byte_request_count(), 2);
     Ok(())
 }
 

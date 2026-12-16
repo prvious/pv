@@ -1,15 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackInstallInput,
-    ManagedResourceTrackRecord, PvPaths, ResourceTrack, StateError,
+    ManagedResourceTrackRecord, PvPaths, ReleaseChannel, ResourceTrack, StateError,
 };
 use thiserror::Error;
 
 use crate::download::ArtifactDownloadKey;
 use crate::http::ResourceHttpClient;
+use crate::install::is_older;
 use crate::registry;
 use crate::runtime::{composer_adapter, frankenphp_adapter, php_adapter};
 use crate::{
@@ -86,6 +87,7 @@ impl ManagedResourceCommandError {
 pub struct ManagedResourceCommands {
     paths: PvPaths,
     manifest_url: String,
+    cache: ArtifactManifestCache,
     pub target_platform: TargetPlatform,
 }
 
@@ -254,10 +256,21 @@ impl ManagedResourceCommands {
         target_platform: TargetPlatform,
     ) -> Self {
         Self {
+            cache: ArtifactManifestCache::new(paths.downloads()),
             paths,
             manifest_url: manifest_url.into(),
             target_platform,
         }
+    }
+
+    pub fn for_machine(paths: PvPaths, target_platform: TargetPlatform) -> state::Result<Self> {
+        let channel = ReleaseChannel::load(&paths)?;
+        Ok(Self {
+            cache: ArtifactManifestCache::for_channel(paths.downloads(), channel),
+            manifest_url: crate::endpoint::artifact_manifest_url(channel).to_owned(),
+            paths,
+            target_platform,
+        })
     }
 
     pub fn manifest_snapshot(
@@ -267,8 +280,7 @@ impl ManagedResourceCommands {
         progress: &impl DownloadProgress,
     ) -> crate::Result<ArtifactManifest> {
         let finish = ResourceOperation::Manifest.start(progress);
-        let cache = ArtifactManifestCache::new(self.paths.downloads());
-        let result = cache.refresh(policy, &self.manifest_url, client);
+        let result = self.cache.refresh(policy, &self.manifest_url, client);
 
         let outcome = match &result {
             Ok(refresh) => {
@@ -558,6 +570,14 @@ impl ManagedResourceCommands {
 
         let mut installs = Vec::new();
         for record in installed_tracks {
+            let selected = manifest.select_latest(
+                adapter.resource_name(),
+                &record.track,
+                self.target_platform,
+            )?;
+            if record.is_newer_than(selected.artifact)? {
+                continue;
+            }
             installs.push(self.install_track(
                 adapter,
                 &record.track,
@@ -579,18 +599,19 @@ impl ManagedResourceCommands {
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        let mut tracks = BTreeSet::new();
-
-        for name in ["php", "frankenphp"] {
+        let mut tracks = BTreeMap::new();
+        for (index, name) in ["php", "frankenphp"].into_iter().enumerate() {
             for record in self.list(Some(&ResourceName::new(name)?))? {
                 self.validate_installed_track(&record)?;
-                tracks.insert(record.track);
+                let pair = manifest.select_php_pair(&record.track, self.target_platform)?;
+                let newer = record.is_newer_than(pair[index].artifact)?;
+                let entry = tracks.entry(record.track).or_insert((pair, false));
+                entry.1 |= newer;
             }
         }
         let selections = tracks
-            .iter()
-            .map(|track| manifest.select_php_pair(track, self.target_platform))
-            .collect::<crate::Result<Vec<_>>>()?;
+            .into_values()
+            .filter_map(|(pair, newer)| (!newer).then_some(pair));
 
         let mut update = ManagedResourceUpdate::default();
         for selections in selections {
@@ -689,11 +710,14 @@ impl ManagedResourceCommands {
                 let selections = manifest.select_php_pair(track, self.target_platform)?;
                 let mut needs_update = false;
                 for (selection, installed) in selections.into_iter().zip(pair) {
-                    needs_update |= self.selected_artifact_needs_update(
-                        selection.artifact,
-                        installed,
-                        manifest,
-                    )?;
+                    if let Some(installed) = installed
+                        && installed.is_newer_than(selection.artifact)?
+                    {
+                        return Ok(None);
+                    }
+                    needs_update |= installed.is_none_or(|track| {
+                        track.installed_version != *selection.artifact.artifact_version()
+                    });
                 }
                 if !needs_update {
                     return Ok(None);
@@ -723,11 +747,7 @@ impl ManagedResourceCommands {
                         track,
                         self.target_platform,
                     )?;
-                    if !self.selected_artifact_needs_update(
-                        selection.artifact,
-                        Some(installed),
-                        manifest,
-                    )? {
+                    if !installed.needs_update(selection.artifact)? {
                         return Ok(None);
                     }
                     self.plan_artifact(adapter, selection).map(Some)
@@ -824,24 +844,6 @@ impl ManagedResourceCommands {
         Some(blocked_metadata_reason(error, revocation.as_ref()))
     }
 
-    fn selected_artifact_needs_update(
-        &self,
-        latest_artifact: &ManifestArtifact,
-        installed: Option<&ManagedResourceTrack>,
-        manifest: &ArtifactManifest,
-    ) -> ManagedResourceCommandResult<bool> {
-        let Some(installed) = installed else {
-            return Ok(true);
-        };
-
-        if latest_artifact.artifact_version() != &installed.installed_version {
-            return Ok(true);
-        }
-
-        let current_artifact = installed.metadata(manifest, self.target_platform)?;
-        Ok(current_artifact.is_some_and(|artifact| artifact.revocation_state().is_revoked()))
-    }
-
     /// Validates that a [`ManagedResourceTrack`] has its recorded release and active pointer.
     pub fn validate_installed_track(
         &self,
@@ -866,11 +868,9 @@ impl ManagedResourceCommands {
             .iter()
             .map(ManagedResourceUpdateCheckTrack::new)
             .collect();
-        let refresh = ArtifactManifestCache::new(self.paths.downloads()).refresh(
-            ManifestPolicy::LatestOnly,
-            &self.manifest_url,
-            client,
-        );
+        let refresh = self
+            .cache
+            .refresh(ManifestPolicy::LatestOnly, &self.manifest_url, client);
         let manifest = match refresh {
             Ok(refresh) => refresh.manifest,
             Err(ResourcesError::RequiresNewerPv {
@@ -1208,10 +1208,13 @@ impl ManagedResourceUpdateCheckTrack {
             Ok(selection) => {
                 let latest = selection.artifact.artifact_version();
                 if self.current_revocation.is_none() {
-                    self.status = if latest == &track.installed_version {
-                        ManagedResourceUpdateStatus::Current
-                    } else {
-                        ManagedResourceUpdateStatus::UpdateAvailable
+                    self.status = match track.needs_update(selection.artifact) {
+                        Ok(true) => ManagedResourceUpdateStatus::UpdateAvailable,
+                        Ok(false) => ManagedResourceUpdateStatus::Current,
+                        Err(error) => {
+                            self.reason = Some(error.to_string());
+                            ManagedResourceUpdateStatus::Unavailable
+                        }
                     };
                 }
                 self.latest_artifact_version = Some(latest.to_string());
@@ -1241,6 +1244,16 @@ impl ManagedResourceUpdateCheckTrack {
 }
 
 impl ManagedResourceTrack {
+    fn needs_update(&self, artifact: &ManifestArtifact) -> crate::Result<bool> {
+        Ok(artifact.artifact_version() != &self.installed_version
+            && !self.is_newer_than(artifact)?)
+    }
+
+    fn is_newer_than(&self, artifact: &ManifestArtifact) -> crate::Result<bool> {
+        Ok(artifact.artifact_version() != &self.installed_version
+            && is_older(artifact, &self.current_artifact_path)?)
+    }
+
     // Composer commands only manage track 2, even if another track is present.
     fn supports_update(&self) -> bool {
         self.resource_name.as_str() != "composer" || self.track.as_str() == COMPOSER_TRACK

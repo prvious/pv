@@ -45,7 +45,8 @@ use pv_fake::{
 };
 use regex::escape;
 use resources::testing::{
-    MANIFEST_URL, ScriptedClient, fixture_executable, manifest_with_resources as manifest,
+    MANIFEST_URL, ScriptedClient, fixture_executable, manifest_document,
+    manifest_with_resources as manifest,
 };
 use resources::{ManagedResourceCommandError, ResourcesError};
 use rusqlite::{Connection, TransactionBehavior};
@@ -57,7 +58,7 @@ use state::testing::{execute_batch, test_home};
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
     ManagedResourceDesiredState, PortOwner, ProjectEnvObservedStateRecord,
-    ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationRecord,
+    ProjectEnvObservedStatus, ProjectRecord, PvPaths, ReleaseChannel, ResourceAllocationRecord,
     ResourceAllocationStatus, ResourceTrack, RuntimeSubject, StateError,
 };
 
@@ -135,6 +136,34 @@ fn caddy_updates_after_other_managed_resources() -> Result<()> {
 
     assert_eq!(resource_names, ["mailpit", "caddy"]);
 
+    Ok(())
+}
+
+#[test]
+fn running_daemon_follows_machine_channel_switches() -> Result<()> {
+    let (_tempdir, paths) = test_home()?;
+    let mut beta = manifest_document(&[]);
+    beta["channel"] = "beta".into();
+    let client = ScriptedClient::default()
+        .with_text(&manifest(&[]))
+        .with_text(&beta.to_string())
+        .with_text(&manifest(&[]));
+    let mut catalog = RuntimeCatalog::production()?;
+    catalog.http_client = Arc::new(client.clone());
+
+    super::update_check(paths.clone(), &catalog)?;
+    ReleaseChannel::Beta.save(&paths)?;
+    super::update_check(paths.clone(), &catalog)?;
+    ReleaseChannel::Stable.save(&paths)?;
+    super::update_check(paths, &catalog)?;
+    assert_eq!(
+        client.text_requests(),
+        [
+            resources::default_artifact_manifest_url(),
+            "https://blob.pv.prvious.dev/channels/beta/resources.json",
+            resources::default_artifact_manifest_url(),
+        ]
+    );
     Ok(())
 }
 
@@ -1268,7 +1297,7 @@ async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Resul
         started,
     });
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.manifest_url = MANIFEST_URL.to_owned();
+    catalog.manifest_url = Some(MANIFEST_URL.to_owned());
     catalog.http_client = client.clone();
 
     let check_wave = async {
@@ -1328,7 +1357,7 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
         client = client.with_download_status(404);
     }
     let progress = download_progress(&paths);
-    let result = plan.apply_blocking(catalog.commands(paths.clone()), &client, progress.clone());
+    let result = plan.apply_blocking(catalog.commands(paths.clone())?, &client, progress.clone());
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
         bail!("expected setup default download failures");
     };
@@ -1375,7 +1404,7 @@ fn setup_plan_keeps_unsupported_tracks_and_only_fetches_a_manifest_for_supported
         let client = ScriptedClient::default();
         let progress = download_progress(&paths);
         let error = plan
-            .apply_blocking(catalog.commands(paths), &client, progress)
+            .apply_blocking(catalog.commands(paths)?, &client, progress)
             .unwrap_err();
         assert_eq!(client.text_request_count(), requests);
         assert_eq!(client.byte_request_count(), 0);
@@ -2563,14 +2592,14 @@ fn desired_setup_tracks(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<Data
 fn setup_plan(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<(RuntimeCatalog, InstallPlan)> {
     let database = desired_setup_tracks(paths, tracks)?;
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.manifest_url = MANIFEST_URL.to_owned();
+    catalog.manifest_url = Some(MANIFEST_URL.to_owned());
     let installs = InstallScope::System.plan(&database, &catalog, BTreeSet::new())?;
     Ok((catalog, installs))
 }
 
 fn offline_catalog() -> Result<RuntimeCatalog> {
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.manifest_url = super::OFFLINE_MANIFEST_URL.to_owned();
+    catalog.manifest_url = Some(super::OFFLINE_MANIFEST_URL.to_owned());
     Ok(catalog)
 }
 

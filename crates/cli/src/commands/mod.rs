@@ -499,7 +499,7 @@ fn pv_paths(environment: &dyn Environment) -> ExecuteResult<PvPaths> {
 
 fn cached_default_track(paths: &PvPaths, resource: &str) -> ExecuteResult<String> {
     let name = ResourceName::new(resource)?;
-    let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
+    let manifest = ArtifactManifestCache::for_machine(paths)?.load_cached()?;
     Ok(manifest
         .resolve_track(&name, TrackSelector::Latest)?
         .to_string())
@@ -525,11 +525,10 @@ fn resource_commands(
     paths: &PvPaths,
     environment: &dyn Environment,
 ) -> ExecuteResult<ManagedResourceCommands> {
-    Ok(ManagedResourceCommands::new(
+    Ok(ManagedResourceCommands::for_machine(
         paths.clone(),
-        resources::default_artifact_manifest_url(),
         environment.target_platform()?,
-    ))
+    )?)
 }
 
 /// Keep the mutation lock through installation and release it before asking the daemon to reconcile.

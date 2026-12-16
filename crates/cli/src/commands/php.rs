@@ -341,10 +341,7 @@ fn effective_global_php_default_track(
     if let Some(track) = database.global_php_default_track()? {
         return Ok(Some(track));
     }
-    if !ArtifactManifestCache::new(paths.downloads())
-        .path()
-        .exists()
-    {
+    if !ArtifactManifestCache::for_machine(paths)?.path().exists() {
         return Ok(None);
     }
     super::cached_default_track(paths, "php").map(Some)
