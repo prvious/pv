@@ -263,7 +263,14 @@ impl ArtifactManifest {
         track.select_latest(resource.name.as_str(), target)
     }
 
-    pub(crate) fn select_php_pair(
+    pub fn artifacts(&self) -> impl Iterator<Item = &ManifestArtifact> {
+        self.resources
+            .iter()
+            .flat_map(|resource| &resource.tracks)
+            .flat_map(|track| &track.artifacts)
+    }
+
+    pub fn select_php_pair(
         &self,
         track: &TrackName,
         target: TargetPlatform,

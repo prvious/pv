@@ -1,7 +1,7 @@
 use anyhow::Context;
 use camino::Utf8PathBuf;
 use clap::{Parser, Subcommand};
-use resources::{TargetPlatform, app_update};
+use resources::{ReleaseChannel, TargetPlatform, app_update};
 use std::io::{self, Write};
 
 use crate::app::{AppOutput, WriteAppReleaseRecordRequest};
@@ -23,6 +23,12 @@ struct Args {
     command: Command,
 }
 
+#[derive(Debug, Clone, clap::ValueEnum)]
+enum CandidateKind {
+    App,
+    Resources,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     GenerateManifest(ManifestRequest),
@@ -37,11 +43,17 @@ enum Command {
         output: Utf8PathBuf,
     },
     StagePublication(PublicationRequest),
-    ValidateResourceCandidate {
+    PromoteCandidate {
+        #[arg(long)]
+        kind: CandidateKind,
         #[arg(long)]
         manifest: Utf8PathBuf,
         #[arg(long)]
+        output: Utf8PathBuf,
+        #[arg(long, default_value = "release/artifacts/default-tracks.toml")]
         defaults: Utf8PathBuf,
+        #[arg(long, default_value = "release/artifacts/withdrawn.toml")]
+        withdrawals: Utf8PathBuf,
         #[arg(long, value_parser = app_update::parse_platform, value_delimiter = ',', required = true)]
         targets: Vec<TargetPlatform>,
     },
@@ -89,14 +101,35 @@ pub fn run() -> anyhow::Result<()> {
             .map_err(Into::into),
         Command::StagePublication(request) => crate::publication::prepare_publication(&request)
             .context("failed to stage resource publication"),
-        Command::ValidateResourceCandidate {
+        Command::PromoteCandidate {
+            kind,
             manifest,
+            output,
             defaults,
+            withdrawals,
             targets,
         } => {
             let json = crate::files::read_to_string(&manifest)?;
-            crate::publication::validate_resource_candidate(&json, &defaults, &targets)
-                .context("cannot promote resource candidate")
+            match kind {
+                CandidateKind::App => {
+                    let candidate = app_update::AppUpdateManifest::parse_strict_for_channel(
+                        &json,
+                        ReleaseChannel::Beta,
+                    )?;
+                    crate::app_publication::validate_app_targets(&candidate, &targets)?;
+                }
+                CandidateKind::Resources => crate::publication::validate_resource_candidate(
+                    &json,
+                    &defaults,
+                    &withdrawals,
+                    &targets,
+                )?,
+            }
+            // Preserve all tested fields, including provenance and per-build minimums.
+            let mut candidate: serde_json::Value = serde_json::from_str(&json)?;
+            candidate["channel"] = ReleaseChannel::Stable.as_str().into();
+            crate::files::write(&output, &serde_json::to_string_pretty(&candidate)?)?;
+            Ok(())
         }
         Command::StageAppPublication(request) => {
             crate::app_publication::stage_app_publication(&request)
