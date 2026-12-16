@@ -64,6 +64,18 @@ expression: outputs
         },
     ),
     (
+        "compressed dump",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: dump is a gzip file; decompress it and import the .sql file\n",
+        },
+    ),
+    (
         "no terminal to confirm",
         RunOutput {
             exit_code: ExitCode(

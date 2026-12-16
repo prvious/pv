@@ -152,36 +152,41 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
     for (case, dump, options) in [
         (
             "SQL only a newer server would run",
-            "-- Database: app\nUPDATE t SET a = 1 /*!90700 , b = LOAD_FILE('/etc/passwd') */;\n",
+            &b"-- Database: app\nUPDATE t SET a = 1 /*!90700 , b = LOAD_FILE('/etc/passwd') */;\n"[..],
             &["--yes"][..],
         ),
         (
             "server-scoped SQL",
-            "-- Database: app\nSET GLOBAL general_log = ON;\n",
+            b"-- Database: app\nSET GLOBAL general_log = ON;\n",
             &["--yes"],
         ),
         (
             "databases without a created allocation",
-            "USE app;\nCREATE TABLE a (id INT);\nUSE orders;\nCREATE TABLE o (id INT);\nUSE `Mixed-Name`;\nCREATE TABLE m (id INT);\nUSE reports;\nCREATE TABLE r (id INT);\n",
+            b"USE app;\nCREATE TABLE a (id INT);\nUSE orders;\nCREATE TABLE o (id INT);\nUSE `Mixed-Name`;\nCREATE TABLE m (id INT);\nUSE reports;\nCREATE TABLE r (id INT);\n",
             &["--yes"],
         ),
         (
             "statement before any database",
-            "CREATE TABLE t (id INT);\n",
+            b"CREATE TABLE t (id INT);\n",
             &["--yes"],
         ),
         (
             "mapping the dump does not use",
-            "-- Database: app\nCREATE TABLE t (id INT);\n",
+            b"-- Database: app\nCREATE TABLE t (id INT);\n",
             &["--map", "shpo=store", "--yes"],
         ),
         (
+            "compressed dump",
+            b"\x1f\x8b\x08\x00gzip bytes",
+            &["--yes"],
+        ),
+        (
             "no terminal to confirm",
-            "-- Database: app\nCREATE TABLE t (id INT);\n",
+            b"-- Database: app\nCREATE TABLE t (id INT);\n",
             &[],
         ),
     ] {
-        write_fixture(&project.join("dump.sql"), dump)?;
+        fs_err::write(project.join("dump.sql"), dump)?;
         let mut command = vec!["mysql:import", "dump.sql"];
         command.extend_from_slice(options);
         outputs.push((case, run_pv(&command, &environment)?));

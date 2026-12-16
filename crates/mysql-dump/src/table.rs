@@ -1,11 +1,13 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    ColumnOption, CreateTableOptions, Expr, ObjectName, ObjectNamePart, SqlOption, Statement,
-    TableConstraint, Visit, Visitor,
+    AlterTableOperation, ColumnDef, ColumnOption, CreateTableOptions, Expr, ObjectName,
+    ObjectNamePart, SqlOption, Statement, TableConstraint, Visit, Visitor,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
+use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
+use squonk::tokenizer::TriviaKind;
 use thiserror::Error;
 
 use crate::reference::DatabaseReference;
@@ -33,9 +35,7 @@ pub fn table_database_references(source: &str) -> Result<Vec<DatabaseReference>,
     if source.len() > MAX_TABLE_BYTES {
         return Err(TableError::TooLarge);
     }
-    if source.contains("/*!") {
-        return Err(TableError::UnsupportedForm);
-    }
+    let source = &executable_comments_opened(source)?;
     let parsed = Parser::parse_sql(&MySqlDialect {}, source).map_err(|error| {
         TableError::UnsupportedSyntax {
             message: error.to_string(),
@@ -88,15 +88,120 @@ pub fn table_database_references(source: &str) -> Result<Vec<DatabaseReference>,
         }
     }
     for column in &create.columns {
-        for option in &column.options {
-            if let ColumnOption::ForeignKey(foreign_key) = &option.option {
-                add_name(&mut references, &lines, &foreign_key.foreign_table)?;
-            }
-        }
+        column_references(&mut references, &lines, column)?;
     }
     references.sort_by_key(|reference| reference.span.start);
     references.dedup_by(|left, right| left.span == right.span);
     Ok(references)
+}
+
+/// Blank the markers of the executable comments MySQL runs, keeping their
+/// content and every byte offset, so the parser checks what MySQL executes.
+/// `mysqldump` writes column options such as `/*!80023 INVISIBLE */` this way.
+/// A comment newer than the MySQL parser's bound stays unread, so it is refused.
+fn executable_comments_opened(source: &str) -> Result<String, TableError> {
+    let (_, trivia) =
+        tokenize_with_builtin_trivia(source, BuiltinDialect::MySql).map_err(|error| {
+            TableError::UnsupportedSyntax {
+                message: error.to_string(),
+            }
+        })?;
+    let mut opened = source.as_bytes().to_vec();
+    for run in trivia.all() {
+        let range = run.span().start() as usize..run.span().end() as usize;
+        let Some(text) = source.get(range.clone()) else {
+            return Err(TableError::InvalidSpan);
+        };
+        if run.kind() != TriviaKind::BlockComment || !(text.starts_with("/*!") || text == "*/") {
+            continue;
+        }
+        if text.starts_with("/*!") && text.ends_with("*/") {
+            return Err(TableError::UnsupportedForm);
+        }
+        for byte in &mut opened[range] {
+            *byte = b' ';
+        }
+    }
+    String::from_utf8(opened).map_err(|_| TableError::InvalidSpan)
+}
+
+/// Find database qualifiers in an `ALTER TABLE` that Squonk does not parse,
+/// such as the key and `MODIFY` changes phpMyAdmin writes after the data.
+/// Only column, key and constraint changes are accepted.
+pub fn alter_table_database_references(source: &str) -> Result<Vec<DatabaseReference>, TableError> {
+    if source.len() > MAX_TABLE_BYTES {
+        return Err(TableError::TooLarge);
+    }
+    let source = &executable_comments_opened(source)?;
+    let parsed = Parser::parse_sql(&MySqlDialect {}, source).map_err(|error| {
+        TableError::UnsupportedSyntax {
+            message: error.to_string(),
+        }
+    })?;
+    let [Statement::AlterTable(alter)] = parsed.as_slice() else {
+        return Err(TableError::WrongStatement);
+    };
+    if alter.only
+        || alter.location.is_some()
+        || alter.on_cluster.is_some()
+        || alter.table_type.is_some()
+    {
+        return Err(TableError::UnsupportedForm);
+    }
+    let lines = SourceLines::new(source);
+    let mut references = Vec::new();
+    add_name(&mut references, &lines, &alter.name)?;
+    for operation in &alter.operations {
+        match operation {
+            AlterTableOperation::AddConstraint { constraint, .. } => {
+                if let TableConstraint::ForeignKey(foreign_key) = constraint {
+                    add_name(&mut references, &lines, &foreign_key.foreign_table)?;
+                }
+            }
+            AlterTableOperation::AddColumn { column_def, .. } => {
+                column_references(&mut references, &lines, column_def)?;
+            }
+            AlterTableOperation::ChangeColumn { options, .. }
+            | AlterTableOperation::ModifyColumn { options, .. } => {
+                for option in options {
+                    if let ColumnOption::ForeignKey(foreign_key) = option {
+                        add_name(&mut references, &lines, &foreign_key.foreign_table)?;
+                    }
+                }
+            }
+            AlterTableOperation::DropConstraint { .. }
+            | AlterTableOperation::DropColumn { .. }
+            | AlterTableOperation::DropPrimaryKey { .. }
+            | AlterTableOperation::DropForeignKey { .. }
+            | AlterTableOperation::DropIndex { .. }
+            | AlterTableOperation::RenameColumn { .. }
+            | AlterTableOperation::RenameConstraint { .. }
+            | AlterTableOperation::AlterColumn { .. }
+            | AlterTableOperation::Algorithm { .. }
+            | AlterTableOperation::Lock { .. }
+            | AlterTableOperation::AutoIncrement { .. } => {}
+            _ => return Err(TableError::UnsupportedForm),
+        }
+    }
+    if let ControlFlow::Break(()) = parsed[0].visit(&mut ExpressionCheck) {
+        return Err(TableError::UnsupportedForm);
+    }
+    references.sort_by_key(|reference| reference.span.start);
+    references.dedup_by(|left, right| left.span == right.span);
+    Ok(references)
+}
+
+fn column_references(
+    references: &mut Vec<DatabaseReference>,
+    lines: &SourceLines<'_>,
+    column: &ColumnDef,
+) -> Result<(), TableError> {
+    for option in &column.options {
+        if let ColumnOption::ForeignKey(foreign_key) = &option.option {
+            add_name(references, lines, &foreign_key.foreign_table)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn safe_table_option_name(name: &str) -> bool {

@@ -43,5 +43,5 @@ pub use stored_routine::{
     StoredRoutineAnalysis, StoredRoutineError, analyze_stored_routine,
     normalize_stored_routine_for_analysis,
 };
-pub use table::{TableError, table_database_references};
+pub use table::{TableError, alter_table_database_references, table_database_references};
 pub use view::{ViewError, view_statement_references};

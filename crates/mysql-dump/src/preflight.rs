@@ -3,14 +3,14 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
-use squonk::tokenizer::{Token, TriviaIndex, TriviaKind};
+use squonk::tokenizer::{Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
 use crate::calls::{Caller, caller};
-use crate::insert::large_insert_references;
+use crate::insert::{InsertError, large_insert_references};
 use crate::key_toggle::dump_key_toggle;
 use crate::policy::{
-    validate_statement_effects, validate_stored_object_effects,
+    StatementPolicyError, validate_statement_effects, validate_stored_object_effects,
     validate_stored_routine_effects_for_targets,
 };
 use crate::reader::{Frame, ReaderError, scan_with};
@@ -22,10 +22,11 @@ use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference}
 use crate::routing::{RoutingAction, routing_reference};
 use crate::session::{SessionSetup, SessionState};
 use crate::stored_routine::analyze_stored_routine;
-use crate::table::table_database_references;
+use crate::table::{alter_table_database_references, table_database_references};
 use crate::view::view_statement_references;
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
+const INSERT_PREVIEW_BYTES: usize = 4096;
 /// The account that owns imported stored objects: PV's MySQL login.
 pub const DEFINER_USER: &str = "root";
 const DEFINER_REPLACEMENT: &[u8] = b"DEFINER='root'@'localhost'";
@@ -179,10 +180,23 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         };
         let length = range.end - range.start;
         plan.largest_statement = plan.largest_statement.max(length);
-        if length > MAX_STATEMENT_BYTES {
-            let (prefix, references) =
+        // Most of a dump is literal INSERT data. Check it as a stream instead of
+        // parsing it into a tree; anything else falls back to the full checks.
+        let literal_insert = if length > MAX_STATEMENT_BYTES {
+            Some(
                 large_insert_references(inspect_source, range.clone(), &delimiter)
-                    .map_err(|error| unsupported(range.start, error))?;
+                    .map_err(|error| unsupported(range.start, error))?,
+            )
+        } else if delimiter == b";" && starts_with_insert(inspect_source, range.start)? {
+            match large_insert_references(inspect_source, range.clone(), &delimiter) {
+                Ok(checked) => Some(checked),
+                Err(InsertError::Unsupported) => None,
+                Err(InsertError::Io(error)) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        if let Some((prefix, references)) = literal_insert {
             let (_, trivia) = tokenize_with_builtin_trivia(&prefix, BuiltinDialect::MySql)
                 .map_err(|error| PreflightError::Tokenize {
                     offset: range.start,
@@ -228,17 +242,57 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 "dump changed during preflight",
             )));
         }
-        let source = std::str::from_utf8(&source).map_err(|_| PreflightError::InvalidUtf8 {
-            offset: range.start,
-        })?;
-        let (tokens, trivia) = tokenize_with_builtin_trivia(source, BuiltinDialect::MySql)
+        let (source, replaced) = analysis_text(source);
+        let source = source.as_str();
+        // Analyze with `;` in place of a custom delimiter such as `$`, which
+        // the parser cannot read, keeping every offset.
+        let statement = &if delimiter == b";" {
+            source.to_owned()
+        } else {
+            let ending = std::str::from_utf8(&delimiter)
+                .map_err(|_| unsupported(range.start, "invalid delimiter"))?;
+            let prefix = source
+                .strip_suffix(ending)
+                .ok_or_else(|| unsupported(range.start, "missing statement delimiter"))?;
+            format!("{prefix};{}", " ".repeat(ending.len() - 1))
+        };
+        let (tokens, trivia) = tokenize_with_builtin_trivia(statement, BuiltinDialect::MySql)
             .map_err(|error| PreflightError::Tokenize {
                 offset: range.start,
                 message: error.to_string(),
             })?;
+        // Raw bytes are only data inside string literals, as mysqldump writes
+        // BLOB values without --hex-blob, or text inside ordinary comments.
+        // Anywhere else they could be SQL.
+        let mut inert = tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::String)
+            .map(|token| token.span.start() as usize..token.span.end() as usize)
+            .chain(
+                trivia
+                    .all()
+                    .iter()
+                    .filter(|run| run.kind() != TriviaKind::Whitespace)
+                    .map(|run| run.span().start() as usize..run.span().end() as usize)
+                    .filter(|run| !statement[run.clone()].starts_with("/*!")),
+            )
+            .collect::<Vec<_>>();
+        inert.sort_by_key(|range| range.start);
+        let mut strings = inert.into_iter().peekable();
+        for offset in replaced {
+            while strings.next_if(|string| string.end <= offset).is_some() {}
+            if !strings
+                .peek()
+                .is_some_and(|string| string.contains(&offset))
+            {
+                return Err(PreflightError::InvalidUtf8 {
+                    offset: range.start,
+                });
+            }
+        }
         let text =
-            |token: &Token| source.get(token.span.start() as usize..token.span.end() as usize);
-        let comments = block_comments(source, &trivia);
+            |token: &Token| statement.get(token.span.start() as usize..token.span.end() as usize);
+        let comments = block_comments(statement, &trivia);
         let unchecked_body = unchecked_executable_comment(&comments);
         let version_gated = comments.iter().any(|comment| comment.starts_with("/*!"));
         let word = |index: usize, expected: &str| {
@@ -251,7 +305,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             || (["CREATE", "ALTER", "DROP"].iter().any(|verb| word(0, verb))
                 && (word(1, "DATABASE") || word(1, "SCHEMA")));
         if is_routing {
-            let routing = routing_reference(source)
+            let routing = routing_reference(statement)
                 .map_err(|error| unsupported(range.start, error))?
                 .ok_or_else(|| unsupported(range.start, "unrecognized database routing"))?;
             // Whether a version-gated `USE` runs depends on the server, so the
@@ -309,9 +363,17 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 "executable comment for a MySQL version newer than 8.4",
             ));
         }
+        // Only comments, such as MariaDB's `/*M!100616 … */`, which MySQL ignores.
+        if tokens
+            .iter()
+            .all(|token| token.kind == TokenKind::Punctuation(Punctuation::Semicolon))
+        {
+            plan.edits.push(Edit::Skip(range));
+            return Ok(());
+        }
         if word(0, "SET") {
             match session
-                .setup(source)
+                .setup(statement)
                 .map_err(|error| unsupported(range.start, error))?
             {
                 Some(SessionSetup::Skip) => plan.edits.push(Edit::Skip(range)),
@@ -320,11 +382,26 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     plan.edits.push(Edit::Skip(range));
                 }
                 Some(SessionSetup::Keep) => {}
+                Some(SessionSetup::Rewrite(rewrites)) => {
+                    for (span, replacement) in rewrites {
+                        let expected =
+                            statement
+                                .get(span.clone())
+                                .ok_or(PreflightError::InvalidSpan {
+                                    offset: range.start,
+                                })?;
+                        plan.edits.push(Edit::Patch(Patch {
+                            range: range.start + span.start as u64..range.start + span.end as u64,
+                            expected: expected.as_bytes().to_vec(),
+                            replacement: replacement.into_bytes(),
+                        }));
+                    }
+                }
                 None => return Err(unsupported(range.start, "unsupported SET statement")),
             }
             return Ok(());
         }
-        if dump_key_toggle(source).map_err(|error| unsupported(range.start, error))? {
+        if dump_key_toggle(statement).map_err(|error| unsupported(range.start, error))? {
             plan.edits.push(Edit::Skip(range));
             return Ok(());
         }
@@ -335,7 +412,8 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             || (word(0, "UNLOCK") && word(1, "TABLES"));
         if transaction && tokens.len() <= 3 {
             // These name no objects, so they need no database.
-            validate_statement_effects(source).map_err(|error| unsupported(range.start, error))?;
+            validate_statement_effects(statement)
+                .map_err(|error| unsupported(range.start, error))?;
             return Ok(());
         }
         // MySQL resolves an unqualified `DROP FUNCTION` to a server-wide loadable
@@ -429,7 +507,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         } else if word(0, "CREATE")
             && (word(1, "TABLE") || (word(1, "TEMPORARY") && word(2, "TABLE")))
         {
-            let databases = table_database_references(source)
+            let databases = table_database_references(statement)
                 .map_err(|error| unsupported(range.start, error))?;
             reference_patches(
                 source,
@@ -443,41 +521,55 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 Some,
             )?
         } else if word(0, "CREATE") && (word(1, "VIEW") || word(1, "ALGORITHM")) {
-            let references = match statement_references(source) {
+            let references = match statement_references(statement) {
                 Ok(references) => {
-                    validate_statement_effects(source)
+                    validate_statement_effects(statement)
                         .map_err(|error| unsupported(range.start, error))?;
                     references
                 }
-                Err(ReferenceError::UnsupportedSyntax { .. }) => view_statement_references(source)
-                    .map_err(|error| unsupported(range.start, error))?,
+                Err(ReferenceError::UnsupportedSyntax { .. }) => {
+                    view_statement_references(statement)
+                        .map_err(|error| unsupported(range.start, error))?
+                }
                 Err(error) => return Err(unsupported(range.start, error)),
             };
             if let Some(database) = active {
-                callers.extend(caller(source).map(|caller| (database.to_owned(), caller)));
+                callers.extend(caller(statement).map(|caller| (database.to_owned(), caller)));
             }
             reference_patches(source, range.start, references, active, &mut lookup, Some)?
+        } else if word(0, "ALTER")
+            && word(1, "TABLE")
+            && matches!(
+                validate_statement_effects(statement),
+                Err(StatementPolicyError::UnsupportedSyntax)
+            )
+        {
+            // Squonk cannot read several key and column changes MySQL accepts,
+            // such as the index section phpMyAdmin writes after the data.
+            let databases = alter_table_database_references(statement)
+                .map_err(|error| unsupported(range.start, error))?;
+            reference_patches(
+                source,
+                range.start,
+                StatementReferences {
+                    databases,
+                    definers: Vec::new(),
+                },
+                active,
+                &mut lookup,
+                Some,
+            )?
         } else {
-            let normalized = if delimiter == b";" {
-                source.to_owned()
-            } else {
-                let ending = std::str::from_utf8(&delimiter)
-                    .map_err(|_| unsupported(range.start, "invalid delimiter"))?;
-                let prefix = source
-                    .strip_suffix(ending)
-                    .ok_or_else(|| unsupported(range.start, "missing statement delimiter"))?;
-                format!("{prefix};{}", " ".repeat(ending.len() - 1))
-            };
-            if validate_stored_object_effects(&normalized).is_ok() {
+            if validate_stored_object_effects(statement).is_ok() {
                 if let Some(database) = active {
-                    callers.extend(caller(&normalized).map(|caller| (database.to_owned(), caller)));
+                    callers.extend(caller(statement).map(|caller| (database.to_owned(), caller)));
                 }
             } else {
-                validate_statement_effects(&normalized)
+                validate_statement_effects(statement)
                     .map_err(|error| unsupported(range.start, error))?;
             }
-            let references = statement_references(&normalized)
-                .map_err(|error| unsupported(range.start, error))?;
+            let references =
+                statement_references(statement).map_err(|error| unsupported(range.start, error))?;
             reference_patches(source, range.start, references, active, &mut lookup, Some)?
         };
         patches.extend(function_drop);
@@ -555,6 +647,68 @@ fn broken_callers(
         }
     }
     Ok(broken)
+}
+
+/// UTF-8 text to analyze one statement, and the offsets of bytes that were not
+/// UTF-8. Each such byte becomes `?`, keeping every offset. Under the character
+/// sets preflight allows, a byte above 0x7F never joins a quote or backslash,
+/// so this cannot change where MySQL ends a string. The import still sends the
+/// original bytes.
+fn analysis_text(bytes: Vec<u8>) -> (String, Vec<usize>) {
+    match String::from_utf8(bytes) {
+        Ok(text) => (text, Vec::new()),
+        Err(error) => {
+            let mut bytes = error.into_bytes();
+            let mut replaced = Vec::new();
+            let mut start = 0;
+            while let Err(error) = std::str::from_utf8(&bytes[start..]) {
+                let invalid = start + error.valid_up_to();
+                let length = error.error_len().unwrap_or(bytes.len() - invalid);
+                for (offset, byte) in bytes.iter_mut().enumerate().skip(invalid).take(length) {
+                    *byte = b'?';
+                    replaced.push(offset);
+                }
+                start = invalid + length;
+            }
+            // Every invalid byte is now ASCII, so the text is UTF-8.
+            let text = String::from_utf8(bytes).unwrap_or_default();
+            (text, replaced)
+        }
+    }
+}
+
+/// Whether a statement's first word is `INSERT` or `REPLACE`, past whitespace
+/// and ordinary comments. An executable comment first is not.
+fn starts_with_insert<S: Read + Seek>(source: &mut S, start: u64) -> io::Result<bool> {
+    source.seek(SeekFrom::Start(start))?;
+    let mut head = Vec::with_capacity(INSERT_PREVIEW_BYTES);
+    source
+        .take(INSERT_PREVIEW_BYTES as u64)
+        .read_to_end(&mut head)?;
+    let mut rest = head.as_slice();
+    loop {
+        rest = rest.trim_ascii_start();
+        if let Some(comment) = rest.strip_prefix(b"--").or_else(|| rest.strip_prefix(b"#")) {
+            match comment.iter().position(|byte| *byte == b'\n') {
+                Some(end) => rest = &comment[end..],
+                None => return Ok(false),
+            }
+        } else if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") {
+            match rest.windows(2).position(|pair| pair == b"*/") {
+                Some(end) => rest = &rest[end + 2..],
+                None => return Ok(false),
+            }
+        } else {
+            break;
+        }
+    }
+    Ok([b"INSERT".as_slice(), b"REPLACE"].iter().any(|word| {
+        rest.get(..word.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(word))
+            && rest
+                .get(word.len())
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+    }))
 }
 
 fn block_comments<'a>(source: &'a str, trivia: &TriviaIndex) -> Vec<&'a str> {
