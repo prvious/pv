@@ -22,9 +22,6 @@ For running tests, we recommend [nextest](https://nexte.st/).
 
 Some tests require `python3` on `PATH`: a hook cleanup test in `platform`, and `pv-release`'s installer and smoke tests. They use only Python's standard library; no Python packages or virtual environment is required.
 
-The `pv-release` workflow readback test also requires `jq` on `PATH`; it executes
-the workflow's metadata comparison and success-summary script locally.
-
 To run a specific test by name:
 
 ```shell
@@ -296,7 +293,12 @@ Linux resource and Composer, then runs every resource track through install,
 setup and uninstall on Ubuntu 22.04/24.04/26.04, Debian 12/13 and Fedora 43/44
 for both CPUs, uploading each pair's step logs. To re-test acceptance changes
 without rebuilding, dispatch it again with `acceptance_run_id` set to that
-run. These workflows build and test; publishing stays a separate owner action.
+run. Use `operation=build` for these checks.
+
+The [release guide](RELEASING.md) covers publication. **Test published beta**
+uses the same Linux environments and the privileged macOS checks with the
+public installer and both beta manifests. It requires disposable runners.
+These scripts install system services and remove the test installation.
 
 To test another distribution/CPU pair, add it to the acceptance matrix, then
 list it in DESIGN.md once acceptance passes on it.

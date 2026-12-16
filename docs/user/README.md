@@ -1,23 +1,32 @@
 # PV User Guide
 
-PV is a macOS local development control plane for PHP Projects. It installs the PV app, configures `.test` routing, runs a per-user daemon, and manages PHP/FrankenPHP, Composer, MySQL, Postgres, Redis, Mailpit, and RustFS artifacts from PV manifests.
+PV manages local PHP Projects on macOS and Linux. It installs the PV app, configures `.test` routing, runs a per-user daemon, and manages PHP/FrankenPHP, Composer, MySQL, Postgres, Redis, Mailpit, and RustFS artifacts from PV manifests.
 
 ## Install
 
-Install PV from the stable installer URL published with the release candidate:
+PV supports macOS 14 or later and glibc-based Linux on ARM64 and x86-64.
+Linux needs glibc 2.35 or newer, systemd with a user session, systemd-resolved
+with `127.0.0.53` first in `/etc/resolv.conf`, sudo and NSS `certutil`. The same
+binary for your CPU works across the [tested distributions](../../DESIGN.md#platform-scope).
+Alpine, WSL and running PV inside a container are unsupported.
+The owner is testing these releases before wider distribution.
+
+Use the first command for stable once available. Use the second to opt into beta.
 
 ```shell
-curl -fsSL <installer-url> | bash
+curl -fsSL https://blob.pv.prvious.dev/install | bash
+curl -fsSL https://blob.pv.prvious.dev/install | bash -s -- --channel beta
 ```
 
 The installer downloads separate `pv` and `pv-helper` binaries, verifies both SHA-256 checksums, installs them under `~/.pv/bin/releases/<version>/`, updates the active `~/.pv/bin/pv` symlink, and runs `pv setup` unless `--no-setup` is used.
 
-On first setup, macOS asks for administrator authentication to register PV's small privileged helper. Later DNS and local-CA repairs use that on-demand helper without repeated `sudo` prompts, including after reboot. PV's daemon, Gateway, DNS resolver, and Managed Resources remain unprivileged. The helper supports one macOS account per machine. The original owning account must uninstall/remove its helper before the replacement account runs setup; if that account is unavailable, manual administrator recovery is required.
+The first setup needs administrator authentication on macOS or sudo on Linux to register PV's small privileged helper. Later DNS and local-CA repairs use that on-demand helper without repeated `sudo` prompts, including after reboot. PV's daemon, Gateway, DNS resolver, and Managed Resources remain unprivileged. The helper supports one owning account per machine. The original owning account must uninstall/remove its helper before the replacement account runs setup; if that account is unavailable, manual administrator recovery is required.
 
 Installer flags mirror setup behavior:
 
-- `--yes` accepts PV prompts, but macOS may still ask for administrator credentials.
-- `--non-interactive` disables prompts and fails if confirmation, shell profile editing, or macOS authentication is required.
+- `--channel beta` selects the beta release and saves that choice during setup. With `--no-setup`, follow up with `pv setup --channel beta`.
+- `--yes` accepts PV prompts. The system may still ask for administrator credentials.
+- `--non-interactive` disables prompts and fails if confirmation, shell profile editing, or administrator authentication is required.
 - `--no-setup` installs both user-owned binaries without running setup or registering the root helper.
 - `--no-path` skips automatic shell profile edits.
 
@@ -328,7 +337,15 @@ Apply updates:
 pv update
 ```
 
-`pv update` compares the PV app and privileged helper independently. App-only releases do not replace the registered helper or request administrator authentication. A same-protocol helper-only release downloads a separately checksummed artifact, requests administrator authentication for helper replacement, reports the app as current, and does not restart the daemon. A combined app/helper release installs and lifecycle-probes the helper before activating an app that requires it, then restarts the daemon for the app transition. PV then updates installed Managed Resource tracks. It does not install new default tracks simply because they exist; setup owns default desired installs.
+The app, helper and installed resources follow one channel for the machine.
+Choose `pv update --channel beta` to try a candidate or `pv update --channel stable`
+to switch back. A newer installed build stays in place until the selected
+channel catches up. `pv update --check` reports availability without changing
+channels.
+
+An app update replaces the registered helper only when it needs to change.
+PV then updates installed resource tracks. Changing a default in a release
+does not install an additional track on an existing machine.
 
 ## Diagnostics
 
@@ -374,8 +391,6 @@ pv daemon:restart
 pv dns:status
 pv ca:status
 ```
-
-The real artifact workflow/resource matrix is opt-in for development and release validation with `PV_E2E_REAL_ARTIFACTS=1` and an artifact manifest URL. The privileged macOS RC workflow can run by manual dispatch or through Real Artifact E2E with `privileged_rc=true`, and uploads evidence.
 
 ## Coding Agent Sandboxes
 

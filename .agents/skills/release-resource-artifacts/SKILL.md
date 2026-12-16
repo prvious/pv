@@ -5,9 +5,7 @@ description: Build, revise, test or publish PV Managed Resources from their reci
 
 # Release PV resources
 
-Follow [Publishing resources](../../../release/artifacts/README.md#publishing-resources).
-Choose `publish` in Artifact Recipes to build and publish to beta on `main`.
-For a withdrawal or a change to defaults, choose `refresh` instead.
+Follow [RELEASING.md](../../../RELEASING.md) for the requested steps.
 
 Choose the resource, track and platform from the [recipes](../../../release/artifacts/recipes).
 Use `build` for a rehearsal. For a packaging change to an existing upstream

@@ -6,7 +6,6 @@ set +e
 PV_RC_EVIDENCE_DIR="${PV_RC_EVIDENCE_DIR:-${RUNNER_TEMP:?}/pv-privileged-rc-evidence}"
 mkdir -p "$PV_RC_EVIDENCE_DIR"
 
-PV_RC_INSTALLER="${RUNNER_TEMP:?}/pv-privileged-rc-install.sh"
 PV_RC_BIN="${RUNNER_TEMP:?}/pv-privileged-rc-bin/pv"
 PV_RC_PROJECT="${RUNNER_TEMP:?}/pv-rc-project"
 failure_count=0
@@ -261,22 +260,6 @@ if lifetime > datetime.timedelta(days=366):
 PY
 }
 
-require_binary_contains_url() {
-  local label=$1
-  local url=$2
-
-  if [ -z "$url" ]; then
-    return 0
-  fi
-
-  if strings "$PV_RC_BIN" | grep -Fq "$url"; then
-    return 0
-  fi
-
-  printf 'compiled PV binary does not contain %s URL: %s\n' "$label" "$url" >&2
-  return 1
-}
-
 assert_helper_installation_contract() {
   local owner_uid
   local owner_gid
@@ -346,16 +329,14 @@ helper_transaction_files_absent() {
 }
 
 record_status environment evidence sw_vers
-record_status download-installer required curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 "$RESOLVED_INSTALLER_URL" -o "$PV_RC_INSTALLER"
-record_status install-pv required bash "$PV_RC_INSTALLER" --no-setup --no-path --non-interactive
-export PATH="$HOME/.pv/bin:$PATH"
-record_status preserve-rc-binary required preserve_rc_binary
-record_status compiled-artifact-manifest required require_binary_contains_url artifact-manifest "$RESOLVED_ARTIFACT_MANIFEST_URL"
-record_status compiled-app-update-manifest required require_binary_contains_url app-update-manifest "$RESOLVED_APP_UPDATE_MANIFEST_URL"
 record_status sudo-preflight required sudo -n true || {
   record_blocked sudo-required "passwordless sudo is unavailable on this runner"
   exit 1
 }
+
+record_status published-release required python3 scripts/ci/published_release.py "$RUNNER_TEMP/beta" || exit 1
+export PATH="$HOME/.pv/bin:$PATH"
+record_status preserve-rc-binary required preserve_rc_binary
 
 mkdir -p "$PV_RC_PROJECT/public"
 printf '%s\n' "<?php echo 'pv-privileged-rc-ok';" > "$PV_RC_PROJECT/public/index.php"
@@ -367,7 +348,7 @@ env:
 YAML
 cat > "$PV_RC_EVIDENCE_DIR/checklist.txt" <<'CHECKLIST'
 Privileged macOS RC evidence checklist:
-- candidate install.sh downloaded and used to install PV
+- published beta installed and verified, including a stable upgrade when available
 - /etc/resolver/test installed and removed
 - System keychain CA trust installed and removed
 - PV's OpenSSL CA is root-owned and mode 0644, restored by the daemon after deletion, and removed by ca:untrust and uninstall
@@ -384,7 +365,6 @@ Privileged macOS RC evidence checklist:
 - Update check and diagnostics executed
 CHECKLIST
 
-record_status setup required pv setup --yes --no-path
 record_status helper-executable required sudo test -x /Library/PrivilegedHelperTools/com.prvious.pv.helper
 collect_file helper-launch-daemon /Library/LaunchDaemons/com.prvious.pv.helper.plist
 collect_file helper-metadata "/Library/Application Support/PV/helper.json"
@@ -490,9 +470,6 @@ record_status helper-stderr-log-removed required sudo test ! -e /var/log/com.prv
 record_status helper-support-directory-removed required sudo test ! -e "/Library/Application Support/PV"
 
 {
-  printf 'artifact_manifest_url=%s\n' "$RESOLVED_ARTIFACT_MANIFEST_URL"
-  printf 'app_update_manifest_url=%s\n' "$RESOLVED_APP_UPDATE_MANIFEST_URL"
-  printf 'installer_url=%s\n' "$RESOLVED_INSTALLER_URL"
   printf 'failure_count=%s\n' "$failure_count"
   find "$PV_RC_EVIDENCE_DIR" -maxdepth 1 -type f -print | sort
 } > "$PV_RC_EVIDENCE_DIR/summary.txt"
