@@ -31,9 +31,9 @@ pub struct PublicationRequest {
 }
 
 #[derive(Serialize)]
-struct PublicationPlan<'a> {
-    immutable_uploads: Vec<PublicationPlanObject<'a>>,
-    versioned_manifest: PublicationPlanObject<'a>,
+pub(crate) struct PublicationPlan<'a> {
+    pub(crate) immutable_uploads: Vec<PublicationPlanObject<'a>>,
+    pub(crate) versioned_manifest: PublicationPlanObject<'a>,
 }
 
 #[derive(Serialize)]
