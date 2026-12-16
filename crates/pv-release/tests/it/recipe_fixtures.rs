@@ -75,12 +75,14 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
     candidate["channel"] = json!("beta");
     let beta = tempdir.path().join("beta.json");
     let stable = tempdir.path().join("stable.json");
-    let promote = |candidate: &Value| -> Result<_> {
+    let promote = |candidate: &Value, app_version: &str| -> Result<_> {
         fs_err::write(&beta, candidate.to_string())?;
         run_pv_release([
             "promote-candidate",
             "--kind",
             "resources",
+            "--app-version",
+            app_version,
             "--manifest",
             beta.as_str(),
             "--targets",
@@ -94,11 +96,22 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         ])
     };
     fs_err::write(tempdir.path().join("withdrawn.toml"), "")?;
-    assert_command_success(&promote(&candidate)?, "promote saved resources")?;
+    assert_command_success(&promote(&candidate, "0.3.1")?, "promote saved resources")?;
     assert_eq!(
         serde_json::from_slice::<Value>(&fs_err::read(&stable)?)?,
         expected
     );
+
+    // A build the promotion tool can install may still be too new for stable.
+    let mut requires_new_app = candidate.clone();
+    let composer = requires_new_app["resources"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|resource| resource["name"] == "composer")
+        .unwrap();
+    composer["tracks"][0]["artifacts"][0]["minimum_pv_version"] = json!("0.3.1");
+    assert!(!promote(&requires_new_app, "0.3.0")?.status.success());
 
     // A standalone PHP and a server can each be available without a usable pair.
     let php = candidate["resources"]
@@ -115,7 +128,7 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         .find(|track| track["name"] == default)
         .unwrap();
     track["artifacts"][0]["upstream_version"] = json!("8.5.999");
-    assert!(!promote(&candidate)?.status.success());
+    assert!(!promote(&candidate, "0.3.1")?.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&fs_err::read(&stable)?)?,
         expected
