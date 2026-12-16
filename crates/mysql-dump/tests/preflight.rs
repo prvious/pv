@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
-use mysql_dump::{PreflightError, RoutineName, preflight_dump, write_transformed};
+use mysql_dump::{
+    BrokenCaller, PreflightError, RoutineKind, RoutineName, SkippedRoutine, preflight_dump,
+    write_transformed,
+};
 
 #[test]
 fn generated_multi_database_dump_is_fully_checked_before_rewrite()
@@ -17,12 +20,20 @@ fn generated_multi_database_dump_is_fully_checked_before_rewrite()
         &mut Cursor::new(source),
         &targets,
         Some("admin"),
-        [RoutineName {
-            database: "admin".to_owned(),
-            name: "dynamic_probe".to_owned(),
-        }],
     )?;
-    assert_eq!(plan.skipped_routines.len(), 1);
+    // Dynamic SQL cannot be checked, so the routine is left out on its own.
+    assert_eq!(
+        plan.skipped_routines,
+        [SkippedRoutine {
+            kind: RoutineKind::Procedure,
+            routine: RoutineName {
+                database: "admin".to_owned(),
+                name: "dynamic_probe".to_owned(),
+            },
+            reason: "stored routine contains an unsupported or unsafe dynamic SQL statement"
+                .to_owned(),
+        }]
+    );
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let output = String::from_utf8(output)?;
@@ -44,7 +55,6 @@ fn system_sections_are_removed_and_user_section_is_imported()
         &mut Cursor::new(source),
         &targets,
         None,
-        [],
     )?;
     assert_eq!(plan.skipped_system_databases.len(), 3);
     let mut output = Vec::new();
@@ -65,7 +75,6 @@ fn phpmyadmin_dump_with_transactions_is_preflighted() -> Result<(), Box<dyn std:
         &mut Cursor::new(source),
         &targets,
         Some("admin"),
-        [],
     )?;
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
@@ -85,7 +94,6 @@ fn server_effects_and_unsafe_targets_fail_complete_preflight() {
             &mut Cursor::new(source),
             &targets,
             None,
-            []
         ),
         Err(PreflightError::Unsupported { .. })
     ));
@@ -99,7 +107,6 @@ fn server_effects_and_unsafe_targets_fail_complete_preflight() {
             &mut Cursor::new(source),
             &invalid,
             None,
-            []
         ),
         Err(PreflightError::InvalidTarget { .. })
     ));
@@ -113,7 +120,6 @@ fn server_effects_and_unsafe_targets_fail_complete_preflight() {
             &mut Cursor::new(source),
             &collision,
             None,
-            []
         ),
         Err(PreflightError::TargetCollision { .. })
     ));
@@ -146,7 +152,6 @@ fn each_server_scoped_statement_fails_before_rewrite() {
                     &mut Cursor::new(source.as_bytes()),
                     &targets,
                     Some("admin"),
-                    [],
                 ),
                 Err(PreflightError::Unsupported { .. })
             ),
@@ -164,7 +169,6 @@ fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error
         &mut Cursor::new(source),
         &targets,
         None,
-        [],
     )?;
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
@@ -195,7 +199,6 @@ fn object_drops_are_rewritten_to_their_mapped_database() -> Result<(), Box<dyn s
             &mut Cursor::new(source),
             &targets,
             None,
-            [],
         )?;
         let mut output = Vec::new();
         write_transformed(Cursor::new(source), &mut output, plan.edits)?;
@@ -217,7 +220,6 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
         &mut Cursor::new(source.as_bytes()),
         &targets,
         Some("admin"),
-        [],
     )?;
     let mut output = Vec::new();
     write_transformed(Cursor::new(source.as_bytes()), &mut output, plan.edits)?;
@@ -232,7 +234,6 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
             &mut Cursor::new(unsafe_source.as_bytes()),
             &targets,
             Some("admin"),
-            [],
         ),
         Err(PreflightError::Unsupported { .. })
     ));
@@ -240,22 +241,73 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn qualified_headerless_dump_uses_multiple_mappings() -> Result<(), Box<dyn std::error::Error>> {
-    let source = b"CREATE TABLE admin.users (id INT); INSERT INTO analytics.events VALUES (5);";
+fn statements_need_a_current_database() {
+    // Without USE or a header, MySQL would stop at `staging` after creating the
+    // first table, partway through the import.
     let targets = BTreeMap::from([
         ("admin".to_owned(), "project_admin".to_owned()),
         ("analytics".to_owned(), "project_analytics".to_owned()),
     ]);
+    for source in [
+        "CREATE TABLE admin.users (id INT);",
+        "INSERT INTO admin.users SELECT id FROM staging;",
+    ] {
+        assert!(
+            matches!(
+                preflight_dump(
+                    Cursor::new(source.as_bytes()),
+                    &mut Cursor::new(source.as_bytes()),
+                    &targets,
+                    None,
+                ),
+                Err(PreflightError::MissingDatabase { .. })
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn every_database_without_an_allocation_is_reported_together() {
+    let source = b"USE admin;\nCREATE TABLE t (id INT);\nUSE reports;\nCREATE TABLE r (id INT);\nINSERT INTO archive.r SELECT * FROM r;\n";
+    let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
+    assert!(matches!(
+        preflight_dump(Cursor::new(source), &mut Cursor::new(source), &targets, None),
+        Err(PreflightError::UnmappedDatabases { databases }) if databases == ["archive", "reports"]
+    ));
+}
+
+#[test]
+fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::Error>> {
+    let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
+    // MySQL creates the trigger without checking what it calls, so it imports
+    // and fails when it runs; the trigger comes before the routine in dumps.
+    let source = b"USE admin;\nCREATE TABLE users (id INT);\nDELIMITER ;;\nCREATE TRIGGER audit AFTER INSERT ON users FOR EACH ROW CALL refresh() ;;\nCREATE PROCEDURE refresh() BEGIN PREPARE s FROM @sql; EXECUTE s; END ;;\nDELIMITER ;\n";
     let plan = preflight_dump(
         Cursor::new(source),
         &mut Cursor::new(source),
         &targets,
         None,
-        [],
     )?;
-    let mut output = Vec::new();
-    write_transformed(Cursor::new(source), &mut output, plan.edits)?;
-    assert_eq!(output, b"CREATE TABLE project_admin.users (id INT); INSERT INTO project_analytics.events VALUES (5);");
+    let name = |name: &str| RoutineName {
+        database: "admin".to_owned(),
+        name: name.to_owned(),
+    };
+    assert_eq!(
+        plan.broken_callers,
+        [BrokenCaller {
+            kind: "trigger",
+            object: name("audit"),
+            calls: name("refresh"),
+        }]
+    );
+    // MySQL refuses to create a view whose function is missing.
+    let source = b"USE admin;\nDELIMITER ;;\nCREATE FUNCTION secret() RETURNS TEXT READS SQL DATA RETURN LOAD_FILE('/etc/passwd') ;;\nDELIMITER ;\nCREATE VIEW leaked AS SELECT secret() AS s;\n";
+    assert!(matches!(
+        preflight_dump(Cursor::new(source), &mut Cursor::new(source), &targets, None),
+        Err(PreflightError::ViewCallsSkippedRoutine { view, routine, .. })
+            if view == name("leaked") && routine == name("secret")
+    ));
     Ok(())
 }
 
@@ -264,7 +316,7 @@ fn system_section_with_mapped_user_statement_fails_preflight() {
     let source = b"USE mysql; CREATE TABLE `admin`.`users` (id INT);";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     assert!(matches!(
-        preflight_dump(Cursor::new(source), &mut Cursor::new(source), &targets, None, []),
+        preflight_dump(Cursor::new(source), &mut Cursor::new(source), &targets, None),
         Err(PreflightError::MixedSystemSection { database, .. }) if database == "admin"
     ));
 }

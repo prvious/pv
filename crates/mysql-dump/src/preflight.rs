@@ -6,6 +6,7 @@ use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
 use squonk::tokenizer::{Token, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
+use crate::calls::{Caller, caller};
 use crate::insert::large_insert_references;
 use crate::key_toggle::dump_key_toggle;
 use crate::policy::{
@@ -17,9 +18,7 @@ use crate::reference::{
     ReferenceError, StatementReferences, statement_references, verified_identifier,
 };
 use crate::rewrite::{Edit, Patch};
-use crate::routine::{
-    RoutineAction, RoutineKind, RoutineName, RoutineSkipError, RoutineSkips, routine_reference,
-};
+use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, routing_reference};
 use crate::session::{SessionSetup, SessionState};
 use crate::stored_routine::analyze_stored_routine;
@@ -37,12 +36,37 @@ const DEFINER_REPLACEMENT: &[u8] = b"DEFINER='root'@'localhost'";
 pub struct ImportPlan {
     pub edits: Vec<Edit>,
     pub used_source_databases: BTreeSet<String>,
-    pub skipped_routines: Vec<RoutineName>,
+    /// Routines the import leaves out because preflight cannot accept them.
+    pub skipped_routines: Vec<SkippedRoutine>,
+    /// Imported triggers, events and routines that call a skipped routine.
+    pub broken_callers: Vec<BrokenCaller>,
     pub truncating_routines: Vec<RoutineName>,
     pub skipped_system_databases: BTreeSet<String>,
+    /// Whether the dump set the source server's replication state, which the
+    /// import leaves out.
+    pub skipped_replication: bool,
     /// Size of the largest statement in bytes, to compare with the server's
     /// packet limit before anything runs.
     pub largest_statement: u64,
+}
+
+/// A routine the import leaves out, and why preflight cannot accept it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedRoutine {
+    pub kind: RoutineKind,
+    pub routine: RoutineName,
+    pub reason: String,
+}
+
+/// An imported object that fails when it runs, because it calls a skipped
+/// routine. MySQL creates these without checking what they call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrokenCaller {
+    /// `trigger`, `event`, `procedure` or `function`.
+    pub kind: &'static str,
+    /// Source database and name of the calling object.
+    pub object: RoutineName,
+    pub calls: RoutineName,
 }
 
 #[derive(Debug, Error)]
@@ -55,12 +79,10 @@ pub enum PreflightError {
     InvalidUtf8 { offset: u64 },
     #[error("could not tokenize SQL: {message}")]
     Tokenize { offset: u64, message: String },
-    #[error(
-        "statement has no source database; the dump needs a USE statement or a database header before it"
-    )]
+    #[error("statement runs before any USE statement, and the dump has no database header")]
     MissingDatabase { offset: u64 },
-    #[error("source database {database} has no target mapping")]
-    UnmappedDatabase { database: String },
+    #[error("the dump uses databases that have no allocation: {}", databases.join(", "))]
+    UnmappedDatabases { databases: Vec<String> },
     #[error("invalid physical MySQL target database name: {database}")]
     InvalidTarget { database: String },
     #[error("multiple source databases map to physical target {database}")]
@@ -73,14 +95,15 @@ pub enum PreflightError {
     InvalidSpan { offset: u64 },
     #[error("unsupported SQL: {message}")]
     Unsupported { offset: u64, message: String },
-    #[error("routine {}.{} is unsupported: {message}", routine.database, routine.name)]
-    UnsupportedRoutine {
-        offset: u64,
+    #[error(
+        "view {}.{} calls {}.{}, which the import skips: {reason}. MySQL cannot create the view without it",
+        view.database, view.name, routine.database, routine.name
+    )]
+    ViewCallsSkippedRoutine {
+        view: RoutineName,
         routine: RoutineName,
-        message: String,
+        reason: String,
     },
-    #[error(transparent)]
-    RoutineSkip(#[from] RoutineSkipError),
 }
 
 impl PreflightError {
@@ -92,8 +115,7 @@ impl PreflightError {
             | Self::MissingDatabase { offset }
             | Self::MixedSystemSection { offset, .. }
             | Self::InvalidSpan { offset }
-            | Self::Unsupported { offset, .. }
-            | Self::UnsupportedRoutine { offset, .. } => Some(*offset),
+            | Self::Unsupported { offset, .. } => Some(*offset),
             _ => None,
         }
     }
@@ -101,12 +123,14 @@ impl PreflightError {
 
 /// Callers must provide two readers over the same immutable SQL snapshot. The
 /// first is scanned sequentially; the second seeks to bounded statement ranges.
+///
+/// `targets` maps each source database name to its physical target. Every
+/// source the dump uses without a target is reported together at the end.
 pub fn preflight_dump<R: Read, S: Read + Seek>(
     scan_source: R,
     inspect_source: &mut S,
     targets: &BTreeMap<String, String>,
     header_database: Option<&str>,
-    requested_skips: impl IntoIterator<Item = RoutineName>,
 ) -> Result<ImportPlan, PreflightError> {
     let mut target_names = BTreeSet::new();
     for target in targets.values() {
@@ -132,14 +156,21 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     }
     let mut active_database = header_database.map(str::to_owned);
     let mapped_databases = targets.keys().cloned().collect::<BTreeSet<_>>();
-    let mut skips = RoutineSkips::new(requested_skips)?;
+    let mut lookup = Targets {
+        targets,
+        used: BTreeSet::new(),
+        unmapped: BTreeSet::new(),
+    };
     let mut session = SessionState::default();
+    let mut callers = Vec::new();
     let mut plan = ImportPlan {
         edits: Vec::new(),
         used_source_databases: BTreeSet::new(),
         skipped_routines: Vec::new(),
+        broken_callers: Vec::new(),
         truncating_routines: Vec::new(),
         skipped_system_databases: BTreeSet::new(),
+        skipped_replication: false,
         largest_statement: 0,
     };
     scan_with(scan_source, |frame| {
@@ -182,8 +213,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 range.start,
                 references,
                 active_database.as_deref(),
-                targets,
-                &mut plan.used_source_databases,
+                &mut lookup,
                 Some,
             )?;
             plan.edits.extend(patches);
@@ -239,12 +269,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 // Never delete the allocation container during an import.
                 plan.edits.push(Edit::Skip(range));
             } else {
-                let target = target_for(&routing.name, targets)?;
-                plan.used_source_databases.insert(routing.name.clone());
+                let target = lookup.get(&routing.name);
                 if routing.action == RoutingAction::Create {
                     // PV creates the mapped databases with provider defaults before replay.
                     plan.edits.push(Edit::Skip(range));
-                } else {
+                } else if let Some(target) = target {
                     plan.edits.push(Edit::Patch(name_patch(
                         source,
                         range.start,
@@ -274,12 +303,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         }
         let routine = routine_reference(source, &delimiter)
             .map_err(|error| unsupported(range.start, error))?;
-        if let Some(routine) = &routine
-            && skips.observe(routine, active_database.as_deref())?
-        {
-            plan.edits.push(Edit::Skip(range));
-            return Ok(());
-        }
         if unchecked_body {
             return Err(unsupported(
                 range.start,
@@ -292,6 +315,10 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 .map_err(|error| unsupported(range.start, error))?
             {
                 Some(SessionSetup::Skip) => plan.edits.push(Edit::Skip(range)),
+                Some(SessionSetup::Replication) => {
+                    plan.skipped_replication = true;
+                    plan.edits.push(Edit::Skip(range));
+                }
                 Some(SessionSetup::Keep) => {}
                 None => return Err(unsupported(range.start, "unsupported SET statement")),
             }
@@ -322,19 +349,20 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 let database = active.ok_or(PreflightError::MissingDatabase {
                     offset: range.start,
                 })?;
-                let target = target_for(database, targets)?;
                 let expected =
                     source
                         .get(routine.name_span.clone())
                         .ok_or(PreflightError::InvalidSpan {
                             offset: range.start,
                         })?;
-                Some(Edit::Patch(Patch {
-                    range: range.start + routine.name_span.start as u64
-                        ..range.start + routine.name_span.end as u64,
-                    expected: expected.as_bytes().to_vec(),
-                    replacement: format!("`{target}`.{expected}").into_bytes(),
-                }))
+                lookup.get(database).map(|target| {
+                    Edit::Patch(Patch {
+                        range: range.start + routine.name_span.start as u64
+                            ..range.start + routine.name_span.end as u64,
+                        expected: expected.as_bytes().to_vec(),
+                        replacement: format!("`{target}`.{expected}").into_bytes(),
+                    })
+                })
             }
             _ => None,
         };
@@ -353,34 +381,51 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 database: routine_database.to_owned(),
                 name: routine.name,
             };
-            let unsupported_routine =
-                |error: &dyn std::fmt::Display| PreflightError::UnsupportedRoutine {
-                    offset: range.start,
-                    routine: name.clone(),
-                    message: error.to_string(),
-                };
-            let analysis = analyze_stored_routine(source, &delimiter)
-                .map_err(|error| unsupported_routine(&error))?;
-            let truncates = validate_stored_routine_effects_for_targets(
-                &analysis.sql,
-                Some(routine_database),
-                &mapped_databases,
-            )
-            .map_err(|error| unsupported_routine(&error))?;
-            let references =
-                statement_references(&analysis.sql).map_err(|error| unsupported_routine(&error))?;
-            if truncates {
-                plan.truncating_routines.push(name);
+            // A routine preflight cannot accept is left out rather than failing
+            // the import; the plan lists it with the reason.
+            let checked = (|| {
+                let analysis = analyze_stored_routine(source, &delimiter)
+                    .map_err(|error| error.to_string())?;
+                let truncates = validate_stored_routine_effects_for_targets(
+                    &analysis.sql,
+                    Some(routine_database),
+                    &mapped_databases,
+                )
+                .map_err(|error| error.to_string())?;
+                let references =
+                    statement_references(&analysis.sql).map_err(|error| error.to_string())?;
+                // MySQL resolves a routine body's unqualified names in the
+                // routine's own database.
+                let patches = reference_patches(
+                    source,
+                    range.start,
+                    references,
+                    Some(routine_database),
+                    &mut lookup,
+                    |span| analysis.source_span(span),
+                )
+                .map_err(|error| error.to_string())?;
+                Ok::<_, String>((patches, truncates, caller(&analysis.sql)))
+            })();
+            match checked {
+                Ok((patches, truncates, routine_caller)) => {
+                    if truncates {
+                        plan.truncating_routines.push(name);
+                    }
+                    callers
+                        .extend(routine_caller.map(|caller| (routine_database.to_owned(), caller)));
+                    patches
+                }
+                Err(reason) => {
+                    plan.skipped_routines.push(SkippedRoutine {
+                        kind: routine.kind,
+                        routine: name,
+                        reason,
+                    });
+                    plan.edits.push(Edit::Skip(range));
+                    return Ok(());
+                }
             }
-            reference_patches(
-                source,
-                range.start,
-                references,
-                active,
-                targets,
-                &mut plan.used_source_databases,
-                |span| analysis.source_span(span),
-            )?
         } else if word(0, "CREATE")
             && (word(1, "TABLE") || (word(1, "TEMPORARY") && word(2, "TABLE")))
         {
@@ -394,8 +439,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     definers: Vec::new(),
                 },
                 active,
-                targets,
-                &mut plan.used_source_databases,
+                &mut lookup,
                 Some,
             )?
         } else if word(0, "CREATE") && (word(1, "VIEW") || word(1, "ALGORITHM")) {
@@ -409,15 +453,10 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     .map_err(|error| unsupported(range.start, error))?,
                 Err(error) => return Err(unsupported(range.start, error)),
             };
-            reference_patches(
-                source,
-                range.start,
-                references,
-                active,
-                targets,
-                &mut plan.used_source_databases,
-                Some,
-            )?
+            if let Some(database) = active {
+                callers.extend(caller(source).map(|caller| (database.to_owned(), caller)));
+            }
+            reference_patches(source, range.start, references, active, &mut lookup, Some)?
         } else {
             let normalized = if delimiter == b";" {
                 source.to_owned()
@@ -429,21 +468,17 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     .ok_or_else(|| unsupported(range.start, "missing statement delimiter"))?;
                 format!("{prefix};{}", " ".repeat(ending.len() - 1))
             };
-            if validate_stored_object_effects(&normalized).is_err() {
+            if validate_stored_object_effects(&normalized).is_ok() {
+                if let Some(database) = active {
+                    callers.extend(caller(&normalized).map(|caller| (database.to_owned(), caller)));
+                }
+            } else {
                 validate_statement_effects(&normalized)
                     .map_err(|error| unsupported(range.start, error))?;
             }
             let references = statement_references(&normalized)
                 .map_err(|error| unsupported(range.start, error))?;
-            reference_patches(
-                source,
-                range.start,
-                references,
-                active,
-                targets,
-                &mut plan.used_source_databases,
-                Some,
-            )?
+            reference_patches(source, range.start, references, active, &mut lookup, Some)?
         };
         patches.extend(function_drop);
         patches.sort_by_key(|edit| match edit {
@@ -453,8 +488,73 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         plan.edits.extend(patches);
         Ok(())
     })?;
-    plan.skipped_routines = skips.finish()?;
+    if !lookup.unmapped.is_empty() {
+        return Err(PreflightError::UnmappedDatabases {
+            databases: lookup.unmapped.into_iter().collect(),
+        });
+    }
+    plan.used_source_databases = lookup.used;
+    plan.broken_callers = broken_callers(&callers, &plan.skipped_routines)?;
     Ok(plan)
+}
+
+/// Target lookups for one preflight. Remembers the sources used and those with
+/// no target, so every missing allocation is reported at once.
+struct Targets<'a> {
+    targets: &'a BTreeMap<String, String>,
+    used: BTreeSet<String>,
+    unmapped: BTreeSet<String>,
+}
+
+impl<'a> Targets<'a> {
+    fn get(&mut self, source: &str) -> Option<&'a str> {
+        let target = self.targets.get(source).map(String::as_str);
+        if target.is_some() {
+            self.used.insert(source.to_owned());
+        } else {
+            self.unmapped.insert(source.to_owned());
+        }
+        target
+    }
+}
+
+/// Imported objects that call a skipped routine. A view is refused, because
+/// MySQL checks its functions when creating it; the others are reported.
+fn broken_callers(
+    callers: &[(String, Caller)],
+    skipped: &[SkippedRoutine],
+) -> Result<Vec<BrokenCaller>, PreflightError> {
+    let mut broken = Vec::new();
+    for (active, caller) in callers {
+        let database = caller.database.as_deref().unwrap_or(active);
+        for call in &caller.calls {
+            let called = call.database.as_deref().unwrap_or(database);
+            let Some(skipped) = skipped.iter().find(|skipped| {
+                skipped.kind == call.kind
+                    && skipped.routine.database == called
+                    && skipped.routine.name.to_lowercase() == call.name.to_lowercase()
+            }) else {
+                continue;
+            };
+            let object = RoutineName {
+                database: database.to_owned(),
+                name: caller.name.clone(),
+            };
+            if caller.kind == "view" {
+                return Err(PreflightError::ViewCallsSkippedRoutine {
+                    view: object,
+                    routine: skipped.routine.clone(),
+                    reason: skipped.reason.clone(),
+                });
+            }
+            broken.push(BrokenCaller {
+                kind: caller.kind,
+                object,
+                calls: skipped.routine.clone(),
+            });
+        }
+    }
+    Ok(broken)
 }
 
 fn block_comments<'a>(source: &'a str, trivia: &TriviaIndex) -> Vec<&'a str> {
@@ -475,19 +575,16 @@ fn unchecked_executable_comment(comments: &[&str]) -> bool {
         .any(|comment| comment.starts_with("/*!") && comment.ends_with("*/"))
 }
 
+/// Every statement that touches objects needs a current database. Without one,
+/// MySQL would stop at the first table name the statement does not qualify,
+/// partway through the import.
 fn require_source(
     active: Option<&str>,
-    has_qualifier: bool,
     offset: u64,
-    targets: &BTreeMap<String, String>,
-    used_databases: &mut BTreeSet<String>,
+    lookup: &mut Targets<'_>,
 ) -> Result<(), PreflightError> {
-    if let Some(active) = active {
-        target_for(active, targets)?;
-        used_databases.insert(active.to_owned());
-    } else if !has_qualifier {
-        return Err(PreflightError::MissingDatabase { offset });
-    }
+    let active = active.ok_or(PreflightError::MissingDatabase { offset })?;
+    lookup.get(active);
     Ok(())
 }
 
@@ -496,31 +593,31 @@ fn reference_patches(
     offset: u64,
     references: StatementReferences,
     active: Option<&str>,
-    targets: &BTreeMap<String, String>,
-    used_databases: &mut BTreeSet<String>,
+    lookup: &mut Targets<'_>,
     source_span: impl Fn(Range<usize>) -> Option<Range<usize>>,
 ) -> Result<Vec<Edit>, PreflightError> {
-    require_source(
-        active,
-        !references.databases.is_empty(),
-        offset,
-        targets,
-        used_databases,
-    )?;
-    let mut edits = Vec::new();
-    for reference in references.databases {
+    let mut spans = Vec::new();
+    for reference in &references.databases {
         if is_system_database(&reference.name) {
             return Err(PreflightError::SystemDatabaseReference {
-                database: reference.name,
+                database: reference.name.clone(),
             });
         }
-        let target = target_for(&reference.name, targets)?;
-        used_databases.insert(reference.name.clone());
-        let span = source_span(reference.span).ok_or(PreflightError::InvalidSpan { offset })?;
+        let span =
+            source_span(reference.span.clone()).ok_or(PreflightError::InvalidSpan { offset })?;
         if !verified_identifier(source, span.clone(), &reference.name) {
             return Err(PreflightError::InvalidSpan { offset });
         }
-        edits.push(Edit::Patch(name_patch(source, offset, span, target)?));
+        spans.push(span);
+    }
+    // Look targets up only once the statement is accepted, so a skipped
+    // routine never asks for an allocation.
+    require_source(active, offset, lookup)?;
+    let mut edits = Vec::new();
+    for (reference, span) in references.databases.iter().zip(spans) {
+        if let Some(target) = lookup.get(&reference.name) {
+            edits.push(Edit::Patch(name_patch(source, offset, span, target)?));
+        }
     }
     for definer in references.definers {
         let span = source_span(definer).ok_or(PreflightError::InvalidSpan { offset })?;
@@ -558,18 +655,6 @@ fn name_patch(
         expected: expected.as_bytes().to_vec(),
         replacement: replacement.into_bytes(),
     })
-}
-
-fn target_for<'a>(
-    name: &str,
-    targets: &'a BTreeMap<String, String>,
-) -> Result<&'a str, PreflightError> {
-    targets
-        .get(name)
-        .map(String::as_str)
-        .ok_or_else(|| PreflightError::UnmappedDatabase {
-            database: name.to_owned(),
-        })
 }
 
 pub fn is_system_database(name: &str) -> bool {

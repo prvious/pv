@@ -8,6 +8,7 @@ fn session_setup(source: &str) -> Result<Option<SessionSetup>, SessionError> {
 fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
         "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;",
+        "SET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN;",
         "/*!50503 SET NAMES utf8mb4 */;",
         "/*!40103 SET TIME_ZONE='+00:00' */;",
         "/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;",
@@ -29,6 +30,18 @@ fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Er
         session_setup("/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;")?,
         Some(SessionSetup::Skip)
     );
+    // What mysqldump writes for a source server with GTIDs.
+    for source in [
+        "SET @@SESSION.SQL_LOG_BIN= 0;",
+        "SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ '14648448-f91e-11f1-a676-927c470c6e00:1-9';",
+        "SET @@SESSION.SQL_LOG_BIN = @MYSQLDUMP_TEMP_LOG_BIN;",
+    ] {
+        assert_eq!(
+            session_setup(source)?,
+            Some(SessionSetup::Replication),
+            "{source}"
+        );
+    }
     assert_eq!(session_setup("CREATE TABLE users (id int);")?, None);
     Ok(())
 }
@@ -60,6 +73,7 @@ fn server_scope_and_unsafe_expressions_fail_preflight() {
         "SET CHARACTER SET gbk;",
         "SET character_set_client='gbk';",
         "SET @old_mode=@@time_zone, sql_mode=@old_mode;",
+        "SET @@GLOBAL.GTID_PURGED='uuid:1-9', foreign_key_checks=0;",
     ] {
         assert!(
             matches!(session_setup(source), Err(SessionError::UnsafeSetup)),

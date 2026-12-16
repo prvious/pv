@@ -5,7 +5,8 @@ use squonk::ast::{
     SetParameterValue, SetVariableAssignment, SetVariableValue, Spanned, Statement,
     SystemVariableScope, SystemVariableScopeKind,
 };
-use squonk::dialect::MySql;
+use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
+use squonk::tokenizer::{Operator, Punctuation, Token, TokenKind};
 use thiserror::Error;
 
 /// Treatment of a parsed connection setup statement in the transformed dump.
@@ -15,6 +16,10 @@ pub enum SessionSetup {
     /// Restores a user variable the dump never saved. MySQL would read it as
     /// `NULL` and reject the statement, so the import omits it.
     Skip,
+    /// Replication state from a source server with GTIDs. Only a replica needs
+    /// it, and `GTID_PURGED` would change the shared server, so the import
+    /// omits it.
+    Replication,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -43,6 +48,9 @@ impl SessionState {
     /// preflight check, not authorization to run the rest of a dump. Callers
     /// must omit [`SessionSetup::Skip`] frames from executable output.
     pub fn setup(&mut self, source: &str) -> Result<Option<SessionSetup>, SessionError> {
+        if replication_statement(source) {
+            return Ok(Some(SessionSetup::Replication));
+        }
         let parsed =
             squonk::parse_with(source, squonk::ParseConfig::new(MySql)).map_err(|error| {
                 SessionError::UnsupportedSyntax {
@@ -110,9 +118,8 @@ impl SessionState {
                             {
                                 return Err(SessionError::UnsafeSetup);
                             }
-                            match self.assignment(&name, expr, resolver, text)? {
-                                SessionSetup::Keep => {}
-                                SessionSetup::Skip => skip = true,
+                            if !self.assignment(&name, expr, resolver, text)? {
+                                skip = true;
                             }
                         }
                         SetVariableAssignment::UserVariable { name, value, .. } => {
@@ -136,14 +143,15 @@ impl SessionState {
         }
     }
 
-    /// Check one connection variable assignment.
+    /// Check one connection variable assignment. Returns false when it restores
+    /// a user variable the dump never saved.
     fn assignment<'a>(
         &self,
         variable: &str,
         value: &Expr,
         resolver: &dyn Resolver,
         text: impl Fn(squonk::ast::Span) -> Option<&'a str>,
-    ) -> Result<SessionSetup, SessionError> {
+    ) -> Result<bool, SessionError> {
         let checked: fn(&str) -> bool = match variable {
             "character_set_client" | "character_set_results" => safe_charset,
             "collation_connection" => safe_collation,
@@ -152,13 +160,11 @@ impl SessionState {
         };
         match value {
             Expr::Literal { literal, .. } if text(literal.meta.span).is_some_and(checked) => {
-                Ok(SessionSetup::Keep)
+                Ok(true)
             }
             // A bare charset or collation name, as in `SET character_set_client = utf8mb4`.
             Expr::Column { name, .. } if variable != "sql_mode" => match name.0.as_slice() {
-                [identifier] if text(identifier.meta.span).is_some_and(checked) => {
-                    Ok(SessionSetup::Keep)
-                }
+                [identifier] if text(identifier.meta.span).is_some_and(checked) => Ok(true),
                 _ => Err(SessionError::UnsafeSetup),
             },
             Expr::SessionVariable {
@@ -170,9 +176,9 @@ impl SessionState {
                     return Err(SessionError::UnsafeSetup);
                 };
                 match self.saved.get(&user.to_ascii_lowercase()) {
-                    Some(saved) if saved == variable => Ok(SessionSetup::Keep),
+                    Some(saved) if saved == variable => Ok(true),
                     Some(_) => Err(SessionError::UnsafeSetup),
-                    None => Ok(SessionSetup::Skip),
+                    None => Ok(false),
                 }
             }
             _ => Err(SessionError::UnsafeSetup),
@@ -226,6 +232,54 @@ const CONNECTION_VARIABLES: [&str; 8] = [
     "sql_mode",
     "sql_notes",
 ];
+
+/// What `mysqldump` writes for a server with GTIDs: `SET @@SESSION.SQL_LOG_BIN`
+/// around the dump and `SET @@GLOBAL.GTID_PURGED` at its start. MySQL joins
+/// GTID_PURGED's adjacent strings, which the parser cannot read, so this
+/// matches the statement's tokens: one assignment of plain values.
+fn replication_statement(source: &str) -> bool {
+    let Ok(tokens) = tokenize_with_builtin(source, BuiltinDialect::MySql) else {
+        return false;
+    };
+    let text = |token: &Token| {
+        source
+            .get(token.span.start() as usize..token.span.end() as usize)
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    };
+    let tokens = match tokens.split_last() {
+        Some((last, rest)) if last.kind == TokenKind::Punctuation(Punctuation::Semicolon) => rest,
+        _ => &tokens[..],
+    };
+    let Some(equals) = tokens
+        .iter()
+        .position(|token| token.kind == TokenKind::Operator(Operator::Eq))
+    else {
+        return false;
+    };
+    let (target, value) = tokens.split_at(equals);
+    let target = target.iter().map(text).collect::<Vec<_>>();
+    let variable = match target
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["SET", variable] => (*variable).to_owned(),
+        ["SET", scope, variable] => format!("@@{scope}.{variable}"),
+        _ => return false,
+    };
+    matches!(
+        variable.as_str(),
+        "@@GLOBAL.GTID_PURGED" | "@@SESSION.SQL_LOG_BIN" | "@@SQL_LOG_BIN" | "SQL_LOG_BIN"
+    ) && value.len() > 1
+        && value[1..].iter().all(|token| {
+            matches!(
+                token.kind,
+                TokenKind::String | TokenKind::Number | TokenKind::Variable
+            )
+        })
+}
 
 fn connection_scope(scope: SystemVariableScope) -> bool {
     matches!(

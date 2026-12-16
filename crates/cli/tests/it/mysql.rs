@@ -122,7 +122,7 @@ fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow:
 #[test]
 fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow::Result<()> {
     let (tempdir, paths, project) =
-        acme_project("mysql:\n  version: \"8.4\"\n  allocations:\n    app: {}\n")?;
+        acme_project("mysql:\n  version: \"8.4\"\n  allocations:\n    app: {}\n    reports: {}\n")?;
     let record = register_project(paths.home(), &project, None)?;
     let artifact = tempdir.path().join("mysql-artifact");
     write_fixture(&artifact.join("bin/mysql"), "")?;
@@ -140,39 +140,44 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
         PortRequest::resource("mysql", "8.4", "mysql", pv_fake::port()?),
         |_| true,
     )?;
-    // `orders` left pv.yml, but PV still records its database.
+    // PV has created `app`, but not yet `reports`.
     database.replace_project_resource_allocations(
         &record.id,
         "mysql",
         "8.4",
-        &[("app", "acme_app"), ("orders", "acme_orders")],
+        &[("app", "acme_app")],
     )?;
     let environment = TestEnvironment::new(paths.home(), &project);
     let mut outputs = Vec::new();
     for (case, dump, options) in [
         (
             "SQL only a newer server would run",
-            "-- Database: shop\nUPDATE t SET a = 1 /*!90700 , b = LOAD_FILE('/etc/passwd') */;\n",
+            "-- Database: app\nUPDATE t SET a = 1 /*!90700 , b = LOAD_FILE('/etc/passwd') */;\n",
             &["--yes"][..],
         ),
         (
             "server-scoped SQL",
-            "-- Database: shop\nSET GLOBAL general_log = ON;\n",
+            "-- Database: app\nSET GLOBAL general_log = ON;\n",
+            &["--yes"],
+        ),
+        (
+            "databases without a created allocation",
+            "USE app;\nCREATE TABLE a (id INT);\nUSE orders;\nCREATE TABLE o (id INT);\nUSE `Mixed-Name`;\nCREATE TABLE m (id INT);\nUSE reports;\nCREATE TABLE r (id INT);\n",
+            &["--yes"],
+        ),
+        (
+            "statement before any database",
+            "CREATE TABLE t (id INT);\n",
             &["--yes"],
         ),
         (
             "mapping the dump does not use",
-            "-- Database: shop\nCREATE TABLE t (id INT);\n",
+            "-- Database: app\nCREATE TABLE t (id INT);\n",
             &["--map", "shpo=store", "--yes"],
         ),
         (
-            "database PV records for an allocation",
-            "-- Database: orders\nCREATE TABLE t (id INT);\n",
-            &["--yes"],
-        ),
-        (
             "no terminal to confirm",
-            "-- Database: shop\nCREATE TABLE t (id INT);\n",
+            "-- Database: app\nCREATE TABLE t (id INT);\n",
             &[],
         ),
     ] {
