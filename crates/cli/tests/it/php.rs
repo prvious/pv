@@ -928,8 +928,13 @@ async fn exercise_php_update(command: &'static str, outcome: WorkerUpdate) -> an
             assert_debug_snapshot!("php_update_success", (output.stdout, warnings));
             return Ok(());
         }
-        if command == "php:update" && matches!(outcome, WorkerUpdate::Rejected | WorkerUpdate::Partial) {
-            assert_snapshot!(warnings.join("\n"), @"warning: newest php artifact 8.3.24-pv1 for track 8.3 was revoked (withdrawn); installed fallback 8.3.23-pv1");
+        if command == "php:update"
+            && matches!(outcome, WorkerUpdate::Rejected | WorkerUpdate::Partial)
+        {
+            assert_eq!(
+                warnings,
+                ["warning: newest php artifact 8.3.24-pv1 for track 8.3 was revoked (withdrawn); installed fallback 8.3.23-pv1"]
+            );
         }
         ensure!(
             output.exit_code == ExitCode::FAILURE && job.status == JobStatus::Failed,
