@@ -32,10 +32,14 @@ fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Er
     ] {
         assert_eq!(session_setup(source)?, Some(SessionSetup::Keep), "{source}");
     }
-    assert_eq!(
-        session_setup("/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;")?,
-        Some(SessionSetup::Skip)
-    );
+    for source in [
+        "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;",
+        // SQLyog, before a dump's events. MySQL runs the scheduler already.
+        "/*!50106 set global event_scheduler = 1*/;",
+        "SET @@GLOBAL.event_scheduler = 1;",
+    ] {
+        assert_eq!(session_setup(source)?, Some(SessionSetup::Skip), "{source}");
+    }
     // What mysqldump writes for a source server with GTIDs.
     for source in [
         "SET @@SESSION.SQL_LOG_BIN= 0;",
@@ -92,6 +96,8 @@ fn server_scope_and_unsafe_expressions_fail_preflight() {
         "SET @old_mode=@@time_zone, sql_mode=@old_mode;",
         "SET @@GLOBAL.GTID_PURGED='uuid:1-9', foreign_key_checks=0;",
         "SET sql_mode='ORACLE';",
+        "SET GLOBAL event_scheduler = OFF;",
+        "SET GLOBAL event_scheduler = 1, general_log = ON;",
         "SET @@default_storage_engine = 'FEDERATED';",
         "SET SQL_MODE=IFNULL(@OLD_SQL_MODE, 'ANSI_QUOTES');",
     ] {
