@@ -1165,7 +1165,7 @@ Extensions are packaged as available for an explicit `CREATE EXTENSION`; PV does
 
 The PostgreSQL 17 and 18 artifacts bundle pgvector.
 
-Stable PostgreSQL artifact publication requires both `darwin-arm64` and `darwin-amd64` artifacts built and validated on their native platforms. Each packaged artifact is tested after relocation from its build and staging paths.
+Stable PostgreSQL artifact publication requires native builds and validation for all supported macOS and Linux architectures. Each packaged artifact is tested after relocation from its build and staging paths.
 
 PV does not preload PostgreSQL extensions. `pg_stat_statements` is available through `CREATE EXTENSION`, but its statistics require preloading and are already unavailable with PV’s default configuration.
 

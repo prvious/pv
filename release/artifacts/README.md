@@ -1,6 +1,6 @@
 # PV Managed Resource Artifact Releases
 
-This tree is the local-first input and output area for PV Managed Resource artifact release tooling.
+See [RELEASING.md](../../RELEASING.md) for beta builds, withdrawals and stable promotion.
 
 The release jobs build and validate archives, then combine their records with the published catalog and the withdrawal list.
 

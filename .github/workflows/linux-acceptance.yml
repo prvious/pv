@@ -4,8 +4,8 @@ on:
   workflow_call:
     inputs:
       source_run_id:
-        description: Artifact Recipes run holding the Linux resource and Composer builds
-        required: true
+        description: Build inputs for the recipe gate. Omit to test the published-beta artifact.
+        required: false
         type: string
 
 permissions:
@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   app:
+    if: inputs.source_run_id != ''
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +50,7 @@ jobs:
 
   acceptance:
     needs: app
+    if: ${{ !cancelled() && (inputs.source_run_id == '' || needs.app.result == 'success') }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -75,12 +77,20 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
+      - name: Download published release inputs
+        if: inputs.source_run_id == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: published-beta
+          path: ${{ runner.temp }}/inputs
       - name: Download native app inputs
+        if: inputs.source_run_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: pv-linux-acceptance-app-${{ matrix.cpu }}
           path: ${{ runner.temp }}/inputs
       - name: Download native resource inputs
+        if: inputs.source_run_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
@@ -89,6 +99,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/inputs
       - name: Download portable Composer
+        if: inputs.source_run_id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
@@ -98,7 +109,7 @@ jobs:
           path: ${{ runner.temp }}/inputs
       - name: Prepare test files
         run: |
-          chmod +x "$RUNNER_TEMP/inputs/app/pv-release"
+          if [ -f "$RUNNER_TEMP/inputs/app/pv-release" ]; then chmod +x "$RUNNER_TEMP/inputs/app/pv-release"; fi
           mkdir -p "$RUNNER_TEMP/evidence"
       - name: Build distro system image
         env:
@@ -125,8 +136,12 @@ jobs:
               [ -S /run/dbus/system_bus_socket ] && break
               sleep 1
             done
+            # Preserve the Docker upstream nameserver for the public download host.
+            upstream=$(grep -m1 "^nameserver " /etc/resolv.conf | cut -d" " -f2)
+            mkdir -p /etc/systemd/resolved.conf.d
+            printf "[Resolve]\nDNS=%s\n" "$upstream" > /etc/systemd/resolved.conf.d/docker.conf
             printf "nameserver 127.0.0.53\n" > /etc/resolv.conf
-            systemctl start systemd-resolved.service
+            systemctl restart systemd-resolved.service
             if [ -f /usr/lib/systemd/system/NetworkManager.service ]; then systemctl start NetworkManager; fi
             loginctl enable-linger dev
             systemctl start user@1000.service
