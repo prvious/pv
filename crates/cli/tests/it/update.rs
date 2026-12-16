@@ -26,7 +26,7 @@ mod update_tests {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use state::testing::{initialized_home, test_home};
-    use state::{PvPaths, app_release};
+    use state::{PvPaths, ReleaseChannel, app_release};
 
     const APP_MANIFEST_URL: &str = "https://updates.example.test/pv-app-manifest.json";
     const APP_BINARY_URL: &str = "https://downloads.example.test/pv/99.0.0/pv-darwin-arm64";
@@ -534,6 +534,46 @@ mod update_tests {
     }
 
     #[test]
+    fn switching_channel_persists_without_an_app_update() -> anyhow::Result<()> {
+        let (_tempdir, paths) = installed_app()?;
+        let manifest = check_manifest(
+            CURRENT_APP_VERSION,
+            PRIVILEGED_HELPER_VERSION,
+            HELPER_PROTOCOL_VERSION,
+        );
+        let mut beta: Value = serde_json::from_str(&manifest)?;
+        beta["channel"] = json!("beta");
+        let client = ScriptedClient::default()
+            .with_text(&beta.to_string())
+            .with_text(&beta.to_string())
+            .with_text(&manifest);
+        let environment = TestEnvironment::new(&paths, client);
+        for (args, channel) in [
+            (&["update", "--channel", "beta"][..], ReleaseChannel::Beta),
+            (&["update"][..], ReleaseChannel::Beta),
+            (
+                &["update", "--channel", "stable"][..],
+                ReleaseChannel::Stable,
+            ),
+        ] {
+            let output = environment.run_with_daemon(args, [job_response("current")])?;
+            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+            assert_eq!(ReleaseChannel::load(&paths)?, channel);
+        }
+        assert_eq!(
+            environment.client.text_requests(),
+            [
+                "https://blob.pv.prvious.dev/channels/beta/app.json",
+                "https://blob.pv.prvious.dev/channels/beta/app.json",
+                "https://blob.pv.prvious.dev/channels/stable/app.json",
+            ]
+        );
+        assert!(environment.operations().is_empty());
+        assert!(environment.execs().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn update_reports_current_app_without_restarting_daemon() -> anyhow::Result<()> {
         let manifest = check_manifest(CURRENT_APP_VERSION, "5.0.0", HELPER_PROTOCOL_VERSION);
         for (name, summary, terminal, stale_registration) in [
@@ -601,6 +641,20 @@ mod update_tests {
                 version == "0.1.0"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn update_cannot_downgrade_a_newer_helper_across_protocols() -> anyhow::Result<()> {
+        let (_tempdir, paths) = installed_app()?;
+        let manifest = check_manifest("99.0.0", "4.0.0", HELPER_PROTOCOL_VERSION - 1);
+        let environment =
+            TestEnvironment::new(&paths, ScriptedClient::default().with_text(&manifest));
+        let output = run_pv(&["update"], &environment)?;
+        assert_eq!(output.exit_code, ExitCode::FAILURE);
+        assert_eq!(environment.client.byte_request_count(), 0);
+        assert!(environment.operations().is_empty());
+        assert_active_version(&paths, CURRENT_APP_VERSION)?;
         Ok(())
     }
 

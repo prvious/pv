@@ -208,7 +208,7 @@ pub struct RuntimeCatalog {
     adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>>,
     // Initializers can run together, but the server must drain them before cancelling jobs.
     pub(crate) initializers: RwLock<()>,
-    manifest_url: String,
+    manifest_url: Option<String>,
     pub(crate) target_platform: resources::TargetPlatform,
     http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
 }
@@ -222,7 +222,7 @@ pub(crate) struct ManagedResourceUpdateReport {
 
 impl RuntimeCatalog {
     pub(crate) fn production() -> Result<Self> {
-        let catalog = Self::for_manifest(resources::default_artifact_manifest_url())?;
+        let catalog = Self::with_client(None, resources::UreqResourceHttpClient::default())?;
         Ok(catalog
             .with_adapter(MailpitRuntimeAdapter)
             .with_adapter(redis::RedisRuntimeAdapter::DEFAULT)
@@ -245,10 +245,17 @@ impl RuntimeCatalog {
         manifest_url: impl Into<String>,
         client: impl resources::ResourceHttpClient + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::with_client(Some(manifest_url.into()), client)
+    }
+
+    fn with_client(
+        manifest_url: Option<String>,
+        client: impl resources::ResourceHttpClient + Send + Sync + 'static,
+    ) -> Result<Self> {
         Ok(Self {
             adapters: BTreeMap::new(),
             initializers: RwLock::new(()),
-            manifest_url: manifest_url.into(),
+            manifest_url,
             target_platform: resources::TargetPlatform::current()?,
             http_client: Arc::new(client),
         })
@@ -263,8 +270,19 @@ impl RuntimeCatalog {
         self
     }
 
-    fn commands(&self, paths: PvPaths) -> ManagedResourceCommands {
-        ManagedResourceCommands::new(paths, self.manifest_url.clone(), self.target_platform)
+    fn commands(&self, paths: PvPaths) -> Result<ManagedResourceCommands> {
+        // A channel switch need not replace the running daemon.
+        match &self.manifest_url {
+            Some(url) => Ok(ManagedResourceCommands::new(
+                paths,
+                url,
+                self.target_platform,
+            )),
+            None => Ok(ManagedResourceCommands::for_machine(
+                paths,
+                self.target_platform,
+            )?),
+        }
     }
 
     fn adapter(&self, resource_name: &str) -> Option<&dyn ManagedResourceRuntimeAdapter> {
@@ -546,7 +564,7 @@ pub(crate) fn update_check(
     state::UpdateLock::require_no_update_in_progress(&paths)?;
 
     let check = catalog
-        .commands(paths.clone())
+        .commands(paths.clone())?
         .check_updates(catalog.http_client.as_ref())?;
     for warning in &check.manifest_warnings {
         crate::structured_log::artifact_manifest_warning(&paths, warning);
@@ -562,7 +580,7 @@ pub(crate) async fn update_installed_with_progress(
     catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
 ) -> Result<ManagedResourceUpdateReport> {
-    let commands = catalog.commands(paths);
+    let commands = catalog.commands(paths)?;
     let client = Arc::clone(&catalog.http_client);
     let adapters = match scope {
         UpdateScope::System => update_artifact_adapters(catalog)?,
@@ -658,7 +676,7 @@ pub(crate) fn verify_system_resource_installations(
         return Err(DaemonError::ManagedResourceDefaultInstallFailures { failures });
     }
 
-    let commands = catalog.commands(paths.clone());
+    let commands = catalog.commands(paths.clone())?;
     for installed in ManagedResourceTrack::load(database, None)? {
         commands.validate_installed_track(&installed)?;
     }
@@ -911,7 +929,7 @@ impl InstallPlan {
         if self.installs.is_empty() && self.failures.is_empty() {
             return Ok(false);
         }
-        let commands = catalog.commands(paths.clone());
+        let commands = catalog.commands(paths.clone())?;
         let client = catalog.http_client.clone();
         tokio::task::spawn_blocking(move || {
             self.apply_blocking(commands, client.as_ref(), progress)

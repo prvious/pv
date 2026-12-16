@@ -2,7 +2,7 @@ use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
     ResolverFileState, TrustDomainState,
 };
-use resources::app_update;
+use resources::{ArtifactManifestCache, app_update};
 use serde::Serialize;
 use state::{
     Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStateRecord, RuntimeSubject,
@@ -749,7 +749,17 @@ fn runtime_states_check(states: Option<&[RuntimeObservedStateRecord]>) -> Doctor
 }
 
 fn manifest_cache_check(paths: &PvPaths) -> DoctorCheck {
-    let manifest_path = paths.downloads().join("manifest.json");
+    let cache = match ArtifactManifestCache::for_machine(paths) {
+        Ok(cache) => cache,
+        Err(error) => {
+            return DoctorCheck::warn(
+                "Artifact manifest cache",
+                error.to_string(),
+                Some("pv setup"),
+            );
+        }
+    };
+    let manifest_path = cache.path();
     if manifest_path.exists() {
         return DoctorCheck::pass("Artifact manifest cache", "cached manifest is present")
             .with_detail(format!("path: {manifest_path}"));

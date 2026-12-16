@@ -736,6 +736,61 @@ macro_rules! select_allocations {
     };
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReleaseChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl ReleaseChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    pub fn load(paths: &PvPaths) -> Result<Self> {
+        let Some(database) = Database::open_current_read_only(paths)? else {
+            return Ok(Self::Stable);
+        };
+        let channel: Option<String> = database
+            .connection
+            .query_row(
+                "SELECT channel FROM release_channel WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match channel.as_deref() {
+            Some("beta") => Self::Beta,
+            _ => Self::Stable,
+        })
+    }
+
+    pub fn save(self, paths: &PvPaths) -> Result<()> {
+        Database::open(paths)?.connection.execute(
+            "INSERT INTO release_channel (id, channel) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET channel = excluded.channel",
+            [self.as_str()],
+        )?;
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for ReleaseChannel {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "stable" => Ok(Self::Stable),
+            "beta" => Ok(Self::Beta),
+            _ => Err("expected stable or beta"),
+        }
+    }
+}
+
 impl Database {
     pub fn open(paths: &PvPaths) -> Result<Self> {
         Self::open_with_migrations(paths, migrations::DEFAULT_MIGRATIONS)

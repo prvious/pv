@@ -8,6 +8,7 @@ use crate::platform::{ArtifactPlatform, TargetPlatform};
 use crate::registry;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use state::ReleaseChannel;
 use std::collections::{BTreeMap, BTreeSet};
 
 const SUPPORTED_SCHEMA_VERSION: u64 = 1;
@@ -82,6 +83,7 @@ pub struct ManifestSelection<'a> {
 #[derive(Debug, Deserialize)]
 struct RawManifest<'a> {
     schema_version: u64,
+    channel: String,
     minimum_pv_version: String,
     #[serde(borrow)]
     resources: Vec<&'a RawValue>,
@@ -227,12 +229,20 @@ impl From<serde_json::Error> for ResourcesError {
 
 impl ArtifactManifest {
     pub fn parse(json: &str) -> Result<Self> {
-        Self::parse_metadata(json, Some(&PvVersion::current()?))
+        Self::parse_for_channel(json, ReleaseChannel::Stable)
+    }
+
+    pub fn parse_for_channel(json: &str, channel: ReleaseChannel) -> Result<Self> {
+        Self::parse_metadata(json, Some(&PvVersion::current()?), channel)
     }
 
     /// Validates a manifest for publication independently of the publishing tool's version.
     pub fn parse_strict(json: &str) -> Result<Self> {
-        let manifest = Self::parse_metadata(json, None)?;
+        Self::parse_strict_for_channel(json, ReleaseChannel::Stable)
+    }
+
+    pub fn parse_strict_for_channel(json: &str, channel: ReleaseChannel) -> Result<Self> {
+        let manifest = Self::parse_metadata(json, None, channel)?;
         if let Some(warning) = manifest.warnings.first() {
             return Err(ResourcesError::InvalidManifest {
                 reason: warning.clone(),
@@ -324,13 +334,26 @@ impl ArtifactManifest {
         })
     }
 
-    fn parse_metadata(json: &str, current_pv_version: Option<&PvVersion>) -> Result<Self> {
+    fn parse_metadata(
+        json: &str,
+        current_pv_version: Option<&PvVersion>,
+        channel: ReleaseChannel,
+    ) -> Result<Self> {
         let mut warnings = Vec::new();
         let raw: RawManifest = read_json(json, "manifest", &mut warnings)?;
         if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(ResourcesError::UnsupportedManifestSchema {
                 schema_version: raw.schema_version,
                 supported_schema_version: SUPPORTED_SCHEMA_VERSION,
+            });
+        }
+        if raw.channel != channel.as_str() {
+            return Err(ResourcesError::InvalidManifest {
+                reason: format!(
+                    "expected {} resources, received `{}`",
+                    channel.as_str(),
+                    raw.channel
+                ),
             });
         }
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)?;

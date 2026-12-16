@@ -4,7 +4,8 @@ use std::io::{self, Write};
 use camino::{Utf8Path, Utf8PathBuf};
 pub(crate) use resources::testing::ScriptedClient;
 use resources::testing::{
-    FixtureArtifact, fixture_executable, manifest_with_resources, single_track,
+    FixtureArtifact, fixture_executable, manifest_with_resources, seed_publication_time,
+    single_track,
 };
 use state::{Database, ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PvPaths, fs};
 
@@ -66,6 +67,7 @@ pub(crate) fn prepare_existing_release(
     artifact: &FixtureArtifact,
 ) -> anyhow::Result<()> {
     let release = release_path(home, track, artifact);
+    seed_publication_time(&release, artifact.entry["published_at"].as_str().unwrap())?;
     let executable = release.join(fixture_executable(&artifact.resource_name));
     pv_fake::write_fixture(&executable, "fixture executable\n")
 }

@@ -28,6 +28,7 @@ expression: "(before, after)"
                 "017:hook_approvals",
                 "018:remove_gateway_ports",
                 "019:project_proxy_port",
+                "020:release_channel",
             ],
             tables: [
                 "global_php_default_track",
@@ -44,6 +45,7 @@ expression: "(before, after)"
                 "project_managed_resources",
                 "projects",
                 "pv_migrations",
+                "release_channel",
                 "resource_allocations",
                 "resource_ports",
                 "retired_resource_allocations",

@@ -18,9 +18,9 @@ pub use database::{
     ProjectEnvIssue, ProjectEnvObservedStateRecord, ProjectEnvObservedStatus,
     ProjectEnvResourceContext, ProjectEnvStateContext, ProjectEnvWarning, ProjectMode,
     ProjectPhpRuntimeInput, ProjectPhpRuntimeRecord, ProjectReconciliationStateInput,
-    ProjectRecord, RUNTIME_PORTS, ResourceAllocationRecord, ResourceAllocationStatus,
-    ResourceTrack, RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject,
-    UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
+    ProjectRecord, RUNTIME_PORTS, ReleaseChannel, ResourceAllocationRecord,
+    ResourceAllocationStatus, ResourceTrack, RuntimeObservedStateRecord, RuntimeObservedStatus,
+    RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
     WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, installed_release, php_runtime_input,
     php_runtime_key, validate_worktree_id,
 };
