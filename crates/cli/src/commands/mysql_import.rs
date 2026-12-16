@@ -259,7 +259,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     if plan.skipped_replication {
         context
             .out
-            .line("Source server replication settings skipped (GTID_PURGED, SQL_LOG_BIN)")?;
+            .line("Source server replication settings skipped (GTID state, binary log position)")?;
     }
     for skipped in &plan.skipped_routines {
         context.out.line(&format!(
