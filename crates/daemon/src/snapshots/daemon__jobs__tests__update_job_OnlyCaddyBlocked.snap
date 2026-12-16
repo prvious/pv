@@ -1,0 +1,9 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "report.join(\"\\n\")"
+---
+Succeeded summary=Some("updated 3 artifact(s); reconciled: Gateway runtime reconciled; caddy 2: blocked (needs PV 999.0.0; run `pv update`)") error=None
+caddy 2 Blocked current="2.11.4-pv1" latest=None installed=Some("2.11.4-pv1") minimum=Some("999.0.0") reason=None
+composer 2 UpdateAvailable current="2.8.0-pv1" latest=Some("2.8.1-pv1") installed=Some("2.8.1-pv1") minimum=None reason=None
+frankenphp 8.5 UpdateAvailable current="8.5.0-pv1" latest=Some("8.5.1-pv1") installed=Some("8.5.1-pv1") minimum=None reason=None
+php 8.5 UpdateAvailable current="8.5.0-pv1" latest=Some("8.5.1-pv1") installed=Some("8.5.1-pv1") minimum=None reason=None

@@ -216,7 +216,7 @@ impl JobDiagnosticSubject {
         }
     }
 
-    fn from_job_identity(kind: &str, scope: &str) -> Self {
+    pub fn from_job_identity(kind: &str, scope: &str) -> Self {
         let components = scope.split(':').collect::<Vec<_>>();
         match (kind, components.as_slice()) {
             ("update", ["system"]) => Self::UpdateAssessment,
@@ -1721,6 +1721,26 @@ impl Database {
         &mut self,
         installs: &[ManagedResourceTrackInstallInput<'_>],
     ) -> Result<Vec<ManagedResourceTrackRecord>> {
+        self.write_track_installs(installs, true)?;
+        installs
+            .iter()
+            .map(|install| self.managed_resource_track(install.resource_name, install.track))
+            .collect()
+    }
+
+    /// Record the active releases together without changing pending removal requests.
+    pub fn record_managed_resource_tracks_installed(
+        &mut self,
+        installs: &[ManagedResourceTrackInstallInput<'_>],
+    ) -> Result<()> {
+        self.write_track_installs(installs, false)
+    }
+
+    fn write_track_installs(
+        &mut self,
+        installs: &[ManagedResourceTrackInstallInput<'_>],
+        set_desired: bool,
+    ) -> Result<()> {
         for install in installs {
             validate_resource_track(install.resource_name, install.track)?;
             validate_managed_resource_identity("artifact version", install.installed_version)?;
@@ -1729,14 +1749,10 @@ impl Database {
         let updated_at = timestamp()?;
         let transaction = self.begin_write()?;
         for install in installs {
-            write_track_install(&transaction, install, true, &updated_at)?;
+            write_track_install(&transaction, install, set_desired, &updated_at)?;
         }
         transaction.commit()?;
-
-        installs
-            .iter()
-            .map(|install| self.managed_resource_track(install.resource_name, install.track))
-            .collect()
+        Ok(())
     }
 
     pub fn record_managed_resource_track_env_context(

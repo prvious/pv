@@ -20,7 +20,7 @@ use resources::{
 };
 use serde_json::json;
 use state::testing::{execute, execute_batch, test_home};
-use state::{Database, PvPaths, fs};
+use state::{Database, ManagedResourceDesiredState, PvPaths, fs};
 
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
@@ -507,13 +507,7 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
     let client = ScriptedClient::default();
 
     let updated = commands.update(&adapter, &client, &NoDownloadProgress)?;
-    let updated_php_pairs = commands.update_php_pairs(&client, &NoDownloadProgress)?;
-
-    assert_debug_snapshot!((
-        updated,
-        updated_php_pairs.installs,
-        client.text_request_count(),
-    ));
+    assert_debug_snapshot!((updated, client.text_request_count()));
 
     Ok(())
 }
@@ -918,7 +912,8 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
         &client,
     )?;
     let manifest_requests_before_update = client.text_request_count();
-    let updated = commands.update_php_pairs(&client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress)?;
+    let updated = commands.update_php_pairs(&snapshot, &client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(None)?;
     let manifest_refreshes_during_update =
         client.text_request_count() - manifest_requests_before_update;
@@ -951,7 +946,8 @@ fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Re
     let defaults = checked_php_defaults(&paths, "8.4")?;
     fs::write_sensitive_file(&defaults.php_ini, "memory_limit = 768M\n")?;
 
-    let updated = commands.update_php_pairs(&client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress)?;
+    let updated = commands.update_php_pairs(&snapshot, &client, &NoDownloadProgress)?;
 
     assert_eq!(
         fs::read_to_string(&defaults.php_ini)?,
@@ -992,7 +988,8 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
         commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
         let state_before_update = Database::open(&paths)?.managed_resource_tracks()?;
         let byte_downloads_before_update = client.byte_request_count();
-        let result = commands.update_php_pairs(&client, &NoDownloadProgress);
+        let snapshot = commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress)?;
+        let result = commands.update_php_pairs(&snapshot, &client, &NoDownloadProgress);
         assert_eq!(
             Database::open(&paths)?.managed_resource_tracks()?,
             state_before_update,
@@ -1014,6 +1011,46 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
                 php_current_target,
                 byte_downloads_during_update,
             )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn php_pair_rollback_preserves_a_pending_uninstall() -> Result<()> {
+    let (_tempdir, paths, commands) = test_commands()?;
+    let previous = commands.install_php_pair(
+        TrackSelector::Latest,
+        &php_client(&php_pair()?, None),
+        &NoDownloadProgress,
+    )?;
+    let client = php_client(&php_artifacts("8.4.9-pv1", "8.4 update")?, None);
+    let manifest = commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress)?;
+    let mut update = commands.update_php_pairs(&manifest, &client, &NoDownloadProgress)?;
+
+    // An uninstall can record intent while the daemon is validating the new worker.
+    commands.uninstall(
+        previous.php.resource_name(),
+        previous.php.track(),
+        ManagedResourceUninstallOptions {
+            prune: true,
+            force: true,
+        },
+    )?;
+    assert!(update.rollback_php_pair(&paths, "8.4", &manifest, TARGET)?);
+
+    let database = Database::open(&paths)?;
+    for install in [previous.php, previous.frankenphp] {
+        let record = database.managed_resource_track(install.resource_name().as_str(), "8.4")?;
+        assert_eq!(record.desired_state, ManagedResourceDesiredState::Removed);
+        assert!(record.removal_prune && record.removal_force);
+        assert_eq!(
+            record.installed_version.as_deref(),
+            Some(install.artifact_version().as_str())
+        );
+        assert_eq!(
+            record.current_artifact_path.as_deref(),
+            Some(install.current_artifact_path())
         );
     }
     Ok(())

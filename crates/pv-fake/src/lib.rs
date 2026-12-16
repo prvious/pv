@@ -207,6 +207,8 @@ pub struct FakeSettings {
     pub validate_hold_until: Option<Utf8PathBuf>,
     /// Makes a Gateway persona's `validate` exit with this code instead of checking the config.
     pub validate_exit_code: Option<u8>,
+    /// Makes a Gateway persona exit when asked to start serving.
+    pub run_exit_code: Option<u8>,
     /// Starts one child process in the fake's process group, as runtimes start workers. It exits
     /// when the fake does.
     pub descendant: bool,

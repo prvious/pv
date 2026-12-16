@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::gateway::{
-    CADDY_NOT_INSTALLED, ProjectGatewayOutcome, reconcile_gateway_runtimes,
-    reconcile_project_gateway_runtimes, require_php_restart_eligible, restart_running_php_workers,
+    CADDY_NOT_INSTALLED, ProjectGatewayOutcome, reconcile_all_gateway_runtimes,
+    reconcile_gateway_runtimes, reconcile_project_gateway_runtimes, require_php_restart_eligible,
+    restart_running_php_workers,
 };
 use crate::hooks::DaemonHooks;
 use crate::ipc::LocalStream;
@@ -22,7 +23,7 @@ use crate::project_env::{
 };
 use crate::reconciliation::{
     EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
-    RunningReconciliation,
+    RunningReconciliation, UpdateScope,
 };
 use crate::structured_log::{
     self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, usize_as_u64,
@@ -54,21 +55,21 @@ const JOBS_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 #[derive(Debug)]
 enum ForegroundJobEvent {
     Heartbeat,
-    RestartLog {
+    Log {
         message: String,
         delivered: oneshot::Sender<()>,
     },
     DownloadProgress(JobDownloadProgress),
 }
 
-pub(crate) struct ResourceRestartProgress(Sender<ForegroundJobEvent>);
+pub(crate) struct ForegroundJobProgress(Sender<ForegroundJobEvent>);
 
-impl ResourceRestartProgress {
+impl ForegroundJobProgress {
     pub(crate) async fn log(&self, message: impl Into<String>) {
         let (delivered, acknowledgement) = oneshot::channel();
         if self
             .0
-            .send(ForegroundJobEvent::RestartLog {
+            .send(ForegroundJobEvent::Log {
                 message: message.into(),
                 delivered,
             })
@@ -558,11 +559,11 @@ async fn stream_foreground_job(
     let (running, open) = wait_for_foreground_turn(queued, transport, accepted.is_ok()).await;
     let job_id = running.job_id();
     let request = running.request();
-    let scope = running.scope().to_string();
+    let scope = request.scope_text();
     let kind = request.kind();
     let (message, heartbeat) = match request {
         QueueRequest::RestartResource(_) => (None, "Managed Resource restart still running"),
-        QueueRequest::UpdateSystem => (
+        QueueRequest::Update(_) => (
             Some("Managed Resource update started"),
             "Managed Resource update still running",
         ),
@@ -596,7 +597,7 @@ async fn stream_foreground_job(
     let execute = async {
         if let QueueRequest::RestartResource(ReconciliationScope::Resource(resource)) = request {
             let resource = resource.get();
-            let progress = ResourceRestartProgress(sender);
+            let progress = ForegroundJobProgress(sender);
             let paths = running.paths();
             return if resource.resource_name == "php" {
                 restart_running_php_workers(paths, &resource.track, progress).await
@@ -703,7 +704,7 @@ async fn stream_progress<'a, Stream: AsyncWrite + Unpin, Output>(
             }
         };
         let (message, acknowledgement) = match event {
-            ForegroundJobEvent::RestartLog {
+            ForegroundJobEvent::Log {
                 ref message,
                 delivered,
             } => (DaemonEvent::Log { job_id, message }, Some(delivered)),
@@ -889,14 +890,14 @@ async fn complete_job(
     let paths = running.paths();
     let job_id = running.job_id();
     let kind = running.request().kind();
-    let update = matches!(running.request(), QueueRequest::UpdateSystem);
+    let update = matches!(running.request(), QueueRequest::Update(_));
     let background = matches!(source, JobSource::Background(_));
     let (subscriber, shutdown) = match source {
         JobSource::Foreground(subscriber) => (subscriber, None),
         JobSource::Background(shutdown) => (None, shutdown),
     };
     let scope = running.scope();
-    let scope_text = scope.to_string();
+    let scope_text = running.request().scope_text();
     let (sender, phases) = subscriber.unzip();
     let log = ReconciliationPhaseLog::new(paths, job_id, kind, &scope_text).with_progress(phases);
     let job = Reconciliation {
@@ -915,14 +916,16 @@ async fn complete_job(
     );
     let mut failure_subject = None;
     let result = match scope.effective() {
-        ReconciliationScope::System if update => {
-            job.apply_update(gateway_listeners, &mut failure_subject)
-                .await
-        }
-        ReconciliationScope::System => {
-            job.reconcile_system(gateway_listeners, shutdown, None)
-                .await
-        }
+        ReconciliationScope::System => match running.request() {
+            QueueRequest::Update(scope) => {
+                job.apply_update(*scope, gateway_listeners, &mut failure_subject)
+                    .await
+            }
+            _ => {
+                job.reconcile_system(gateway_listeners, shutdown, None)
+                    .await
+            }
+        },
         ReconciliationScope::Resource(resource)
             if gateway_runtime_resource(&resource.get().resource_name) =>
         {
@@ -972,7 +975,7 @@ fn record_job_result(
     let paths = running.paths();
     let job_id = running.job_id();
     let kind = running.request().kind();
-    let update = matches!(running.request(), QueueRequest::UpdateSystem);
+    let update = matches!(running.request(), QueueRequest::Update(_));
     let record = |outcome: std::result::Result<&str, &str>, subjects: &[JobDiagnosticSubject]| {
         let recorded = Database::open(paths)
             .and_then(|mut database| database.finish_job(job_id, outcome, subjects))
@@ -999,7 +1002,7 @@ fn record_job_result(
             if update {
                 completed
                     .coverage
-                    .insert(0, JobDiagnosticSubject::UpdateAssessment);
+                    .insert(0, JobDiagnosticSubject::from_job_identity(kind, scope));
             }
             let Err(error) = record(Ok(&completed.summary), &completed.coverage) else {
                 return Ok(completed);
@@ -1025,6 +1028,12 @@ struct Reconciliation<'a> {
     catalog: &'a RuntimeCatalog,
     hooks: Option<&'a DaemonHooks>,
     progress: DaemonDownloadProgress,
+}
+
+#[derive(Default)]
+struct UpdateReconciliation {
+    gateway_failure: Option<JobDiagnosticSubject>,
+    failed_php_tracks: BTreeSet<String>,
 }
 
 enum ProjectPass<'a> {
@@ -1106,15 +1115,16 @@ impl Reconciliation<'_> {
 
     async fn apply_update(
         &self,
+        scope: UpdateScope,
         gateway_listeners: &GatewayListenerHolder,
         failure_subject: &mut Option<JobDiagnosticSubject>,
     ) -> Result<JobSuccess> {
-        *failure_subject = Some(JobDiagnosticSubject::UpdateAssessment);
         let ManagedResourceUpdateReport {
             installed_count,
-            update,
+            mut update,
             failure,
         } = crate::managed_resources::update_installed_with_progress(
+            scope,
             self.paths.clone(),
             self.catalog,
             self.progress.clone(),
@@ -1127,7 +1137,9 @@ impl Reconciliation<'_> {
             if let Some(error) = failure {
                 return Err(with_blocked_tracks(error, blocked_tracks));
             }
-            let summary = if !blocked_tracks.is_empty() {
+            let summary = if scope == UpdateScope::Php {
+                "Updated 0 PHP runtime artifact(s)".to_owned()
+            } else if !blocked_tracks.is_empty() {
                 blocked_tracks
             } else if installed_count == 0 {
                 "none installed".to_owned()
@@ -1141,14 +1153,29 @@ impl Reconciliation<'_> {
         }
 
         // Even a partial update can leave running processes on replaced artifacts.
-        let mut subject = JobDiagnosticSubject::SystemReconciliation;
         let reconciliation = self
-            .reconcile_system(gateway_listeners, None, Some(&mut subject))
+            .reconcile_update(gateway_listeners, &mut update, failure_subject)
             .await;
+        // Recovery removes restored pairs. Warn about every fallback that remains installed.
+        if scope == UpdateScope::Php
+            && let Some(sender) = &self.progress.sender
+        {
+            let progress = ForegroundJobProgress(sender.clone());
+            for install in &update.installs {
+                if let Some(warning) = install.revoked_latest_warning() {
+                    progress.log(format!("warning: {warning}")).await;
+                }
+            }
+        }
         if let Some(source) = failure {
-            let mut error = DaemonError::ManagedResourcePartialUpdateFailed {
-                update,
-                source: Box::new(source),
+            *failure_subject = None;
+            let mut error = if update.installs.is_empty() {
+                source
+            } else {
+                DaemonError::ManagedResourcePartialUpdateFailed {
+                    update,
+                    source: Box::new(source),
+                }
             };
             if let Err(reconciliation) = reconciliation {
                 error = DaemonError::PartialUpdateReconciliationFailed {
@@ -1161,51 +1188,109 @@ impl Reconciliation<'_> {
 
         let mut completed = match reconciliation {
             Ok(completed) => completed,
-            Err(mut error) => {
-                match self.recover_caddy(gateway_listeners, &update).await {
-                    Ok(true) if subject == JobDiagnosticSubject::GatewayRuntime => {
-                        subject = JobDiagnosticSubject::UpdateAssessment;
-                    }
-                    Err(compensation) => {
-                        error = DaemonError::CaddyUpdateCompensationFailed {
-                            source: Box::new(error),
-                            compensation: Box::new(compensation),
-                        };
-                    }
-                    Ok(_) => {}
-                }
-                *failure_subject = Some(subject);
-                return Err(with_blocked_tracks(error, blocked_tracks));
-            }
+            Err(error) => return Err(with_blocked_tracks(error, blocked_tracks)),
         };
-        completed.summary = format!(
-            "updated {updated_count} artifact(s); reconciled: {}",
-            completed.summary
-        );
-        if !blocked_tracks.is_empty() {
-            completed.summary.push_str("; ");
-            completed.summary.push_str(&blocked_tracks);
+        if scope == UpdateScope::Php {
+            completed.summary = format!("Updated {updated_count} PHP runtime artifact(s)");
+            for install in &update.installs {
+                completed.summary.push_str(&format!(
+                    "\n  {} {}  {}",
+                    install.resource_name(),
+                    install.track(),
+                    install.artifact_version()
+                ));
+            }
+        } else {
+            if update.updated_php_without_blockers() {
+                completed
+                    .coverage
+                    .push(JobDiagnosticSubject::from_job_identity("update", "php"));
+            }
+            completed.summary = format!(
+                "updated {updated_count} artifact(s); reconciled: {}",
+                completed.summary
+            );
+            if !blocked_tracks.is_empty() {
+                completed.summary.push_str("; ");
+                completed.summary.push_str(&blocked_tracks);
+            }
         }
         Ok(completed)
     }
 
-    async fn recover_caddy(
+    async fn reconcile_update(
         &self,
         listeners: &GatewayListenerHolder,
-        update: &ManagedResourceUpdate,
-    ) -> Result<bool> {
-        let rolled_back = update.rollback_caddy(self.paths)?;
-        if rolled_back {
-            reconcile_gateway_runtimes(self.paths, listeners, &self.progress.phase_log).await?;
+        update: &mut ManagedResourceUpdate,
+        failure_subject: &mut Option<JobDiagnosticSubject>,
+    ) -> Result<JobSuccess> {
+        let mut failed = UpdateReconciliation::default();
+        let mut error = match self
+            .reconcile_system(listeners, None, Some(&mut failed))
+            .await
+        {
+            Ok(completed) => return Ok(completed),
+            Err(error) => error,
+        };
+        *failure_subject = Some(JobDiagnosticSubject::SystemReconciliation);
+        // Each retry consumes at least one install. A failed worker may have prevented
+        // validation of the new Caddy, or of another worker during planning.
+        while let Some(subject) = failed.gateway_failure.take() {
+            *failure_subject = Some(subject);
+            let mut restored = Vec::new();
+            let manifest = self
+                .progress
+                .manifest_snapshot
+                .get()
+                .and_then(|result| result.as_ref().ok())
+                .expect("installed updates came from this job's manifest");
+            for track in std::mem::take(&mut failed.failed_php_tracks) {
+                match update.rollback_php_pair(
+                    self.paths,
+                    &track,
+                    manifest,
+                    self.catalog.target_platform,
+                ) {
+                    Ok(true) => restored.push(track),
+                    Ok(false) => {}
+                    Err(recovery) => error = error.with_recovery_failure(recovery),
+                }
+            }
+            if restored.is_empty() {
+                match update.rollback_caddy(self.paths) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(recovery) => return Err(error.with_recovery_failure(recovery)),
+                }
+            } else {
+                error = DaemonError::PhpUpdateRolledBack {
+                    source: Box::new(error),
+                    tracks: restored.join(", "),
+                };
+            }
+            // Reapply Projects too: the candidate may have changed the loaded extensions.
+            match self
+                .reconcile_system(listeners, None, Some(&mut failed))
+                .await
+            {
+                Ok(_) => {
+                    *failure_subject = None;
+                    break;
+                }
+                Err(recovery) => {
+                    *failure_subject = Some(JobDiagnosticSubject::SystemReconciliation);
+                    error = error.with_recovery_failure(recovery);
+                }
+            }
         }
-        Ok(rolled_back)
+        Err(error)
     }
 
     async fn reconcile_system(
         &self,
         gateway_listeners: &GatewayListenerHolder,
         shutdown: Option<&watch::Receiver<bool>>,
-        mut failure_subject: Option<&mut JobDiagnosticSubject>,
+        update: Option<&mut UpdateReconciliation>,
     ) -> Result<JobSuccess> {
         let paths = self.paths;
         let phase_log = &self.progress.phase_log;
@@ -1266,10 +1351,14 @@ impl Reconciliation<'_> {
         {
             resources_result = self.verify_resources(project_result.as_ref().ok());
         }
-        if let Some(subject) = failure_subject.as_deref_mut() {
-            *subject = JobDiagnosticSubject::GatewayRuntime;
-        }
-        let gateway_result = reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await;
+        let mut failed_php_tracks = BTreeSet::new();
+        let gateway_result = reconcile_all_gateway_runtimes(
+            paths,
+            gateway_listeners,
+            phase_log,
+            &mut failed_php_tracks,
+        )
+        .await;
         // The Gateway now runs without removed worktrees' routes, so their data can go. Cleanup keeps
         // its failures on the cleanup list instead of failing this job.
         if gateway_result.is_ok() {
@@ -1301,18 +1390,20 @@ impl Reconciliation<'_> {
                     Err(error) => failures.push(error),
                 }
                 failures.extend(cleanup.err());
-                if !failures.is_empty()
-                    && let Some(subject) = failure_subject
+                if gateway.is_err()
+                    && let Some(update) = update
                 {
-                    *subject = JobDiagnosticSubject::SystemReconciliation;
+                    update.failed_php_tracks = failed_php_tracks;
+                    update.gateway_failure = Some(if failures.is_empty() {
+                        JobDiagnosticSubject::GatewayRuntime
+                    } else {
+                        JobDiagnosticSubject::SystemReconciliation
+                    });
                 }
                 failures.extend(gateway.err());
                 return Err(combined_system_reconciliation_error(failures));
             }
         };
-        if let Some(subject) = failure_subject {
-            *subject = JobDiagnosticSubject::SystemReconciliation;
-        }
         project_report.complete_system(paths, gateway)
     }
 
@@ -1741,7 +1832,8 @@ pub(crate) mod tests {
     };
     use crate::reconciliation::tests::queued;
     use crate::reconciliation::{
-        EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
+        EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue,
+        ReconciliationScope, UpdateScope,
     };
     use crate::structured_log::{ReconciliationPhase, ReconciliationPhaseLog};
     use crate::{DaemonError, GatewayListenerHolder, supervisor};
@@ -3315,10 +3407,31 @@ pub(crate) mod tests {
             (system_failure.id, gateway_failure.id)
         };
         let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
-        let catalog =
-            RuntimeCatalog::new(OFFLINE_MANIFEST_URL, ScriptedClient::serving(manifest, []))?;
-        let (job, _) =
-            foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
+        let client = ScriptedClient::serving(manifest, []);
+        let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client.clone())?;
+
+        // A desired track without an installed release is not an update target.
+        let (job, _) = foreground_events(
+            &paths,
+            QueueRequest::Update(UpdateScope::Php),
+            &catalog,
+            None,
+        )
+        .await?;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(
+            job.summary.as_deref(),
+            Some("Updated 0 PHP runtime artifact(s)")
+        );
+        assert_eq!(client.text_request_count(), 0);
+
+        let (job, _) = foreground_events(
+            &paths,
+            QueueRequest::Update(UpdateScope::System),
+            &catalog,
+            None,
+        )
+        .await?;
         assert_eq!(job.status, JobStatus::Succeeded);
         assert_eq!(job.summary.as_deref(), Some("current"));
 
@@ -3355,6 +3468,7 @@ pub(crate) mod tests {
             EmptyManifest,
             MissingPointer,
             UpgradeRequired,
+            OnlyCaddyBlocked,
         }
 
         for case in [
@@ -3363,6 +3477,7 @@ pub(crate) mod tests {
             Case::EmptyManifest,
             Case::MissingPointer,
             Case::UpgradeRequired,
+            Case::OnlyCaddyBlocked,
         ] {
             let (_tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
             seed_installed_caddy(&paths)?;
@@ -3401,10 +3516,22 @@ pub(crate) mod tests {
                         artifact.entry["minimum_pv_version"] = json!("999.0.0");
                     }
                 }
+                Case::OnlyCaddyBlocked => caddy.entry["minimum_pv_version"] = json!("999.0.0"),
                 Case::Unmatched | Case::EmptyManifest => {}
             }
+            let mut downloads = vec![(composer.url, composer.archive)];
             let resources = if case == Case::EmptyManifest {
                 vec![]
+            } else if case == Case::OnlyCaddyBlocked {
+                let php = TestArtifact::stub("php", PHP_TEST_TRACK, next)?;
+                let worker = TestArtifact::stub("frankenphp", PHP_TEST_TRACK, next)?;
+                downloads.extend([(php.url, php.archive), (worker.url, worker.archive)]);
+                vec![
+                    composer.resource,
+                    single_track("caddy", CADDY_TEST_TRACK, &[&caddy]),
+                    php.resource,
+                    worker.resource,
+                ]
             } else {
                 vec![
                     composer.resource,
@@ -3413,12 +3540,19 @@ pub(crate) mod tests {
                     single_track("frankenphp", PHP_TEST_TRACK, &[&frankenphp]),
                 ]
             };
-            let client =
-                ScriptedClient::serving(manifest(&resources), [(composer.url, composer.archive)]);
+            let client = ScriptedClient::serving(manifest(&resources), downloads);
             let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client.clone())?;
             let check = crate::managed_resources::update_check(paths.clone(), &catalog)?;
-            let (job, events) =
-                foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
+            let mut database = Database::open(&paths)?;
+            let prior = database.start_job("update", "php")?;
+            database.fail_job(&prior.id, "PHP pair unavailable")?;
+            let (job, events) = foreground_events(
+                &paths,
+                QueueRequest::Update(UpdateScope::System),
+                &catalog,
+                None,
+            )
+            .await?;
             runtime_guard.cleanup().await?;
             if case == Case::MissingPointer {
                 assert_eq!(client.byte_request_count(), 0);
@@ -3428,7 +3562,14 @@ pub(crate) mod tests {
                         .all(|event| event["type"] != "download_progress")
                 );
             }
-            let database = Database::open(&paths)?;
+            assert_eq!(
+                database
+                    .unresolved_job_failures()?
+                    .iter()
+                    .any(|failure| failure.job.id == prior.id),
+                case != Case::OnlyCaddyBlocked,
+                "{case:?} {job:?}"
+            );
             let mut report = vec![format!(
                 "{:?} summary={:?} error={:?}",
                 job.status, job.summary, job.error
@@ -3486,8 +3627,13 @@ pub(crate) mod tests {
             ScriptedClient::serving(manifest, [(composer.url, composer.archive)]),
         )?;
         Database::open(&paths)?.request_managed_resource_install("composer", "3")?;
-        let (job, _) =
-            foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
+        let (job, _) = foreground_events(
+            &paths,
+            QueueRequest::Update(UpdateScope::System),
+            &catalog,
+            None,
+        )
+        .await?;
         assert_eq!(job.status, JobStatus::Failed);
         let job_id = job.id;
         let streamed_error = job.error.unwrap();
@@ -3533,8 +3679,13 @@ pub(crate) mod tests {
         let client =
             ScriptedClient::serving(manifest(&[caddy.resource]), [(caddy.url, caddy.archive)]);
         let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client)?;
-        let (job, _) =
-            foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
+        let (job, _) = foreground_events(
+            &paths,
+            QueueRequest::Update(UpdateScope::System),
+            &catalog,
+            None,
+        )
+        .await?;
         assert_eq!(job.status, JobStatus::Failed);
         assert_snapshot!(job.error.unwrap(), @"daemon protocol error: runtime `gateway` exited before readiness was verified");
         let root = paths.resources().join("caddy").join(CADDY_TEST_TRACK);
@@ -3681,9 +3832,13 @@ pub(crate) mod tests {
         let composer = composer_update()?;
         seed_installed_mailpit(&paths)?;
         record_composer_demand(&paths)?;
-        let (job, events) =
-            held_download_events(&paths, QueueRequest::UpdateSystem, Some(mailpit), composer)
-                .await?;
+        let (job, events) = held_download_events(
+            &paths,
+            QueueRequest::Update(UpdateScope::System),
+            Some(mailpit),
+            composer,
+        )
+        .await?;
         assert_eq!(job.status, JobStatus::Failed);
         assert_live_phases(
             &events,
@@ -3933,7 +4088,7 @@ pub(crate) mod tests {
     {
         let (_tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new(paths.clone(), None);
-        let _update = queued(queue.enqueue(QueueRequest::UpdateSystem)?)?;
+        let _update = queued(queue.enqueue(QueueRequest::Update(UpdateScope::System))?)?;
         let reconcile = queue_system(&queue)?;
         let listeners = test_gateway_listeners()?;
         let catalog = RuntimeCatalog::production()?;
@@ -4220,7 +4375,7 @@ pub(crate) mod tests {
         for disconnect in [false, true] {
             let (_tempdir, paths) = test_home()?;
             let queue = ReconciliationQueue::new(paths.clone(), None);
-            let running = queued(queue.enqueue(QueueRequest::UpdateSystem)?)?
+            let running = queued(queue.enqueue(QueueRequest::Update(UpdateScope::System))?)?
                 .wait_for_turn()
                 .await;
             let waiting = queue_system(&queue)?;
@@ -4627,7 +4782,7 @@ pub(crate) mod tests {
         download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<(JobRecord, Vec<serde_json::Value>)> {
         let kind = job.kind();
-        let scope = job.scope().to_string();
+        let scope = job.scope_text();
         let listeners = test_gateway_listeners()?;
         let (client, daemon) = UnixStream::pair()?;
         let stream = run_job(

@@ -85,7 +85,7 @@ expression: replies
     ],
     [
         Object {
-            "message": String("invalid update scope `project:project_1`; expected `system`"),
+            "message": String("invalid update scope `project:project_1`; expected `system` or `php`"),
             "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),

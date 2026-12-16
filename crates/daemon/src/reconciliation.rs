@@ -47,8 +47,14 @@ struct ReconciliationJob {
 pub(crate) enum QueueRequest {
     Reconcile(ReconciliationScope),
     StartupSystem,
-    UpdateSystem,
+    Update(UpdateScope),
     RestartResource(ReconciliationScope),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UpdateScope {
+    System,
+    Php,
 }
 
 impl QueueRequest {
@@ -58,9 +64,10 @@ impl QueueRequest {
                 .parse()
                 .map(Self::Reconcile)
                 .map_err(|error| error.to_string()),
-            ("update", "system") => Ok(Self::UpdateSystem),
+            ("update", "system") => Ok(Self::Update(UpdateScope::System)),
+            ("update", "php") => Ok(Self::Update(UpdateScope::Php)),
             ("update", _) => Err(format!(
-                "invalid update scope `{scope:.256}`; expected `system`"
+                "invalid update scope `{scope:.256}`; expected `system` or `php`"
             )),
             ("restart", _) => {
                 if let Ok(scope) = scope.parse()
@@ -85,14 +92,22 @@ impl QueueRequest {
     pub(crate) fn scope(&self) -> &ReconciliationScope {
         match self {
             Self::Reconcile(scope) | Self::RestartResource(scope) => scope,
-            Self::StartupSystem | Self::UpdateSystem => &ReconciliationScope::System,
+            Self::StartupSystem | Self::Update(_) => &ReconciliationScope::System,
+        }
+    }
+
+    // Both updates reconcile the system, but record which artifacts the caller asked to update.
+    pub(crate) fn scope_text(&self) -> String {
+        match self {
+            Self::Update(UpdateScope::Php) => "php".to_owned(),
+            _ => self.scope().to_string(),
         }
     }
 
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Reconcile(_) | Self::StartupSystem => "reconcile",
-            Self::UpdateSystem => "update",
+            Self::Update(_) => "update",
             Self::RestartResource(_) => "restart",
         }
     }
@@ -214,7 +229,7 @@ impl ReconciliationQueue {
             if state.jobs_lock.is_none() {
                 state.jobs_lock = Some(JobsLock::acquire(&self.paths)?);
             }
-            let record = create_job(request.kind(), &request.scope().to_string())
+            let record = create_job(request.kind(), &request.scope_text())
                 .inspect_err(|_| release_jobs_lock_if_idle(&mut state))?;
             structured_log::job_started(&self.paths, &record.id, &record.kind, &record.scope);
             let job = ReconciliationJob {
@@ -354,7 +369,7 @@ impl ReconciliationJob {
             QueueRequest::Reconcile(_) | QueueRequest::StartupSystem => {
                 "reconciliation was abandoned before completion"
             }
-            QueueRequest::UpdateSystem => "Managed Resource update was abandoned before completion",
+            QueueRequest::Update(_) => "Managed Resource update was abandoned before completion",
             QueueRequest::RestartResource(_) => "Managed Resource restart was abandoned",
         };
         if let Err(error) =
@@ -478,7 +493,7 @@ pub(crate) mod tests {
 
     use super::{
         EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationDebouncer,
-        ReconciliationQueue, ReconciliationScope,
+        ReconciliationQueue, ReconciliationScope, UpdateScope,
     };
 
     #[tokio::test]
@@ -568,13 +583,15 @@ pub(crate) mod tests {
         let (_home, paths) = test_home()?;
         let queue = ReconciliationQueue::new(paths.clone(), None);
         let startup = queued(queue.enqueue(QueueRequest::StartupSystem)?)?;
-        let update = queued(queue.enqueue(QueueRequest::UpdateSystem)?)?;
+        let system = QueueRequest::Update(UpdateScope::System);
+        let update = queued(queue.enqueue(system.clone())?)?;
         assert!(
-            matches!(queue.enqueue(QueueRequest::UpdateSystem)?, EnqueueResult::Coalesced(id) if id == update.job_id())
+            matches!(queue.enqueue(system)?, EnqueueResult::Coalesced(id) if id == update.job_id())
         );
+        let php = queued(queue.enqueue(QueueRequest::Update(UpdateScope::Php))?)?;
         let reconcile =
             queued(queue.enqueue(QueueRequest::Reconcile(ReconciliationScope::System))?)?;
-        for waiting in [startup, update, reconcile] {
+        for waiting in [startup, update, php, reconcile] {
             let id = waiting.job_id().to_owned();
             let running = real::timeout(Duration::from_secs(1), waiting.wait_for_turn()).await?;
             assert_eq!(running.job_id(), id);

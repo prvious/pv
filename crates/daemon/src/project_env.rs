@@ -487,6 +487,7 @@ pub(crate) fn resolve_project_php_runtime(
     database: &Database,
     project: &ProjectRecord,
     config: &ProjectConfig,
+    failed_php_tracks: &mut BTreeSet<String>,
 ) -> Result<ResolvedPhpRuntime> {
     let global_version_selector = database.global_php_default_track()?;
     let track = selected_project_php_track(
@@ -496,7 +497,10 @@ pub(crate) fn resolve_project_php_runtime(
         config.php.as_ref(),
     )?;
 
-    resolve_project_php_runtime_for_track(database, config, track)
+    // A bad extension catalog can reject the candidate before a worker plan exists.
+    resolve_project_php_runtime_for_track(database, config, track.clone()).inspect_err(|_| {
+        failed_php_tracks.insert(track);
+    })
 }
 
 /// Resource scopes may only refresh an already applied configuration. Check both

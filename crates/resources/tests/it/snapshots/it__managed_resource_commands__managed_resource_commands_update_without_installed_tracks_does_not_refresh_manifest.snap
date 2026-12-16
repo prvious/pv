@@ -1,12 +1,12 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(updated, updated_php_pairs.installs, client.text_request_count(),)"
+expression: "(updated, client.text_request_count())"
 ---
 (
     ManagedResourceUpdate {
         installs: [],
         blocked_tracks: [],
+        php_blocked: false,
     },
-    [],
     0,
 )

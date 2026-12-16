@@ -65,6 +65,7 @@ expression: "(installed, install_progress.events(), reinstalled, updated,\nupdat
             },
         ],
         blocked_tracks: [],
+        php_blocked: false,
     },
     [
         "manifest Started",

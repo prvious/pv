@@ -122,31 +122,31 @@ impl Service {
 
     pub(super) fn update(self, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
         let paths = pv_paths(context.environment)?;
+        if matches!(self, Self::Php) {
+            return php::update(&paths, context);
+        }
+
         let updated = download_resource(
             &paths,
             context.environment,
             &mut context.err,
             |commands, client, progress| {
-                Ok(match self {
-                    Self::Php => commands.update_php_pairs(client, progress)?,
-                    Self::Composer | Self::Backing(..) => commands.update(
-                        &ResourceAdapter::for_target(self.name(), commands.target_platform)?,
-                        client,
-                        progress,
-                    )?,
-                })
+                Ok(commands.update(
+                    &ResourceAdapter::for_target(self.name(), commands.target_platform)?,
+                    client,
+                    progress,
+                )?)
             },
         )?;
-        match self {
-            Self::Php => php::write_update(&updated.installs, context)?,
-            Self::Backing(..) if context.out.surface.decorated && updated.installs.is_empty() => {
-                context
-                    .out
-                    .success(format!("{} is up to date.", self.display_name()))?;
-            }
-            Self::Composer | Self::Backing(..) => {
-                super::write_track_update(self.display_name(), &updated.installs, context)?
-            }
+        if matches!(self, Self::Backing(..))
+            && context.out.surface.decorated
+            && updated.installs.is_empty()
+        {
+            context
+                .out
+                .success(format!("{} is up to date.", self.display_name()))?;
+        } else {
+            super::write_track_update(self.display_name(), &updated.installs, context)?;
         }
         super::request_system_reconciliation(&paths, context)?;
 

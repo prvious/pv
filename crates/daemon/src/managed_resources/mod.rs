@@ -35,8 +35,9 @@ use state::{
     RuntimeObservedStatus, RuntimeSubject,
 };
 
-use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
+use crate::jobs::{DaemonDownloadProgress, ForegroundJobProgress, JobSuccess};
 use crate::project_env::{PlannedResource, planned_allocations, record_project_env_failure};
+use crate::reconciliation::UpdateScope;
 use crate::supervisor::{
     RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
@@ -185,7 +186,7 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
 pub struct RuntimeCatalog {
     adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>>,
     manifest_url: String,
-    target_platform: resources::TargetPlatform,
+    pub(crate) target_platform: resources::TargetPlatform,
     http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
 }
 
@@ -428,7 +429,7 @@ pub(crate) async fn restart_running_resource(
     paths: &PvPaths,
     resource: &ResourceTrack,
     catalog: &RuntimeCatalog,
-    progress: ResourceRestartProgress,
+    progress: ForegroundJobProgress,
 ) -> Result<JobSuccess> {
     let (resource_name, track) = resource.key();
     let adapter = catalog.require_adapter(resource_name)?;
@@ -522,20 +523,39 @@ pub(crate) fn update_check(
 }
 
 pub(crate) async fn update_installed_with_progress(
+    scope: UpdateScope,
     paths: PvPaths,
     catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
 ) -> Result<ManagedResourceUpdateReport> {
     let commands = catalog.commands(paths);
     let client = Arc::clone(&catalog.http_client);
-    let artifact_adapters = update_artifact_adapters(catalog);
+    let adapters = match scope {
+        UpdateScope::System => update_artifact_adapters(catalog)?,
+        UpdateScope::Php => Vec::new(),
+    };
     tokio::task::spawn_blocking(move || {
-        let installed_count = commands.list(None)?.len();
-        let artifact_adapters = artifact_adapters?;
+        let installed = commands.list(None)?;
+        let installed_count = installed.len();
+        if scope == UpdateScope::Php
+            && !installed
+                .iter()
+                .any(|track| matches!(track.resource_name.as_str(), "php" | "frankenphp"))
+        {
+            return Ok(ManagedResourceUpdateReport {
+                installed_count: 0,
+                update: ManagedResourceUpdate::default(),
+                failure: None,
+            });
+        }
         let snapshot =
             progress.manifest_snapshot(ManifestPolicy::LatestOnly, &commands, client.as_ref())?;
-        let update_result =
-            commands.update_all_installed(&artifact_adapters, snapshot, client.as_ref(), &progress);
+        let update_result = match scope {
+            UpdateScope::System => {
+                commands.update_all_installed(&adapters, snapshot, client.as_ref(), &progress)
+            }
+            UpdateScope::Php => commands.update_php_pairs(snapshot, client.as_ref(), &progress),
+        };
         let (update, failure) = match update_result {
             Ok(update) => (update, None),
             Err(ManagedResourceCommandError::PartialUpdate { source, update }) => {
