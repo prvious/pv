@@ -26,7 +26,7 @@ for resource in $resources; do
   printf '[[resource]]\nname = "%s"\ndefault_track = "%s"\n\n' "$resource" "$PV_RECIPE_TRACK"
 done >"$defaults"
 cargo run --locked -p pv-release -- generate-manifest \
-  --records "$PV_ARTIFACT_RECORD_DIR" --revocations release/artifacts/revocations \
+  --records "$PV_ARTIFACT_RECORD_DIR" \
   --defaults "$defaults" --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
   --base-url https://artifacts.example.test
 

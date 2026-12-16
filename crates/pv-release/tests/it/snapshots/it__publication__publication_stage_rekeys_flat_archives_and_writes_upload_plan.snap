@@ -1,6 +1,6 @@
 ---
 source: crates/pv-release/tests/it/publication.rs
-expression: "read_file(&stage.join(\"publication-plan.json\"))?"
+expression: "fs_err::read_to_string(stage.join(\"publication-plan.json\"))?"
 ---
 {
   "immutable_uploads": [
@@ -22,11 +22,7 @@ expression: "read_file(&stage.join(\"publication-plan.json\"))?"
     }
   ],
   "versioned_manifest": {
-    "local_path": "manifests/runs/123456789/manifest.json",
-    "object_key": "manifests/runs/123456789/manifest.json"
-  },
-  "stable_manifest": {
-    "local_path": "manifest.json",
-    "object_key": "manifest.json"
+    "local_path": "candidates/resources/123456789.json",
+    "object_key": "candidates/resources/123456789.json"
   }
 }

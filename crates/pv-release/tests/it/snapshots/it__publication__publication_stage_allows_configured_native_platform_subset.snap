@@ -1,10 +1,10 @@
 ---
 source: crates/pv-release/tests/it/publication.rs
-expression: stable_manifest
+expression: candidate
 ---
 {
   "schema_version": 1,
-  "channel": "stable",
+  "channel": "beta",
   "minimum_pv_version": "0.1.0",
   "resources": [
     {

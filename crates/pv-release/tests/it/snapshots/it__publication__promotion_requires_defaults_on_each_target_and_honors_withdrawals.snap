@@ -1,0 +1,12 @@
+---
+source: crates/pv-release/tests/it/publication.rs
+expression: errors
+---
+[
+    GeneratedManifestInvalid {
+        reason: "default `redis 8.2` has no installable artifact for darwin-amd64",
+    },
+    GeneratedManifestInvalid {
+        reason: "default `redis 8.2` has no installable artifact for darwin-amd64",
+    },
+]

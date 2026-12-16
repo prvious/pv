@@ -1,0 +1,12 @@
+---
+source: crates/pv-release/tests/it/manifest_generation.rs
+expression: "(reject(WITHDRAW_REDIS),\nreject(r#\"\"redis:7.2:7.2.6-pv1:darwin-arm64\" = \" \"\"#),)"
+---
+(
+    WithdrawalTargetMissing {
+        identity: "redis:7.2:7.2.5-pv1:darwin-arm64",
+    },
+    GeneratedManifestInvalid {
+        reason: "invalid artifact revocation state: revoked artifacts require a non-empty revocation_reason",
+    },
+)

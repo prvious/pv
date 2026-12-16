@@ -11,16 +11,15 @@ use serde_json::{Value, json};
 pub(super) fn generate_manifest(
     root: &Utf8Path,
     releases: &[&str],
-    revocations: &[&str],
+    withdrawals: &str,
     defaults: Option<&str>,
 ) -> pv_release::Result<String> {
     let records = root.join("records");
-    let revoked = root.join("revocations");
-    for (directory, inputs) in [(&records, releases), (&revoked, revocations)] {
-        fs_err::create_dir_all(directory).unwrap();
-        for (index, record) in inputs.iter().enumerate() {
-            fs_err::write(directory.join(format!("{index}.json")), record).unwrap();
-        }
+    let path = root.join("withdrawn.toml");
+    fs_err::write(&path, withdrawals).unwrap();
+    fs_err::create_dir_all(&records).unwrap();
+    for (index, record) in releases.iter().enumerate() {
+        fs_err::write(records.join(format!("{index}.json")), record).unwrap();
     }
     let defaults = defaults.map(|contents| {
         let path = root.join("default-tracks.toml");
@@ -29,7 +28,7 @@ pub(super) fn generate_manifest(
     });
     let request = ManifestRequest {
         records,
-        revocations: revoked,
+        withdrawals: Some(path),
         defaults,
         output: root.join("dist/manifest.json"),
         base_url: "https://artifacts.example.test".to_owned(),
@@ -41,7 +40,7 @@ pub(super) fn generate_manifest(
 }
 
 #[test]
-fn manifest_generator_merges_release_and_revocation_records() -> Result<()> {
+fn manifest_generator_includes_withdrawal_reason() -> Result<()> {
     let directory = tempdir()?;
     let generate = |minimum: &str, floor: &str| -> Result<String> {
         let mut replacement: Value = serde_json::from_str(REDIS_7_2_6_ARM64)?;
@@ -49,7 +48,7 @@ fn manifest_generator_merges_release_and_revocation_records() -> Result<()> {
         let output = generate_manifest(
             directory.path(),
             &[REDIS_RECORD, &replacement.to_string()],
-            &[REDIS_7_2_5_REVOCATION],
+            WITHDRAW_REDIS,
             None,
         )?;
         let manifest: Value = serde_json::from_str(&output)?;
@@ -72,7 +71,7 @@ fn manifest_generator_includes_php_extension_metadata() -> Result<()> {
         {"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"},
         {"name":"xdebug","load_kind":"zend_extension","path":"lib/php/extensions/xdebug.so"}
     ]);
-    let output = generate_manifest(tempdir()?.path(), &[&php.to_string()], &[], None)?;
+    let output = generate_manifest(tempdir()?.path(), &[&php.to_string()], "", None)?;
     ArtifactManifest::parse(&output)?;
     let manifest: Value = serde_json::from_str(&output)?;
     let artifact = &manifest["resources"][0]["tracks"][0]["artifacts"][0];
@@ -82,30 +81,27 @@ fn manifest_generator_includes_php_extension_metadata() -> Result<()> {
 }
 
 #[test]
-fn manifest_generator_rejects_invalid_revocation_replacements() {
-    let reject = |records: &[&str], revocations: &[&str]| {
-        generate_manifest(tempdir().unwrap().path(), records, revocations, None).unwrap_err()
+fn withdrawals_reject_unknown_builds_and_empty_reasons() {
+    let directory = tempdir().unwrap();
+    let reject = |withdrawals| {
+        generate_manifest(directory.path(), &[REDIS_7_2_6_ARM64], withdrawals, None).unwrap_err()
     };
-    let revocations = [REDIS_7_2_5_REVOCATION];
-    let missing_target = reject(&[REDIS_7_2_6_ARM64], &revocations);
-    let missing_replacement = reject(&[REDIS_RECORD], &revocations);
-    let self_replacement = reject(
-        &[REDIS_RECORD],
-        &[&REDIS_7_2_5_REVOCATION.replace("7.2.6-pv1", "7.2.5-pv1")],
-    );
-    let amd64 = REDIS_7_2_6_ARM64.replace("darwin-arm64", "darwin-amd64");
-    let wrong_platform_replacement = reject(&[REDIS_RECORD, &amd64], &revocations);
-    let revoked_replacement = reject(
-        &[REDIS_RECORD, REDIS_7_2_6_ARM64],
-        &[REDIS_7_2_5_REVOCATION, REDIS_7_2_6_REVOCATION],
-    );
     assert_debug_snapshot!((
-        missing_target,
-        missing_replacement,
-        self_replacement,
-        wrong_platform_replacement,
-        revoked_replacement,
+        reject(WITHDRAW_REDIS),
+        reject(r#""redis:7.2:7.2.6-pv1:darwin-arm64" = " ""#),
     ));
+}
+
+#[test]
+fn withdrawing_the_last_build_can_be_reversed() -> Result<()> {
+    let directory = tempdir()?;
+    for withdrawals in [WITHDRAW_REDIS, ""] {
+        let output = generate_manifest(directory.path(), &[REDIS_RECORD], withdrawals, None)?;
+        let manifest: Value = serde_json::from_str(&output)?;
+        let artifact = &manifest["resources"][0]["tracks"][0]["artifacts"][0];
+        assert_eq!(artifact["revoked"] == true, !withdrawals.is_empty());
+    }
+    Ok(())
 }
 
 const REDIS_7_2_6_ARM64: &str = r#"{
@@ -131,21 +127,4 @@ const REDIS_7_2_6_ARM64: &str = r#"{
   }
 }"#;
 
-const REDIS_7_2_5_REVOCATION: &str = r#"{
-  "resource": "redis",
-  "track": "7.2",
-  "artifact_version": "7.2.5-pv1",
-  "platform": "darwin-arm64",
-  "reason": "security issue",
-  "revoked_at": "2026-06-06T14:00:00Z",
-  "replacement_artifact_version": "7.2.6-pv1"
-}"#;
-
-const REDIS_7_2_6_REVOCATION: &str = r#"{
-  "resource": "redis",
-  "track": "7.2",
-  "artifact_version": "7.2.6-pv1",
-  "platform": "darwin-arm64",
-  "reason": "broken archive",
-  "revoked_at": "2026-06-06T15:00:00Z"
-}"#;
+const WITHDRAW_REDIS: &str = r#""redis:7.2:7.2.5-pv1:darwin-arm64" = "security issue""#;
