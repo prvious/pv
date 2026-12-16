@@ -1247,6 +1247,14 @@ SQL database creation uses the database provider defaults in v1. PV does not cus
 
 For SQL Resource allocations, PV only ensures the database exists and is reachable. PV does not inspect schemas, run migrations, or manage application database contents. Application schema and framework setup are user-owned.
 
+`pv mysql:import <path>` is the one explicit, confirmed way to load application data. It imports an uncompressed `mysqldump` or phpMyAdmin SQL file into a linked Project's declared MySQL track. Ordinary reconciliation still neither inspects nor changes application schemas or data.
+
+Every user database the dump uses must be an allocation the Project declares in `pv.yml` and PV has created, so imported data always has a recorded owner: its name cannot collide with another Project's, it renders environment values, and worktree cleanup deletes it. A source database matching an allocation name lands in that allocation; `--map <source>=<allocation>` points any other source database at one. Before anything runs, the import reports every database without an allocation together, with the `pv.yml` lines to add. System schemas are skipped, and the dump's own `CREATE DATABASE` and `DROP DATABASE` statements are omitted, so an import never creates a database outside the Project or deletes one.
+
+Nothing runs until the whole dump has passed preflight and the user has accepted the plan (`--yes` for scripts). The dump runs as the track's root account, so preflight is the boundary that protects other Projects and the shared server. It accepts only allowlisted statements whose every executed byte it has checked, and rejects server-scoped statements, server-side file access, and syntax it cannot parse. Every statement that touches objects needs a current database from a `USE` statement or the dump's header. Imported stored objects are owned by the root account. A routine preflight cannot accept, such as one using dynamic SQL, is left out; the plan lists it with the reason and lists the triggers, events and routines that call it. A view that calls a left-out routine fails preflight, because MySQL cannot create it. The replication settings `mysqldump` writes, GTID state and the binary log position, are left out, because only a replica needs them, and so is SQLyog's statement turning on the event scheduler, which MySQL already runs.
+
+A target that already contains objects needs a second confirmation or `--force`. MySQL DDL is not transactional, so a failure after the client starts can leave a partial import. PV then lists every target it may have changed, and never rolls back or deletes user data.
+
 PV creates and checks SQL Resource allocation databases through `sqlx` for MySQL and Postgres rather than shelling out to managed `mysql` or `psql` binaries. PV uses `sqlx` only for PV-owned admin operations such as readiness checks and database creation, not for application schema or migrations.
 
 PV uses runtime/dynamic `sqlx` queries for these admin operations. It does not require `sqlx` offline query metadata in v1.
@@ -2094,6 +2102,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv mysql:update              | Update all installed MySQL tracks                                               |
 | pv mysql:restart <track>    | Restart a running MySQL track and wait for readiness                           |
 | pv mysql:list [--json]       | List installed MySQL tracks                                                     |
+| pv mysql:import <path> [--project <name>] [--map <source=allocation>] [--yes] [--force] | Preview and import an uncompressed MySQL dump into a linked Project's allocations. |
 
 ## Mailpit (Alias: mail)
 

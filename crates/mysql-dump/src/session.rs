@@ -1,0 +1,582 @@
+use std::collections::BTreeMap;
+
+use std::ops::Range;
+
+use squonk::ast::{
+    Expr, Resolver, SessionStatement, SessionVariableKind, SetCharacterSetValue, SetNamesValue,
+    SetParameterValue, SetVariableAssignment, SetVariableValue, Span, Spanned, Statement, Symbol,
+    SystemVariableScope, SystemVariableScopeKind,
+};
+use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
+use squonk::tokenizer::{Operator, Punctuation, Token, TokenKind};
+
+use crate::table::safe_table_engine;
+use thiserror::Error;
+
+/// Treatment of a parsed connection setup statement in the transformed dump.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionSetup {
+    Keep,
+    /// Keep the statement with these byte ranges replaced. A `sql_mode` value
+    /// loses modes MySQL 8 removed, which it would otherwise reject.
+    Rewrite(Vec<(Range<usize>, String)>),
+    /// Restores a user variable the dump never saved, which MySQL would read
+    /// as `NULL` and reject, or turns on the event scheduler, which MySQL
+    /// already runs. The import omits it.
+    Skip,
+    /// Replication state from a source server with GTIDs. Only a replica needs
+    /// it, and `GTID_PURGED` would change the shared server, so the import
+    /// omits it.
+    Replication,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SessionError {
+    #[error("unsupported MySQL session setup: {message}")]
+    UnsupportedSyntax { message: String },
+    #[error("session setup changes server state or uses an unsafe expression")]
+    UnsafeSetup,
+}
+
+/// Connection setup seen so far in one dump.
+///
+/// A dump saves connection variables into user variables and restores them
+/// later. Tracking which variable each user variable saved lets a restore run
+/// unchanged: it can only bring back a value this check already accepted.
+#[derive(Debug, Default)]
+pub struct SessionState {
+    /// Lowercase user variable to the lowercase system variable it saved.
+    saved: BTreeMap<String, String>,
+}
+
+impl SessionState {
+    /// Classify one framed statement's connection setup using the MySQL AST.
+    ///
+    /// Call this for every executed statement in dump order. This is one
+    /// preflight check, not authorization to run the rest of a dump. Callers
+    /// must omit [`SessionSetup::Skip`] frames from executable output.
+    pub fn setup(&mut self, source: &str) -> Result<Option<SessionSetup>, SessionError> {
+        if replication_statement(source) {
+            return Ok(Some(SessionSetup::Replication));
+        }
+        let parsed =
+            squonk::parse_with(source, squonk::ParseConfig::new(MySql)).map_err(|error| {
+                SessionError::UnsupportedSyntax {
+                    message: error.to_string(),
+                }
+            })?;
+        let [statement] = parsed.statements() else {
+            return Err(SessionError::UnsupportedSyntax {
+                message: "expected exactly one statement".to_owned(),
+            });
+        };
+        let Statement::Session { session, .. } = statement else {
+            return Ok(None);
+        };
+        let resolver = parsed.resolver();
+        let text = |span: squonk::ast::Span| {
+            source
+                .get(span.start() as usize..span.end() as usize)
+                .map(unquote)
+        };
+        match session.as_ref() {
+            SessionStatement::SetNames { value, .. } => match value.as_ref() {
+                SetNamesValue::Default { .. } => Ok(Some(SessionSetup::Keep)),
+                SetNamesValue::Charset {
+                    charset, collation, ..
+                } => {
+                    let charset_safe = parameter_text(charset, text).is_some_and(safe_charset);
+                    let collation_safe = collation.as_ref().is_none_or(|collation| {
+                        text(collation.meta.span).is_some_and(safe_collation)
+                    });
+                    if charset_safe && collation_safe {
+                        Ok(Some(SessionSetup::Keep))
+                    } else {
+                        Err(SessionError::UnsafeSetup)
+                    }
+                }
+            },
+            SessionStatement::SetCharacterSet { value, .. } => match value.as_ref() {
+                SetCharacterSetValue::Default { .. } => Ok(Some(SessionSetup::Keep)),
+                SetCharacterSetValue::Charset { charset, .. }
+                    if parameter_text(charset, text).is_some_and(safe_charset) =>
+                {
+                    Ok(Some(SessionSetup::Keep))
+                }
+                SetCharacterSetValue::Charset { .. } => Err(SessionError::UnsafeSetup),
+            },
+            SessionStatement::SetVariables { assignments, .. } => {
+                let mut skip = false;
+                let mut rewrites = Vec::new();
+                for assignment in assignments {
+                    match assignment {
+                        SetVariableAssignment::SystemVariable {
+                            scope, name, value, ..
+                        } => {
+                            let [name] = name.0.as_slice() else {
+                                return Err(SessionError::UnsafeSetup);
+                            };
+                            let Some(name) = resolver.try_resolve(name.sym) else {
+                                return Err(SessionError::UnsafeSetup);
+                            };
+                            let SetVariableValue::Expr { expr, .. } = value else {
+                                return Err(SessionError::UnsafeSetup);
+                            };
+                            let name = name.to_ascii_lowercase();
+                            if assignments.len() == 1
+                                && event_scheduler_on(*scope, &name, expr, source)
+                            {
+                                return Ok(Some(SessionSetup::Skip));
+                            }
+                            if !connection_scope(*scope) || !CONNECTION_VARIABLES.contains(&&*name)
+                            {
+                                return Err(SessionError::UnsafeSetup);
+                            }
+                            match self.assignment(&name, expr, resolver, source)? {
+                                Assignment::Keep => {}
+                                Assignment::Unsaved => skip = true,
+                                Assignment::Rewrite(span, value) => rewrites.push((span, value)),
+                            }
+                        }
+                        SetVariableAssignment::UserVariable { name, value, .. } => {
+                            let Some(name) = resolver.try_resolve(name.sym) else {
+                                return Err(SessionError::UnsafeSetup);
+                            };
+                            self.save(name.to_ascii_lowercase(), value, resolver)?;
+                        }
+                    }
+                }
+                if skip && assignments.len() != 1 {
+                    return Err(SessionError::UnsafeSetup);
+                }
+                Ok(Some(if skip {
+                    SessionSetup::Skip
+                } else if rewrites.is_empty() {
+                    SessionSetup::Keep
+                } else {
+                    SessionSetup::Rewrite(rewrites)
+                }))
+            }
+            _ => Err(SessionError::UnsafeSetup),
+        }
+    }
+
+    /// Check one connection variable assignment.
+    fn assignment(
+        &self,
+        variable: &str,
+        value: &Expr,
+        resolver: &dyn Resolver,
+        source: &str,
+    ) -> Result<Assignment, SessionError> {
+        let raw = |span: Span| source.get(span.start() as usize..span.end() as usize);
+        let text = |span: Span| raw(span).map(unquote);
+        let checked: fn(&str) -> bool = match variable {
+            "character_set_client" | "character_set_results" => safe_charset,
+            "collation_connection" => safe_collation,
+            "default_storage_engine" => safe_table_engine,
+            "sql_mode" => |mode| matches!(sql_mode(mode), Mode::Safe),
+            _ => |_| true,
+        };
+        let restore = |user: Symbol| {
+            let user = resolver
+                .try_resolve(user)
+                .ok_or(SessionError::UnsafeSetup)?;
+            match self.saved.get(&user.to_ascii_lowercase()) {
+                Some(saved) if saved == variable => Ok(Assignment::Keep),
+                Some(_) => Err(SessionError::UnsafeSetup),
+                None => Ok(Assignment::Unsaved),
+            }
+        };
+        match value {
+            Expr::Literal { literal, .. } => {
+                let span = literal.meta.span;
+                let value = text(span).ok_or(SessionError::UnsafeSetup)?;
+                if variable == "sql_mode" {
+                    return match sql_mode(value) {
+                        Mode::Safe => Ok(Assignment::Keep),
+                        Mode::Without(kept) => {
+                            let quote = raw(span)
+                                .and_then(|raw| raw.get(..1))
+                                .ok_or(SessionError::UnsafeSetup)?;
+                            Ok(Assignment::Rewrite(
+                                span.start() as usize..span.end() as usize,
+                                format!("{quote}{kept}{quote}"),
+                            ))
+                        }
+                        Mode::Unsafe => Err(SessionError::UnsafeSetup),
+                    };
+                }
+                if checked(value) {
+                    Ok(Assignment::Keep)
+                } else {
+                    Err(SessionError::UnsafeSetup)
+                }
+            }
+            // A bare name, as in `SET character_set_client = utf8mb4`.
+            Expr::Column { name, .. } if variable != "sql_mode" => match name.0.as_slice() {
+                [identifier] if text(identifier.meta.span).is_some_and(checked) => {
+                    Ok(Assignment::Keep)
+                }
+                _ => Err(SessionError::UnsafeSetup),
+            },
+            Expr::SessionVariable {
+                kind: SessionVariableKind::User,
+                name,
+                ..
+            } => restore(*name),
+            // HeidiSQL restores with a fallback, as in
+            // `SET SQL_MODE=IFNULL(@OLD_SQL_MODE, '')`. Either value must be safe.
+            Expr::Function { call, .. } => {
+                let function = call
+                    .name
+                    .0
+                    .last()
+                    .and_then(|name| resolver.try_resolve(name.sym))
+                    .map(str::to_ascii_lowercase)
+                    .ok_or(SessionError::UnsafeSetup)?;
+                let arguments = call
+                    .args
+                    .iter()
+                    .map(|argument| &argument.value)
+                    .collect::<Vec<_>>();
+                let (user, fallback) = match (function.as_str(), arguments.as_slice()) {
+                    (
+                        "ifnull" | "coalesce",
+                        [
+                            Expr::SessionVariable {
+                                kind: SessionVariableKind::User,
+                                name,
+                                ..
+                            },
+                            fallback,
+                        ],
+                    ) => (*name, *fallback),
+                    (
+                        "if",
+                        [
+                            Expr::IsNull {
+                                expr,
+                                negated: false,
+                                ..
+                            },
+                            fallback,
+                            Expr::SessionVariable {
+                                kind: SessionVariableKind::User,
+                                name,
+                                ..
+                            },
+                        ],
+                    ) if matches!(
+                        expr.as_ref(),
+                        Expr::SessionVariable { kind: SessionVariableKind::User, name: tested, .. }
+                            if tested == name
+                    ) =>
+                    {
+                        (*name, *fallback)
+                    }
+                    _ => return Err(SessionError::UnsafeSetup),
+                };
+                let Expr::Literal { literal, .. } = fallback else {
+                    return Err(SessionError::UnsafeSetup);
+                };
+                if !text(literal.meta.span).is_some_and(checked) {
+                    return Err(SessionError::UnsafeSetup);
+                }
+                match restore(user)? {
+                    Assignment::Unsaved => Ok(Assignment::Keep),
+                    restored => Ok(restored),
+                }
+            }
+            _ => Err(SessionError::UnsafeSetup),
+        }
+    }
+
+    /// Record what a user variable now holds.
+    fn save(
+        &mut self,
+        user: String,
+        value: &Expr,
+        resolver: &dyn Resolver,
+    ) -> Result<(), SessionError> {
+        let saved = match value {
+            Expr::SessionVariable {
+                kind: SessionVariableKind::System | SessionVariableKind::SystemSession,
+                name,
+                ..
+            } => resolver
+                .try_resolve(*name)
+                .map(str::to_ascii_lowercase)
+                .filter(|name| CONNECTION_VARIABLES.contains(&name.as_str())),
+            Expr::SessionVariable {
+                kind: SessionVariableKind::User,
+                name,
+                ..
+            } => resolver
+                .try_resolve(*name)
+                .and_then(|name| self.saved.get(&name.to_ascii_lowercase()).cloned()),
+            // Exporters only save values under these names; a literal is inert
+            // because restoring an unsaved variable is skipped.
+            Expr::Literal { .. } if user.starts_with("old_") || user.starts_with("saved_") => None,
+            _ => return Err(SessionError::UnsafeSetup),
+        };
+        match saved {
+            Some(saved) => self.saved.insert(user, saved),
+            None => self.saved.remove(&user),
+        };
+        Ok(())
+    }
+}
+
+/// The outcome of checking one connection variable assignment.
+enum Assignment {
+    Keep,
+    /// Restores a user variable the dump never saved.
+    Unsaved,
+    Rewrite(Range<usize>, String),
+}
+
+/// Connection variables a dump may set for its own session.
+const CONNECTION_VARIABLES: [&str; 10] = [
+    "autocommit",
+    "default_storage_engine",
+    "character_set_client",
+    "character_set_results",
+    "collation_connection",
+    "time_zone",
+    "unique_checks",
+    "foreign_key_checks",
+    "sql_mode",
+    "sql_notes",
+];
+
+/// What `mysqldump --source-data=1` writes: `CHANGE MASTER TO` or `CHANGE
+/// REPLICATION SOURCE TO` with only the binary log file and position. It only
+/// makes sense on a replica, and running it would configure the shared server.
+pub(crate) fn replication_position(source: &str) -> bool {
+    let Ok(tokens) = tokenize_with_builtin(source, BuiltinDialect::MySql) else {
+        return false;
+    };
+    let words = tokens
+        .iter()
+        .map(|token| {
+            (
+                token.kind,
+                source
+                    .get(token.span.start() as usize..token.span.end() as usize)
+                    .unwrap_or_default()
+                    .to_ascii_uppercase(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let rest = match words.as_slice() {
+        [(_, change), (_, master), (_, to), rest @ ..]
+            if change == "CHANGE" && master == "MASTER" && to == "TO" =>
+        {
+            rest
+        }
+        [
+            (_, change),
+            (_, replication),
+            (_, source),
+            (_, to),
+            rest @ ..,
+        ] if change == "CHANGE"
+            && replication == "REPLICATION"
+            && source == "SOURCE"
+            && to == "TO" =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    let rest = match rest.split_last() {
+        Some(((TokenKind::Punctuation(Punctuation::Semicolon), _), options)) => options,
+        _ => rest,
+    };
+    rest.split(|(kind, _)| *kind == TokenKind::Punctuation(Punctuation::Comma))
+        .all(|option| match option {
+            [(_, name), (TokenKind::Operator(Operator::Eq), _), (kind, _)] => {
+                matches!(
+                    name.as_str(),
+                    "MASTER_LOG_FILE" | "SOURCE_LOG_FILE" | "MASTER_LOG_POS" | "SOURCE_LOG_POS"
+                ) && matches!(kind, TokenKind::String | TokenKind::Number)
+            }
+            _ => false,
+        })
+}
+
+/// What `mysqldump` writes for a server with GTIDs: `SET @@SESSION.SQL_LOG_BIN`
+/// around the dump and `SET @@GLOBAL.GTID_PURGED` at its start. MySQL joins
+/// GTID_PURGED's adjacent strings, which the parser cannot read, so this
+/// matches the statement's tokens: one assignment of plain values.
+fn replication_statement(source: &str) -> bool {
+    let Ok(tokens) = tokenize_with_builtin(source, BuiltinDialect::MySql) else {
+        return false;
+    };
+    let text = |token: &Token| {
+        source
+            .get(token.span.start() as usize..token.span.end() as usize)
+            .unwrap_or_default()
+            .to_ascii_uppercase()
+    };
+    let tokens = match tokens.split_last() {
+        Some((last, rest)) if last.kind == TokenKind::Punctuation(Punctuation::Semicolon) => rest,
+        _ => &tokens[..],
+    };
+    let Some(equals) = tokens
+        .iter()
+        .position(|token| token.kind == TokenKind::Operator(Operator::Eq))
+    else {
+        return false;
+    };
+    let (target, value) = tokens.split_at(equals);
+    let target = target.iter().map(text).collect::<Vec<_>>();
+    let variable = match target
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["SET", variable] => (*variable).to_owned(),
+        ["SET", scope, variable] => format!("@@{scope}.{variable}"),
+        _ => return false,
+    };
+    matches!(
+        variable.as_str(),
+        "@@GLOBAL.GTID_PURGED" | "@@SESSION.SQL_LOG_BIN" | "@@SQL_LOG_BIN" | "SQL_LOG_BIN"
+    ) && value.len() > 1
+        && value[1..].iter().all(|token| {
+            matches!(
+                token.kind,
+                TokenKind::String | TokenKind::Number | TokenKind::Variable
+            )
+        })
+}
+
+/// SQLyog writes `SET GLOBAL event_scheduler = 1` before a dump's events. The
+/// scheduler is on by default, so leaving the statement out changes nothing,
+/// while running it would set the shared server.
+fn event_scheduler_on(scope: SystemVariableScope, name: &str, value: &Expr, source: &str) -> bool {
+    let Expr::Literal { literal, .. } = value else {
+        return false;
+    };
+    let span = literal.meta.span;
+    matches!(
+        scope,
+        SystemVariableScope::Keyword(SystemVariableScopeKind::Global)
+            | SystemVariableScope::AtAtScoped(SystemVariableScopeKind::Global)
+    ) && name == "event_scheduler"
+        && source.get(span.start() as usize..span.end() as usize) == Some("1")
+}
+
+fn connection_scope(scope: SystemVariableScope) -> bool {
+    matches!(
+        scope,
+        SystemVariableScope::Implicit
+            | SystemVariableScope::AtAt
+            | SystemVariableScope::Keyword(
+                SystemVariableScopeKind::Session | SystemVariableScopeKind::Local
+            )
+            | SystemVariableScope::AtAtScoped(
+                SystemVariableScopeKind::Session | SystemVariableScopeKind::Local
+            )
+    )
+}
+
+fn parameter_text<'a>(
+    value: &SetParameterValue,
+    text: impl Fn(squonk::ast::Span) -> Option<&'a str>,
+) -> Option<&'a str> {
+    match value {
+        SetParameterValue::Literal { .. } | SetParameterValue::Name { .. } => text(value.span()),
+        _ => None,
+    }
+}
+
+fn unquote(raw: &str) -> &str {
+    ['\'', '"', '`']
+        .iter()
+        .find_map(|quote| {
+            raw.strip_prefix(*quote)
+                .and_then(|inner| inner.strip_suffix(*quote))
+        })
+        .unwrap_or(raw)
+}
+
+/// Character sets that lex SQL the same way as preflight. Multibyte sets such
+/// as GBK can hide a quote inside a character, so MySQL would read different
+/// statements than the ones checked here.
+fn safe_charset(name: &str) -> bool {
+    ["utf8mb4", "utf8mb3", "utf8", "latin1"]
+        .iter()
+        .any(|safe| name.eq_ignore_ascii_case(safe))
+}
+
+fn safe_collation(name: &str) -> bool {
+    name.split_once('_')
+        .is_some_and(|(charset, _)| safe_charset(charset))
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+enum Mode {
+    Safe,
+    /// Safe once these modes MySQL 8 removed are dropped.
+    Without(String),
+    Unsafe,
+}
+
+/// Check a `sql_mode` value. `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`, and the
+/// `ANSI` bundle and MySQL 5.7 bundles that include them, change how MySQL
+/// splits statements, so preflight would read a different dump.
+fn sql_mode(value: &str) -> Mode {
+    const SAFE: [&str; 18] = [
+        "ALLOW_INVALID_DATES",
+        "ERROR_FOR_DIVISION_BY_ZERO",
+        "HIGH_NOT_PRECEDENCE",
+        "IGNORE_SPACE",
+        "NO_AUTO_VALUE_ON_ZERO",
+        "NO_DIR_IN_CREATE",
+        "NO_ENGINE_SUBSTITUTION",
+        "NO_UNSIGNED_SUBTRACTION",
+        "NO_ZERO_DATE",
+        "NO_ZERO_IN_DATE",
+        "ONLY_FULL_GROUP_BY",
+        "PAD_CHAR_TO_FULL_LENGTH",
+        "PIPES_AS_CONCAT",
+        "REAL_AS_FLOAT",
+        "STRICT_ALL_TABLES",
+        "STRICT_TRANS_TABLES",
+        "TIME_TRUNCATE_FRACTIONAL",
+        "TRADITIONAL",
+    ];
+    // MySQL 5.7 modes that did nothing for an import and that MySQL 8 rejects.
+    const REMOVED: [&str; 4] = [
+        "NO_AUTO_CREATE_USER",
+        "NO_FIELD_OPTIONS",
+        "NO_KEY_OPTIONS",
+        "NO_TABLE_OPTIONS",
+    ];
+    if value.is_empty() {
+        return Mode::Safe;
+    }
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for mode in value.split(',') {
+        let upper = mode.trim().to_ascii_uppercase();
+        if SAFE.contains(&upper.as_str()) {
+            kept.push(mode.trim());
+        } else if REMOVED.contains(&upper.as_str()) {
+            removed = true;
+        } else {
+            return Mode::Unsafe;
+        }
+    }
+    if removed {
+        Mode::Without(kept.join(","))
+    } else {
+        Mode::Safe
+    }
+}

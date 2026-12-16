@@ -29,8 +29,8 @@ use state::ProjectEnvObservedStatus::{Failed, Pending, Rendered, Warning};
 use state::testing::{execute, initialized_home, resource_only_input, test_home, worktree_input};
 use state::{
     Database, JobRecord, JobStatus, LinkDiscoveredProjectInput, MonitorReservation,
-    ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock,
-    UpdateLock,
+    ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode, PvPaths, ResourceTrack,
+    RuntimeLifecycleLock, UpdateLock,
 };
 #[cfg(target_os = "macos")]
 use state::{
@@ -95,6 +95,29 @@ fn daemon_run_is_hidden_from_top_level_help() -> Result<()> {
 
     assert_debug_snapshot!(output);
 
+    Ok(())
+}
+
+#[test]
+fn mysql_import_refuses_a_stale_applied_track() -> Result<()> {
+    let (directory, paths, project) = acme_project("mysql:\n  version: '8.0'\n")?;
+    let link = run_with_home(&["link"], &project, paths.home())?;
+    assert_eq!(link.code, Some(0), "{link:?}");
+    let mut database = Database::open(&paths)?;
+    let linked = database
+        .projects()?
+        .into_iter()
+        .next()
+        .context("missing linked Project")?;
+    database
+        .replace_project_managed_resources(&linked.id, &[ResourceTrack::new("mysql", "8.0")])?;
+    fs_err::write(project.join("pv.yml"), "mysql:\n  version: '8.4'\n")?;
+    let import = run_with_home(
+        &["mysql:import", "dump.sql", "--yes"],
+        &project,
+        paths.home(),
+    )?;
+    with_tempdir(directory.path(), || assert_debug_snapshot!(import));
     Ok(())
 }
 

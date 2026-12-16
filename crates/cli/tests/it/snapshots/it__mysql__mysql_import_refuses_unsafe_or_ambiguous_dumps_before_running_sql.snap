@@ -1,0 +1,102 @@
+---
+source: crates/cli/tests/it/mysql.rs
+expression: outputs
+---
+[
+    (
+        "SQL only a newer server would run",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 2: unsupported SQL: executable comment for a MySQL version newer than 8.4\n",
+        },
+    ),
+    (
+        "server-scoped SQL",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 2: unsupported SQL: session setup changes server state or uses an unsafe expression\n",
+        },
+    ),
+    (
+        "databases without a created allocation",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Add them to pv.yml; PV creates them when the file changes. Then run the import again:\n  \n  mysql:\n    allocations:\n      orders: {}\n  \n  `Mixed-Name` cannot be an allocation name; pass --map 'Mixed-Name=<allocation>' and declare that allocation.\n  `reports` is declared, but PV has not created it yet; check `pv status` and run the import again once it is ready.\n",
+        },
+    ),
+    (
+        "statement before any database",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 1: statement runs before any USE statement, and the dump has no database header; for a dump of one database, pass --map <database>=<allocation>\n",
+        },
+    ),
+    (
+        "mapping the dump does not use",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: --map shpo=store names a database the dump does not use\n",
+        },
+    ),
+    (
+        "server-scoped SQL after a byte order mark",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 2: unsupported SQL: session setup changes server state or uses an unsafe expression\n",
+        },
+    ),
+    (
+        "compressed dump",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: dump is a gzip file; decompress it and import the .sql file\n",
+        },
+    ),
+    (
+        "no terminal to confirm",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: confirmation requires a terminal; pass --yes to accept the plan\n",
+        },
+    ),
+]
