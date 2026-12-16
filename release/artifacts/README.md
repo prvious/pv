@@ -75,9 +75,9 @@ cargo run -p pv-release -- generate-manifest \
   --base-url https://artifacts.example.test
 ```
 
-These local checks validate recipe shell syntax, recipe metadata, generated fixture records, and manifest generation. They do not build real managed-resource artifacts. Real native artifacts, including Caddy, are built only by the manual `Artifact Recipes` GitHub Actions workflow on native macOS runners.
+These local checks validate recipe shell syntax, recipe metadata, generated fixture records, and manifest generation. They do not build real managed-resource artifacts. Real native artifacts, including Caddy, are built only by the manual `Artifact Recipes` GitHub Actions workflow on native macOS and Linux runners.
 
-The manual `Artifact Recipes` workflow treats `resource=php` as a PHP-family build: each selected PHP track/platform produces both `php` and `frankenphp` artifacts. `resource=all` with `track=all` builds every configured track; resource lanes run in parallel, while each PostgreSQL platform builds its reusable dependency before its selected tracks. A resource-specific single track builds only that resource track. `platform=all` builds PostgreSQL and Caddy for both `darwin-arm64` and `darwin-amd64`; other native resource lanes build `darwin-arm64`, and Composer remains a single `platform=any` artifact.
+The manual `Artifact Recipes` workflow treats `resource=php` as a PHP-family build: each selected PHP track/platform produces both `php` and `frankenphp` artifacts. A full build reads the recipe tracks and platforms with Python 3.11+ and uses the runners in `release/targets.json`. It builds Composer once and runs Linux acceptance on both CPUs. Choose `all-linux` to skip native Mac builds or a specific resource, track and platform for a targeted build.
 
 ## Cloudflare R2 Publication
 
