@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::process::{ExitCode, Stdio};
+use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -14,15 +15,16 @@ use resources::TrackSelector;
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
 use sqlx::{AssertSqlSafe, Connection};
 use state::{Database, JobsLock, PortOwner};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 use crate::args::MysqlImportArgs;
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError};
-use crate::output::Streams;
+use crate::error::{CliError, ExecuteError, ExecuteResult};
+use crate::output::CommandContext;
 use crate::prompt;
 
-use super::{project, pv_paths};
+use super::{current_dir, project, pv_paths};
 
 const MYSQL_CONNECT_LIMIT: Limit = Limit::new("MySQL import connection", Duration::from_secs(30));
 
@@ -32,15 +34,11 @@ struct Target {
     managed: bool,
 }
 
-pub(crate) fn run(
-    args: MysqlImportArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let paths = pv_paths(environment)?;
+pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let paths = pv_paths(context.environment)?;
     let _jobs_lock = JobsLock::acquire(&paths)?;
     let database = Database::open(&paths)?;
-    let project = project::resolve_project(&database, args.project.as_deref(), environment)?;
+    let project = project::resolve_project(&database, args.project.as_deref(), context, false)?;
     let config_file = ProjectConfigFile::read_from_root(&project.path)?;
     let mysql_config = config_file
         .config
@@ -73,17 +71,18 @@ pub(crate) fn run(
         .env
         .get("username")
         .ok_or_else(|| fail("MySQL track has no username"))?;
-    if username != "pv_root" {
+    if username != mysql_dump::DEFINER_USER {
         return Err(fail(
-            "MySQL track root account does not match the import definer policy",
+            "MySQL track account does not match the import definer policy",
         ));
     }
     let password = track
         .env
         .get("password")
         .ok_or_else(|| fail("MySQL track has no password"))?;
-    if password.is_empty() || !password.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(fail("MySQL track password is not in PV's generated format"));
+    // The option file is line-based, so keep the value to one plain token.
+    if password.is_empty() || !password.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(fail("MySQL track password is not in PV's format"));
     }
     let port = database
         .assigned_ports()?
@@ -97,12 +96,12 @@ pub(crate) fn run(
             _ => None,
         })
         .ok_or_else(|| fail("MySQL track has no assigned port"))?;
-    if !streams.interactive && !args.yes {
+    if !context.interactive && !args.yes {
         return Err(fail(
             "confirmation requires a terminal; pass --yes to accept the plan",
         ));
     }
-    let input = absolute_input_path(&args.path, environment)?;
+    let input = absolute_input_path(&args.path, context.environment)?;
     if !state::fs::path_is_file(&input)? {
         return Err(fail("dump must be a regular file"));
     }
@@ -111,34 +110,20 @@ pub(crate) fn run(
         .enable_all()
         .build()?;
     let (cancel_sender, cancel) = watch::channel(false);
-    #[cfg(unix)]
-    {
-        let (mut interrupt, mut terminate) = {
-            let _entered = runtime.enter();
-            (
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
-            )
-        };
-        runtime.spawn(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {},
-                _ = terminate.recv() => {},
-            }
-            cancel_sender.send_replace(true);
-        });
-    }
-    #[cfg(windows)]
-    {
-        let mut interrupt = {
-            let _entered = runtime.enter();
-            tokio::signal::windows::ctrl_c()?
-        };
-        runtime.spawn(async move {
-            interrupt.recv().await;
-            cancel_sender.send_replace(true);
-        });
-    }
+    let (mut interrupt, mut terminate) = {
+        let _entered = runtime.enter();
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    runtime.spawn(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
+        cancel_sender.send_replace(true);
+    });
     state::fs::ensure_user_dir(paths.run())?;
     let temporary = camino_tempfile::tempdir_in(paths.run())?;
     let snapshot = temporary.path().join("source.sql");
@@ -198,8 +183,6 @@ pub(crate) fn run(
                 .clone()
         } else {
             resources::generated_allocation_name("mysql", &project.slug, allocation)?
-                .generated_name()
-                .to_owned()
         };
         if !managed
             && declared.iter().any(|record| {
@@ -268,11 +251,11 @@ pub(crate) fn run(
         .password(password);
     let nonempty = runtime.block_on(check_nonempty_targets(&options, &used_targets))?;
     check_cancelled(&cancel)?;
-    streams.out.line(&format!(
+    context.out.line(&format!(
         "MySQL import plan for {} (MySQL {})",
         project.slug, requirement.track
     ))?;
-    streams
+    context
         .out
         .line("Source database  Target database  PV state after import")?;
     for (source, target) in &used_targets {
@@ -281,12 +264,12 @@ pub(crate) fn run(
         } else {
             "unmanaged database"
         };
-        streams
+        context
             .out
             .line(&format!("{source}  {}  {state}", target.physical))?;
     }
     if !plan.skipped_system_databases.is_empty() {
-        streams.out.line(&format!(
+        context.out.line(&format!(
             "System databases skipped: {}",
             plan.skipped_system_databases
                 .into_iter()
@@ -295,54 +278,45 @@ pub(crate) fn run(
         ))?;
     }
     for routine in &plan.skipped_routines {
-        streams.out.line(&format!(
+        context.out.line(&format!(
             "Routine skipped: {}.{} (will be missing after import)",
             routine.database, routine.name
         ))?;
     }
     for routine in &plan.truncating_routines {
-        streams.out.line(&format!(
+        context.out.line(&format!(
             "Routine contains TRUNCATE of mapped tables: {}.{}",
             routine.database, routine.name
         ))?;
     }
     for (source, target) in &used_targets {
         if !target.managed {
-            streams.out.line(&format!("{source} imports as {} without a pv.yml allocation. To manage it, add to mysql.allocations:\n  {}: {{}}", target.physical, target.allocation))?;
+            context.out.line(&format!("{source} imports as {} without a pv.yml allocation. To manage it, add to mysql.allocations:\n  {}: {{}}", target.physical, target.allocation))?;
         }
     }
     if !nonempty.is_empty() {
-        streams.out.line(&format!(
+        context.out.line(&format!(
             "Existing targets contain objects: {}",
             nonempty.join(", ")
         ))?;
     }
-    if !args.yes
-        && !prompt::confirm(
-            environment,
-            &streams.out,
-            "Import the planned databases?",
+    if !args.yes && !prompt::confirm(context, "Import the planned databases?", false)? {
+        context.out.line("Import cancelled; no SQL was run.")?;
+        return Ok(());
+    }
+    if !nonempty.is_empty()
+        && !args.force
+        && !prompt::confirm_or(
+            context,
+            CliError::MysqlImport {
+                message: "existing targets contain objects; pass --force to continue".to_owned(),
+            },
+            "Import into targets that already contain objects?",
             false,
         )?
     {
-        streams.out.line("Import cancelled; no SQL was run.")?;
-        return Ok(ExitCode::FAILURE);
-    }
-    if !nonempty.is_empty() && !args.force {
-        if !streams.interactive {
-            return Err(fail(
-                "existing targets contain objects; pass --force to continue",
-            ));
-        }
-        if !prompt::confirm(
-            environment,
-            &streams.out,
-            "Import into targets that already contain objects?",
-            false,
-        )? {
-            streams.out.line("Import cancelled; no SQL was run.")?;
-            return Ok(ExitCode::FAILURE);
-        }
+        context.out.line("Import cancelled; no SQL was run.")?;
+        return Ok(());
     }
     check_cancelled(&cancel)?;
     let option_file = temporary.path().join("client.cnf");
@@ -372,11 +346,11 @@ pub(crate) fn run(
     ));
     match result {
         Ok(()) => {
-            streams.out.line("MySQL import completed.")?;
-            Ok(ExitCode::SUCCESS)
+            context.out.line("MySQL import completed.")?;
+            Ok(())
         }
         Err(error) => {
-            streams.out.line(&format!(
+            context.out.line(&format!(
                 "Import may be partial in: {}",
                 target_names.join(", ")
             ))?;
@@ -393,16 +367,14 @@ fn check_cancelled(cancel: &watch::Receiver<bool>) -> Result<(), ExecuteError> {
     }
 }
 
-fn absolute_input_path(
-    path: &std::path::Path,
-    environment: &impl Environment,
-) -> Result<Utf8PathBuf, ExecuteError> {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
+fn absolute_input_path(path: &Path, environment: &dyn Environment) -> ExecuteResult<Utf8PathBuf> {
+    let path = Utf8PathBuf::from_path_buf(path.to_path_buf())
+        .map_err(|path| CliError::NonUtf8Path { path })?;
+    if path.is_absolute() {
+        Ok(path)
     } else {
-        environment.current_dir()?.join(path)
-    };
-    Utf8PathBuf::from_path_buf(path).map_err(|path| CliError::NonUtf8Path { path }.into())
+        Ok(current_dir(environment)?.join(path))
+    }
 }
 
 fn parse_mappings(values: &[String]) -> Result<BTreeMap<String, String>, ExecuteError> {
@@ -551,8 +523,8 @@ async fn check_nonempty_targets(
 }
 
 #[expect(
-    clippy::disallowed_types,
-    reason = "MySQL import owns the managed mysql client child process"
+    clippy::disallowed_methods,
+    reason = "the import owns the mysql client child and reaps it on exit or cancellation"
 )]
 async fn execute_import(
     options: &MySqlConnectOptions,

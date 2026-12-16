@@ -100,7 +100,7 @@ fn daemon_run_is_hidden_from_top_level_help() -> Result<()> {
 
 #[test]
 fn mysql_import_refuses_a_stale_applied_track() -> Result<()> {
-    let (directory, paths, project) = acme_project("mysql:\n  version: '8.4'\n")?;
+    let (directory, paths, project) = acme_project("mysql:\n  version: '8.0'\n")?;
     let link = run_with_home(&["link"], &project, paths.home())?;
     assert_eq!(link.code, Some(0), "{link:?}");
     let mut database = Database::open(&paths)?;
@@ -109,9 +109,14 @@ fn mysql_import_refuses_a_stale_applied_track() -> Result<()> {
         .into_iter()
         .next()
         .context("missing linked Project")?;
-    database.replace_project_managed_resources(&linked.id, &[ResourceTrack::new("mysql", "8.4")])?;
-    fs_err::write(project.join("pv.yml"), "mysql:\n  version: '9.7'\n")?;
-    let import = run_with_home(&["mysql:import", "dump.sql", "--yes"], &project, paths.home())?;
+    database
+        .replace_project_managed_resources(&linked.id, &[ResourceTrack::new("mysql", "8.0")])?;
+    fs_err::write(project.join("pv.yml"), "mysql:\n  version: '8.4'\n")?;
+    let import = run_with_home(
+        &["mysql:import", "dump.sql", "--yes"],
+        &project,
+        paths.home(),
+    )?;
     with_tempdir(directory.path(), || assert_debug_snapshot!(import));
     Ok(())
 }
