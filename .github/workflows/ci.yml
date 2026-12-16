@@ -234,6 +234,9 @@ jobs:
           [record]
           enabled = true
           EOF
+          # PV syncs every file it writes. In memory the syncs return at once.
+          TMPDIR=$(mktemp -d /dev/shm/pv-test.XXXXXX)
+          export TMPDIR
           cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked
 
       - name: Export test recording
