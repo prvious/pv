@@ -32,8 +32,8 @@ Run **Artifact Recipes** on `main`. Choose `publish` with all three selectors on
 `build` is a rehearsal that leaves R2 alone.
 
 For a later patch, verify the upstream release URL and SHA-256, update the
-[recipe](release/artifacts/README.md) and publish
-only the affected resource, track and platforms. Bump `pv_build_revision` before
+[recipe](release/artifacts/README.md) and publish only the affected resource,
+track and platforms. Bump `pv_build_revision` before
 rebuilding the same upstream version. Existing archives and records are immutable.
 
 ### App
@@ -55,15 +55,17 @@ rebuilding the same upstream version. Existing archives and records are immutabl
    summary to the publishing runs. It exercises the public installer, native
    app and helper, live resource downloads, DNS, HTTPS, restart and uninstall
    on both Macs and the [Linux matrix](DESIGN.md#platform-scope). Where a
-   stable baseline exists it also runs `pv update --channel beta`.
+   stable baseline exists it checks that an existing PHP project still serves
+   over trusted HTTPS after `pv update --channel beta`.
 2. On the first rollout reinstall the two existing copies using the new
    [installer](docs/user/README.md#install) with `--channel beta`. The old
    staging feed will not redirect. Save any data you need before recreating
    local Postgres or MySQL data. Release jobs never reset the laptops.
 3. Run **Promote to stable** from `main`. Choose `resources` or `app`, enter the
    tested **publishing** run ID, and approve the job. On the first rollout
-   promote resources before the app. Verify the summary’s digest and public
-   readback. On each laptop run `pv update --channel stable` and `pv doctor`.
+   promote resources before the app. Each promotion checks the resulting
+   app and catalog together. Verify the summary’s digest and public readback.
+   On each laptop run `pv update --channel stable` and `pv doctor`.
 
 ## Recovery
 
