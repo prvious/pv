@@ -69,7 +69,7 @@ jobs:
           esac
 
       - name: Check artifact recipe scripts
-        run: shellcheck scripts/test.sh scripts/linux/*.sh release/artifacts/recipes/common.sh release/artifacts/recipes/php/*.sh release/artifacts/recipes/php/darwin/nm release/artifacts/recipes/composer/*.sh release/artifacts/recipes/redis/*.sh release/artifacts/recipes/mysql/*.sh release/artifacts/recipes/postgres/*.sh release/artifacts/recipes/mailpit/*.sh release/artifacts/recipes/rustfs/*.sh
+        run: shellcheck scripts/test.sh scripts/linux/*.sh scripts/release/*.sh release/artifacts/recipes/common.sh release/artifacts/recipes/php/*.sh release/artifacts/recipes/php/darwin/nm release/artifacts/recipes/composer/*.sh release/artifacts/recipes/redis/*.sh release/artifacts/recipes/mysql/*.sh release/artifacts/recipes/postgres/*.sh release/artifacts/recipes/mailpit/*.sh release/artifacts/recipes/rustfs/*.sh
 
   rust:
     name: Rust (${{ matrix.lane.name }})

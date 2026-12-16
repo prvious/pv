@@ -35,12 +35,11 @@ Run **PV App Release** once, with publication explicitly enabled:
 ```sh
 gh workflow run app-release.yml --ref <tested-ref> \
   -f minimum_pv_version=0.2.6 \
-  -f app_platforms=darwin-arm64 \
   -f helper_only=false \
   -f publish=true
 ```
 
-The workflow builds the selected native binaries, generates the manifest and
+The workflow builds every native target in `release/targets.json`, generates the manifest and
 installer, then publishes that run's exact handoff artifact. It verifies records,
 checksums, sizes, current stable version and immutable objects before updating
 the app manifest and installer. Concurrent publications are serialized. Finally,
@@ -53,9 +52,7 @@ does not publish unless explicitly requested. Build-only runs cannot be promoted
 later through a second workflow. Do not rebuild an already published version to
 change its bytes; release a new version instead.
 
-The current preview target is `darwin-arm64`. Explicitly select
-`darwin-arm64,darwin-amd64` for the intended public native matrix after its
-resource/RC gates are cleared. `minimum_pv_version=0.2.6` preserves the required
+`minimum_pv_version=0.2.6` preserves the required
 runtime-monitor migration; raise it only for a deliberate compatibility change.
 For a helper-only release, keep the app version equal to the current stable app,
 increment the helper version, and set `helper_only=true`. The workflow verifies
