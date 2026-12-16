@@ -5,6 +5,19 @@ export R2_PUBLIC_BASE_URL=https://blob.pv.prvious.dev
 export R2_ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID:?}.r2.cloudflarestorage.com"
 export AWS_DEFAULT_REGION=auto
 
+# Only the first release of a channel is allowed to have no previous manifest.
+read_app_channel() {
+  local channel=$1 destination=$2
+  if aws s3api get-object --endpoint-url "$R2_ENDPOINT" --bucket "$R2_BUCKET" \
+      --key "channels/$channel/app.json" "$destination" >/dev/null 2>"$destination.err"; then
+    return
+  fi
+  if ! grep -q '(NoSuchKey)' "$destination.err"; then
+    cat "$destination.err" >&2
+    return 1
+  fi
+}
+
 # Mutable entrypoints should be visible immediately, including after recovery.
 publish_entrypoint() {
   local file=$1 key=$2 type=${3:-application/json}

@@ -1,718 +1,104 @@
 name: PV App Release
 
 on:
-  workflow_dispatch:
-    inputs:
-      minimum_pv_version:
-        description: "Minimum installed PV version that may apply this app release; at least 0.2.6, which moves pid-file runtimes onto monitors"
-        required: true
-        default: "0.2.6"
-        type: string
-      publish:
-        description: "Publish this build to the configured installer/update endpoints after building; false only builds artifacts"
-        required: true
-        default: false
-        type: boolean
-      helper_only:
-        description: "Release a new helper for the current stable app without rebuilding the app binary"
-        required: true
-        default: false
-        type: boolean
+  push:
+    tags: ['v*']
 
 permissions:
-  actions: read
   contents: read
 
 jobs:
-  prepare-release:
-    name: prepare release metadata
-    runs-on: macos-15
-
+  prepare:
+    runs-on: ubuntu-24.04
+    if: "!github.event.deleted"
     outputs:
-      version: ${{ steps.metadata.outputs.version }}
-      minimum_pv_version: ${{ steps.metadata.outputs.minimum_pv_version }}
-      published_at: ${{ steps.metadata.outputs.published_at }}
-      source_url: ${{ steps.metadata.outputs.source_url }}
-      source_sha256: ${{ steps.metadata.outputs.source_sha256 }}
-      app_matrix: ${{ steps.metadata.outputs.app_matrix }}
-      app_platforms: ${{ steps.metadata.outputs.app_platforms }}
-      helper_version: ${{ steps.metadata.outputs.helper_version }}
-      helper_protocol_version: ${{ steps.metadata.outputs.helper_protocol_version }}
-      helper_only: ${{ steps.metadata.outputs.helper_only }}
-
+      matrix: ${{ steps.release.outputs.matrix }}
+      macos: ${{ steps.release.outputs.macos }}
+      published_at: ${{ steps.release.outputs.published_at }}
+      source_sha256: ${{ steps.release.outputs.source_sha256 }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
-
-      - name: Prepare release metadata
-        id: metadata
+      - name: Check the tag and identify the source
+        id: release
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          MINIMUM_PV_VERSION: ${{ inputs.minimum_pv_version }}
-          HELPER_ONLY: ${{ inputs.helper_only }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-
-          if [ -z "$MINIMUM_PV_VERSION" ]; then
-            printf '%s\n' "minimum_pv_version is required" >&2
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "pv") | .version')
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "Expected tag v$version for the workspace version" >&2
             exit 1
           fi
-          # Only 0.2.6 moves runtimes from pid files onto monitors; no later release may skip it.
-          lowest_minimum=$(printf '%s\n' 0.2.6 "$MINIMUM_PV_VERSION" | sort -V | head -n 1)
-          if [ "$lowest_minimum" != "0.2.6" ]; then
-            printf '%s\n' "minimum_pv_version must be at least 0.2.6, the release that moves runtimes onto monitors" >&2
-            exit 1
-          fi
-          case "$HELPER_ONLY" in
-            true|false) ;;
-            *)
-              printf '%s\n' "helper_only must be true or false" >&2
-              exit 1
-              ;;
-          esac
-          if [ -z "$R2_PUBLIC_BASE_URL" ]; then
-            printf '%s\n' "R2_PUBLIC_BASE_URL repository variable is required" >&2
-            exit 1
-          fi
-          case "$R2_PUBLIC_BASE_URL" in
-            https://*) ;;
-            *)
-              printf '%s\n' "R2_PUBLIC_BASE_URL must use https" >&2
-              exit 1
-              ;;
-          esac
-
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [ -z "$version" ]; then
-            printf '%s\n' "failed to read PV app version from Cargo.toml" >&2
-            exit 1
-          fi
-          helper_version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/privileged-helper/Cargo.toml | head -n 1)
-          reported_helper_version=$(sed -n 's/^pub const PRIVILEGED_HELPER_VERSION: &str = "\(.*\)";/\1/p' crates/platform/src/helper.rs | head -n 1)
-          helper_protocol_version=$(sed -n 's/^pub const HELPER_PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);/\1/p' crates/platform/src/helper.rs | head -n 1)
-          if [ -z "$helper_version" ] || [ -z "$reported_helper_version" ] || [ -z "$helper_protocol_version" ]; then
-            printf '%s\n' "failed to read privileged helper identity" >&2
-            exit 1
-          fi
-          if [ "$helper_version" != "$reported_helper_version" ]; then
-            printf '%s\n' "privileged helper package and protocol identity versions differ" >&2
-            exit 1
-          fi
-
-          source_ref="${GITHUB_SHA:?}"
-          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
-            source_ref="refs/tags/${GITHUB_REF_NAME:?}"
-          fi
-          source_url="https://github.com/${GITHUB_REPOSITORY:?}/archive/${source_ref}.tar.gz"
-          source_archive="${RUNNER_TEMP:?}/pv-source.tar.gz"
-
-          curl -L --fail --show-error --silent \
-            --retry 3 --retry-delay 2 --retry-all-errors \
-            -H "Authorization: Bearer ${GITHUB_TOKEN:?}" \
-            "$source_url" \
-            -o "$source_archive"
-          source_sha256=$(shasum -a 256 "$source_archive" | awk '{print $1}')
-          case "$source_sha256" in
-            (*[!0-9a-f]*|"")
-              printf '%s\n' "source checksum is not lowercase SHA-256" >&2
-              exit 1
-              ;;
-          esac
-          if [ "${#source_sha256}" -ne 64 ]; then
-            printf '%s\n' "source checksum is not lowercase SHA-256" >&2
-            exit 1
-          fi
-          published_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-
+          source_url="https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$source_url" -o "$RUNNER_TEMP/source.tar.gz"
           {
-            printf 'version=%s\n' "$version"
-            printf 'minimum_pv_version=%s\n' "$MINIMUM_PV_VERSION"
-            printf 'published_at=%s\n' "$published_at"
-            printf 'source_url=%s\n' "$source_url"
-            printf 'source_sha256=%s\n' "$source_sha256"
-            printf 'app_matrix=%s\n' "$(jq -c '{include: .}' release/targets.json)"
-            printf 'app_platforms=%s\n' "$(jq -r 'map(.platform) | join(",")' release/targets.json)"
-            printf 'helper_version=%s\n' "$helper_version"
-            printf 'helper_protocol_version=%s\n' "$helper_protocol_version"
-            printf 'helper_only=%s\n' "$HELPER_ONLY"
-          } >>"${GITHUB_OUTPUT:?}"
+            echo "matrix=$(jq -c '{include: .}' release/targets.json)"
+            echo "macos=$(jq -er .macos_deployment_target release/app.json)"
+            echo "published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "source_sha256=$(sha256sum "$RUNNER_TEMP/source.tar.gz" | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
 
-  build-app:
-    name: "build app ${{ matrix.platform }}"
-    needs: prepare-release
+  build:
+    needs: prepare
+    name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    env:
-      # Keep app and helper binaries compatible with older macOS after runner upgrades.
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare-release.outputs.app_matrix) }}
-
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
-
-      - name: Install Rust
-        run: |
-          rustc --version
-          rustup target add "${{ matrix.rust_target }}"
-
-      - name: Build Ubuntu 22.04 builder locally
-        if: startsWith(matrix.platform, 'linux-')
-        run: |
-          docker build -f scripts/linux/builder.Dockerfile --build-arg BUILDER_UID="$(id -u)" -t pv-linux-builder .
-
-      - name: Build app and privileged helper binaries
+      - name: Build PV and the helper
         env:
-          PV_DEFAULT_APP_UPDATE_MANIFEST_URL: ${{ vars.R2_PUBLIC_BASE_URL }}/pv-app-manifest.json
-          PV_DEFAULT_ARTIFACT_MANIFEST_URL: ${{ vars.R2_PUBLIC_BASE_URL }}/manifest.json
-          PV_APP_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}
-          PV_HELPER_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-helper-${{ needs.prepare-release.outputs.helper_version }}-${{ matrix.platform }}
-          HELPER_ONLY: ${{ needs.prepare-release.outputs.helper_only }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ needs.prepare.outputs.macos }}
+        shell: bash
         run: |
-          set -euo pipefail
-
-          linux_build() {
-            mkdir -p "$GITHUB_WORKSPACE/target"
+          build=(cargo build --release --locked --target "$RUST_TARGET" -p pv -p pv-privileged-helper --bins)
+          if [ "$RUNNER_OS" = Linux ]; then
+            docker build -f scripts/linux/builder.Dockerfile --build-arg BUILDER_UID="$(id -u)" -t pv-linux-builder .
+            mkdir -p target
             docker run --rm --init --user "$(id -u):$(id -g)" \
               --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" \
               --mount "type=bind,src=$GITHUB_WORKSPACE/target,dst=/src/target" \
               --mount "type=bind,src=$RUNNER_TEMP,dst=/work" --workdir /src \
-              --env HOME=/work/home --env CARGO_HOME=/work/cargo \
-              --env CARGO_BUILD_JOBS=2 --env PV_DEFAULT_APP_UPDATE_MANIFEST_URL \
-              --env PV_DEFAULT_ARTIFACT_MANIFEST_URL pv-linux-builder \
-              cargo build --locked --release --package "$1" --bin "$2" --target "${{ matrix.rust_target }}"
-          }
-          file_size() {
-            if [ "$(uname -s)" = Linux ]; then stat -c '%s' "$1"; else stat -f '%z' "$1"; fi
-          }
-
-          mkdir -p "$(dirname "$PV_APP_BINARY")"
-          current_manifest="$RUNNER_TEMP/current-pv-app-manifest.json"
-          if ! current_manifest_status=$(curl --location --silent --show-error \
-            --retry 3 --retry-delay 2 --retry-all-errors \
-            --output "$current_manifest" \
-            --write-out '%{http_code}' \
-            "$R2_PUBLIC_BASE_URL/pv-app-manifest.json"); then
-            printf '%s\n' "failed to fetch the current stable app manifest" >&2
-            exit 1
-          fi
-          case "$current_manifest_status" in
-            200)
-              current_version=$(jq -er '.version' "$current_manifest")
-              current_helper_version=$(jq -r --arg platform "${{ matrix.platform }}" '.assets[] | select(.platform == $platform) | (.helper.version // empty)' "$current_manifest")
-              current_helper_protocol=$(jq -r --arg platform "${{ matrix.platform }}" '.assets[] | select(.platform == $platform) | (.helper.protocol_version // empty)' "$current_manifest")
-              ;;
-            404)
-              if [ "$HELPER_ONLY" = true ]; then
-                printf '%s\n' "helper-only release requires a current stable app manifest" >&2
-                exit 1
-              fi
-              current_version=
-              current_helper_version=
-              current_helper_protocol=
-              ;;
-            *)
-              printf '%s\n' "current stable app manifest returned HTTP $current_manifest_status" >&2
-              exit 1
-              ;;
-          esac
-          if [ -z "$current_helper_version" ]; then
-            helper_version_relation=newer
+              --env HOME=/work/home --env CARGO_HOME=/work/cargo --env CARGO_BUILD_JOBS=2 \
+              pv-linux-builder "${build[@]}"
           else
-            helper_version_relation=$(awk \
-              -v current="$current_helper_version" \
-              -v candidate="${{ needs.prepare-release.outputs.helper_version }}" \
-              'BEGIN {
-                split(current, current_parts, ".");
-                split(candidate, candidate_parts, ".");
-                for (component = 1; component <= 3; component++) {
-                  if (candidate_parts[component] > current_parts[component]) { print "newer"; exit }
-                  if (candidate_parts[component] < current_parts[component]) { print "older"; exit }
-                }
-                print "same";
-              }')
+            rustup target add "$RUST_TARGET"
+            "${build[@]}"
+            codesign --force --sign - "target/$RUST_TARGET/release/pv"
+            codesign --force --sign - "target/$RUST_TARGET/release/pv-helper"
           fi
-          if [ "$helper_version_relation" = older ]; then
-            printf '%s\n' "helper version must not regress from current stable $current_helper_version" >&2
-            exit 1
-          fi
-
-          if [ "$helper_version_relation" = same ]; then
-            if [ "$current_helper_protocol" != "${{ needs.prepare-release.outputs.helper_protocol_version }}" ]; then
-              printf '%s\n' "an existing helper version must keep its published protocol" >&2
-              exit 1
-            fi
-            if [ "$HELPER_ONLY" = true ]; then
-              printf '%s\n' "helper-only release version must be newer than current stable helper $current_helper_version" >&2
-              exit 1
-            fi
-            helper_url=$(jq -er --arg platform "${{ matrix.platform }}" '.assets[] | select(.platform == $platform) | .helper.url' "$current_manifest")
-            helper_sha256=$(jq -er --arg platform "${{ matrix.platform }}" '.assets[] | select(.platform == $platform) | .helper.sha256' "$current_manifest")
-            helper_size=$(jq -er --arg platform "${{ matrix.platform }}" '.assets[] | select(.platform == $platform) | .helper.size' "$current_manifest")
-            curl --fail --location --silent --show-error \
-              --retry 3 --retry-delay 2 --retry-all-errors \
-              --output "$PV_HELPER_BINARY" "$helper_url"
-            actual_helper_sha256=$(shasum -a 256 "$PV_HELPER_BINARY" | awk '{print $1}')
-            actual_helper_size=$(file_size "$PV_HELPER_BINARY")
-            if [ "$actual_helper_sha256" != "$helper_sha256" ] || [ "$actual_helper_size" != "$helper_size" ]; then
-              printf '%s\n' "current stable helper asset failed app-only reuse verification" >&2
-              exit 1
-            fi
-            chmod 755 "$PV_HELPER_BINARY"
-          else
-            if [ "$(uname -s)" = Linux ]; then
-              linux_build pv-privileged-helper pv-helper
-            else
-              cargo build --locked --release --package pv-privileged-helper --bin pv-helper --target "${{ matrix.rust_target }}"
-              codesign --force --sign - "target/${{ matrix.rust_target }}/release/pv-helper"
-            fi
-            helper_sha256=$(shasum -a 256 "target/${{ matrix.rust_target }}/release/pv-helper" | awk '{print $1}')
-            case "$helper_sha256" in
-              (*[!0-9a-f]*|"")
-                printf '%s\n' "privileged helper checksum is not lowercase SHA-256" >&2
-                exit 1
-                ;;
-            esac
-            if [ "${#helper_sha256}" -ne 64 ]; then
-              printf '%s\n' "privileged helper checksum is not lowercase SHA-256" >&2
-              exit 1
-            fi
-            install -m 755 "target/${{ matrix.rust_target }}/release/pv-helper" "$PV_HELPER_BINARY"
-          fi
-
-          if [ "$HELPER_ONLY" = true ]; then
-            if [ "$current_version" != "${{ needs.prepare-release.outputs.version }}" ]; then
-              printf '%s\n' "helper-only release requires Cargo version $current_version, found ${{ needs.prepare-release.outputs.version }}" >&2
-              exit 1
-            fi
-            current_minimum_pv_version=$(jq -er '.minimum_pv_version' "$current_manifest")
-            printf 'PV_HELPER_ONLY_MINIMUM_PV_VERSION=%s\n' "$current_minimum_pv_version" >>"${GITHUB_ENV:?}"
-            app_url=$(jq -er --arg platform "${{ matrix.platform }}" '.assets[] | select(.platform == $platform) | .url' "$current_manifest")
-            app_sha256=$(jq -er --arg platform "${{ matrix.platform }}" '.assets[] | select(.platform == $platform) | .sha256' "$current_manifest")
-            app_size=$(jq -er --arg platform "${{ matrix.platform }}" '.assets[] | select(.platform == $platform) | .size' "$current_manifest")
-            if [ "$current_helper_protocol" != "${{ needs.prepare-release.outputs.helper_protocol_version }}" ]; then
-              printf '%s\n' "a helper protocol change requires a matching app release" >&2
-              exit 1
-            fi
-            curl --fail --location --silent --show-error \
-              --retry 3 --retry-delay 2 --retry-all-errors \
-              --output "$PV_APP_BINARY" "$app_url"
-            actual_app_sha256=$(shasum -a 256 "$PV_APP_BINARY" | awk '{print $1}')
-            actual_app_size=$(file_size "$PV_APP_BINARY")
-            if [ "$actual_app_sha256" != "$app_sha256" ] || [ "$actual_app_size" != "$app_size" ]; then
-              printf '%s\n' "current stable app asset failed helper-only reuse verification" >&2
-              exit 1
-            fi
-            chmod 755 "$PV_APP_BINARY"
-          else
-            if [ "$(uname -s)" = Linux ]; then
-              linux_build pv pv
-            else
-              cargo build --locked --release --package pv --bin pv --target "${{ matrix.rust_target }}"
-            fi
-            install -m 755 "target/${{ matrix.rust_target }}/release/pv" "$PV_APP_BINARY"
-          fi
-
-      - name: Write app release record
-        env:
-          PV_APP_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}
-          PV_HELPER_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-helper-${{ needs.prepare-release.outputs.helper_version }}-${{ matrix.platform }}
-          PV_APP_RECORD: ${{ runner.temp }}/pv-app-stage/pv/records/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}.json
-          PV_APP_VERSION: ${{ needs.prepare-release.outputs.version }}
-          PV_MINIMUM_PV_VERSION: ${{ needs.prepare-release.outputs.minimum_pv_version }}
-          PV_PUBLISHED_AT: ${{ needs.prepare-release.outputs.published_at }}
-          PV_APP_PLATFORM: ${{ matrix.platform }}
-          PV_APP_OBJECT_KEY: pv/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}
-          PV_HELPER_VERSION: ${{ needs.prepare-release.outputs.helper_version }}
-          PV_HELPER_PROTOCOL_VERSION: ${{ needs.prepare-release.outputs.helper_protocol_version }}
-          PV_HELPER_OBJECT_KEY: pv/${{ needs.prepare-release.outputs.version }}/pv-helper-${{ needs.prepare-release.outputs.helper_version }}-${{ matrix.platform }}
-          PV_SOURCE_URL: ${{ needs.prepare-release.outputs.source_url }}
-          PV_SOURCE_SHA256: ${{ needs.prepare-release.outputs.source_sha256 }}
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-          HELPER_ONLY: ${{ needs.prepare-release.outputs.helper_only }}
-        run: |
-          set -euo pipefail
-
-          if [ "$HELPER_ONLY" = true ]; then
-            PV_MINIMUM_PV_VERSION="${PV_HELPER_ONLY_MINIMUM_PV_VERSION:?}"
-          fi
-
-          cargo run --locked -p pv-release -- write-app-release-record \
-            --record "$PV_APP_RECORD" \
-            --binary "$PV_APP_BINARY" \
-            --helper-binary "$PV_HELPER_BINARY" \
-            --version "$PV_APP_VERSION" \
-            --minimum-pv-version "$PV_MINIMUM_PV_VERSION" \
-            --published-at "$PV_PUBLISHED_AT" \
-            --platform "$PV_APP_PLATFORM" \
-            --object-key "$PV_APP_OBJECT_KEY" \
-            --helper-version "$PV_HELPER_VERSION" \
-            --helper-protocol-version "$PV_HELPER_PROTOCOL_VERSION" \
-            --helper-object-key "$PV_HELPER_OBJECT_KEY" \
-            --source-url "$PV_SOURCE_URL" \
-            --source-sha256 "$PV_SOURCE_SHA256" \
-            --recipe .github/workflows/app-release.yml \
-            --pv-commit "$PV_COMMIT" \
-            --build-run-id "$PV_BUILD_RUN_ID"
-
-      - name: Upload app binary and record
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pv-app-release-build-${{ matrix.platform }}-${{ github.run_id }}
+          name: ${{ matrix.platform }}
           path: |
-            ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}
-            ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-helper-${{ needs.prepare-release.outputs.helper_version }}-${{ matrix.platform }}
-            ${{ runner.temp }}/pv-app-stage/pv/records/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}.json
-          if-no-files-found: error
-
-  generate-release:
-    name: generate manifest and installer
-    needs:
-      - prepare-release
-      - build-app
-    runs-on: macos-15
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Download app build artifacts
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          pattern: pv-app-release-build-*-${{ github.run_id }}
-          path: ${{ runner.temp }}/pv-app-release-download
-          merge-multiple: true
-
-      - name: Generate app manifest and installer
-        env:
-          PV_APP_VERSION: ${{ needs.prepare-release.outputs.version }}
-          PV_APP_PLATFORMS: ${{ needs.prepare-release.outputs.app_platforms }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-        run: |
-          set -euo pipefail
-
-          download_dir="${RUNNER_TEMP:?}/pv-app-release-download"
-          stage="${RUNNER_TEMP:?}/pv-app-release-stage"
-          rm -rf "$stage"
-          mkdir -p "$stage/pv/$PV_APP_VERSION" "$stage/pv/records/$PV_APP_VERSION"
-
-          IFS=',' read -r -a platforms <<< "$PV_APP_PLATFORMS"
-          for platform in "${platforms[@]}"; do
-            binary_source=$(find "$download_dir" -type f -path "*/$PV_APP_VERSION/pv-$platform" -print -quit)
-            helper_source=$(find "$download_dir" -type f -path "*/$PV_APP_VERSION/pv-helper-*-$platform" -print -quit)
-            record_source=$(find "$download_dir" -type f -path "*/records/$PV_APP_VERSION/pv-$platform.json" -print -quit)
-            if [ -z "$binary_source" ]; then
-              printf '%s\n' "missing app binary for $platform" >&2
-              exit 1
-            fi
-            if [ -z "$helper_source" ]; then
-              printf '%s\n' "missing privileged helper for $platform" >&2
-              exit 1
-            fi
-            if [ -z "$record_source" ]; then
-              printf '%s\n' "missing app release record for $platform" >&2
-              exit 1
-            fi
-            cp "$binary_source" "$stage/pv/$PV_APP_VERSION/pv-$platform"
-            cp "$helper_source" "$stage/pv/$PV_APP_VERSION/$(basename "$helper_source")"
-            cp "$record_source" "$stage/pv/records/$PV_APP_VERSION/pv-$platform.json"
-          done
-
-          cargo run --locked -p pv-release -- generate-app-manifest \
-            --records "$stage/pv/records/$PV_APP_VERSION" \
-            --output "$stage/pv-app-manifest.json" \
-            --base-url "$R2_PUBLIC_BASE_URL"
-          cargo run --locked -p pv-release -- generate-app-installer \
-            --records "$stage/pv/records/$PV_APP_VERSION" \
-            --output "$stage/install.sh" \
-            --base-url "$R2_PUBLIC_BASE_URL"
-          chmod 755 "$stage/install.sh"
-
-      - name: Upload app release handoff artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: pv-app-release-${{ needs.prepare-release.outputs.version }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-app-release-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-*
-            ${{ runner.temp }}/pv-app-release-stage/pv/records/${{ needs.prepare-release.outputs.version }}/*.json
-            ${{ runner.temp }}/pv-app-release-stage/pv-app-manifest.json
-            ${{ runner.temp }}/pv-app-release-stage/install.sh
+            target/${{ matrix.rust_target }}/release/pv
+            target/${{ matrix.rust_target }}/release/pv-helper
           if-no-files-found: error
 
   publish:
-    name: publish and verify app
-    needs: [prepare-release, generate-release]
-    if: ${{ inputs.publish }}
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
     concurrency:
-      group: app-publication-stable-entrypoints
+      group: pv-app
       cancel-in-progress: false
-    runs-on: macos-15
-
-    env:
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
-      R2_BUCKET: ${{ vars.R2_BUCKET }}
-      R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
-      STABLE_APP_MANIFEST_KEY: pv-app-manifest.json
-      STABLE_INSTALLER_KEY: install.sh
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Install app publication dependencies
-        run: |
-          set -euo pipefail
-          if ! command -v aws >/dev/null 2>&1; then
-            brew install awscli
-          fi
-          if ! command -v jq >/dev/null 2>&1; then
-            brew install jq
-          fi
-          aws --version
-          jq --version
-
-      - name: Validate publication configuration
-        env:
-          SOURCE_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          for name in CLOUDFLARE_ACCOUNT_ID R2_BUCKET R2_PUBLIC_BASE_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SOURCE_RUN_ID STABLE_APP_MANIFEST_KEY STABLE_INSTALLER_KEY; do
-            eval "value=\${$name:-}"
-            if [ -z "$value" ]; then
-              printf '%s\n' "missing app publication configuration: $name" >&2
-              exit 1
-            fi
-          done
-
-          case "$R2_PUBLIC_BASE_URL" in
-            https://*) ;;
-            *)
-              printf '%s\n' "R2_PUBLIC_BASE_URL must use https" >&2
-              exit 1
-              ;;
-          esac
-
-      - name: Download app release artifacts
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: pv-app-release-${{ needs.prepare-release.outputs.version }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/pv-app-publication-download
-
-      - name: Stage app publication
-        shell: bash
+          path: ${{ runner.temp }}/builds
+      - run: cargo build --locked -p pv-release
+      - name: Publish the app and helper together to beta
         env:
-          SOURCE_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          download_dir="$RUNNER_TEMP/pv-app-publication-download"
-          candidate_record_dir="$RUNNER_TEMP/pv-app-publication-record-files"
-          stage="$RUNNER_TEMP/pv-app-publication-stage"
-
-          app_manifest_count=$(find "$download_dir" -type f -name pv-app-manifest.json | wc -l | tr -d '[:space:]')
-          if [ "$app_manifest_count" -ne 1 ]; then
-            printf '%s\n' "source run did not contain pv-app-manifest.json" >&2
-            exit 1
-          fi
-          app_manifest=$(find "$download_dir" -type f -name pv-app-manifest.json -print -quit)
-          handoff_dir=$(dirname "$app_manifest")
-          installer="$handoff_dir/install.sh"
-          if [ ! -f "$installer" ]; then
-            printf '%s\n' "source run did not contain install.sh next to pv-app-manifest.json" >&2
-            exit 1
-          fi
-
-          for platform in $(jq -r '.[].platform' release/targets.json); do
-            binary_name="pv-$platform"
-            binary_source=$(find "$handoff_dir" -type f -path "*/pv/*/$binary_name" -print -quit)
-            helper_source=$(find "$handoff_dir" -type f -path "*/pv/*/pv-helper-*-$platform" -print -quit)
-            record_source=$(find "$handoff_dir" -type f -path "*/pv/records/*/$binary_name.json" -print -quit)
-            if [ -z "$binary_source" ]; then
-              printf '%s\n' "missing required app binary for $binary_name" >&2
-              exit 1
-            fi
-            if [ -z "$record_source" ]; then
-              printf '%s\n' "missing required app release record for $binary_name" >&2
-              exit 1
-            fi
-            if [ -z "$helper_source" ]; then
-              printf '%s\n' "missing required privileged helper for $platform" >&2
-              exit 1
-            fi
-          done
-
-          rm -rf "$candidate_record_dir" "$stage"
-          mkdir -p "$candidate_record_dir"
-          find "$handoff_dir" -type f -path "*/pv/records/*/pv-*.json" | while IFS= read -r record; do
-            cp "$record" "$candidate_record_dir/$(basename "$record")"
-          done
-          if ! find "$candidate_record_dir" -type f -name '*.json' -print -quit | grep -q .; then
-            printf '%s\n' "source run did not contain app release records" >&2
-            exit 1
-          fi
-
-          current_stable_args=()
-          fetch_current_stable_object() {
-            local object_key=$1
-            local local_path=$2
-            local label=$3
-            local error_file=$4
-            if aws s3api get-object \
-              --bucket "$R2_BUCKET" \
-              --key "$object_key" \
-              --endpoint-url "$R2_ENDPOINT" \
-              "$local_path" \
-              > /dev/null 2>"$error_file"; then
-              return 0
-            fi
-            if grep -Eiq 'NoSuchKey|Not Found|404' "$error_file"; then
-              printf '%s\n' "no current stable $label found"
-              return 1
-            fi
-            printf '%s\n' "failed to read current stable $label" >&2
-            cat "$error_file" >&2
-            exit 1
-          }
-
-          current_app_manifest="$RUNNER_TEMP/current-pv-app-manifest.json"
-          current_app_manifest_error="$RUNNER_TEMP/current-pv-app-manifest.err"
-          if fetch_current_stable_object "$STABLE_APP_MANIFEST_KEY" "$current_app_manifest" "app manifest" "$current_app_manifest_error"; then
-            current_stable_args+=(--current-app-manifest "$current_app_manifest")
-          fi
-
-          current_app_installer="$RUNNER_TEMP/current-install.sh"
-          current_app_installer_error="$RUNNER_TEMP/current-install.err"
-          if fetch_current_stable_object "$STABLE_INSTALLER_KEY" "$current_app_installer" "installer" "$current_app_installer_error"; then
-            current_stable_args+=(--current-app-installer "$current_app_installer")
-          fi
-
-          run_stage_app_publication() {
-            cargo run --locked -p pv-release -- stage-app-publication \
-              --source-binaries "$handoff_dir" \
-              --candidate-records "$candidate_record_dir" \
-              --stage "$stage" \
-              --source-run-id "$SOURCE_RUN_ID" \
-              --base-url "$R2_PUBLIC_BASE_URL" \
-              "$@"
-          }
-
-          if [ "${#current_stable_args[@]}" -eq 0 ]; then
-            run_stage_app_publication
-          else
-            run_stage_app_publication "${current_stable_args[@]}"
-          fi
-
-          expected_app_manifest_key="pv/manifests/runs/$SOURCE_RUN_ID/pv-app-manifest.json"
-          expected_installer_key="pv/manifests/runs/$SOURCE_RUN_ID/install.sh"
-          jq -e \
-            --arg manifest_key "$expected_app_manifest_key" \
-            --arg installer_key "$expected_installer_key" \
-            'any(.immutable_uploads[]; .object_key == $manifest_key) and any(.immutable_uploads[]; .object_key == $installer_key)' \
-            "$stage/publication-plan.json" >/dev/null
-
-      - name: Upload staged app publication plan
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: pv-app-publication-plan-${{ github.run_id }}
-          path: ${{ runner.temp }}/pv-app-publication-stage/publication-plan.json
-          if-no-files-found: error
-          overwrite: true
-
-      - name: Upload immutable app objects
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/pv-app-publication-stage"
-
-          upload_rows="$RUNNER_TEMP/pv-app-immutable-uploads.tsv"
-          jq -r '.immutable_uploads[] | [.local_path, .object_key] | @tsv' publication-plan.json > "$upload_rows"
-          if [ ! -s "$upload_rows" ]; then
-            printf '%s\n' "app publication plan did not contain immutable uploads" >&2
-            exit 1
-          fi
-
-          while IFS=$'\t' read -r local_path object_key; do
-            bash "$GITHUB_WORKSPACE/scripts/release/upload-immutable-object.sh" "$local_path" "$object_key"
-          done < "$upload_rows"
-
-      - name: Publish stable app manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/pv-app-publication-stage"
-          local_path=$(jq -e -r '.stable_app_manifest.local_path' publication-plan.json)
-          object_key=$(jq -e -r '.stable_app_manifest.object_key' publication-plan.json)
-          if [ "$object_key" != "$STABLE_APP_MANIFEST_KEY" ]; then
-            printf '%s\n' "stable app manifest object key must be $STABLE_APP_MANIFEST_KEY" >&2
-            exit 1
-          fi
-          aws s3api put-object \
-            --bucket "$R2_BUCKET" \
-            --key "$object_key" \
-            --body "$local_path" \
-            --endpoint-url "$R2_ENDPOINT" \
-            --content-type application/json \
-            > /dev/null
-
-      - name: Publish stable installer
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/pv-app-publication-stage"
-          local_path=$(jq -e -r '.stable_installer.local_path' publication-plan.json)
-          object_key=$(jq -e -r '.stable_installer.object_key' publication-plan.json)
-          if [ "$object_key" != "$STABLE_INSTALLER_KEY" ]; then
-            printf '%s\n' "stable installer object key must be $STABLE_INSTALLER_KEY" >&2
-            exit 1
-          fi
-          aws s3api put-object \
-            --bucket "$R2_BUCKET" \
-            --key "$object_key" \
-            --body "$local_path" \
-            --endpoint-url "$R2_ENDPOINT" \
-            --content-type text/x-shellscript \
-            > /dev/null
-
-      - name: Verify published app entrypoints
-        shell: bash
-        run: |
-          set -euo pipefail
-          stage="$RUNNER_TEMP/pv-app-publication-stage"
-          for entrypoint in pv-app-manifest.json install.sh; do
-            published="$RUNNER_TEMP/published-$entrypoint"
-            curl --fail --location --silent --show-error \
-              --retry 3 --retry-delay 2 --retry-all-errors \
-              --output "$published" "${R2_PUBLIC_BASE_URL%/}/$entrypoint"
-            if ! cmp -s "$stage/$entrypoint" "$published"; then
-              printf '%s\n' "published $entrypoint differs from this release; inspect the public endpoint and publication plan before retrying" >&2
-              exit 1
-            fi
-          done
-          version=$(jq -er '.version' "$stage/pv-app-manifest.json")
-          {
-            printf 'Published PV %s\n\n' "$version"
-            printf -- '- App manifest: %s/pv-app-manifest.json\n' "${R2_PUBLIC_BASE_URL%/}"
-            printf -- '- Installer: %s/install.sh\n' "${R2_PUBLIC_BASE_URL%/}"
-            printf -- '- Both public entrypoints match the validated publication plan.\n'
-          } >>"${GITHUB_STEP_SUMMARY:?}"
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.PV_MAIN_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PV_MAIN_SECRET_ACCESS_KEY }}
+          PUBLISHED_AT: ${{ needs.prepare.outputs.published_at }}
+          SOURCE_SHA256: ${{ needs.prepare.outputs.source_sha256 }}
+        run: bash scripts/release/publish-app.sh

@@ -1,0 +1,9 @@
+---
+source: crates/pv-release/tests/it/app_publication.rs
+expression: "(single.rejection(None)?, single.rejection(Some(&older))?,\nchanged.rejection(Some(&current))?,)"
+---
+(
+    "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `targets`: missing app and helper for darwin-amd64\n",
+    "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `targets`: missing app and helper for darwin-amd64\n",
+    "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: app or helper changes require a new app version\n",
+)

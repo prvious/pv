@@ -18,7 +18,7 @@ tool=<checksum-tool> target=<download> sha=<arm64-sha256>
 tool=<checksum-tool> target=<download> sha=<helper-sha256>
 
 pv:
-setup --yes
+setup --yes --channel stable
 
 machine=aarch64 libc=glibc 2.100
 checksum_tools=["tool=sha256sum", "tool=sha256sum"]
@@ -36,7 +36,7 @@ tool=<checksum-tool> target=<download> sha=<arm64-sha256>
 tool=<checksum-tool> target=<download> sha=<helper-sha256>
 
 pv:
-setup --yes
+setup --yes --channel stable
 
 machine=arm64 libc=glibc 3.0
 checksum_tools=["tool=sha256sum", "tool=sha256sum"]
@@ -54,4 +54,4 @@ tool=<checksum-tool> target=<download> sha=<arm64-sha256>
 tool=<checksum-tool> target=<download> sha=<helper-sha256>
 
 pv:
-setup --yes
+setup --yes --channel stable

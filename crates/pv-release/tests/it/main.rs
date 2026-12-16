@@ -14,7 +14,7 @@ mod recipe_metadata;
 mod record_writer;
 mod release_records;
 mod smoke;
-mod workflow_defaults;
+mod storage;
 
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;

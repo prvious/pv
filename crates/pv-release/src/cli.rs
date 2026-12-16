@@ -28,6 +28,14 @@ enum Command {
     GenerateManifest(ManifestRequest),
     GenerateAppManifest(AppOutput),
     GenerateAppInstaller(AppOutput),
+    GenerateChannelInstaller {
+        #[arg(long)]
+        beta: Utf8PathBuf,
+        #[arg(long)]
+        stable: Option<Utf8PathBuf>,
+        #[arg(long)]
+        output: Utf8PathBuf,
+    },
     StagePublication(PublicationRequest),
     ValidateResourceCandidate {
         #[arg(long)]
@@ -73,6 +81,12 @@ pub fn run() -> anyhow::Result<()> {
             .with_context(|| format!("failed to generate manifest at `{}`", request.output)),
         Command::GenerateAppManifest(output) => output.write_manifest().map_err(Into::into),
         Command::GenerateAppInstaller(output) => output.write_installer().map_err(Into::into),
+        Command::GenerateChannelInstaller {
+            beta,
+            stable,
+            output,
+        } => crate::app::write_channel_installer(&beta, stable.as_deref(), &output)
+            .map_err(Into::into),
         Command::StagePublication(request) => crate::publication::prepare_publication(&request)
             .context("failed to stage resource publication"),
         Command::ValidateResourceCandidate {

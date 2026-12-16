@@ -14,7 +14,6 @@ pub(super) fn app_record(
 ) -> Value {
     json!({
         "schema_version": 2,
-        "channel": "stable",
         "version": version,
         "minimum_pv_version": "0.1.0",
         "published_at": "2026-06-13T15:00:00Z",
