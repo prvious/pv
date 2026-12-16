@@ -1,4 +1,7 @@
-use mysql_dump::{Frame, Patch, TableError, scan, table_database_references, write_patched};
+use mysql_dump::{
+    Frame, Patch, TableError, alter_table_database_references, scan, table_database_references,
+    write_patched,
+};
 
 #[test]
 fn table_and_foreign_key_qualifiers_have_verified_byte_spans()
@@ -61,11 +64,56 @@ fn unquoted_and_escaped_database_identifiers_are_verified() -> Result<(), Box<dy
 }
 
 #[test]
-fn temporary_table_uses_the_same_option_policy() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "CREATE TEMPORARY TABLE `admin`.`scratch` (id INT) ENGINE=InnoDB;";
-    let references = table_database_references(source)?;
-    assert_eq!(references.len(), 1);
-    assert_eq!(references[0].name, "admin");
+fn table_forms_dumps_write_are_supported() -> Result<(), Box<dyn std::error::Error>> {
+    for source in [
+        "CREATE TEMPORARY TABLE `admin`.`scratch` (id INT) ENGINE=InnoDB;",
+        // Sakila and mysqldump put version-gated column options in comments.
+        "CREATE TABLE `admin`.`address` (id INT, /*!50705 location GEOMETRY NOT NULL,*/ phone VARCHAR(20));",
+        "CREATE TABLE `admin`.`t` (`id` bigint unsigned NOT NULL AUTO_INCREMENT /*!80023 INVISIBLE */, PRIMARY KEY (`id`));",
+    ] {
+        let references = table_database_references(source)?;
+        assert_eq!(references.len(), 1, "{source}");
+        assert_eq!(references[0].name, "admin", "{source}");
+        assert_eq!(source.get(references[0].span.clone()), Some("`admin`"));
+    }
+    Ok(())
+}
+
+#[test]
+fn table_changes_phpmyadmin_writes_are_supported() -> Result<(), Box<dyn std::error::Error>> {
+    for (source, databases) in [
+        (
+            "ALTER TABLE `admin`.`wp_posts` ADD PRIMARY KEY (`ID`), ADD KEY `post_name` (`post_name`(191)), ADD FULLTEXT KEY `f` (`post_content`);",
+            &["admin"][..],
+        ),
+        (
+            "ALTER TABLE `wp_posts` MODIFY `ID` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=5;",
+            &[],
+        ),
+        (
+            "ALTER TABLE `orders` ADD CONSTRAINT `fk` FOREIGN KEY (`user_id`) REFERENCES `other`.`users` (`id`) ON DELETE CASCADE;",
+            &["other"],
+        ),
+        (
+            "ALTER TABLE staff DROP FOREIGN KEY fk_store, DROP FOREIGN KEY fk_address;",
+            &[],
+        ),
+    ] {
+        let references = alter_table_database_references(source)?;
+        let names = references
+            .iter()
+            .map(|reference| reference.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, databases, "{source}");
+    }
+    for source in [
+        "ALTER TABLE users RENAME TO other.users;",
+        "ALTER TABLE users ENGINE=FEDERATED;",
+        "ALTER TABLE users DISCARD TABLESPACE;",
+        "ALTER TABLE users MODIFY c TEXT DEFAULT (LOAD_FILE('/etc/passwd'));",
+    ] {
+        assert!(alter_table_database_references(source).is_err(), "{source}");
+    }
     Ok(())
 }
 

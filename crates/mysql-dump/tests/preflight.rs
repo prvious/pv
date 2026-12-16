@@ -181,6 +181,51 @@ fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error
 }
 
 #[test]
+fn exporter_quirks_are_preflighted() -> Result<(), Box<dyn std::error::Error>> {
+    // MariaDB's sandbox and `/*M!` lines, phpMyAdmin's autocommit and index
+    // section, a one-character delimiter, and BLOB bytes as mysqldump writes
+    // them without --hex-blob.
+    let source = b"/*M!999999\\- enable the sandbox mode */ \n\
+/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */;\n\
+SET AUTOCOMMIT = 0;\n\
+CREATE DATABASE admin CHAR SET utf8mb4;\n\
+USE admin;\n\
+CREATE TABLE t (id INT, b BLOB);\n\
+INSERT INTO t VALUES (1,_binary '\xff\xfe\\'');\n\
+UPDATE t SET b = _binary '\xc3' WHERE id = 1;\n\
+ALTER TABLE t ADD PRIMARY KEY (id), ADD KEY k (b(10));\n\
+DELIMITER $\n\
+/*!50003 SET @saved_sql_mode = @@sql_mode */ $\n\
+DELIMITER ;\n";
+    let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
+    let plan = preflight_dump(
+        Cursor::new(source),
+        &mut Cursor::new(source),
+        &targets,
+        None,
+    )?;
+    let mut output = Vec::new();
+    write_transformed(Cursor::new(source), &mut output, plan.edits)?;
+    let contains = |needle: &[u8]| output.windows(needle.len()).any(|window| window == needle);
+    assert!(contains(b"USE project_admin;"));
+    assert!(contains(b"_binary '\xff\xfe\\''"));
+    assert!(contains(b"_binary '\xc3'"));
+    assert!(!contains(b"NOTE_VERBOSITY"));
+    // Outside a string or comment, a raw byte could be SQL.
+    let source = b"USE admin;\nUPDATE t SET b\xff = 1;\n";
+    assert!(matches!(
+        preflight_dump(
+            Cursor::new(source),
+            &mut Cursor::new(source),
+            &targets,
+            None
+        ),
+        Err(PreflightError::InvalidUtf8 { .. })
+    ));
+    Ok(())
+}
+
+#[test]
 fn object_drops_are_rewritten_to_their_mapped_database() -> Result<(), Box<dyn std::error::Error>> {
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     for (source, expected) in [

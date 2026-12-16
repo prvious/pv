@@ -9,6 +9,12 @@ fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Er
     for source in [
         "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;",
         "SET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN;",
+        "SET AUTOCOMMIT = 0;",
+        "SET @@default_storage_engine = 'MyISAM';",
+        "SET SESSION sql_mode = 'IGNORE_SPACE,PIPES_AS_CONCAT,REAL_AS_FLOAT';",
+        // HeidiSQL restores with a fallback for a variable it never saved.
+        "/*!40101 SET SQL_MODE=IFNULL(@OLD_SQL_MODE, '') */;",
+        "/*!40014 SET FOREIGN_KEY_CHECKS=IF(@OLD_FOREIGN_KEY_CHECKS IS NULL, 1, @OLD_FOREIGN_KEY_CHECKS) */;",
         "/*!50503 SET NAMES utf8mb4 */;",
         "/*!40103 SET TIME_ZONE='+00:00' */;",
         "/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;",
@@ -42,6 +48,17 @@ fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Er
             "{source}"
         );
     }
+    // MySQL 8 rejects modes 5.7 dumps set around their routines; drop them.
+    let source = "/*!50003 SET sql_mode = 'ONLY_FULL_GROUP_BY,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION' */ ;";
+    let start = source.find('\'').unwrap_or_default();
+    let end = source.rfind('\'').unwrap_or_default() + 1;
+    assert_eq!(
+        session_setup(source)?,
+        Some(SessionSetup::Rewrite(vec![(
+            start..end,
+            "'ONLY_FULL_GROUP_BY,NO_ENGINE_SUBSTITUTION'".to_owned()
+        )]))
+    );
     assert_eq!(session_setup("CREATE TABLE users (id int);")?, None);
     Ok(())
 }
@@ -74,6 +91,9 @@ fn server_scope_and_unsafe_expressions_fail_preflight() {
         "SET character_set_client='gbk';",
         "SET @old_mode=@@time_zone, sql_mode=@old_mode;",
         "SET @@GLOBAL.GTID_PURGED='uuid:1-9', foreign_key_checks=0;",
+        "SET sql_mode='ORACLE';",
+        "SET @@default_storage_engine = 'FEDERATED';",
+        "SET SQL_MODE=IFNULL(@OLD_SQL_MODE, 'ANSI_QUOTES');",
     ] {
         assert!(
             matches!(session_setup(source), Err(SessionError::UnsafeSetup)),

@@ -1,4 +1,4 @@
-use mysql_dump::{Frame, RoutingAction, RoutingError, routing_reference, scan};
+use mysql_dump::{Frame, RoutingAction, routing_reference, scan};
 
 #[test]
 fn routing_names_have_verified_source_spans() -> Result<(), Box<dyn std::error::Error>> {
@@ -9,6 +9,19 @@ fn routing_names_have_verified_source_spans() -> Result<(), Box<dyn std::error::
             RoutingAction::Create,
             "Mixed-Name",
             "`Mixed-Name`",
+        ),
+        // Sakila, MySQL's own sample database, starts with these.
+        (
+            "CREATE SCHEMA sakila;",
+            RoutingAction::Create,
+            "sakila",
+            "sakila",
+        ),
+        (
+            "DROP SCHEMA IF EXISTS sakila;",
+            RoutingAction::Drop,
+            "sakila",
+            "sakila",
         ),
         (
             "ALTER DATABASE `analytics` DEFAULT CHARACTER SET utf8mb4;",
@@ -48,11 +61,19 @@ fn generated_create_database_options_are_routing_only() -> Result<(), Box<dyn st
         assert_eq!(&source[reference.span], quoted);
     }
 
-    let source = "CREATE DATABASE `admin` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT ENCRYPTION='N';";
-    assert!(matches!(
-        routing_reference(source),
-        Err(RoutingError::UnsupportedSyntax { .. })
-    ));
+    // MySQL's world sample writes options the parser cannot read. Preflight
+    // omits the statement, so only its name matters.
+    for source in [
+        "CREATE DATABASE `admin` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT ENCRYPTION='N';",
+        "CREATE DATABASE admin CHAR SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;",
+        "CREATE SCHEMA IF NOT EXISTS `admin` DEFAULT CHARACTER SET latin1 ;",
+    ] {
+        let Some(reference) = routing_reference(source)? else {
+            return Err("expected database marker".into());
+        };
+        assert_eq!(reference.action, RoutingAction::Create, "{source}");
+        assert_eq!(reference.name, "admin", "{source}");
+    }
     Ok(())
 }
 

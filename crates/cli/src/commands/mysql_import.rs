@@ -99,6 +99,11 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     if !state::fs::path_is_file(&input)? {
         return Err(fail("dump must be a regular file"));
     }
+    if let Some(format) = compressed_format(&input)? {
+        return Err(fail(format!(
+            "dump is a {format} file; decompress it and import the .sql file"
+        )));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -351,6 +356,23 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             Err(error)
         }
     }
+}
+
+/// The compression format a file starts with, if any. A compressed dump would
+/// otherwise fail preflight with a confusing syntax error.
+fn compressed_format(path: &Utf8Path) -> ExecuteResult<Option<&'static str>> {
+    let mut magic = Vec::with_capacity(6);
+    open_required(path)?.take(6).read_to_end(&mut magic)?;
+    Ok([
+        (&b"\x1f\x8b"[..], "gzip"),
+        (b"PK\x03\x04", "zip"),
+        (b"BZh", "bzip2"),
+        (b"\xfd7zXZ\x00", "xz"),
+        (b"\x28\xb5\x2f\xfd", "zstd"),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| magic.starts_with(prefix))
+    .map(|(_, format)| format))
 }
 
 /// Name the failing statement by line, with a hint where a flag fixes it.

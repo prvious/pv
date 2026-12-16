@@ -1,4 +1,4 @@
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use thiserror::Error;
@@ -7,6 +7,7 @@ use crate::policy::validate_statement_effects;
 use crate::reference::{StatementReferences, statement_references};
 
 const MAX_PREFIX_BYTES: u64 = 64 * 1024;
+const VALUE_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum InsertError {
@@ -78,30 +79,24 @@ fn identifier_byte(byte: u8) -> bool {
 
 struct ValueReader<R: Read> {
     input: BufReader<R>,
-    pending: Option<u8>,
 }
 
 impl<R: Read> ValueReader<R> {
     fn new(input: R) -> Self {
         Self {
-            input: BufReader::new(input),
-            pending: None,
+            input: BufReader::with_capacity(VALUE_BUFFER_BYTES, input),
         }
     }
 
     fn peek(&mut self) -> Result<Option<u8>, InsertError> {
-        if self.pending.is_none() {
-            let mut byte = [0];
-            if self.input.read(&mut byte)? != 0 {
-                self.pending = Some(byte[0]);
-            }
-        }
-        Ok(self.pending)
+        Ok(self.input.fill_buf()?.first().copied())
     }
 
     fn next(&mut self) -> Result<Option<u8>, InsertError> {
         let value = self.peek()?;
-        self.pending = None;
+        if value.is_some() {
+            self.input.consume(1);
+        }
         Ok(value)
     }
 
@@ -163,6 +158,13 @@ impl<R: Read> ValueReader<R> {
 
     fn quoted(&mut self, quote: u8) -> Result<(), InsertError> {
         loop {
+            // Most of a dump is string data, so skip ordinary bytes in bulk.
+            let buffer = self.input.fill_buf()?;
+            let ordinary = buffer
+                .iter()
+                .position(|byte| *byte == quote || *byte == b'\\' || *byte == 0)
+                .unwrap_or(buffer.len());
+            self.input.consume(ordinary);
             match self.next()? {
                 Some(b'\\') => {
                     self.next()?.ok_or(InsertError::Unsupported)?;
