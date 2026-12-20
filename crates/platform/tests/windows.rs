@@ -9,7 +9,7 @@ use platform::clock::{self, Limit};
 use platform::hooks::{
     HookCommandContext, HookError, HookOutput, capture_environment, login_shell, run_commands,
 };
-use platform::windows::{Job, admin, pipe, powershell, registration};
+use platform::windows::{Job, admin, pipe, powershell, registration, shell};
 use platform::{inspect_process_identity, inspect_process_start_identity};
 use socket2::{Domain, SockAddr, Socket, Type};
 use state::testing::initialized_home;
@@ -229,15 +229,22 @@ async fn git_bash_activates_interactive_directory_hooks_before_capture() -> Resu
     let (_directory, paths) = initialized_home()?;
     let project = paths.home().join("Client Café");
     fs_err::create_dir(&project)?;
+    let home = paths.home().join("Git home");
+    fs_err::create_dir(&home)?;
     fs_err::write(
-        paths.home().join(".bash_profile"),
+        home.join(".bash_profile"),
         r#"
 [[ $- == *i* ]] || return
 cd() { builtin cd "$@" && export PROJECT_AT_CAPTURE="$(basename "$PWD")"; }
 "#,
     )?;
-    let bash =
-        tokio::task::spawn_blocking(|| platform::windows::shell::discover(Some("bash"))).await??;
+    let mut bash = tokio::task::spawn_blocking(|| shell::discover(Some("bash"))).await??;
+    bash.path = home.join(".bash_profile");
+    shell::Integration {
+        profiles: vec![bash.clone()],
+        added_path: false,
+    }
+    .save(&paths)?;
     let shutdown = CancellationToken::new();
     let environment = capture_environment(
         bash.executable.as_std_path(),
