@@ -1,11 +1,13 @@
 //! Project hook environment capture and foreground/background command execution.
 
-use crate::clock::Limit;
+use crate::clock::{self, Limit};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader, copy, sink};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use camino::Utf8Path;
@@ -171,6 +173,100 @@ pub async fn run_commands(
         finish_cleanup(result, cleanup, shutdown.is_cancelled())?;
     }
     Ok(())
+}
+
+const STDERR_TAIL_LENGTH: usize = 2048;
+
+async fn capture(
+    command: Command,
+    shutdown: &CancellationToken,
+) -> Result<HookEnvironment, HookError> {
+    let mut process =
+        HookProcess::spawn(command).map_err(|error| environment_error(error.to_string(), &[]))?;
+    let mut stdout = BufReader::new(process.take_stdout().ok_or_else(missing_output)?);
+    let mut stderr = process.take_stderr().ok_or_else(missing_output)?;
+    let mut stderr_bytes = Vec::new();
+    let result = {
+        let capture = async {
+            let entries = native::read_environment_entries(&mut stdout).await?;
+            // Drain exit-time output, but a background job can keep stdout open past shell exit.
+            let mut discard = sink();
+            let status = tokio::select! {
+                status = process.wait() => status?,
+                drained = copy(&mut stdout, &mut discard) => {
+                    drained?;
+                    process.wait().await?
+                }
+            };
+            Ok::<_, io::Error>((status, entries))
+        };
+        let wait = async {
+            tokio::pin!(capture);
+            tokio::select! {
+                biased;
+                result = read_stderr_tail(&mut stderr, &mut stderr_bytes) => {
+                    result?;
+                    capture.await
+                }
+                result = &mut capture => result,
+            }
+        };
+        tokio::select! {
+            result = clock::timeout(&CAPTURE_TIMEOUT, wait) => match result {
+                Ok(result) => result.map_err(HookError::Io),
+                Err(_) => Err(environment_error(
+                    format!("timed out after {} seconds", CAPTURE_TIMEOUT.duration().as_secs()),
+                    &[],
+                )),
+            },
+            () = shutdown.cancelled() => Err(HookError::Interrupted),
+        }
+    };
+    let cleanup = process.stop().await;
+    let result = match result {
+        Ok((status, _)) if !status.success() => {
+            Err(environment_error(status.to_string(), &stderr_bytes))
+        }
+        Ok((_, entries)) => entries
+            .and_then(|entries| native::parse_environment(&entries))
+            .map_err(|reason| environment_error(reason, &stderr_bytes)),
+        Err(HookError::Interrupted) => Err(HookError::Interrupted),
+        Err(HookError::Environment { reason, .. }) => Err(environment_error(reason, &stderr_bytes)),
+        Err(error) => Err(environment_error(error.to_string(), &stderr_bytes)),
+    };
+    finish_cleanup(result, cleanup, shutdown.is_cancelled())
+}
+
+fn missing_output() -> io::Error {
+    io::Error::other("hook environment capture output was not piped")
+}
+
+async fn read_stderr_tail(
+    output: &mut (impl AsyncRead + Unpin),
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut buffer = [0; 8192];
+    loop {
+        let length = output.read(&mut buffer).await?;
+        if length == 0 {
+            return Ok(());
+        }
+        bytes.extend_from_slice(&buffer[..length]);
+        bytes.drain(..bytes.len().saturating_sub(STDERR_TAIL_LENGTH));
+    }
+}
+
+fn environment_error(reason: impl Into<String>, stderr: &[u8]) -> HookError {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    HookError::Environment {
+        reason: reason.into(),
+        stderr: if stderr.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr}")
+        },
+    }
 }
 
 fn finish_cleanup<T>(

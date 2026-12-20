@@ -7,7 +7,7 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use process_wrap::tokio::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
-use tokio::process::{ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdout, Command};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::clock::{self, Limit};
@@ -31,6 +31,10 @@ impl Job {
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.0.stdout().take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.0.stderr().take()
     }
 
     /// Observe the leader separately so a background descendant cannot keep a hook alive.

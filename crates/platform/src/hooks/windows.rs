@@ -6,12 +6,11 @@ use std::process::Stdio;
 
 use camino::Utf8Path;
 use data_encoding::BASE64;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use super::{CAPTURE_TIMEOUT, HookEnvironment, HookError, finish_cleanup};
-use crate::clock;
+use super::{HookEnvironment, HookError, capture};
 pub(super) use crate::windows::Job as HookProcess;
 use crate::windows::powershell;
 
@@ -30,18 +29,13 @@ fn encoded(script: &str) -> String {
 
 pub(super) fn interpreter(script: &str) -> io::Result<Command> {
     let mut command = Command::new(powershell()?);
-    // Keep the command a single script even when it contains quotes, newlines or Unicode.
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\n{script}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
-    );
-    command
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-        ])
-        .arg(encoded(&script));
+    // Parse the user's script independently. PowerShell requires declarations
+    // such as "using namespace" to precede even an error preference assignment.
+    let script = encoded(&format!(
+        "{script}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
+    ));
+    command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("$ErrorActionPreference = 'Stop'\n& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{script}'))))"));
     Ok(command)
 }
 
@@ -54,13 +48,6 @@ $json = ConvertTo-Json -Compress -InputObject ([Environment]::GetEnvironmentVari
 [Console]::WriteLine()
 [Console]::WriteLine('__PV_ENVIRONMENT__' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
 "#;
-
-fn capture_error(reason: &str) -> HookError {
-    HookError::Environment {
-        reason: reason.to_owned(),
-        stderr: String::new(),
-    }
-}
 
 pub async fn capture_environment(
     shell: &Path,
@@ -79,44 +66,36 @@ pub async fn capture_environment(
         .current_dir(home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut process = HookProcess::spawn(command)?;
-    let stdout = process
-        .take_stdout()
-        .ok_or_else(|| capture_error("missing shell output"))?;
-    let capture = async {
-        // Ignore profile banners. Never include captured output in errors or logs.
-        let mut output = BufReader::new(stdout.take(4 * 1024 * 1024)).split(b'\n');
-        let bytes = loop {
-            let line = output
-                .next_segment()
-                .await?
-                .ok_or_else(|| capture_error("missing shell environment"))?;
-            if let Some(data) = line.strip_prefix(MARKER.as_bytes()) {
-                break BASE64
-                    .decode(data.trim_ascii_end())
-                    .map_err(|_| capture_error("invalid shell environment"))?;
-            }
+        .stderr(Stdio::piped());
+    capture(command, shutdown).await
+}
+
+pub(super) async fn read_environment_entries(
+    output: &mut (impl AsyncBufRead + Unpin),
+) -> io::Result<Result<Vec<u8>, &'static str>> {
+    // Ignore profile banners. Never include captured output in errors or logs.
+    let mut lines = output.take(4 * 1024 * 1024).split(b'\n');
+    while let Some(line) = lines.next_segment().await? {
+        if let Some(data) = line.strip_prefix(MARKER.as_bytes()) {
+            return Ok(BASE64
+                .decode(data.trim_ascii_end())
+                .map_err(|_| "invalid shell environment"));
+        }
+    }
+    Ok(Err("missing shell environment"))
+}
+
+pub(super) fn parse_environment(bytes: &[u8]) -> Result<HookEnvironment, &'static str> {
+    let mut values = BTreeMap::new();
+    let json: BTreeMap<String, String> =
+        serde_json::from_slice(bytes).map_err(|_| "invalid shell environment")?;
+    for (name, value) in json {
+        let name = if name.eq_ignore_ascii_case("PATH") {
+            "PATH".to_owned()
+        } else {
+            name
         };
-        let mut values = BTreeMap::new();
-        let json: BTreeMap<String, String> = serde_json::from_slice(&bytes)
-            .map_err(|_| capture_error("invalid shell environment"))?;
-        for (name, value) in json {
-            let name = if name.eq_ignore_ascii_case("PATH") {
-                "PATH".to_owned()
-            } else {
-                name
-            };
-            values.insert(OsString::from(name), OsString::from(value));
-        }
-        if !process.wait().await?.success() {
-            return Err(capture_error("shell environment capture failed"));
-        }
-        Ok(HookEnvironment { values })
-    };
-    let result = tokio::select! {
-        result = clock::timeout(&CAPTURE_TIMEOUT, capture) => result.unwrap_or_else(|_| Err(capture_error("shell timed out"))),
-        () = shutdown.cancelled() => Err(HookError::Interrupted),
-    };
-    finish_cleanup(result, process.stop().await, shutdown.is_cancelled())
+        values.insert(OsString::from(name), OsString::from(value));
+    }
+    Ok(HookEnvironment { values })
 }

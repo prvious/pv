@@ -26,7 +26,7 @@ async fn powershell_runs_multiline_steps_in_fresh_processes_and_stops_on_failure
       &HookCommandContext { paths: &paths, project_path: &project, source_path: Some(paths.home()), environment: &environment, output: HookOutput::Log(&log) },
       "setup",
       &[
-        "$env:PV_TEST_STEP = 'tête'\n[IO.File]::WriteAllText((Join-Path $PWD 'first'), $env:PV_TEST_STEP)".into(),
+        "using namespace System.IO\n$env:PV_TEST_STEP = 'tête'\n[File]::WriteAllText((Join-Path $PWD 'first'), $env:PV_TEST_STEP)".into(),
         "if ($env:PV_TEST_STEP) { exit 1 }\n[IO.File]::WriteAllText((Join-Path $PWD 'second'), $env:PV_SOURCE_PATH)".into(),
         "exit 23".into(),
         "New-Item should-not-run".into(),
