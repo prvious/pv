@@ -9,7 +9,7 @@ on:
         default: "0.2.6"
         type: string
       app_platforms:
-        description: "Comma-separated app platforms to release; default is the Apple Silicon preview lane"
+        description: "Comma-separated app platforms to release; windows-amd64 is build-only during development"
         required: true
         default: "darwin-arm64"
         type: string
@@ -89,6 +89,12 @@ jobs:
           for platform in "${requested_platforms[@]}"; do
             case "$platform" in
               darwin-arm64|darwin-amd64|linux-amd64|linux-arm64) ;;
+              windows-amd64)
+                if [ "$PUBLISH" = true ] || [ "$HELPER_ONLY" = true ]; then
+                  printf '%s\n' "Windows candidates require a build-only app release with its matching helper" >&2
+                  exit 1
+                fi
+                ;;
               "")
                 printf '%s\n' "app_platforms entries must be non-empty" >&2
                 exit 1
@@ -181,7 +187,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [darwin-arm64, darwin-amd64, linux-amd64, linux-arm64]
+        platform: [darwin-arm64, darwin-amd64, linux-amd64, linux-arm64, windows-amd64]
         include:
           - platform: darwin-arm64
             runner: macos-15
@@ -195,6 +201,9 @@ jobs:
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
+          - platform: windows-amd64
+            runner: windows-2025
+            rust_target: x86_64-pc-windows-msvc
 
     steps:
       - name: Checkout
@@ -214,8 +223,39 @@ jobs:
         run: |
           docker build -f scripts/linux/builder.Dockerfile --build-arg BUILDER_UID="$(id -u)" -t pv-linux-builder .
 
+      - name: Build the native Windows ZIP and update assets
+        if: ${{ runner.os == 'Windows' && contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
+        env:
+          PV_DEFAULT_APP_UPDATE_MANIFEST_URL: ${{ vars.R2_PUBLIC_BASE_URL }}/pv-app-manifest.json
+          PV_DEFAULT_ARTIFACT_MANIFEST_URL: ${{ vars.R2_PUBLIC_BASE_URL }}/manifest.json
+          PV_APP_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}
+          PV_HELPER_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-helper-${{ needs.prepare-release.outputs.helper_version }}-${{ matrix.platform }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+        shell: powershell
+        run: |
+          cargo build --locked --release -p pv -p pv-privileged-helper
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $output = Join-Path $env:RUNNER_TEMP 'windows-bundle'
+          ./scripts/release/package-windows.ps1 -BinaryDirectory target/release -OutputDirectory $output -BaseUrl $env:R2_PUBLIC_BASE_URL
+          $directory = Split-Path -Parent $env:PV_APP_BINARY
+          [void][IO.Directory]::CreateDirectory($directory)
+          Copy-Item -LiteralPath target/release/pv.exe -Destination $env:PV_APP_BINARY
+          Copy-Item -LiteralPath target/release/pv-helper.exe -Destination $env:PV_HELPER_BINARY
+          ./scripts/ci/windows-installation.ps1 -BundleDirectory $output
+
+      - name: Upload the Windows download and installer
+        if: ${{ runner.os == 'Windows' && contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pv-app-release-build-windows-zip-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/windows-bundle/*.zip
+            ${{ runner.temp }}/windows-bundle/*.zip.sha256
+            ${{ runner.temp }}/windows-bundle/install.ps1
+          if-no-files-found: error
+
       - name: Build app and privileged helper binaries
-        if: ${{ contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
+        if: ${{ runner.os != 'Windows' && contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
         env:
           PV_DEFAULT_APP_UPDATE_MANIFEST_URL: ${{ vars.R2_PUBLIC_BASE_URL }}/pv-app-manifest.json
           PV_DEFAULT_ARTIFACT_MANIFEST_URL: ${{ vars.R2_PUBLIC_BASE_URL }}/manifest.json
@@ -376,6 +416,7 @@ jobs:
           fi
 
       - name: Write app release record
+        shell: bash
         if: ${{ contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
         env:
           PV_APP_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}
@@ -488,15 +529,33 @@ jobs:
             cp "$record_source" "$stage/pv/records/$PV_APP_VERSION/pv-$platform.json"
           done
 
+          case ",$PV_APP_PLATFORMS," in
+            *,windows-amd64,*)
+              zip="pv-$PV_APP_VERSION-windows-amd64.zip"
+              (cd "$download_dir" && shasum -a 256 -c "$zip.sha256")
+              record="$stage/pv/records/$PV_APP_VERSION/pv-windows-amd64.json"
+              unzip -p "$download_dir/$zip" pv-helper.json | jq -e --slurpfile record "$record" '
+                .version == $record[0].version and .sha256 == $record[0].sha256 and
+                .size == $record[0].size and .helper_size == $record[0].helper.size and
+                .helper.version == $record[0].helper.version and
+                .helper.protocol_version == $record[0].helper.protocol_version and
+                .helper.sha256 == $record[0].helper.sha256'
+              cp "$download_dir/$zip" "$download_dir/$zip.sha256" "$stage/pv/$PV_APP_VERSION/"
+              cp "$download_dir/install.ps1" "$stage/install.ps1"
+              ;;
+          esac
+
           cargo run --locked -p pv-release -- generate-app-manifest \
             --records "$stage/pv/records/$PV_APP_VERSION" \
             --output "$stage/pv-app-manifest.json" \
             --base-url "$R2_PUBLIC_BASE_URL"
-          cargo run --locked -p pv-release -- generate-app-installer \
-            --records "$stage/pv/records/$PV_APP_VERSION" \
-            --output "$stage/install.sh" \
-            --base-url "$R2_PUBLIC_BASE_URL"
-          chmod 755 "$stage/install.sh"
+          if [ "$PV_APP_PLATFORMS" != windows-amd64 ]; then
+            cargo run --locked -p pv-release -- generate-app-installer \
+              --records "$stage/pv/records/$PV_APP_VERSION" \
+              --output "$stage/install.sh" \
+              --base-url "$R2_PUBLIC_BASE_URL"
+            chmod 755 "$stage/install.sh"
+          fi
 
       - name: Upload app release handoff artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -506,7 +565,7 @@ jobs:
             ${{ runner.temp }}/pv-app-release-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-*
             ${{ runner.temp }}/pv-app-release-stage/pv/records/${{ needs.prepare-release.outputs.version }}/*.json
             ${{ runner.temp }}/pv-app-release-stage/pv-app-manifest.json
-            ${{ runner.temp }}/pv-app-release-stage/install.sh
+            ${{ runner.temp }}/pv-app-release-stage/install.*
           if-no-files-found: error
 
   publish:

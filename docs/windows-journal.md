@@ -384,3 +384,19 @@ One more implicit input surfaced in review. The last uninstall subprocess
 inherits the directory where the user typed the command. A cleanup library
 that resolves a system executable by name can therefore execute project
 code. Audit this assumption at process boundaries, including dependencies.
+
+### The ZIP hides the cost of launchers
+
+The first optimized app was 27,878,912 bytes. Including the helper, the
+download compressed to about 12 MiB. The two installed copies for PHP and
+Composer still add about 53 MiB per retained release. Before introducing
+a separate launcher binary, measure this again after several upgrades with
+workers holding an old release open. That is where extra copies could turn
+into a recurring cost.
+
+The installer and updater consume different shapes of the same build.
+Packaging the ZIP independently would make it possible to reinstall the
+same version and get different bytes. A rehearsal of the release tooling
+produced matching app and helper hashes and sizes in both sets of metadata.
+The next useful check is a two-version upgrade with rollback while an older
+worker still runs. It needs a second candidate and an isolated update feed.
