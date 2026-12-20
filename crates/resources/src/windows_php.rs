@@ -87,26 +87,69 @@ fn trusted_root(pem: &str) -> io::Result<Option<String>> {
     Ok(None)
 }
 
+fn trusted_local_root(path: &Utf8Path) -> state::Result<Option<String>> {
+    let Some(pem) = fs::read_optional_to_string(path)? else {
+        return Ok(None);
+    };
+    trusted_root(&pem).map_err(|source| StateError::Filesystem {
+        path: path.to_owned(),
+        source,
+    })
+}
+
 pub fn ca_bundle(paths: &PvPaths) -> Utf8PathBuf {
     paths.config().join("php/cacert.pem")
 }
 
-/// Keep the file name stable so active workers see trust removal on new connections.
+/// Publish a consistent default for new clients. Long-lived workers also need restarting.
 pub fn refresh_ca_bundle(paths: &PvPaths) -> state::Result<()> {
+    // Serialize the store lookup with publication. Otherwise a PHP launch
+    // can restore a stale copy just after ca:untrust removed it.
+    let path = paths.config().join("php/ca.lock");
+    let lock = fs::open_private_append_file(&path)?;
+    lock.lock()
+        .map_err(|source| StateError::Filesystem { path, source })?;
     let Some(mut roots) = fs::read_optional_to_string(&paths.config().join("php/public.pem"))?
     else {
         return Ok(());
     };
-    if let Some(pem) = fs::read_optional_to_string(&paths.ca_certificate())?
-        && let Some(local) = trusted_root(&pem).map_err(|source| StateError::Filesystem {
-            path: paths.ca_certificate(),
-            source,
-        })?
-    {
-        roots.push('\n');
-        roots.push_str(&local);
+    match trusted_local_root(&paths.ca_certificate()) {
+        Ok(Some(pem)) => {
+            roots.push('\n');
+            roots.push_str(&pem);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            // Failure to prove trust must not leave a previously trusted root in use.
+            update(&ca_bundle(paths), &roots)?;
+            return Err(error);
+        }
     }
     update(&ca_bundle(paths), &roots)
+}
+
+/// Composer checks the PHP configuration unless COMPOSER_CAFILE overrides it.
+pub fn has_custom_ca(paths: &PvPaths, track: &str) -> state::Result<bool> {
+    let defaults = crate::php_track_defaults(paths, track)?;
+    let additional = fs::read_dir_paths(&defaults.conf_dir)?;
+    for file in std::iter::once(defaults.php_ini).chain(additional) {
+        if file
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"))
+            && fs::path_is_file(&file)?
+            && fs::read_to_string(&file)?.lines().any(|line| {
+                line.split_once('=').is_some_and(|(key, value)| {
+                    ["openssl.cafile", "openssl.capath", "curl.cainfo"]
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(key.trim()))
+                        && !value.trim().is_empty()
+                })
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn prepare(

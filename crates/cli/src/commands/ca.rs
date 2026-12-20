@@ -62,6 +62,8 @@ pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
         return Err(ExecuteError::Reported);
     }
 
+    #[cfg(windows)]
+    let trust_changed = !matches!(trust_state, TrustDomainState::Current { .. });
     let mut install = |previous: Option<(&str, &str)>| -> ExecuteResult<()> {
         if let Some((_, fingerprint)) = previous {
             environment.untrust_system_ca(fingerprint)?;
@@ -115,7 +117,7 @@ pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
         }
     }
     #[cfg(windows)]
-    resources::windows_php::refresh_ca_bundle(&paths)?;
+    refresh_php_trust(&paths, trust_changed, output)?;
     #[cfg(unix)]
     for database in environment.browser_ca_databases(paths.home())? {
         environment.trust_browser_ca(&database, &paths.ca_certificate())?;
@@ -164,11 +166,23 @@ pub(super) fn untrust(
         return Err(ExecuteError::Reported);
     }
     #[cfg(windows)]
-    resources::windows_php::refresh_ca_bundle(&paths)?;
+    refresh_php_trust(&paths, matches!(reason, UntrustReason::Command), output)?;
     #[cfg(unix)]
     for database in environment.browser_ca_databases(paths.home())? {
         environment.untrust_browser_ca(&database)?;
         output.success(Line::field("Removed PV browser CA trust: ", &database))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn refresh_php_trust(paths: &PvPaths, restart: bool, output: &mut Output<'_>) -> ExecuteResult<()> {
+    resources::windows_php::refresh_ca_bundle(paths)?;
+    if restart
+        && let Err(error) = daemon::block_on(daemon::restart_php_workers_after_trust_change(paths))
+    {
+        output.failure(format!("Windows trust changed, but PHP workers may still have cached certificates. Restart the affected PHP tracks. {error}"))?;
+        return Err(ExecuteError::Reported);
     }
     Ok(())
 }

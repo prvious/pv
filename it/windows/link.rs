@@ -161,6 +161,19 @@ rustfs:
             )?;
             check_project(&paths, &other, hostname, version, ports[1]).await?;
         }
+        // No certificate store mutation. Exercise the same cache eviction as ca:untrust.
+        let mut previous = Vec::new();
+        for track in ["8.3", "8.4", "8.5"] {
+            previous.push(daemon::monitor_state(&paths, &format!("workers/php-{track}")).await?);
+        }
+        daemon::restart_php_workers_after_trust_change(&paths).await?;
+        for before in previous {
+            let after = daemon::monitor_state(&paths, &before.subject).await?;
+            ensure!(
+                after.runtime_pid != before.runtime_pid && after.exit.is_none(),
+                "{after:?}"
+            );
+        }
         let env = fs::read_to_string(&project.join(".env"))?;
         for key in ["MYSQL_URL=", "POSTGRES_URL=", "SMTP_PORT=", "AWS_BUCKET="] {
             ensure!(env.contains(key), "missing {key}");

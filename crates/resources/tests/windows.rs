@@ -68,10 +68,18 @@ fn install_native_archives() -> Result<()> {
             );
             assert_eq!(String::from_utf8(result.stdout)?, track.as_str());
             let defaults = resources::php_track_defaults(&paths, track.as_str())?;
+            assert!(!resources::windows_php::has_custom_ca(
+                &paths,
+                track.as_str()
+            )?);
             state::fs::write_sensitive_file(
                 &defaults.conf_dir.join("user.ini"),
                 "curl.cainfo=\"C:/Team roots/approved.pem\"\n",
             )?;
+            assert!(resources::windows_php::has_custom_ca(
+                &paths,
+                track.as_str()
+            )?);
             let environment =
                 php_runtime_environment(&paths, track.as_str(), track.as_str(), root, &[])?;
             let custom = Command::new(adapter.executable_path(root))
@@ -86,6 +94,18 @@ fn install_native_archives() -> Result<()> {
         installed += 1;
     }
     ensure!(installed > 0, "no candidate archives in {directory}");
+    Ok(())
+}
+
+#[test]
+fn unreadable_trust_does_not_preserve_a_stale_ca() -> Result<()> {
+    let (_directory, paths) = initialized_home()?;
+    let bundle = resources::windows_php::ca_bundle(&paths);
+    state::fs::write_sensitive_file(&paths.config().join("php/public.pem"), "public roots")?;
+    state::fs::write_sensitive_file(&bundle, "public roots\nold local CA")?;
+    state::fs::write_sensitive_file(&paths.ca_certificate(), "damaged certificate")?;
+    assert!(resources::windows_php::refresh_ca_bundle(&paths).is_err());
+    assert_eq!(fs_err::read_to_string(bundle)?, "public roots");
     Ok(())
 }
 

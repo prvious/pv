@@ -246,6 +246,7 @@ pub(super) fn shim(
         ]
         .iter()
         .all(|key| environment.var_os(key).is_none())
+        && !resources::windows_php::has_custom_ca(&paths, &runtime.track)?
     {
         env.push((
             "COMPOSER_CAFILE".into(),
