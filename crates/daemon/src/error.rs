@@ -320,7 +320,7 @@ pub enum DaemonError {
     RuntimeProcessIdentityChanged { pid: u32 },
 
     #[error(
-        "PV could not verify ownership of process group {pid} and left it running. Once the group exits, run `pv daemon:restart`"
+        "PV could not verify ownership of process group {pid} and left it running. Once the group exits, run `pv daemon:disable` to finish disabling PV or `pv daemon:restart` to start it again"
     )]
     UnverifiedProcessGroup { pid: u32 },
 
