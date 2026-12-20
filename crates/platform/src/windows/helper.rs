@@ -9,6 +9,7 @@ use tokio::net::windows::named_pipe::ClientOptions;
 use windows_service::service::{ServiceAccess, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
 use super::pipe;
 use crate::ca::certificate_der_from_pem;
@@ -120,7 +121,10 @@ fn service_pid() -> io::Result<u32> {
 async fn request(request: Request) -> io::Result<Reply> {
     clock::timeout(&HELPER_TIMEOUT, async {
         let mut stream = loop {
-            match ClientOptions::new().security_qos_flags(0).open(PIPE) {
+            match ClientOptions::new()
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(PIPE)
+            {
                 Ok(stream) => break stream,
                 Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     clock::poll(Duration::from_millis(10)).await;

@@ -371,7 +371,14 @@ type AclBuffer =
         .div_ceil(4)];
 
 pub fn current_user_sid() -> io::Result<String> {
-    let identity = Identity::current()?;
+    sid_text(&Identity::current()?)
+}
+
+pub fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
+    sid_text(&Identity::from_token(token)?)
+}
+
+fn sid_text(identity: &Identity) -> io::Result<String> {
     let mut pointer = null_mut();
     // SAFETY: The token owns a valid SID. On success Windows returns a
     // null-terminated SID string allocated with LocalAlloc.
@@ -403,6 +410,10 @@ impl Identity {
         }
         // SAFETY: OpenProcessToken succeeded and this is the only owner.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        Self::from_token(&token)
+    }
+
+    fn from_token(token: &OwnedHandle) -> io::Result<Self> {
         let query = |kind| {
             let mut buffer = Box::new(SidBuffer::default());
             let mut length = 0;

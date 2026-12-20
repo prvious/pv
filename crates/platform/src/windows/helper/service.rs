@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{from_mut, null_mut};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -17,7 +18,9 @@ use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 use super::{
     HELPER_PROTOCOL_VERSION, HELPER_TIMEOUT, MAX_MESSAGE, PIPE, PRIVILEGED_HELPER_VERSION,
@@ -134,6 +137,31 @@ fn instance(owner: &str, first: bool) -> io::Result<NamedPipeServer> {
     }
 }
 
+// An ACL grants access through *any* enabled SID. Compare TokenUser too,
+// so an account carrying the owner's SID in its history cannot issue requests.
+fn client_account(stream: &NamedPipeServer) -> io::Result<String> {
+    let mut token = null_mut();
+    // SAFETY: The server owns a connected pipe with a completed read. Stay
+    // on this thread without yielding or dispatching until its identity is
+    // restored. The token is opened for inspection only, as the service.
+    let token = unsafe {
+        if ImpersonateNamedPipeClient(stream.as_raw_handle()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+        let error = io::Error::last_os_error();
+        if RevertToSelf() == 0 {
+            // No further work may run under a client's security context.
+            std::process::abort();
+        }
+        if opened == 0 {
+            return Err(error);
+        }
+        OwnedHandle::from_raw_handle(token)
+    };
+    pv_fs::windows::token_user_sid(&token)
+}
+
 async fn answer(owner: &str, mut stream: NamedPipeServer) -> io::Result<()> {
     let length = stream.read_u32().await? as usize;
     if length > MAX_MESSAGE {
@@ -141,6 +169,12 @@ async fn answer(owner: &str, mut stream: NamedPipeServer) -> io::Result<()> {
     }
     let mut frame = vec![0; length];
     stream.read_exact(&mut frame).await?;
+    if client_account(&stream)? != owner {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "PV belongs to another account",
+        ));
+    }
     let (version, request): (u32, Request) = serde_json::from_slice(&frame)?;
     let result = if version != HELPER_PROTOCOL_VERSION && !matches!(request, Request::Status) {
         Err("incompatible PV helper version".to_owned())
@@ -201,7 +235,29 @@ async fn execute(request: Request) -> io::Result<bool> {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use super::{Request, execute};
+    use super::{Request, client_account, execute};
+    use crate::windows::pipe;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+    #[tokio::test]
+    async fn identify_the_account_that_wrote_the_request() -> anyhow::Result<()> {
+        let (_directory, paths) = state::testing::initialized_home()?;
+        let endpoint = paths.run().join("request");
+        let mut listener = pipe::Listener::bind(&endpoint)?;
+        let mut client = ClientOptions::new()
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(pipe::name(&endpoint)?)?;
+        let mut server = listener.accept().await?;
+        client.write_u8(1).await?;
+        server.read_u8().await?;
+        assert_eq!(
+            client_account(&server)?,
+            pv_fs::windows::current_user_sid()?
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn helper_rejects_non_pv_addresses_and_malformed_certificates() {

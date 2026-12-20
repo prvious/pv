@@ -39,7 +39,7 @@ tokio-util = { workspace = true, features = ["compat"] }
 webbrowser = { version = "1.2.4", default-features = false }
 process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags"] }
 data-encoding = { workspace = true }
-windows-sys = { workspace = true, features = ["Wdk_System_SystemInformation", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { workspace = true, features = ["Wdk_System_SystemInformation", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_Foundation"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 camino-tempfile = { workspace = true }

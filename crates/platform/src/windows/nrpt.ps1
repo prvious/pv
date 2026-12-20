@@ -3,9 +3,15 @@ $ProgressPreference = 'SilentlyContinue'
 $marker = 'Managed by PV'
 $label = 'PV local .test resolver'
 $server = $env:PV_DNS_ADDRESS
+function Test-PvNamespace($rule) {
+    foreach ($entry in $rule.Namespace) {
+        if ($entry.TrimEnd('.') -match '\.test$') { return $true }
+    }
+    return $false
+}
 try {
     $rules = @(Get-DnsClientNrptRule | Where-Object {
-        $_.Namespace -contains '.test' -or $_.DisplayName -eq $label
+        (Test-PvNamespace $_) -or $_.DisplayName -eq $label
     })
     $owned = @($rules | Where-Object {
         $_.DisplayName -eq $label -and $_.Comment -eq $marker -and
@@ -22,10 +28,14 @@ try {
         if ($env:PV_DNS_ACTION -eq 'inspect') { [Console]::WriteLine('conflict'); exit 0 }
         throw 'Another DNS rule controls .test. PV left the rules unchanged.'
     }
+    $effective = @(Get-DnsClientNrptPolicy -Effective | Where-Object { Test-PvNamespace $_ })
+    if (@($effective | Where-Object { $_.Namespace -notcontains '.test' -or @($_.Namespace).Count -ne 1 }).Count) {
+        if ($env:PV_DNS_ACTION -eq 'inspect') { [Console]::WriteLine('conflict'); exit 0 }
+        throw 'A more specific system policy controls part of .test.'
+    }
     $changed = $false
     if ($env:PV_DNS_ACTION -eq 'ensure') {
         if ($owned.Count -eq 0) {
-            $effective = @(Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.test' })
             if ($effective.Count -gt 0) { throw 'A system policy already controls .test.' }
             Add-DnsClientNrptRule -Namespace '.test' -NameServers $server -DisplayName $label -Comment $marker
             $changed = $true
@@ -36,7 +46,7 @@ try {
     } elseif ($env:PV_DNS_ACTION -ne 'inspect') {
         throw 'Unknown DNS operation.'
     }
-    $effective = @(Get-DnsClientNrptPolicy -Effective | Where-Object { $_.Namespace -contains '.test' })
+    $effective = @(Get-DnsClientNrptPolicy -Effective | Where-Object { Test-PvNamespace $_ })
     if ($env:PV_DNS_ACTION -eq 'inspect') {
         if ($owned.Count -eq 0) {
             if ($effective.Count) { [Console]::WriteLine('conflict') }
