@@ -2,12 +2,17 @@
 use std::env;
 use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use camino::Utf8Path;
+use camino_tempfile::tempdir;
+use platform::clock::real;
 use platform::windows::powershell;
 use platform::{KeychainTrustResult, PlatformError};
 use state::{PvPaths, fs};
+
+use super::link;
 
 fn run(executable: &Utf8Path, args: &[&str]) -> Result<()> {
     let status = Command::new(executable).args(args).status()?;
@@ -38,6 +43,8 @@ fn machine_lifecycle() -> Result<()> {
         .as_str()
         .context("missing helper digest")?;
     let app = paths.active_pv_binary();
+    let project = tempdir()?;
+    let archives = env::var_os("PV_WINDOWS_ARCHIVES");
     run(
         &bundle.join("pv.exe"),
         &["setup", "--no-setup", "--non-interactive"],
@@ -52,7 +59,14 @@ fn machine_lifecycle() -> Result<()> {
             platform::PRIVILEGED_HELPER_VERSION,
             platform::HELPER_PROTOCOL_VERSION,
         )?;
-        fs::write_sensitive_file(&paths.config().join("php/public.pem"), "public roots")?;
+        if let Some(directory) = &archives {
+            link::install_resources(
+                &paths,
+                Utf8Path::from_os_str(directory).context("invalid archive path")?,
+            )?;
+        }
+        let public = paths.config().join("php/public.pem");
+        fs::write_sensitive_file(&public, "public roots")?;
         let defaults = resources::windows_php::ca_bundle(&paths);
         run(&app, &["ca:trust"])?;
         let root = fs::read_to_string(&paths.ca_certificate())?;
@@ -70,7 +84,7 @@ fn machine_lifecycle() -> Result<()> {
         }
         run(&app, &["ca:untrust"])?;
         ensure!(platform::trusted_ca_certificates()?.is_empty());
-        ensure!(fs::read_to_string(&defaults)? == "public roots");
+        ensure!(fs::read_to_string(&defaults)? == fs::read_to_string(&public)?);
         // Bypass the CLI's preflight to exercise the service itself. A
         // machine policy change can race with an earlier trust inspection.
         let disallow = |add: bool| -> Result<()> {
@@ -103,6 +117,21 @@ fn machine_lifecycle() -> Result<()> {
         ensure!(entries.len() == 1 && entries[0].trust == KeychainTrustResult::Deny);
         // Leave a trusted CA for uninstall to remove.
         run(&app, &["ca:trust"])?;
+        if archives.is_some() {
+            fs::write_sensitive_file(&project.path().join("pv.yml"), "php:\n  version: \"8.5\"\n")?;
+            fs::write_sensitive_file(
+                &project.path().join("public/index.php"),
+                "<?php echo PHP_VERSION, ' ', PHP_SAPI;",
+            )?;
+            daemon::block_on(async {
+                real::timeout(
+                    Duration::from_secs(120),
+                    link::check_project(&paths, project.path(), "acme.test", "8.5.7", None),
+                )
+                .await
+                .context("host Project timed out")?
+            })?;
+        }
         Ok::<_, anyhow::Error>(())
     })();
     let cleanup = run(&app, &["uninstall", "--prune", "--force"]);

@@ -497,3 +497,22 @@ disagree. That exposed a missed first directive after a UTF-8 byte order
 mark which had been invisible when both paths named the same CA. If this
 grows into a general INI parser, revisit whether Composer itself can select
 the fallback after PHP has resolved the settings.
+
+### A successful install followed by access denied
+
+On a hosted runner, two installations succeeded and the immediate rename
+of the extraction directory failed. The log did not identify the process
+holding it open. Locally we held the downloaded ZIP open for 2.4 seconds.
+The installer recovered, the temporary download disappeared and the installed
+CLI remained. A permanent cleanup failure should leave a path to inspect
+without obscuring whether setup succeeded.
+
+### The gap between two passing HTTPS tests
+
+The isolated Project used a pinned CA and a resolver override. The machine
+probe used actual DNS and trust but never reached PHP. Both could pass if
+Windows rejected the certificate served by Caddy. The candidate workflow
+now makes the system client and managed PHP request the same Project via
+the default resolver and trust settings. Record the result on each Server
+edition when the candidate build runs. This still leaves browser policy
+and alternate-account elevation to check interactively.

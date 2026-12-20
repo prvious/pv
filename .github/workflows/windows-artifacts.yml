@@ -58,7 +58,11 @@ jobs:
 
   project:
     needs: build
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
@@ -73,3 +77,10 @@ jobs:
         run: python release/artifacts/windows/build.py composer 2
       - name: Link projects and compare CLI and HTTPS versions
         run: ./scripts/ci/windows-standard-user.ps1 -Probe project
+      - name: Link a Project through Windows DNS and machine trust on ports 80 and 443
+        run: |
+          cargo build --locked -p pv -p pv-privileged-helper
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/release/package-windows.ps1 -BinaryDirectory target/debug -OutputDirectory target/windows-bundle -BaseUrl https://updates.prvious.test
+          $env:PV_WINDOWS_ARCHIVES = (Resolve-Path target/windows-artifacts).Path
+          ./scripts/ci/windows-host.ps1 -BundleDirectory target/windows-bundle

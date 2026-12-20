@@ -11,7 +11,7 @@ use daemon::{
     HostIntegration, MonitorCleanup, MonitorExit, MonitorStop, RunningDaemon, StopSignal,
 };
 use platform::clock::real;
-use platform::windows::admin;
+use platform::windows::{admin, system_directory};
 use resources::testing::{
     FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
@@ -20,13 +20,7 @@ use state::testing::initialized_home;
 use state::{Database, JobStatus, ManagedResourceTrackInstallInput, PvPaths, app_release, fs};
 use tokio::process::Command;
 
-fn install(paths: &PvPaths, directory: &Utf8Path) -> Result<()> {
-    let app = Utf8Path::from_path(cargo_bin!("pv")).context("invalid PV executable path")?;
-    app_release::install_binary(paths, env!("CARGO_PKG_VERSION"), app)?;
-    app_release::activate(paths, env!("CARGO_PKG_VERSION"))?;
-    let ca = platform::generate_local_ca()?;
-    fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
-    fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
+pub(super) fn install_resources(paths: &PvPaths, directory: &Utf8Path) -> Result<()> {
     let mut database = Database::open(paths)?;
     let target = TargetPlatform::current()?;
     let mut entries = BTreeMap::new();
@@ -116,7 +110,13 @@ async fn link_native_project() -> Result<()> {
     let (temporary, _) = initialized_home()?;
     let paths = PvPaths::for_home(temporary.path().join("PV User"));
     fs::ensure_layout(&paths)?;
-    install(&paths, &archives)?;
+    let app = Utf8Path::from_path(cargo_bin!("pv")).context("invalid PV executable path")?;
+    app_release::install_binary(&paths, env!("CARGO_PKG_VERSION"), app)?;
+    app_release::activate(&paths, env!("CARGO_PKG_VERSION"))?;
+    let ca = platform::generate_local_ca()?;
+    fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
+    fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
+    install_resources(&paths, &archives)?;
     let project = paths.home().join("Native project");
     fs::write_sensitive_file(
         &project.join("pv.yml"),
@@ -159,7 +159,7 @@ rustfs:
     };
     let daemon = RunningDaemon::start(paths.clone(), HostIntegration::isolated(ports)).await?;
     let result = real::timeout(Duration::from_secs(240), async {
-        check_project(&paths, &project, "native.test", "8.5.7", ports[1]).await?;
+        check_project(&paths, &project, "native.test", "8.5.7", Some(ports[1])).await?;
         for (track, version, hostname) in [
             ("8.3", "8.3.31", "older.test"),
             ("8.4", "8.4.22", "other.test"),
@@ -183,7 +183,7 @@ rustfs:
                 &other.join("public/index.php"),
                 "<?php echo PHP_VERSION, ' ', PHP_SAPI;",
             )?;
-            check_project(&paths, &other, hostname, version, ports[1]).await?;
+            check_project(&paths, &other, hostname, version, Some(ports[1])).await?;
         }
         // No certificate store mutation. Exercise the same cache eviction as ca:untrust.
         let mut previous = Vec::new();
@@ -267,12 +267,12 @@ async fn recover_databases(paths: &PvPaths, ports: [u16; 2]) -> Result<()> {
     Ok(())
 }
 
-async fn check_project(
+pub(super) async fn check_project(
     paths: &PvPaths,
     project: &Utf8Path,
     hostname: &str,
     version: &str,
-    port: u16,
+    isolated_port: Option<u16>,
 ) -> Result<()> {
     run(paths, project, "pv.exe", &["link", "--hostname", hostname]).await?;
     let project_id = Database::open(paths)?
@@ -331,39 +331,55 @@ async fn check_project(
         composer.stdout == format!("{version} {}", expected.as_str().replace('\\', "/")).as_bytes(),
         "{composer:?}"
     );
-    let url = format!("https://{hostname}:{port}/");
-    let resolve = format!("{hostname}:{port}:127.0.0.1");
+    let expected = format!("{version} frankenphp");
+    let url = match isolated_port {
+        Some(port) => format!("https://{hostname}:{port}/"),
+        None => {
+            let url = format!("https://{hostname}/");
+            // Use the system client with Schannel, outside PV's PHP settings.
+            let response = Command::new(system_directory()?.join("curl.exe"))
+                .args([
+                    "--disable",
+                    "--noproxy",
+                    "*",
+                    "--fail",
+                    "--max-time",
+                    "15",
+                    &url,
+                ])
+                .output()
+                .await?;
+            ensure!(
+                response.status.success() && response.stdout == expected.as_bytes(),
+                "{response:?}"
+            );
+            url
+        }
+    };
     let check = r#"
             $request = curl_init($argv[1]);
             curl_setopt_array($request, [
                 CURLOPT_PROXY => '',
-                CURLOPT_RESOLVE => [$argv[2]],
-                CURLOPT_CAINFO => $argv[3],
                 CURLOPT_TIMEOUT => 10,
                 CURLOPT_FAILONERROR => true,
             ]);
+            if (isset($argv[2])) {
+                curl_setopt($request, CURLOPT_RESOLVE, [$argv[2]]);
+                curl_setopt($request, CURLOPT_CAINFO, $argv[3]);
+            }
             if (!curl_exec($request)) {
                 fwrite(STDERR, curl_error($request));
                 exit(1);
             }
         "#;
-    let response = run(
-        paths,
-        project,
-        "php.exe",
-        &[
-            "-r",
-            check,
-            "--",
-            &url,
-            &resolve,
-            paths.ca_certificate().as_str(),
-        ],
-    )
-    .await?;
-    ensure!(
-        response.stdout == format!("{version} frankenphp").as_bytes(),
-        "{response:?}"
-    );
+    let (resolve, ca);
+    let mut args = vec!["-r", check, "--", &url];
+    if let Some(port) = isolated_port {
+        resolve = format!("{hostname}:{port}:127.0.0.1");
+        ca = paths.ca_certificate();
+        args.extend([resolve.as_str(), ca.as_str()]);
+    }
+    let response = run(paths, project, "php.exe", &args).await?;
+    ensure!(response.stdout == expected.as_bytes(), "{response:?}");
     Ok(())
 }
