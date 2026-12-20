@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 
 use anstyle::{Effects, Style};
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use textwrap::{Options, WordSeparator, WordSplitter};
 
 use crate::environment::Environment;
@@ -320,13 +321,14 @@ impl<'writer> Output<'writer> {
 
     /// Writes one compact JSON document and a newline, never decorated.
     pub(crate) fn json(&mut self, value: &impl Serialize) -> io::Result<()> {
-        serde_json::to_writer(&mut *self.writer, value)?;
-        writeln!(self.writer)
+        let mut writer = BufWriter::new(&mut *self.writer);
+        serde_json::to_writer(&mut writer, value)?;
+        writeln!(writer)?;
+        writer.flush()
     }
 
     pub(crate) fn json_list<T: Serialize>(&mut self, name: &str, rows: Vec<T>) -> io::Result<()> {
-        serde_json::Serializer::new(&mut *self.writer).collect_map([(name, rows)])?;
-        writeln!(self.writer)
+        self.json(&BTreeMap::from([(name, rows)]))
     }
 
     /// Writes one line as-is on both surfaces.

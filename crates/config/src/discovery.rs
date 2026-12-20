@@ -3,7 +3,7 @@ use std::io;
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::{ConfigError, ProjectConfig, ProjectConfigFile, Result};
-use pv_fs::{metadata, path_entry_exists, read_to_string};
+use pv_fs::{metadata, path_entry_exists, read_to_string, symlink_metadata};
 
 impl ProjectConfigFile {
     /// The default filename first, followed by the accepted alternative.
@@ -61,7 +61,7 @@ impl ProjectConfigFile {
 
 pub(crate) fn parse_for_root(project_root: &Utf8Path, content: &str) -> Result<ProjectConfig> {
     let config = ProjectConfig::parse(content)?;
-    resolve_project_env_file_path(project_root, &config)?;
+    env_file_in_canonical_root(project_root, &config)?;
 
     let Some(root) = config.root.as_ref().filter(|_| config.serve) else {
         return Ok(config);
@@ -90,13 +90,19 @@ pub fn resolve_project_env_file_path(
     project_root: &Utf8Path,
     config: &ProjectConfig,
 ) -> Result<Utf8PathBuf> {
-    let canonical_root = canonicalize_utf8(project_root)?;
+    env_file_in_canonical_root(&canonicalize_utf8(project_root)?, config)
+}
+
+fn env_file_in_canonical_root(
+    canonical_root: &Utf8Path,
+    config: &ProjectConfig,
+) -> Result<Utf8PathBuf> {
     let env_file = &config.env_file;
     let target = canonical_root.join(env_file);
 
     if path_entry_exists(&target)? {
         let canonical_target = canonicalize_utf8(&target)?;
-        if !canonical_target.starts_with(&canonical_root) {
+        if !canonical_target.starts_with(canonical_root) {
             return Err(ConfigError::EnvFileEscapesProject {
                 env_file: env_file.clone(),
             });
@@ -115,6 +121,13 @@ pub fn resolve_project_env_file_path(
             env_file: env_file.clone(),
         });
     };
+    // A missing .env directly under the Project has no further path to resolve.
+    if parent == canonical_root
+        && let Some(name) = target.file_name()
+        && symlink_metadata(parent).is_ok_and(|entry| entry.is_dir())
+    {
+        return Ok(canonical_root.join(name));
+    }
     let canonical_parent = match canonicalize_utf8(parent) {
         Ok(path) => path,
         Err(ConfigError::Filesystem { source, .. })
@@ -129,7 +142,7 @@ pub fn resolve_project_env_file_path(
         }
         Err(error) => return Err(error),
     };
-    if !canonical_parent.starts_with(&canonical_root) {
+    if !canonical_parent.starts_with(canonical_root) {
         return Err(ConfigError::EnvFileEscapesProject {
             env_file: env_file.clone(),
         });

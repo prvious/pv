@@ -1,3 +1,5 @@
+use std::thread;
+
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext, ProjectHooks};
 use daemon::DaemonError;
@@ -382,9 +384,8 @@ pub(crate) fn list(args: ListArgs, context: &mut CommandContext<'_>) -> ExecuteR
 
     let output = &mut context.out;
     if args.json {
-        let projects = projects
-            .into_iter()
-            .map(|project| project_list_item(&database, project))
+        let projects = list_configs(&projects)
+            .map(|(project, file)| project_list_item(&database, project, file))
             .collect::<Result<Vec<_>, _>>()?;
         output.json_list("projects", projects)?;
 
@@ -422,8 +423,8 @@ pub(crate) fn list(args: ListArgs, context: &mut CommandContext<'_>) -> ExecuteR
 
     let mut warnings = 0;
     let mut failures = 0;
-    for project in &projects {
-        let status = project_list_status(&database, project)?;
+    for (project, file) in list_configs(&projects) {
+        let status = project_list_status(&database, project, file)?;
         let declared_resources = status.config.as_ref().map(|config| config.resources.len());
         let resources =
             declared_resources.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
@@ -589,13 +590,13 @@ struct ProjectListStatus {
 }
 
 #[derive(Serialize)]
-struct ProjectListItem {
-    id: String,
+struct ProjectListItem<'a> {
+    id: &'a str,
     mode: &'static str,
-    slug: String,
-    hostname: Option<String>,
+    slug: &'a str,
+    hostname: Option<&'a str>,
     env_file: Option<String>,
-    php: String,
+    php: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     proxy_port: Option<u16>,
     status: &'static str,
@@ -605,13 +606,56 @@ struct ProjectListItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     env_detail: Option<String>,
     resources: Vec<ResourceTrack>,
-    path: String,
-    config_path: String,
+    path: &'a str,
+    config_path: &'a str,
+}
+
+type ListedConfig = Option<config::Result<ProjectConfigFile>>;
+
+// Read live files in bounded batches, preserving display order. SQLite stays on the caller.
+fn list_configs(
+    projects: &[ProjectRecord],
+) -> impl Iterator<Item = (&ProjectRecord, ListedConfig)> {
+    const WORKERS: usize = 4;
+    const BATCH: usize = 256;
+    const PARALLEL_THRESHOLD: usize = 32;
+
+    let read = |project: &ProjectRecord| {
+        // An unreadable path falls through to the config read, which reports it on this row alone.
+        (!matches!(state::fs::path_entry_exists(&project.path), Ok(false)))
+            .then(|| ProjectConfigFile::read_from_root(&project.path))
+    };
+
+    projects.chunks(BATCH).flat_map(move |batch| {
+        let mut files = [const { Vec::new() }; WORKERS];
+        if batch.len() < PARALLEL_THRESHOLD {
+            files[0].extend(batch.iter().map(read));
+        } else {
+            thread::scope(|scope| {
+                let [workers @ .., caller] = &mut files;
+                let mut remaining = batch;
+                for output in workers {
+                    let (chunk, rest) = remaining.split_at(batch.len() / WORKERS);
+                    if thread::Builder::new()
+                        .spawn_scoped(scope, move || output.extend(chunk.iter().map(read)))
+                        .is_err()
+                    {
+                        // A process limit can prevent spawning. Finish on the caller.
+                        break;
+                    }
+                    remaining = rest;
+                }
+                caller.extend(remaining.iter().map(read));
+            });
+        }
+        batch.iter().zip(files.into_iter().flatten())
+    })
 }
 
 fn project_list_status(
     database: &Database,
     project: &ProjectRecord,
+    file: ListedConfig,
 ) -> ExecuteResult<ProjectListStatus> {
     let invalid = |config, config_error: Option<String>| {
         Ok(ProjectListStatus {
@@ -627,13 +671,10 @@ fn project_list_status(
             env_detail: None,
         })
     };
-    // An unreadable path falls through to the config read, which reports it on this row alone.
-    if matches!(state::fs::path_entry_exists(&project.path), Ok(false)) {
-        return invalid(None, None);
-    }
-    let config_file = match ProjectConfigFile::read_from_root(&project.path) {
-        Ok(config_file) => config_file,
-        Err(error) => return invalid(None, Some(error.to_string())),
+    let config_file = match file {
+        None => return invalid(None, None),
+        Some(Err(error)) => return invalid(None, Some(error.to_string())),
+        Some(Ok(config_file)) => config_file,
     };
     if let Some(port) = config_file.config.active_proxy_port()
         && let Err(error) = database.validate_project_proxy_port(&project.id, port)
@@ -673,30 +714,30 @@ fn project_list_status(
     })
 }
 
-fn project_list_item(
+fn project_list_item<'a>(
     database: &Database,
-    project: ProjectRecord,
-) -> ExecuteResult<ProjectListItem> {
-    let status = project_list_status(database, &project)?;
+    project: &'a ProjectRecord,
+    file: ListedConfig,
+) -> ExecuteResult<ProjectListItem<'a>> {
+    let status = project_list_status(database, project, file)?;
     let env_file = status.config.map(|config| config.env_file.into_string());
     let resources = database.project_managed_resources(&project.id)?;
-    let php = project_php_label(&project).to_owned();
 
     Ok(ProjectListItem {
-        id: project.id,
+        id: &project.id,
         mode: project.mode.as_str(),
-        slug: project.slug,
-        hostname: project.primary_hostname,
+        slug: &project.slug,
+        hostname: project.primary_hostname.as_deref(),
         env_file,
-        php,
+        php: project_php_label(project),
         proxy_port: project.proxy_port,
         status: status.project,
         env: status.env,
         config_error: status.config_error,
         env_detail: status.env_detail,
         resources,
-        path: project.path.into_string(),
-        config_path: project.config_path.into_string(),
+        path: project.path.as_str(),
+        config_path: project.config_path.as_str(),
     })
 }
 

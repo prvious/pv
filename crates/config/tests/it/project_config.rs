@@ -5,7 +5,7 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use config::{
     ConfigError, ProjectConfig, ProjectConfigFile, normalize_primary_hostname,
-    write_project_php_track,
+    resolve_project_env_file_path, write_project_php_track,
 };
 use insta::{assert_debug_snapshot, assert_snapshot};
 
@@ -285,6 +285,12 @@ fn project_config_validates_env_file_parent_and_symlink_boundaries() -> Result<(
     let project = tempdir.path().join("acme");
     fs_err::create_dir(&project)?;
     let project = project.as_path();
+
+    // Resolve a not-yet-created file to the same clean path a writer will use.
+    fs_err::write(project.join("pv.yml"), "env_file: ./.env\n")?;
+    let file = ProjectConfigFile::read_from_root(project)?;
+    let target = resolve_project_env_file_path(project, &file.config)?;
+    assert_eq!(target.as_str(), file.project_root()?.join(".env").as_str());
 
     fs_err::write(project.join("pv.yml"), "env_file: missing/.env\n")?;
     assert!(matches!(
