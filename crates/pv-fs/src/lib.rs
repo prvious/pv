@@ -202,11 +202,15 @@ fn sync_parent_directory(path: &Utf8Path) -> Result<()> {
 
 /// Exclusive, owner-only creation beside the destination keeps publication on the same device.
 pub fn temporary_file(path: &Utf8Path) -> Result<NamedUtf8TempFile> {
-    Builder::new()
-        .prefix(&format!("{}.", path.file_name().unwrap_or("pv")))
-        .suffix(".tmp")
-        .tempfile_in(path.parent().unwrap_or_else(|| Utf8Path::new(".")))
-        .map_err(|source| Error::new(path, source))
+    let mut builder = Builder::new();
+    let prefix = format!("{}.", path.file_name().unwrap_or("pv"));
+    builder.prefix(&prefix).suffix(".tmp");
+    let parent = path.parent().unwrap_or_else(|| Utf8Path::new("."));
+    #[cfg(unix)]
+    let file = builder.tempfile_in(parent);
+    #[cfg(windows)]
+    let file = builder.make_in(parent, windows::temporary);
+    file.map_err(|source| Error::new(path, source))
 }
 
 /// Publish only after the operation and file sync succeed. Drop removes an unfinished file.

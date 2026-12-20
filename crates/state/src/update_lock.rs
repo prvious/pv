@@ -130,6 +130,10 @@ impl MonitorReservation {
                 io::Error::other("invalid inherited monitor reservation"),
             ));
         }
+        // A writer cannot coexist with the reservation. FlushFileBuffers requires
+        // write access, so an unrelated reader cannot borrow another handle's exclusion.
+        file.sync_all()
+            .map_err(|source| StateError::filesystem(&path, source))?;
         match reserve(&path, false) {
             Err(StateError::CoordinationLockHeld { .. }) => Ok(Self { file, path }),
             Err(error) => Err(error),

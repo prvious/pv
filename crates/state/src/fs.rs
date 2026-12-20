@@ -268,8 +268,6 @@ pub fn create_new_file(path: &Utf8Path) -> Result<std::fs::File> {
 )]
 pub fn write_new_file(path: &Utf8Path, content: &str) -> Result<()> {
     let mut file = pv_fs::temporary_file(path)?;
-    #[cfg(windows)]
-    windows::make_private(file.path())?;
     file.write_all(content.as_bytes())
         .map_err(|source| StateError::filesystem(file.path(), source))?;
     std::fs::hard_link(file.path(), path).map_err(|source| StateError::filesystem(path, source))?;
@@ -317,8 +315,7 @@ pub(crate) use secure_sensitive_file as secure_executable_file;
 
 #[cfg(windows)]
 pub fn ensure_user_dir(path: &Utf8Path) -> Result<()> {
-    create_dir_all(path)?;
-    Ok(windows::make_private(path)?)
+    Ok(windows::ensure_private_dir(path)?)
 }
 
 /// The device and inode of the file at path, following symlinks.

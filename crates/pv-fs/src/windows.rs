@@ -12,23 +12,30 @@ use std::ptr::{addr_of_mut, null_mut};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Builder, NamedUtf8TempFile};
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{
+    GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
     CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation,
-    INHERITED_ACE, InitializeAcl, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    INHERITED_ACE, InitializeAcl, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl,
+    SetSecurityDescriptorOwner, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    READ_CONTROL, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
 };
-use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::{Error, Result, remove_file};
@@ -133,31 +140,8 @@ fn access(file: &File, repair: bool) -> io::Result<Access> {
         ));
     }
 
-    let mut token = null_mut();
-    // SAFETY: The pseudo-handle denotes this process and token receives an owned handle.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: OpenProcessToken succeeded and this is the only owner.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    // TOKEN_USER contains a pointer into its own variable-length, pointer-aligned buffer.
-    let mut buffer = [0usize;
-        (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
-    let mut length = 0;
-    // SAFETY: The buffer is aligned for TOKEN_USER and is kept alive through the SID comparisons.
-    let user = unsafe {
-        if GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            size_of_val(&buffer) as u32,
-            &mut length,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid
-    };
+    let identity = Identity::current()?;
+    let user = identity.user();
     let mut descriptor = null_mut();
     let mut owner = null_mut();
     let mut acl = null_mut();
@@ -187,9 +171,7 @@ fn access(file: &File, repair: bool) -> io::Result<Access> {
     // SAFETY: The descriptor owns the SID, ACL and entries until LocalFree. Check the
     // ACE type before reading the larger ACCESS_ALLOWED_ACE and its inline SID.
     let (owned, private) = unsafe {
-        let owned = !owner.is_null() && EqualSid(owner, user) != 0;
-        let private = owned
-            && !acl.is_null()
+        let private = !acl.is_null()
             && (*acl).AceCount == 1
             && GetAce(acl, 0, &mut entry) != 0
             && u32::from((*entry.cast::<ACE_HEADER>()).AceType) == ACCESS_ALLOWED_ACE_TYPE
@@ -200,8 +182,13 @@ fn access(file: &File, repair: bool) -> io::Result<Access> {
                     && (*ace).Mask == FILE_ALL_ACCESS
                     && EqualSid(addr_of_mut!((*ace).SidStart).cast(), user) != 0
             };
+        // SQLite and the standard library use the token's default owner. An elevated
+        // account may default to a group. A group SID alone never proves ownership.
+        let owned = !owner.is_null()
+            && (EqualSid(owner, user) != 0
+                || (private && EqualSid(owner, identity.default_owner()) != 0));
         LocalFree(descriptor);
-        (owned, private)
+        (owned, owned && private)
     };
     if !repair || private {
         return Ok(Access { owned, private });
@@ -213,25 +200,16 @@ fn access(file: &File, repair: bool) -> io::Result<Access> {
         ));
     }
 
-    let mut storage = [0u32;
-        (size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize)
-            .div_ceil(4)];
-    let dacl = storage.as_mut_ptr().cast();
-    // SAFETY: DWORD-aligned storage fits the ACL and one full-sized SID. The token buffer
-    // and file remain live until Windows copies the protected DACL.
+    let acl = identity.private_acl(inheritance)?;
+    // SAFETY: The DACL and handle stay live through the synchronous call.
     let status = unsafe {
-        if InitializeAcl(dacl, size_of_val(&storage) as u32, ACL_REVISION) == 0
-            || AddAccessAllowedAceEx(dacl, ACL_REVISION, inheritance, FILE_ALL_ACCESS, user) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
         SetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
-            dacl,
+            acl.as_ptr().cast(),
             null_mut(),
         )
     };
@@ -330,4 +308,161 @@ pub fn activate_release(link: &Utf8Path, relative: &Utf8Path) -> Result<()> {
         ));
     }
     crate::rename(&temporary, link)
+}
+
+// Both token queries return a SID pointer into their output buffer. Keep the
+// aligned allocations stable when the wrapper moves.
+type SidBuffer = [usize;
+    (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+type AclBuffer =
+    [u32; (size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize)
+        .div_ceil(4)];
+
+struct Identity {
+    account: Box<SidBuffer>,
+    owner: Box<SidBuffer>,
+}
+
+impl Identity {
+    fn current() -> io::Result<Self> {
+        let mut token = null_mut();
+        // SAFETY: The pseudo-handle denotes this process and token receives an owned handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: OpenProcessToken succeeded and this is the only owner.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let query = |kind| {
+            let mut buffer = Box::new(SidBuffer::default());
+            let mut length = 0;
+            // SAFETY: Both query types fit the buffer, including the maximum-length SID.
+            if unsafe {
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    kind,
+                    buffer.as_mut_ptr().cast(),
+                    size_of::<SidBuffer>() as u32,
+                    &mut length,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(buffer)
+        };
+        Ok(Self {
+            account: query(TokenUser)?,
+            owner: query(TokenOwner)?,
+        })
+    }
+
+    fn user(&self) -> PSID {
+        // SAFETY: account was filled by a successful TokenUser query.
+        unsafe { (*self.account.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+
+    fn default_owner(&self) -> PSID {
+        // SAFETY: owner was filled by a successful TokenOwner query.
+        unsafe { (*self.owner.as_ptr().cast::<TOKEN_OWNER>()).Owner }
+    }
+
+    fn private_acl(&self, flags: u32) -> io::Result<AclBuffer> {
+        let mut storage = AclBuffer::default();
+        let acl = storage.as_mut_ptr().cast();
+        // SAFETY: DWORD-aligned storage fits the ACL and one maximum-length SID.
+        unsafe {
+            if InitializeAcl(acl, size_of_val(&storage) as u32, ACL_REVISION) == 0
+                || AddAccessAllowedAceEx(acl, ACL_REVISION, flags, FILE_ALL_ACCESS, self.user())
+                    == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(storage)
+    }
+}
+
+fn create_private<T>(
+    path: &Utf8Path,
+    flags: u32,
+    create: impl FnOnce(*const u16, *const SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    if path.as_str().contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+    }
+    let name: Vec<_> = path.as_str().encode_utf16().chain([0]).collect();
+    let identity = Identity::current()?;
+    let acl = identity.private_acl(flags)?;
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let pointer = addr_of_mut!(descriptor).cast();
+    // SAFETY: This absolute descriptor borrows the account SID and ACL. All three
+    // allocations stay live until the file or directory has been created.
+    unsafe {
+        if InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION) == 0
+            || SetSecurityDescriptorOwner(pointer, identity.user(), 0) == 0
+            || SetSecurityDescriptorDacl(pointer, 1, acl.as_ptr().cast(), 0) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    descriptor.Control |= SE_DACL_PROTECTED;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: addr_of_mut!(descriptor).cast(),
+        bInheritHandle: 0,
+    };
+    create(name.as_ptr(), &attributes)
+}
+
+pub(super) fn temporary(path: &Utf8Path) -> io::Result<File> {
+    create_private(path, 0, |name, attributes| {
+        // SAFETY: create_private provides the terminated path and live descriptor.
+        let handle = unsafe {
+            CreateFileW(
+                name,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW returned an owned handle, transferred once.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    })
+}
+
+pub fn ensure_private_dir(path: &Utf8Path) -> Result<()> {
+    if !crate::path_entry_exists(path)? {
+        if let Some(parent) = path.parent() {
+            crate::create_dir_all(parent)?;
+        }
+        let result = create_private(
+            path,
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+            |name, attributes| {
+                // SAFETY: create_private provides the terminated path and live descriptor.
+                if unsafe { CreateDirectoryW(name, attributes) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            },
+        );
+        if let Err(error) = result
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(Error::new(path, error));
+        }
+    }
+    if !crate::symlink_metadata(path)?.is_dir() {
+        return Err(Error::new(
+            path,
+            io::Error::from(io::ErrorKind::NotADirectory),
+        ));
+    }
+    make_private(path)
 }

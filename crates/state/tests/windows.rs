@@ -46,6 +46,8 @@ fn exclusive_locks_and_monitor_handles_live_until_the_last_owner_exits() -> Resu
     UpdateLock::require_no_update_in_progress(&paths)?;
 
     let reservation = MonitorReservation::acquire(&paths, "gateway")?;
+    let reader = pv_fs::open_file(&paths.monitor_lock("gateway"))?;
+    assert!(MonitorReservation::adopt(&paths, "gateway", reader).is_err());
     let inherited = reservation.child_stdio()?;
     drop(reservation);
     assert!(matches!(
