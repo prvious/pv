@@ -18,9 +18,13 @@ pub fn loopback_tcp_port_available(port: u16) -> bool {
             let Ok(socket) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) else {
                 return false;
             };
-            socket.set_reuse_address(true).is_ok()
-                && socket
-                    .bind(&SocketAddrV4::new(address, port).into())
-                    .is_ok()
+            // SO_REUSEADDR on Windows can steal an already bound listener.
+            #[cfg(unix)]
+            if socket.set_reuse_address(true).is_err() {
+                return false;
+            }
+            socket
+                .bind(&SocketAddrV4::new(address, port).into())
+                .is_ok()
         })
 }

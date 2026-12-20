@@ -1,5 +1,8 @@
 # Native Windows support
 
+See the [engineering journal](windows-journal.md) for failed experiments,
+changes of approach and follow-up investigations.
+
 Last updated 2026-12-20. Implementation reviewed at `b740d99469a2`.
 Rechecked Gateway reloads, PHP updates and resource tracks against
 [`main` at `f1141067`](https://github.com/prvious/pv/tree/f11410674ef44fdbf4bee19b2c73fb325636b79d).

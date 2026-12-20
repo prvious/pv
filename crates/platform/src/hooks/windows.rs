@@ -1,0 +1,101 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use camino::Utf8Path;
+use data_encoding::BASE64;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use super::{HookEnvironment, HookError, capture};
+pub(super) use crate::windows::Job as HookProcess;
+use crate::windows::powershell;
+
+pub fn login_shell() -> Result<PathBuf, HookError> {
+    Ok(powershell()?)
+}
+
+fn encoded(script: &str) -> String {
+    BASE64.encode(
+        &script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub(super) fn interpreter(script: &str) -> io::Result<Command> {
+    let mut command = Command::new(powershell()?);
+    // Parse the user's script independently. PowerShell requires declarations
+    // such as "using namespace" to precede even an error preference assignment.
+    let script = encoded(&format!(
+        "{script}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
+    ));
+    command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("$ErrorActionPreference = 'Stop'\n& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{script}'))))"));
+    Ok(command)
+}
+
+const MARKER: &str = "__PV_ENVIRONMENT__";
+const CAPTURE: &str = r#"
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $env:PV_HOOK_PROJECT
+Remove-Item Env:PV_HOOK_PROJECT
+$json = ConvertTo-Json -Compress -InputObject ([Environment]::GetEnvironmentVariables())
+[Console]::WriteLine()
+[Console]::WriteLine('__PV_ENVIRONMENT__' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
+"#;
+
+pub async fn capture_environment(
+    shell: &Path,
+    home: &Utf8Path,
+    project_path: &Utf8Path,
+    shutdown: &CancellationToken,
+) -> Result<HookEnvironment, HookError> {
+    if shutdown.is_cancelled() {
+        return Err(HookError::Interrupted);
+    }
+    let mut command = Command::new(shell);
+    command
+        .args(["-NoLogo", "-NonInteractive", "-EncodedCommand"])
+        .arg(encoded(CAPTURE))
+        .env("PV_HOOK_PROJECT", project_path)
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    capture(command, shutdown).await
+}
+
+pub(super) async fn read_environment_entries(
+    output: &mut (impl AsyncBufRead + Unpin),
+) -> io::Result<Result<Vec<u8>, &'static str>> {
+    // Ignore profile banners. Never include captured output in errors or logs.
+    let mut lines = output.take(4 * 1024 * 1024).split(b'\n');
+    while let Some(line) = lines.next_segment().await? {
+        if let Some(data) = line.strip_prefix(MARKER.as_bytes()) {
+            return Ok(BASE64
+                .decode(data.trim_ascii_end())
+                .map_err(|_| "invalid shell environment"));
+        }
+    }
+    Ok(Err("missing shell environment"))
+}
+
+pub(super) fn parse_environment(bytes: &[u8]) -> Result<HookEnvironment, &'static str> {
+    let mut values = BTreeMap::new();
+    let json: BTreeMap<String, String> =
+        serde_json::from_slice(bytes).map_err(|_| "invalid shell environment")?;
+    for (name, value) in json {
+        let name = if name.eq_ignore_ascii_case("PATH") {
+            "PATH".to_owned()
+        } else {
+            name
+        };
+        values.insert(OsString::from(name), OsString::from(value));
+    }
+    Ok(HookEnvironment { values })
+}

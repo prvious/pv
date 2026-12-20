@@ -1,6 +1,6 @@
 //! The platform crate's integration tests, in one binary so they compile and link once.
 
-#![cfg(test)]
+#![cfg(unix)]
 
 use std::fmt::Debug;
 

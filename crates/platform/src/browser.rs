@@ -19,7 +19,7 @@ pub fn open_url(url: &str) -> Result<()> {
         .map_err(|error| PlatformError::BrowserOpen(io::Error::other(error)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn open_url(url: &str) -> Result<()> {
     webbrowser::open(url).map_err(PlatformError::BrowserOpen)
 }

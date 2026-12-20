@@ -12,11 +12,9 @@ test-support = ["pv-clock/test-support"]
 
 [dependencies]
 camino = { workspace = true }
-nix = { workspace = true, features = ["event", "ioctl"] }
 pv-clock = { path = "../pv-clock" }
 pv-fs = { path = "../pv-fs" }
 rcgen = { workspace = true }
-rustix = { workspace = true }
 rustls-pemfile = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -27,8 +25,18 @@ thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-wait-timeout = { workspace = true }
 x509-parser = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["event", "ioctl"] }
+rustix = { workspace = true }
+wait-timeout = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+webbrowser = { version = "1.2.4", default-features = false }
+process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags"] }
+data-encoding = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Foundation"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 camino-tempfile = { workspace = true }
@@ -57,6 +65,9 @@ camino-tempfile = { workspace = true }
 fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = ".", features = ["test-support"] }
+state = { path = "../state", features = ["test-support"] }
+
+[target.'cfg(unix)'.dev-dependencies]
 pv-fake = { path = "../pv-fake" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
