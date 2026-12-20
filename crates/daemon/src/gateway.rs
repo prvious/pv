@@ -16,9 +16,7 @@ use futures_util::{StreamExt, stream};
 #[cfg(unix)]
 use platform::CommandGroup;
 use platform::GatewayListenerSource;
-#[cfg(unix)]
-use platform::clock::Deadline;
-use platform::clock::{self, Limit};
+use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
 #[cfg(windows)]
 use platform::windows::Job;

@@ -73,6 +73,7 @@ async fn admin_uses_a_private_filesystem_socket() -> Result<()> {
     clock::timeout(&limit, async {
         let mut stream = admin::UnixStream::connect(endpoint.as_std_path()).await?;
         let (mut server, _) = listener.accept()?;
+        assert_eq!(stream.peer_pid()?, std::process::id());
         server.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.write_all(b"GET /config/").await?;
         let mut request = [0; 12];

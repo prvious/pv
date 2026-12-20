@@ -41,7 +41,9 @@ impl UnixStream {
             // SAFETY: Read the last Winsock error immediately on the calling thread.
             return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
         }
-        if size != size_of::<u32>() as u32 || pid == 0 {
+        // Winsock can leave the byte count at zero on a successful call.
+        // The zero-initialized output must contain an actual process ID.
+        if pid == 0 {
             return Err(io::Error::other("missing AF_UNIX peer PID"));
         }
         Ok(pid)

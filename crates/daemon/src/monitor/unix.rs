@@ -12,7 +12,6 @@ use command_fds::{CommandFdExt as _, FdMapping};
 use futures_util::StreamExt as _;
 use futures_util::future::OptionFuture;
 use platform::clock::{self, Deadline, Limit};
-use super::{BootSessionId, RecordedProcess};
 use platform::{GatewayListeners, ProcessEvents, ProcessExitWatch};
 use protocol::{DaemonTransport, ProtocolError, transport, write_line};
 use serde::{Deserialize, Serialize};
@@ -26,16 +25,16 @@ use tokio::task::JoinHandle;
 #[cfg(target_os = "linux")]
 use super::POLL_INTERVAL;
 use super::{
-    ACCEPT_ERROR_BACKOFF, Command, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, Message,
-    MonitorCleanup, MonitorErrorKind, MonitorExit, MonitorHooks, MonitorPause, MonitorRecord,
-    MonitorStart, MonitorState, MonitorStop, PROTOCOL_VERSION, ROTATION_INTERVAL, ReplyResult,
-    STARTUP_REQUEST_TIMEOUT, answer, monitor_socket, pause, pause_blocking, process_matches,
-    read_record, record_path, recorded_process, remove_monitor_dir, reservation_error, rotation,
-    send_startup, startup_failed,
+    ACCEPT_ERROR_BACKOFF, BootSessionId, Command, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND,
+    Message, MonitorCleanup, MonitorErrorKind, MonitorExit, MonitorHooks, MonitorPause,
+    MonitorRecord, MonitorStart, MonitorState, MonitorStop, PROTOCOL_VERSION, ROTATION_INTERVAL,
+    RecordedProcess, ReplyResult, STARTUP_REQUEST_TIMEOUT, answer, monitor_socket, pause,
+    pause_blocking, process_matches, read_record, record_path, recorded_process,
+    remove_monitor_dir, reservation_error, rotation, send_startup, startup_failed,
 };
 use crate::supervisor::{
-    clear_inherited_php_ini, reap_process_if_child,
-    stop_process_group, subject_resource_name, wait_for_process_group_exit,
+    clear_inherited_php_ini, reap_process_if_child, stop_process_group, subject_resource_name,
+    wait_for_process_group_exit,
 };
 use crate::{DaemonError, Result, StopSignal, caddy_admin, startup_error_after_cleanup};
 
