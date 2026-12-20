@@ -25,6 +25,8 @@ use crate::prompt;
 #[cfg(unix)]
 use crate::shell::Shell;
 #[cfg(windows)]
+pub(super) mod bundle;
+#[cfg(windows)]
 mod windows;
 #[cfg(unix)]
 use crate::shell::shell_quote;

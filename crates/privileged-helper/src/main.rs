@@ -69,6 +69,20 @@ fn main() -> anyhow::Result<()> {
     let owner = std::env::args()
         .nth(1)
         .ok_or_else(|| anyhow::anyhow!("missing PV helper owner SID"))?;
+    if owner == "--release-metadata" {
+        use std::io::Write;
+        anyhow::ensure!(
+            platform::PRIVILEGED_HELPER_VERSION == env!("CARGO_PKG_VERSION"),
+            "inconsistent helper versions"
+        );
+        writeln!(
+            std::io::stdout(),
+            "{} {}",
+            platform::PRIVILEGED_HELPER_VERSION,
+            platform::HELPER_PROTOCOL_VERSION
+        )?;
+        return Ok(());
+    }
     platform::windows::helper::serve(owner)?;
     Ok(())
 }

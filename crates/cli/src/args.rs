@@ -215,6 +215,13 @@ pub(crate) struct SetupArgs {
     #[cfg(windows)]
     #[arg(
         long,
+        help = "Install the extracted Windows release without configuring this machine"
+    )]
+    pub(crate) no_setup: bool,
+
+    #[cfg(windows)]
+    #[arg(
+        long,
         value_enum,
         help = "Shell profile and environment for approved hooks"
     )]
