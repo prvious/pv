@@ -225,11 +225,18 @@ struct RuntimeMetadata {
 
 /// Starts `spec`'s runtime under a new monitor, run by the installed `pv`, and records it.
 pub async fn start(paths: &PvPaths, spec: &ProcessSpec) -> Result<ManagedProcess> {
-    start_with_listeners(paths, spec, None).await
+    start_with_listeners(
+        paths,
+        spec,
+        #[cfg(unix)]
+        None,
+    )
+    .await
 }
 
 /// Starts the Gateway as [`start`] does, serving `listeners` at descriptors
 /// 3 and 4.
+#[cfg(unix)]
 pub async fn start_gateway(
     paths: &PvPaths,
     spec: &ProcessSpec,
@@ -241,7 +248,7 @@ pub async fn start_gateway(
 async fn start_with_listeners(
     paths: &PvPaths,
     spec: &ProcessSpec,
-    listeners: Option<&platform::GatewayListeners>,
+    #[cfg(unix)] listeners: Option<&platform::GatewayListeners>,
 ) -> Result<ManagedProcess> {
     state::fs::ensure_layout(paths)?;
     let subject = monitor_subject(paths, &spec.metadata_path)?;
@@ -276,6 +283,7 @@ async fn start_with_listeners(
             fallback_stop: stop_policy(&subject),
             lifeline_fd: None,
         },
+        #[cfg(unix)]
         listeners,
     )
     .await?;

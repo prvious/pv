@@ -12,7 +12,6 @@ mod command_group;
 #[cfg(unix)]
 mod daemon_registration;
 mod error;
-#[cfg(unix)]
 mod gateway_listeners;
 #[cfg(unix)]
 mod helper;
@@ -53,11 +52,11 @@ pub use daemon_registration::{
     write_daemon_registration_file,
 };
 pub use error::{PlatformError, Result};
-#[cfg(unix)]
 pub use gateway_listeners::{
-    GATEWAY_HTTP_PORT, GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_PORT, GATEWAY_HTTPS_SOCKET,
-    GatewayListenerError, GatewayListenerSource, GatewayListeners,
+    GATEWAY_HTTP_PORT, GATEWAY_HTTPS_PORT, GatewayListenerError, GatewayListenerSource,
 };
+#[cfg(unix)]
+pub use gateway_listeners::{GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_SOCKET, GatewayListeners};
 #[cfg(target_os = "linux")]
 pub use helper::run_privileged_helper_lifecycle;
 

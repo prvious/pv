@@ -1,26 +1,35 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fs::FileType;
 use std::io::{self, Read as _, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::process::{ExitStatus, Stdio};
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicU64, Ordering},
-    mpsc,
-};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{ProjectConfig, ProjectConfigFile};
 use futures_util::{StreamExt, stream};
-use platform::clock::{self, Deadline, Limit};
+#[cfg(unix)]
+use platform::CommandGroup;
+use platform::GatewayListenerSource;
+#[cfg(unix)]
+use platform::clock::Deadline;
+use platform::clock::{self, Limit};
 use platform::loopback_tcp_port_available;
-use platform::{CommandGroup, GatewayListenerSource};
+#[cfg(windows)]
+use platform::windows::Job;
 use resources::{
     ManagedResourceCommandError, caddy_adapter, frankenphp_adapter, read_php_extension_metadata,
 };
+#[cfg(unix)]
 use rustix::fs::fsync;
+#[cfg(unix)]
 use rustix::io::retry_on_intr;
+#[cfg(unix)]
 use rustix::process::Pid;
 #[cfg(target_os = "macos")]
 use rustix::process::test_kill_process_group;
@@ -31,15 +40,17 @@ use state::{
     ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, fs, installed_release,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+#[cfg(unix)]
+use tokio::process::Child;
+use tokio::process::Command;
 
 use self::ProjectGatewayOutcome::{Evaluated, PromoteSystem, Unchanged};
 use self::RuntimeTransactionError::{PreservePending, Rollback};
 use crate::gateway_config::{
     ConfigEntry, GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER,
-    GatewayUpstream, HEALTH_PATH, PromotedConfigTree, WORKER_HEALTH_HOSTNAME,
+    GatewayUpstream, HEALTH_PATH, PromotedConfigTree, WORKER_HEALTH_HOSTNAME, admin_endpoint,
     gateway_project_sites_match, promote_validated_config_tree, read_active_fragment,
-    read_active_root, render_gateway_config, render_gateway_project_config,
+    read_active_root, render_gateway_project_config, render_gateway_with_ports,
     render_php_worker_config, render_php_worker_project_config, worker_health_response,
     worker_project_sites_match,
 };
@@ -68,6 +79,7 @@ pub const CONFIG_VALIDATION_TIMEOUT: Limit =
 const CONFIG_VALIDATION_CLEANUP_TIMEOUT: Limit =
     Limit::new("config validation cleanup", Duration::from_secs(1));
 /// How long the fallback reaper waits for a stopped validator's processes to exit.
+#[cfg(unix)]
 const CONFIG_VALIDATION_REAP_TIMEOUT: Limit =
     Limit::new("config validation reap", Duration::from_secs(1));
 /// How long a Gateway or worker gets to become ready after it starts. A first launch of a newly
@@ -608,7 +620,7 @@ async fn reconcile_planned_gateway(
     gateway_spec: ProcessSpec,
     preserved_fragments: Option<&ProjectFragments>,
 ) -> Result<()> {
-    let desired = desired_gateway_config(paths, plan, preserved_fragments)
+    let desired = desired_gateway_config(paths, plan, preserved_fragments, listeners.source())
         .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
     reconcile_gateway_config(paths, listeners, gateway_spec, desired).await
 }
@@ -902,26 +914,37 @@ pub async fn validate_config(
             .filter(|(key, _)| key.as_str() != GATEWAY_LISTENERS_ENV),
     );
 
-    let mut guard = ValidationGuard::start(paths, phase)?;
-    let children = guard
-        .pending
-        .as_mut()
-        .expect("a new validation owns its group");
-    let child = match children.group.spawn(&mut validator) {
-        Ok(child) => children.child.insert(child),
-        Err(error) => {
-            return match guard.dispatch() {
-                Ok(()) => Err(error.into()),
-                Err(cleanup) => Err(runtime_cleanup_failed_error(
-                    "config validation",
-                    error.into(),
-                    cleanup,
-                )),
-            };
-        }
+    #[cfg(unix)]
+    let (guard, stdout, stderr) = {
+        let mut guard = ValidationGuard::start(paths, phase)?;
+        let children = guard
+            .pending
+            .as_mut()
+            .expect("a new validation owns its group");
+        let child = match children.group.spawn(&mut validator) {
+            Ok(child) => children.child.insert(child),
+            Err(error) => {
+                return match guard.dispatch() {
+                    Ok(()) => Err(error.into()),
+                    Err(cleanup) => Err(runtime_cleanup_failed_error(
+                        "config validation",
+                        error.into(),
+                        cleanup,
+                    )),
+                };
+            }
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        (guard, stdout, stderr)
     };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    #[cfg(windows)]
+    let (guard, stdout, stderr) = {
+        let mut job = Job::spawn(validator)?;
+        let stdout = job.take_stdout();
+        let stderr = job.take_stderr();
+        (ValidationGuard { job, phase, paths }, stdout, stderr)
+    };
     // Drain both pipes while waiting. A descendant can keep either open until the
     // group stops, so only start the output deadline after process cleanup.
     let output = async move {
@@ -954,13 +977,41 @@ pub async fn validate_config(
     )))
 }
 
+#[cfg(windows)]
+struct ValidationGuard<'a> {
+    paths: &'a PvPaths,
+    job: Job,
+    phase: &'static str,
+}
+
+#[cfg(windows)]
+impl ValidationGuard<'_> {
+    async fn finish(mut self) -> (Result<ExitStatus>, Result<()>) {
+        let status = match clock::timeout(&CONFIG_VALIDATION_TIMEOUT, self.job.wait()).await {
+            Ok(result) => result.map_err(DaemonError::from),
+            Err(_) => Err(DaemonError::ProtocolTimedOut { phase: self.phase }),
+        };
+        let cleanup = self.job.stop().await;
+        if let Err(error) = &cleanup {
+            structured_log::runtime_config_cleanup_failed(
+                self.paths,
+                self.phase,
+                &error.to_string(),
+            );
+        }
+        (status, cleanup.map_err(DaemonError::from))
+    }
+}
+
 /// If validation is cancelled or cleanup times out, a thread independent of the
 /// async runtime finishes reaping. Reserve it before starting either child.
+#[cfg(unix)]
 struct ValidationGuard {
     pending: Option<ValidationChildren>,
     reaper: mpsc::Sender<ValidationChildren>,
 }
 
+#[cfg(unix)]
 impl ValidationGuard {
     fn start(paths: &PvPaths, phase: &'static str) -> Result<Self> {
         let (reaper, receiver) = mpsc::channel::<ValidationChildren>();
@@ -1020,12 +1071,14 @@ impl ValidationGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ValidationGuard {
     fn drop(&mut self) {
         let _cleanup = self.dispatch();
     }
 }
 
+#[cfg(unix)]
 struct ValidationChildren {
     group: CommandGroup,
     child: Option<Child>,
@@ -1034,6 +1087,7 @@ struct ValidationChildren {
     failures: Vec<String>,
 }
 
+#[cfg(unix)]
 impl ValidationChildren {
     fn signal(&mut self) -> Result<()> {
         let group = self.group.signal().map_err(DaemonError::from);
@@ -1179,6 +1233,7 @@ async fn read_child_output(output: Option<impl AsyncRead + Unpin>) -> Result<Vec
     Ok(content)
 }
 
+#[cfg(unix)]
 fn validation_process_group_exists(process_group: Pid) -> Result<bool> {
     #[cfg(target_os = "linux")]
     return Ok(platform::process_group_has_live_members(
@@ -1193,10 +1248,13 @@ fn validation_process_group_exists(process_group: Pid) -> Result<bool> {
 }
 
 pub fn gateway_process_spec(paths: &PvPaths, command: &Utf8Path) -> ProcessSpec {
-    let mut private_environment = caddy_xdg_environment(paths);
+    let private_environment = caddy_xdg_environment(paths);
+    #[cfg(unix)]
+    let mut private_environment = private_environment;
     // Documents how the Gateway listens, and makes Gateways started without inherited listeners
     // fail the metadata match so reconciliation replaces them instead of loading a config that
     // binds fd/3.
+    #[cfg(unix)]
     private_environment.insert(GATEWAY_LISTENERS_ENV.to_owned(), "fd:3,4".to_owned());
     ProcessSpec {
         name: "gateway".to_owned(),
@@ -1878,6 +1936,7 @@ fn desired_gateway_config(
     paths: &PvPaths,
     plan: &RuntimePlan,
     preserved_fragments: Option<&ProjectFragments>,
+    listeners: GatewayListenerSource,
 ) -> Result<DesiredRuntimeConfigTree> {
     let active_dir = paths.gateway_projects_config_dir();
     let mut fragments = ProjectFragments::new();
@@ -1900,7 +1959,7 @@ fn desired_gateway_config(
     enforce_project_bind_policy(&mut fragments, GATEWAY_HTTPS_LISTENER);
     let import_project_configs = !fragments.is_empty();
     render_config_tree(active_dir, fragments, import_project_configs, |dir| {
-        render_gateway_config(paths, &plan.gateway_storage_path, dir)
+        render_gateway_with_ports(paths, &plan.gateway_storage_path, dir, listeners)
     })
 }
 
@@ -2038,11 +2097,21 @@ async fn promote_runtime_config_tree(
             let mut file = fs::create_new_file(&path)?;
             fs::secure_sensitive_file(&path)?;
             file.write_all(content.as_bytes())
-                .and_then(|()| retry_on_intr(|| fsync(&file)).map_err(io::Error::from))
+                .and_then(|()| {
+                    #[cfg(unix)]
+                    {
+                        retry_on_intr(|| fsync(&file)).map_err(io::Error::from)
+                    }
+                    #[cfg(windows)]
+                    {
+                        file.sync_all()
+                    }
+                })
                 .map_err(|source| pv_fs::Error::new(&path, source))?;
         }
         // On macOS sync_all issues F_FULLFSYNC. One directory flush covers every
         // file already fsynced on the same device (fcntl(2)).
+        #[cfg(unix)]
         pv_fs::sync_directory(directory)?;
         promote_validated_config_tree(
             paths,
@@ -2168,7 +2237,10 @@ async fn reconcile_runtime(
 }
 
 fn runtime_config_uses_admin_endpoint(config: &str, endpoint: &Utf8Path) -> bool {
-    let expected = format!("admin \"unix/{endpoint}|0600\"");
+    let Ok(endpoint) = admin_endpoint(endpoint) else {
+        return false;
+    };
+    let expected = format!("admin {endpoint}");
 
     config.lines().any(|line| line.trim() == expected)
 }
@@ -2221,21 +2293,26 @@ impl<'a> GatewayStart<'a> {
             desired,
             started: clock::system_time(),
             log,
+            #[cfg(unix)]
             identity: previous.as_ref().map(|entry| (entry.dev(), entry.ino())),
+            #[cfg(windows)]
+            identity: fs::file_identity(&paths.gateway_error_log()).ok()?,
             offset: AtomicU64::new(previous.map_or(0, |entry| entry.len())),
         })
     }
 
     fn new_log_entries(&self) -> Option<String> {
         let entry = pv_fs::symlink_metadata(&self.log).ok()?;
+        #[cfg(unix)]
+        let identity = (entry.dev(), entry.ino());
+        #[cfg(windows)]
+        let identity = pv_fs::windows::entry_identity(&self.log).ok()?;
         let offset = self.offset.load(Ordering::Relaxed);
         // A large site batch may still be making progress. Leave it alone, and
         // keep the normal readiness budget on rotation or ambiguous evidence.
         if !entry.is_file()
             || entry.len() <= offset
-            || self
-                .identity
-                .is_some_and(|id| id != (entry.dev(), entry.ino()))
+            || self.identity.is_some_and(|id| id != identity)
             || clock::system_time()
                 .duration_since(entry.modified().ok()?)
                 .ok()?
@@ -2251,9 +2328,11 @@ impl<'a> GatewayStart<'a> {
             .read_to_string(&mut lines)
             .ok()?;
         let read = file.metadata().ok()?;
-        if (entry.dev(), entry.ino(), entry.len()) != (read.dev(), read.ino(), read.len())
-            || !lines.ends_with('\n')
-        {
+        #[cfg(unix)]
+        let read_identity = (read.dev(), read.ino());
+        #[cfg(windows)]
+        let read_identity = pv_fs::windows::identity(&file).ok()?;
+        if (identity, entry.len()) != (read_identity, read.len()) || !lines.ends_with('\n') {
             return None;
         }
         self.offset.store(entry.len(), Ordering::Relaxed);
@@ -2346,6 +2425,15 @@ impl RuntimeActivation<'_> {
             });
         }
         self.verify().map_err(PreservePending)?;
+        // The Windows listener can briefly disconnect after an accepted /load.
+        // Retry only the read. Replaying the load would make its outcome ambiguous.
+        #[cfg(windows)]
+        wait_until_ready(
+            &self.readiness.admin_endpoint,
+            &RUNTIME_RELOAD_READINESS_TIMEOUT,
+        )
+        .await
+        .map_err(|error| PreservePending(error.into()))?;
         let check = &self.readiness.check;
         if let Err(error) = check
             .wait_while(
@@ -2388,6 +2476,14 @@ impl RuntimeActivation<'_> {
 
         fs::remove_file_if_exists(&readiness.admin_endpoint).map_err(DaemonError::from)?;
         let checkpoint = gateway.and_then(|(_, desired)| GatewayStart::checkpoint(paths, desired));
+        #[cfg(windows)]
+        let process = {
+            if let Some((holder, _)) = gateway {
+                holder.check_ports()?;
+            }
+            supervisor::start(paths, spec).await?
+        };
+        #[cfg(unix)]
         let process = match gateway {
             // Bound only now, once the previous Gateway has released the ports.
             Some((holder, _)) => {

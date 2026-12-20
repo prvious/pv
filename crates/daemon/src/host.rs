@@ -3,11 +3,14 @@
 
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::{Mutex, PoisonError};
 
 #[cfg(target_os = "macos")]
 use camino::Utf8Path;
-use platform::{GatewayListenerError, GatewayListenerSource, GatewayListeners};
+#[cfg(unix)]
+use platform::GatewayListeners;
+use platform::{GatewayListenerError, GatewayListenerSource};
 #[cfg(target_os = "macos")]
 use platform::{
     KeychainCertificate, NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PrivilegedHelperClient,
@@ -90,13 +93,16 @@ pub enum DnsRepair {
 #[derive(Debug)]
 pub struct GatewayListenerHolder {
     source: GatewayListenerSource,
+    #[cfg(unix)]
     listeners: Mutex<Option<GatewayListeners>>,
     /// Why launchd's sockets are unusable, for every later start in this process.
+    #[cfg(unix)]
     launchd_failure: Option<String>,
 }
 
 impl GatewayListenerHolder {
     pub fn new(source: GatewayListenerSource) -> Self {
+        #[cfg(unix)]
         let (listeners, launchd_failure) = match source {
             GatewayListenerSource::Launchd => match source.open() {
                 Ok(listeners) => (Some(listeners), None),
@@ -107,7 +113,9 @@ impl GatewayListenerHolder {
 
         Self {
             source,
+            #[cfg(unix)]
             listeners: Mutex::new(listeners),
+            #[cfg(unix)]
             launchd_failure,
         }
     }
@@ -116,7 +124,25 @@ impl GatewayListenerHolder {
         self.source
     }
 
+    /// Caddy opens its own sockets on Windows. Probe for a conflict only after
+    /// the previous Gateway has stopped and leave both ports free for Caddy.
+    #[cfg(windows)]
+    pub(crate) fn check_ports(&self) -> Result<()> {
+        let (http, https) = self.source.ports();
+        let ports = [http, https]
+            .into_iter()
+            .filter(|&port| !platform::loopback_tcp_port_available(port))
+            .collect::<Vec<_>>();
+        if ports.is_empty() {
+            return Ok(());
+        }
+        Err(DaemonError::GatewayListeners {
+            message: failure_message(&GatewayListenerError::Unavailable { ports }),
+        })
+    }
+
     /// Copies of the listeners for a Gateway about to start, binding them first if needed.
+    #[cfg(unix)]
     pub(crate) fn for_start(&self) -> Result<GatewayListeners> {
         if let Some(message) = &self.launchd_failure {
             return Err(DaemonError::GatewayListeners {
