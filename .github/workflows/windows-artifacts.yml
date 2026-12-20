@@ -69,5 +69,7 @@ jobs:
           pattern: windows-*
           merge-multiple: true
           path: target/windows-artifacts
+      - name: Prepare portable Composer from the shared recipe
+        run: python release/artifacts/windows/build.py composer 2
       - name: Link projects and compare CLI and HTTPS versions
         run: ./scripts/ci/windows-standard-user.ps1 -Probe project

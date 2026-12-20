@@ -400,3 +400,17 @@ same version and get different bytes. A rehearsal of the release tooling
 produced matching app and helper hashes and sizes in both sets of metadata.
 The next useful check is a two-version upgrade with rollback while an older
 worker still runs. It needs a second candidate and an isolated update feed.
+
+### Composer can see a different CA than PHP
+
+A standalone PHP probe read the team's cURL setting correctly, but Composer
+discovers OpenSSL settings. Simply removing our environment override can
+still lose the team's CA. The useful simplification came from running the
+pinned Composer PHAR itself. PHP expands INI references on the command line
+after reading the track's configuration. It can pass the final cURL value
+to Composer without PV parsing quoted paths or launching PHP twice.
+
+An offline Composer callback verified the default on 8.5, a cURL-only
+override on 8.4 and an explicit OpenSSL file on 8.3. The callback runs in
+Composer's PHP process. Executing a second PHP command from a Composer
+script would have missed settings unique to the parent.

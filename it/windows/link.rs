@@ -29,6 +29,7 @@ fn install(paths: &PvPaths, directory: &Utf8Path) -> Result<()> {
     let mut entries = BTreeMap::new();
     for (name, track, version) in [
         ("caddy", "2", "2.11.4-pv1"),
+        ("composer", "2", "2.11.4-pv1"),
         ("php", "8.5", "8.5.7-pv1"),
         ("frankenphp", "8.5", "8.5.7-pv1"),
         ("php", "8.4", "8.4.22-pv1"),
@@ -40,9 +41,14 @@ fn install(paths: &PvPaths, directory: &Utf8Path) -> Result<()> {
         ("mailpit", "1", "1.35.0-pv1"),
         ("rustfs", "1", "1.0.0-beta.9-pv1"),
     ] {
-        let archive = directory.join(format!("{name}-{track}-windows-amd64.tar.gz"));
-        let fixture = FixtureArtifact::new(name, version, target.as_str())
-            .with_archive(fs_err::read(&archive)?);
+        let platform = if name == "composer" {
+            "any"
+        } else {
+            target.as_str()
+        };
+        let archive = directory.join(format!("{name}-{track}-{platform}.tar.gz"));
+        let fixture =
+            FixtureArtifact::new(name, version, platform).with_archive(fs_err::read(&archive)?);
         let (_, tracks) = entries.entry(name).or_insert_with(|| (track, Vec::new()));
         tracks.push(manifest_track(track, &[&fixture]));
         let manifest = ArtifactManifest::parse(&manifest_with_resources(&[single_track(
@@ -83,6 +89,11 @@ async fn run(paths: &PvPaths, project: &Utf8Path, command: &str, args: &[&str]) 
         .current_dir(project)
         .env("USERPROFILE", paths.home())
         .env("HOME", paths.home())
+        .env("COMPOSER_DISABLE_NETWORK", "1")
+        .env_remove("COMPOSER_CAFILE")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR")
+        .env_remove("CURL_CA_BUNDLE")
         .args(args)
         .kill_on_drop(true)
         .output()
@@ -150,6 +161,17 @@ rustfs:
             ("8.3", "8.3.31", "older.test"),
             ("8.4", "8.4.22", "other.test"),
         ] {
+            let defaults = resources::php_track_defaults(&paths, track)?;
+            let setting = if track == "8.3" {
+                "openssl.cafile"
+            } else {
+                "curl.cainfo"
+            };
+            let ca = paths.ca_certificate().as_str().replace('\\', "/");
+            fs::write_sensitive_file(
+                &defaults.conf_dir.join("team.ini"),
+                &format!("{setting}=\"{ca}\"\n"),
+            )?;
             let other = paths.home().join(hostname);
             fs::write_sensitive_file(
                 &other.join("pv.yml"),
@@ -253,6 +275,42 @@ async fn check_project(
     }
     let php = run(paths, project, "php.exe", &["-r", "echo PHP_VERSION;"]).await?;
     ensure!(php.stdout == version.as_bytes(), "{php:?}");
+    // Run code inside Composer itself so a successful php.exe probe cannot
+    // hide wrong PHP selection or a separate Composer CA override.
+    fs::write_sensitive_file(
+        &project.join("composer.json"),
+        r#"{
+        "autoload": {"psr-4": {"Probe\\": ""}},
+        "scripts": {"probe": "Probe\\Runtime::check"}
+    }"#,
+    )?;
+    fs::write_sensitive_file(
+        &project.join("Runtime.php"),
+        r#"<?php
+        namespace Probe;
+        class Runtime {
+            public static function check() {
+                echo PHP_VERSION, ' ', ini_get('openssl.cafile');
+            }
+        }
+    "#,
+    )?;
+    let composer = run(
+        paths,
+        project,
+        "composer.exe",
+        &["--no-plugins", "run-script", "probe"],
+    )
+    .await?;
+    let expected = if version.starts_with("8.5.") {
+        resources::windows_php::ca_bundle(paths)
+    } else {
+        paths.ca_certificate()
+    };
+    ensure!(
+        composer.stdout == format!("{version} {}", expected.as_str().replace('\\', "/")).as_bytes(),
+        "{composer:?}"
+    );
     let url = format!("https://{hostname}:{port}/");
     let resolve = format!("{hostname}:{port}:127.0.0.1");
     let check = r#"

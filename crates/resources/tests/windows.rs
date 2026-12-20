@@ -68,15 +68,11 @@ fn install_native_archives() -> Result<()> {
             );
             assert_eq!(String::from_utf8(result.stdout)?, track.as_str());
             let defaults = resources::php_track_defaults(&paths, track.as_str())?;
-            assert!(!resources::windows_php::has_custom_ca(
-                &paths,
-                track.as_str()
-            )?);
             state::fs::write_sensitive_file(
                 &defaults.conf_dir.join("user.ini"),
                 "curl.cainfo=\"C:/Team roots/approved.pem\"\n",
             )?;
-            assert!(resources::windows_php::has_custom_ca(
+            assert!(!resources::windows_php::has_openssl_ca(
                 &paths,
                 track.as_str()
             )?);
@@ -90,6 +86,14 @@ fn install_native_archives() -> Result<()> {
                 String::from_utf8(custom.stdout)?,
                 "C:/Team roots/approved.pem"
             );
+            state::fs::write_sensitive_file(
+                &defaults.conf_dir.join("openssl.ini"),
+                "openssl.capath=C:/team\n",
+            )?;
+            assert!(resources::windows_php::has_openssl_ca(
+                &paths,
+                track.as_str()
+            )?);
         }
         installed += 1;
     }
@@ -157,6 +161,14 @@ fn composer_stays_portable_and_php_reads_both_configuration_directories() -> Res
         relative_path: "bin/ext/php_soap.dll".into(),
     }];
     let env = php_runtime_environment(&paths, "8.5", "8.5-soap", &root, &modules)?;
+    let lock = paths.config().join("php/ca.lock");
+    let original = fs_err::metadata(&lock)?.permissions();
+    let mut protected = original.clone();
+    protected.set_readonly(true);
+    fs_err::set_permissions(&lock, protected)?;
+    let reused = php_runtime_environment(&paths, "8.5", "8.5-soap", &root, &modules);
+    fs_err::set_permissions(&lock, original)?;
+    assert_eq!(reused?, env);
     let entries = env["PHP_INI_SCAN_DIR"]
         .split(';')
         .map(Utf8Path::new)
