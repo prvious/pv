@@ -125,6 +125,13 @@ pub use windows::process::{
     inspect_process_identity, inspect_process_start_identity,
 };
 #[cfg(windows)]
+pub use windows::registration::{
+    DAEMON_REGISTRATION_NAME, DaemonRegistrationConfig, DaemonRegistrationFileState,
+    daemon_registration_enabled, daemon_registration_path, enable_daemon_registration,
+    inspect_daemon_registration_file, remove_daemon_registration, restart_daemon_registration,
+    stop_daemon_registration, write_daemon_registration_file,
+};
+#[cfg(windows)]
 pub use windows::roots::trusted_ca_certificates;
 
 /// Build a runtime for a synchronous caller that drives its own I/O and timers.

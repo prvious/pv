@@ -32,7 +32,7 @@ pub(super) fn start(context: &mut CommandContext<'_>, reason: StartReason) -> Ex
     let restart = reason == StartReason::Restart;
 
     if matches!(state, Registration::Current { .. }) {
-        if restart && cfg!(target_os = "macos") {
+        if cfg!(windows) || (restart && cfg!(target_os = "macos")) {
             restart_daemon_without_reconciliation(
                 environment,
                 &paths,
@@ -199,9 +199,13 @@ pub(super) fn inspect_daemon(
 ) -> ExecuteResult<(Registration, SocketHealth)> {
     let path = daemon_registration_path(environment)?;
     let registration = platform::inspect_daemon_registration_file(&path, None);
-    let socket = if paths.daemon_socket().exists() {
+    let socket = if cfg!(windows) || paths.daemon_socket().exists() {
         match block_on(health(paths)) {
             Ok(()) => SocketHealth::Healthy,
+            #[cfg(windows)]
+            Err(DaemonError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                SocketHealth::Missing
+            }
             // A sandbox can deny access even when the daemon is healthy.
             Err(DaemonError::Io(error)) if error.kind() == ErrorKind::PermissionDenied => {
                 SocketHealth::Denied

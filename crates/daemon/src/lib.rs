@@ -229,12 +229,18 @@ pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<()> {
     // runtime destruction too: canceled blocking work can still be running.
     let mut admission = Some(state::RuntimeLifecycleLock::acquire_shared(&paths)?);
     block_on(async {
+        #[cfg(windows)]
+        let stop = platform::windows::pipe::Listener::bind(&paths.run().join("daemon-stop"))?;
         let daemon = RunningDaemon::start(paths.clone(), host).await?;
         let daemon = publish_started_daemon(&paths, daemon).await?;
         drop(admission.take());
         // Keep the identity record through runtime teardown and OS process exit.
         // The next startup replaces it after acquiring lifecycle admission.
-        wait_for_shutdown(daemon, termination_signal()).await
+        #[cfg(unix)]
+        let signal = termination_signal();
+        #[cfg(windows)]
+        let signal = termination_signal(stop);
+        wait_for_shutdown(daemon, signal).await
     })
 }
 
@@ -290,7 +296,7 @@ async fn finish_shutdown(paths: &PvPaths, first: Result<()>, remaining: DaemonTa
 }
 
 #[cfg(windows)]
-async fn termination_signal() -> io::Result<()> {
+async fn termination_signal(stop: platform::windows::pipe::Listener) -> io::Result<()> {
     let mut close = tokio::signal::windows::ctrl_close()?;
     let mut logoff = tokio::signal::windows::ctrl_logoff()?;
     let mut shutdown = tokio::signal::windows::ctrl_shutdown()?;
@@ -299,6 +305,7 @@ async fn termination_signal() -> io::Result<()> {
         _ = close.recv() => Ok(()),
         _ = logoff.recv() => Ok(()),
         _ = shutdown.recv() => Ok(()),
+        result = platform::windows::registration::wait_for_stop(stop) => result,
     }
 }
 
