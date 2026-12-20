@@ -5,9 +5,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::retry::{RetryPartition, TokenBucket};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
-use pv_fake::{Lifeline, Persona};
+use pv_fake::{FakeSettings, Lifeline, Persona};
 use resources::testing::real_artifact_home;
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
@@ -57,7 +59,14 @@ async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
 async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = initialized_home()?;
     let artifact_path = paths.resources().join("rustfs/1/releases/fake");
-    pv_fake::install(&artifact_path.join("bin/rustfs"), Persona::Rustfs)?;
+    pv_fake::install_with_settings(
+        &artifact_path.join("bin/rustfs"),
+        Persona::Rustfs,
+        FakeSettings {
+            rustfs_reject_first_create: true,
+            ..FakeSettings::default()
+        },
+    )?;
 
     let adapter = super::rustfs::RustfsRuntimeAdapter::DEFAULT;
     run_contract(&paths, &adapter, &artifact_path, "1", async |context| {
@@ -215,9 +224,20 @@ async fn rustfs_deletes_allocations(
     let env = &context.env;
     let (deleted, kept) = ("acme-uploads", "acme-uploads-kept");
     let keys = ["a.txt", "nested/b.txt"];
-    let client = super::rustfs::s3_client(env)?;
+    // Earlier starts exhausted the shared retry quota. A fresh runtime can still return 503
+    // on the first bucket request after a successful /health probe.
+    let exhausted = RetryPartition::custom("exhausted")
+        .token_bucket(TokenBucket::new(0))
+        .build();
+    let client = Client::from_conf(
+        super::rustfs::s3_client(env)?
+            .config()
+            .to_builder()
+            .retry_partition(exhausted)
+            .build(),
+    );
     for bucket in [deleted, kept] {
-        client.create_bucket().bucket(bucket).send().await?;
+        super::rustfs::ensure_bucket(&client, bucket).await?;
         for key in keys {
             client
                 .put_object()

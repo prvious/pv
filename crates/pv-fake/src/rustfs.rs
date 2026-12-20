@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
@@ -53,7 +54,10 @@ pub(crate) async fn start(argv: &[String], settings: &FakeSettings) -> Result<St
     if settings.rustfs_reject_credentials {
         secret_key.push_str("-rejected");
     }
-    let mut api = S3ServiceBuilder::new(Store::default());
+    let mut api = S3ServiceBuilder::new(Store {
+        reject_first_create: AtomicBool::new(settings.rustfs_reject_first_create),
+        ..Store::default()
+    });
     api.set_auth(SimpleAuth::from_single(access_key, secret_key));
     // PV never uses the console. It knows no keys, so every S3 request there fails, and a runtime
     // started with the two addresses swapped never becomes usable.
@@ -126,7 +130,10 @@ async fn serve(listener: TcpListener, service: S3Service, health: bool) {
 // ponytail: objects live in memory, so they don't survive a restart as RustFS's do. PV creates
 // and probes every allocation's bucket on each reconcile, so nothing it does depends on that.
 #[derive(Default)]
-struct Store(Mutex<BTreeMap<String, BTreeMap<String, Object>>>);
+struct Store {
+    buckets: Mutex<BTreeMap<String, BTreeMap<String, Object>>>,
+    reject_first_create: AtomicBool,
+}
 
 #[derive(Clone)]
 struct Object {
@@ -137,7 +144,7 @@ struct Object {
 
 impl Store {
     fn buckets(&self) -> MutexGuard<'_, BTreeMap<String, BTreeMap<String, Object>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.buckets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn object(&self, bucket: &str, key: &str) -> S3Result<Object> {
@@ -159,6 +166,9 @@ impl S3 for Store {
         &self,
         request: S3Request<CreateBucketInput>,
     ) -> S3Result<S3Response<CreateBucketOutput>> {
+        if self.reject_first_create.swap(false, Ordering::Relaxed) {
+            return Err(s3_error!(ServiceUnavailable));
+        }
         self.buckets().entry(request.input.bucket).or_default();
 
         Ok(S3Response::new(CreateBucketOutput::default()))
