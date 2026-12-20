@@ -236,6 +236,24 @@ pub(super) fn shim(
         env.push((key.into(), value.into()));
     }
     let executable = adapter.executable_path(release);
+    #[cfg(windows)]
+    if composer
+        && [
+            "COMPOSER_CAFILE",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "CURL_CA_BUNDLE",
+        ]
+        .iter()
+        .all(|key| environment.var_os(key).is_none())
+    {
+        env.push((
+            "COMPOSER_CAFILE".into(),
+            resources::windows_php::ca_bundle(&paths)
+                .into_std_path_buf()
+                .into_os_string(),
+        ));
+    }
 
     // Admission covers initialization, not the lifetime of the PHP command.
     drop(runtime_lifecycle_lock);

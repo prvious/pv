@@ -28,6 +28,10 @@ time = { workspace = true, features = ["parsing"] }
 ureq = { workspace = true }
 url = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+schannel = "0.1.29"
+windows-sys = { workspace = true, features = ["Win32_Security_Cryptography"] }
+
 [dev-dependencies]
 fs-err = { workspace = true }
 insta = { workspace = true }

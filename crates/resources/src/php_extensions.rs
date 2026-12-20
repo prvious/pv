@@ -134,7 +134,9 @@ pub fn resolve_php_extension_catalogs(
     let mut missing_from_serving_build = BTreeSet::new();
 
     for name in requested {
-        if BUILT_IN_PHP_EXTENSIONS.contains(&name.as_str()) || !seen.insert(name.as_str()) {
+        let built_in = BUILT_IN_PHP_EXTENSIONS.contains(&name.as_str())
+            && !(cfg!(windows) && matches!(name.as_str(), "pcntl" | "posix"));
+        if built_in || !seen.insert(name.as_str()) {
             continue;
         }
         if !standalone.iter().any(|module| module.name == *name) {
@@ -209,6 +211,9 @@ pub fn ensure_php_runtime_overlay(
                 PhpExtensionLoadKind::ZendExtension => "zend_extension",
             };
             let module_path = artifact_root.join(&module.relative_path);
+            #[cfg(windows)]
+            return crate::windows_php::directive(directive, &module_path);
+            #[cfg(unix)]
             format!("{directive}={module_path}\n")
         })
         .collect::<String>();
@@ -237,6 +242,10 @@ pub fn php_runtime_environment(
     modules: &[PhpExtensionModule],
 ) -> Result<BTreeMap<String, String>> {
     let defaults = php_track_defaults(paths, track).map_err(php_state_error)?;
+    #[cfg(windows)]
+    let mut scan_dir =
+        crate::windows_php::prepare(paths, &defaults, artifact_root).map_err(php_state_error)?;
+    #[cfg(unix)]
     let mut scan_dir = defaults.conf_dir.into_string();
     if !modules.is_empty() {
         let overlay = ensure_php_runtime_overlay(paths, runtime_key, artifact_root, modules)?;
