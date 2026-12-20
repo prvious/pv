@@ -1240,14 +1240,10 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
 }
 
 fn runtime_may_be_live(pid: u32) -> Result<bool> {
-    if platform::inspect_process_start_identity(pid)?.is_some() {
-        return Ok(true);
-    }
+    let live = platform::inspect_process_start_identity(pid)?.is_some();
     #[cfg(unix)]
-    if !process_group_has_exited(pid)? {
-        return Ok(true);
-    }
-    Ok(false)
+    let live = live || !process_group_has_exited(pid)?;
+    Ok(live)
 }
 
 #[cfg(unix)]

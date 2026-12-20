@@ -115,6 +115,10 @@ pub fn run_monitor_blocking(paths: PvPaths, hooks: MonitorHooks) -> Result<()> {
 }
 
 async fn run_monitor(paths: &PvPaths, hooks: &MonitorHooks) -> Result<()> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the controller passes a single-use pipe identifier to this process"
+    )]
     let instance = std::env::var(STARTUP_INSTANCE).map_err(io::Error::other)?;
     if instance.len() != 32 || !instance.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(io::Error::other("invalid startup instance").into());

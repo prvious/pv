@@ -23,13 +23,15 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+#[cfg(target_os = "linux")]
+use super::POLL_INTERVAL;
 use super::{
     ACCEPT_ERROR_BACKOFF, Command, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, Message,
     MonitorCleanup, MonitorErrorKind, MonitorExit, MonitorHooks, MonitorPause, MonitorRecord,
-    MonitorStart, MonitorState, MonitorStop, POLL_INTERVAL, PROTOCOL_VERSION, ROTATION_INTERVAL,
-    ReplyResult, STARTUP_REQUEST_TIMEOUT, answer, monitor_socket, pause, pause_blocking,
-    process_matches, read_record, record_path, recorded_process, remove_monitor_dir,
-    reservation_error, rotation, send_startup, startup_failed,
+    MonitorStart, MonitorState, MonitorStop, PROTOCOL_VERSION, ROTATION_INTERVAL, ReplyResult,
+    STARTUP_REQUEST_TIMEOUT, answer, monitor_socket, pause, pause_blocking, process_matches,
+    read_record, record_path, recorded_process, remove_monitor_dir, reservation_error, rotation,
+    send_startup, startup_failed,
 };
 use crate::supervisor::{
     clear_inherited_php_ini, reap_process_if_child,
