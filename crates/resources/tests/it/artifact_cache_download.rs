@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
-use platform::clock;
+use pv_clock as clock;
 use resources::testing::{FixtureArtifact, MANIFEST_URL, manifest_document, single_track};
 use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
@@ -257,7 +257,7 @@ fn artifact_downloader_deletes_bad_downloads_and_reports_checksum_mismatch() -> 
 
 #[test]
 fn artifact_downloader_retries_transient_failures_only() -> Result<()> {
-    let clock = platform::clock::install_fake_for_test();
+    let clock = clock::install_fake_for_test();
     let tempdir = tempdir()?;
     let artifact = redis_artifact()?;
     let cases = [

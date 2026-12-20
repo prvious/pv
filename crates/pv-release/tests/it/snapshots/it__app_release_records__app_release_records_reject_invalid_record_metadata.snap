@@ -9,7 +9,7 @@ expression: failures
     ),
     (
         "/platform",
-        "Error: invalid app release record `<tempdir>/records/0.json`: unsupported PV app update platform `windows-amd64`\n",
+        "Error: invalid app release record `<tempdir>/records/0.json`: unsupported PV app update platform `windows-arm64`\n",
     ),
     (
         "/sha256",

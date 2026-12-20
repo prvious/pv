@@ -8,11 +8,12 @@ publish.workspace = true
 workspace = true
 
 [features]
-test-support = []
+test-support = ["pv-clock/test-support"]
 
 [dependencies]
 camino = { workspace = true }
 nix = { workspace = true, features = ["event", "ioctl"] }
+pv-clock = { path = "../pv-clock" }
 pv-fs = { path = "../pv-fs" }
 rcgen = { workspace = true }
 rustix = { workspace = true }
@@ -54,7 +55,6 @@ zbus = "5.19.0"
 anyhow = { workspace = true }
 camino-tempfile = { workspace = true }
 fs-err = { workspace = true }
-futures-util = { workspace = true }
 insta = { workspace = true }
 platform = { path = ".", features = ["test-support"] }
 pv-fake = { path = "../pv-fake" }

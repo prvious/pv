@@ -94,7 +94,7 @@ pub fn prune(paths: &PvPaths, previous_version: &str) -> Result<()> {
             continue;
         }
 
-        fs::delete_dir_all(&release_path)?;
+        pv_fs::prune_release(&release_path)?;
     }
 
     Ok(())

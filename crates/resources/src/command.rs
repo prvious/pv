@@ -11,7 +11,6 @@ use thiserror::Error;
 use crate::download::ArtifactDownloadKey;
 use crate::http::ResourceHttpClient;
 use crate::registry;
-use crate::runtime::{composer_adapter, frankenphp_adapter, php_adapter};
 use crate::{
     ArtifactDownload, ArtifactDownloader, ArtifactInstall, ArtifactInstaller, ArtifactManifest,
     ArtifactManifestCache, ArtifactManifestSource, ArtifactVersion, DownloadProgress,
@@ -326,8 +325,14 @@ impl ManagedResourceCommands {
         Ok(ResolvedInstall {
             target_platform: self.target_platform,
             kind: InstallKind::PhpPair([
-                self.preflight(&php_adapter()?, php)?,
-                self.preflight(&frankenphp_adapter()?, frankenphp)?,
+                self.preflight(
+                    &ResourceAdapter::for_target("php", self.target_platform)?,
+                    php,
+                )?,
+                self.preflight(
+                    &ResourceAdapter::for_target("frankenphp", self.target_platform)?,
+                    frankenphp,
+                )?,
             ]),
         })
     }
@@ -480,8 +485,8 @@ impl ManagedResourceCommands {
         [php_source, frankenphp_source]: [DownloadSource<'_>; 2],
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<PhpPairInstall> {
-        let php = php_adapter()?;
-        let frankenphp = frankenphp_adapter()?;
+        let php = ResourceAdapter::for_target("php", self.target_platform)?;
+        let frankenphp = ResourceAdapter::for_target("frankenphp", self.target_platform)?;
         let php = self.prepare_artifact(&php, php_selection, php_source, progress)?;
         let frankenphp = self
             .prepare_artifact(
@@ -611,7 +616,7 @@ impl ManagedResourceCommands {
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ComposerWithPhpPairInstall> {
-        let composer = composer_adapter()?;
+        let composer = ResourceAdapter::for_target("composer", self.target_platform)?;
 
         let manifest = self.manifest_snapshot(ManifestPolicy::AllowCached, client, progress)?;
         let php_track = manifest.resolve_track(&ResourceName::new("php")?, php_selector)?;
@@ -703,7 +708,7 @@ impl ManagedResourceCommands {
             (label, result, true)
         });
 
-        let composer = composer_adapter()?;
+        let composer = ResourceAdapter::for_target("composer", self.target_platform)?;
         let artifact_updates = std::iter::once(&composer)
             .chain(resource_adapters)
             .flat_map(|adapter| {

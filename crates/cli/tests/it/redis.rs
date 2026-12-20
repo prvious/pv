@@ -24,7 +24,7 @@ fn redis_install_then_update_uses_cached_releases() -> anyhow::Result<()> {
     let old = cli_artifact("redis", OLD_VERSION);
     let new = cli_artifact("redis", NEW_VERSION);
     let mut unsupported = old.clone();
-    unsupported.entry = json!({"platform": "windows-amd64"});
+    unsupported.entry = json!({"platform": "windows-arm64"});
 
     prepare_existing_release(paths.home(), DEFAULT_TRACK, &old)?;
     let install = resource_environment(

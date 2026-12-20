@@ -141,7 +141,7 @@ fn app_release_records_reject_invalid_record_metadata() -> Result<()> {
     let mut failures = Vec::new();
     for (field, value) in [
         ("/version", json!("0.02.0")),
-        ("/platform", json!("windows-amd64")),
+        ("/platform", json!("windows-arm64")),
         ("/sha256", json!("not-a-sha256")),
         ("/size", json!(0)),
         ("/helper/protocol_version", json!(0)),

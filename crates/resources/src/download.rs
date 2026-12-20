@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
-use platform::clock::{self, Limit};
+use pv_clock::{self as clock, Limit};
 use sha2::{Digest, Sha256};
 
 use crate::fs::write_atomically_with;

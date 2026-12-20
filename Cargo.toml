@@ -13,6 +13,7 @@ members = [
     "crates/platform",
     "crates/privileged-helper",
     "crates/protocol",
+    "crates/pv-clock",
     "crates/pv-fake",
     "crates/pv-fs",
     "crates/pv-release",

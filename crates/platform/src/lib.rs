@@ -4,7 +4,7 @@ use tokio::runtime::{Builder, Runtime};
 
 mod browser;
 mod ca;
-pub mod clock;
+pub use pv_clock as clock;
 mod command;
 mod command_group;
 mod daemon_registration;

@@ -466,3 +466,16 @@ pub fn ensure_private_dir(path: &Utf8Path) -> Result<()> {
     }
     make_private(path)
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "remove only the junction, never its contents"
+)]
+pub fn remove_release_pointer(link: &Utf8Path) -> Result<()> {
+    if crate::path_entry_exists(link)? {
+        // The release may have been removed during repair. Inspect the junction itself.
+        junction::get_target(link).map_err(|source| Error::new(link, source))?;
+        std::fs::remove_dir(link).map_err(|source| Error::new(link, source))?;
+    }
+    Ok(())
+}

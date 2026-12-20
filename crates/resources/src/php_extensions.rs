@@ -240,7 +240,7 @@ pub fn php_runtime_environment(
     let mut scan_dir = defaults.conf_dir.into_string();
     if !modules.is_empty() {
         let overlay = ensure_php_runtime_overlay(paths, runtime_key, artifact_root, modules)?;
-        scan_dir.push(':');
+        scan_dir.push(if cfg!(windows) { ';' } else { ':' });
         scan_dir.push_str(overlay.as_str());
     }
 

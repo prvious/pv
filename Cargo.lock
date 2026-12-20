@@ -3162,6 +3162,7 @@ dependencies = [
  "plist",
  "portable-pty",
  "procfs",
+ "pv-clock",
  "pv-fake",
  "pv-fs",
  "raunch",
@@ -3408,6 +3409,18 @@ dependencies = [
  "state",
  "tokio",
  "vt100",
+]
+
+[[package]]
+name = "pv-clock"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "insta",
+ "pv-clock",
+ "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]
@@ -3658,7 +3671,7 @@ dependencies = [
  "flate2",
  "fs-err",
  "insta",
- "platform",
+ "pv-clock",
  "pv-fs",
  "resources",
  "serde",

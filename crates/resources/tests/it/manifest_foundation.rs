@@ -31,8 +31,8 @@ fn platform_matching_prefers_exact_matches_over_any() -> Result<()> {
         assert!(ArtifactPlatform::Any.matches(linux));
         assert!(!ArtifactPlatform::new(platform)?.matches(target));
     }
-    assert!(ArtifactPlatform::new("windows-amd64").is_err());
-    assert!(TargetPlatform::new("windows-amd64").is_err());
+    assert!(ArtifactPlatform::new("windows-arm64").is_err());
+    assert!(TargetPlatform::new("windows-arm64").is_err());
 
     Ok(())
 }
@@ -265,7 +265,7 @@ fn manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
         .unwrap()
         .insert(0, json!({"name": "future-resource"}));
     let mut platform = valid_manifest();
-    artifacts(&mut platform).insert(0, json!({"platform":"windows-amd64"}));
+    artifacts(&mut platform).insert(0, json!({"platform":"windows-arm64"}));
     let mut field = valid_manifest();
     artifacts(&mut field)[0]["extra_metadata"] = json!(true);
     let mut warnings = Vec::new();

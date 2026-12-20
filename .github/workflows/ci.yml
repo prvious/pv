@@ -18,7 +18,7 @@ env:
 
 jobs:
   windows:
-    name: Windows state and file publication
+    name: Windows state and resource installation
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -27,8 +27,10 @@ jobs:
           persist-credentials: false
       - run: cargo test --locked -p pv-fs
       - run: cargo test --locked -p state --lib --test windows
+      - run: cargo test --locked -p resources --lib --test windows
       - run: cargo clippy --locked -p pv-fs --all-targets -- -D warnings
       - run: cargo clippy --locked -p state --lib --test windows -- -D warnings
+      - run: cargo clippy --locked -p resources --lib --test windows -- -D warnings
 
   lint:
     name: Lint

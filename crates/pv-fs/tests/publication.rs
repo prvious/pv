@@ -61,3 +61,25 @@ fn a_private_replacement_keeps_the_original_when_the_destination_denies_deletion
     assert_eq!(read_to_string(&target).unwrap(), "new");
     assert!(pv_fs::windows::inspect(&target).unwrap().private);
 }
+
+#[cfg(windows)]
+#[test]
+fn pruning_retries_an_in_use_release_after_the_last_reader_exits() -> pv_fs::Result<()> {
+    let directory = tempdir().unwrap();
+    let obsolete = directory.path().join("old");
+    let program = obsolete.join("bin/php.exe");
+    pv_fs::create_dir_all(program.parent().unwrap())?;
+    write_with_mode(&program, "in use", 0o600)?;
+    #[expect(clippy::disallowed_types, reason = "simulate an in-use executable")]
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&program)
+        .unwrap();
+    pv_fs::prune_release(&obsolete)?;
+    assert!(program.exists());
+    drop(reader);
+    pv_fs::prune_release(&obsolete)?;
+    assert!(!obsolete.exists());
+    Ok(())
+}
