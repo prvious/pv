@@ -1,0 +1,64 @@
+name: Windows resource candidates
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { resource: php, track: '8.3' }
+          - { resource: php, track: '8.4' }
+          - { resource: php, track: '8.5' }
+          - { resource: postgres, track: '17' }
+          - { resource: postgres, track: '18' }
+          - { resource: mysql, track: '8.0' }
+          - { resource: mysql, track: '8.4' }
+          - { resource: mysql, track: '9.7' }
+          - { resource: caddy, track: '2' }
+          - { resource: mailpit, track: '1' }
+          - { resource: rustfs, track: '1' }
+    env:
+      RESOURCE: ${{ matrix.resource }}
+      TRACK: ${{ matrix.track }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        if: matrix.resource == 'php'
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Build from verified inputs
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          python release/artifacts/windows/build.py $env:RESOURCE $env:TRACK
+      - name: Install candidates through PV
+        run: |
+          $env:PV_WINDOWS_ARCHIVES = (Resolve-Path target/windows-artifacts).Path
+          cargo test --locked -p resources --test windows -- install_native_archives --ignored
+      - name: Initialize, query, stop and reopen through the real monitor
+        if: matrix.resource == 'postgres' || matrix.resource == 'mysql'
+        run: |
+          $name = "$env:RESOURCE-$env:TRACK-windows-amd64"
+          tar.exe -xzf "target/windows-artifacts/$name.tar.gz" -C target
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Item "env:PV_$($env:RESOURCE.ToUpperInvariant())_ROOT" (Resolve-Path "target/$name").Path
+          cargo build --locked -p daemon --example pv-monitor
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p daemon --test windows -- "databases::$env:RESOURCE" --ignored
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ matrix.resource }}-${{ matrix.track }}
+          path: target/windows-artifacts/*.tar.gz
+          if-no-files-found: error
+          retention-days: 5

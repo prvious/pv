@@ -291,3 +291,24 @@ cluster files can predate success. Test a daemon crash during initialization
 separately from a monitor crash during writes. A same-boot refusal is costly
 for an interrupted first install. Investigate a kernel lifetime guarantee
 for the whole initializer tree before relaxing it.
+
+### How a working upstream worker missed every supported PHP track
+
+The tagged FrankenPHP Windows ZIP ran, but reported PHP 8.6.0. The tag
+identifies the server. Its release job selects the newest PHP build at the
+time the job runs. Pinning only the server would silently change the PHP
+version seen in the browser.
+
+The first link against PHP 8.5 stopped on a duplicate thread-local cache.
+The older embedding libraries already provide that symbol. On 8.3 a second
+failure looked like missing Zend exports. The symbols were present, with
+the vectorcall suffix. Using the calling convention in the 8.4 headers and
+including the missing intrinsic declaration fixed 8.3. Avoid suppressing
+linker errors here. A successful link with the wrong ABI could still crash
+on a request.
+
+All three builds returned the matching PHP version and FrankenPHP SAPI over
+loopback HTTP from a directory named with spaces and an accent. On the next
+SDK update, try dropping the two header edits first. Revisit the cache change
+when 8.6 enters the matrix. Keep a request in this check because the worker's
+version banner is set during linking.
