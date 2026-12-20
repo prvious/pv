@@ -21,7 +21,18 @@ foreach ($attempt in 1,2) {
     & $executable setup --no-setup --non-interactive
     if ($LASTEXITCODE) { throw "Install failed on attempt $attempt." }
 }
-Rename-Item -LiteralPath $folder -NewName 'no longer available'
+# The process can exit before the final image handle closes. Still require
+# the extracted directory to be unavailable when the installed CLI runs.
+$elapsed = [Diagnostics.Stopwatch]::StartNew()
+while ($true) {
+    try {
+        [IO.Directory]::Move($folder, (Join-Path $fixture 'no longer available'))
+        break
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+        if ($elapsed.Elapsed.TotalSeconds -ge 5) { throw }
+        Start-Sleep -Milliseconds 100
+    }
+}
 & $installed list
 if ($LASTEXITCODE) { throw 'The installed CLI still depends on the expanded ZIP.' }
 

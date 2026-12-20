@@ -28,5 +28,19 @@ try {
         throw 'PV installation failed.'
     }
 } finally {
-    [IO.Directory]::Delete($temporary, $true)
+    # Windows may briefly retain an image handle after setup exits. Cleanup
+    # must not obscure the installation outcome or the original setup error.
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            [IO.Directory]::Delete($temporary, $true)
+            break
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($elapsed.Elapsed.TotalSeconds -ge 5) {
+                Write-Warning "Could not remove the temporary PV download at $temporary. $($_.Exception.Message)"
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
 }
