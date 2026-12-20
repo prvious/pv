@@ -34,13 +34,24 @@ fn encoded(script: &str) -> String {
 
 pub(super) fn interpreter(script: &str) -> io::Result<Command> {
     let mut command = Command::new(powershell()?);
-    // Parse the user's script independently. PowerShell requires declarations
-    // such as "using namespace" to precede even an error preference assignment.
-    let script = encoded(&format!(
-        "{script}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
-    ));
+    // Named blocks and using statements require the whole script to be parsed
+    // on its own. Invoking the block can reset $? after a native command fails.
+    let script = encoded(script);
     command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
-        .arg(format!("$ErrorActionPreference = 'Stop'\n& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{script}'))))"));
+        .arg(format!(r#"
+            $ErrorActionPreference = 'Stop'
+            $source = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{script}'))
+            $step = [ScriptBlock]::Create($source)
+            if ($step.Ast.EndBlock.Unnamed) {{
+                # Capture the last statement's status inside ordinary blocks.
+                # An earlier native failure may already have been handled.
+                $step = [ScriptBlock]::Create($source + [Environment]::NewLine + 'if (!$?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}')
+                & $step
+            }} else {{
+                & $step
+                if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}
+            }}
+        "#));
     Ok(command)
 }
 

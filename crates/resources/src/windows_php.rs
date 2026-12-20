@@ -140,14 +140,20 @@ pub fn has_openssl_ca(paths: &PvPaths, track: &str) -> state::Result<bool> {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"))
             && fs::path_is_file(&file)?
-            && fs::read_to_string(&file)?.lines().any(|line| {
-                line.split_once('=').is_some_and(|(key, value)| {
-                    ["openssl.cafile", "openssl.capath"]
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(key.trim()))
-                        && !value.trim().is_empty()
+            && fs::read_to_string(&file)?
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .any(|line| {
+                    line.split_once('=').is_some_and(|(key, value)| {
+                        ["openssl.cafile", "openssl.capath"]
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(key.trim()))
+                            && !matches!(
+                                value.split(';').next().unwrap_or_default().trim(),
+                                "" | "\"\"" | "''"
+                            )
+                    })
                 })
-            })
         {
             return Ok(true);
         }
@@ -178,7 +184,7 @@ pub(super) fn prepare(
         ));
     }
     let settings = fs::read_optional_to_string(&defaults.php_ini)?.unwrap_or_default();
-    if !settings.lines().any(|line| {
+    if !settings.trim_start_matches('\u{feff}').lines().any(|line| {
         line.split_once('=')
             .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("curl.cainfo"))
     }) {

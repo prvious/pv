@@ -480,3 +480,20 @@ The same distinction applies to certificate trust. A successful write to
 Root can coexist with an explicit entry in Disallowed. Checking in the CLI
 alone leaves a window while the request waits for the service. We added
 a hosted probe that skips the CLI preflight and checks both stores.
+
+### The interpreter knew more than the wrapper
+
+Windows PowerShell reported success after invoking a block whose last
+native command exited 23. Reading only the native exit code had the
+opposite problem when the hook had handled that failure and moved on.
+We tried both cases alongside a hook with named begin and end blocks.
+Appending a status check to the latter changed a valid program into a
+syntax error. Keep these examples together when revisiting the wrapper.
+
+PHP produced a similar surprise on all three tracks. A fallback expression
+in the INI worked when the OpenSSL setting was absent and returned an empty
+string when it was explicitly empty. We also made the OpenSSL and cURL paths
+disagree. That exposed a missed first directive after a UTF-8 byte order
+mark which had been invisible when both paths named the same CA. If this
+grows into a general INI parser, revisit whether Composer itself can select
+the fallback after PHP has resolved the settings.

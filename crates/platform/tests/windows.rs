@@ -289,12 +289,13 @@ async fn powershell_runs_multiline_steps_in_fresh_processes_and_stops_on_failure
       "setup",
       &[
         "using namespace System.IO\n$env:PV_TEST_STEP = 'tête'\n[File]::WriteAllText((Join-Path $PWD 'first'), $env:PV_TEST_STEP)".into(),
-        "if ($env:PV_TEST_STEP) { exit 1 }\n[IO.File]::WriteAllText((Join-Path $PWD 'second'), $env:PV_SOURCE_PATH)".into(),
-        "exit 23".into(),
+        "begin { if ($env:PV_TEST_STEP) { exit 1 } }\nend { [IO.File]::WriteAllText((Join-Path $PWD 'second'), $env:PV_SOURCE_PATH) }".into(),
+        "cmd.exe /d /c exit 4\nif ($LASTEXITCODE -ne 4) { exit 1 }\nWrite-Output handled".into(),
+        "cmd.exe /d /c exit 23".into(),
         "New-Item should-not-run".into(),
       ], &shutdown, |_| Ok(())).await;
     assert!(
-        matches!(&result, Err(HookError::CommandFailed {command,..}) if command=="exit 23"),
+        matches!(&result, Err(HookError::CommandFailed {command, status}) if command=="cmd.exe /d /c exit 23" && status.contains("23")),
         "{result:?}"
     );
     assert_eq!(fs_err::read_to_string(project.join("first"))?, "tête");
