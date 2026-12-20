@@ -17,19 +17,21 @@ use crate::host::{pid_of, poll_until, process_is_alive, wait_until};
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
+use daemon::supervisor::MONITOR_CLEANUP_VERIFICATION;
 use daemon::{
     DaemonError, LiveRuntime, MonitorCleanup, MonitorErrorKind, MonitorExit, MonitorHooks,
     MonitorPause, MonitorStart, MonitorState, MonitorStop, StopSignal,
 };
 use futures_util::poll;
 use insta::{Settings, assert_snapshot};
+use platform::clock::{self, real};
 use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Lifeline, Persona, Scenario};
 use rustix::process::{Signal, kill_process, kill_process_group};
 use sqlx::{Connection, PgConnection};
 use state::testing::{initialized_home, test_home};
 use state::{MonitorReservation, PvPaths, StateError};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 
 const SUBJECT: &str = "gateway";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -213,6 +215,84 @@ async fn monitor_retains_an_exit_nobody_was_connected_for() -> Result<()> {
 }
 
 #[tokio::test]
+async fn only_the_gateway_receives_an_admin_stop_and_its_reply_cannot_prove_exit() -> Result<()> {
+    for (subject, reply) in [
+        (SUBJECT, None),
+        (SUBJECT, Some(503)),
+        (SUBJECT, Some(200)),
+        ("workers/php-8.4", None),
+    ] {
+        let harness = Harness::new()?;
+        let clock = monitor_clock(&harness.paths)?;
+        let socket = harness.paths.gateway_admin_socket();
+        let config = harness.paths.gateway_root_config();
+        pv_fake::write_fixture(&config, &format!("{{\n admin \"unix/{socket}|0600\"\n}}\n"))?;
+        pv_fake::write_gateway_control(&config, serde_json::json!({"stop_status": reply}))?;
+        let fake = pv_fake::install(&harness.paths.root().join("bin/caddy"), Persona::Caddy)?;
+        let mut start =
+            harness.start_for(fake.executable(), &["run", "--config", config.as_str()])?;
+        start.subject = subject.to_owned();
+        harness.start(start).await?;
+        wait_until(WAIT_TIMEOUT, async || Ok(socket.exists())).await?;
+
+        let (stopped, ()) = tokio::try_join!(
+            async {
+                Ok::<_, anyhow::Error>(
+                    daemon::stop_monitor(&harness.paths, subject, FALLBACK).await?,
+                )
+            },
+            async {
+                if reply == Some(200) {
+                    wait_until(WAIT_TIMEOUT, async || {
+                        Ok(!pv_fake::gateway_requests(&config)?.is_empty())
+                    })
+                    .await?;
+                    let state = daemon::monitor_state(&harness.paths, subject).await?;
+                    assert_eq!(state.cleanup, MonitorCleanup::Pending);
+                    assert_eq!(state.exit, None);
+                    // A successful reply from a still-running Gateway must leave
+                    // time for the process group to handle SIGTERM.
+                    advance_monitor_clock(&clock, "gateway-stop", 250).await?;
+                }
+                Ok(())
+            }
+        )?;
+        daemon::release_monitor(&harness.paths, subject).await?;
+        assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
+        let requests = pv_fake::gateway_requests(&config)?;
+        if subject == SUBJECT {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].path, "/stop");
+        } else {
+            assert!(requests.is_empty());
+        }
+        assert_eq!(stopped.exit, Some(MonitorExit::Code(0)));
+        if subject == SUBJECT && reply.is_none() {
+            assert!(signals(&fake)?.is_empty());
+        } else {
+            assert_eq!(signals(&fake)?, ["SIGTERM"]);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_stop_sends_no_bytes_to_a_substitute_admin_socket() -> Result<()> {
+    let harness = Harness::new()?;
+    let (fake, _) = harness.start_fake().await?;
+    fake.wait_for_start().await?;
+    let substitute = UnixListener::bind(harness.paths.gateway_admin_socket())?;
+    daemon::stop_recorded_gateway(&harness.paths).await?;
+    let (mut stream, _) = real::timeout(Duration::from_secs(1), substitute.accept()).await??;
+    let mut bytes = Vec::new();
+    real::timeout(Duration::from_secs(1), stream.read_to_end(&mut bytes)).await??;
+    assert!(bytes.is_empty());
+    assert_eq!(signals(&fake)?, ["SIGTERM"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn monitor_stop_outlives_its_client_and_keeps_its_first_deadline() -> Result<()> {
     let harness = Harness::new()?;
     let clock = monitor_clock(&harness.paths)?;
@@ -381,14 +461,21 @@ async fn monitor_cleans_up_a_killed_group_whose_member_is_still_exiting() -> Res
 
 #[tokio::test]
 async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()> {
+    let clock = clock::install_fake_for_test();
+    let directory = tempdir()?;
     let harness = Harness::with_hooks(MonitorHooks {
-        unknown_group_check: true,
+        unknown_group_check_until: Some(directory.path().join("verified")),
         ..MonitorHooks::default()
     })?;
     let (fake, started) = harness.start_fake().await?;
     fake.wait_for_start().await?;
 
-    let stopped = daemon::stop_monitor(&harness.paths, SUBJECT, STOP).await?;
+    let (stopped, advanced) = tokio::join!(
+        daemon::stop_monitor(&harness.paths, SUBJECT, STOP),
+        clock.advance_when_waiting(&MONITOR_CLEANUP_VERIFICATION),
+    );
+    advanced?;
+    let stopped = stopped?;
     let release = daemon::release_monitor(&harness.paths, SUBJECT).await;
     let records_kept = harness.monitor_dir().join("monitor.json").exists();
     let leader_held = platform::process_is_zombie(started.runtime_pid)?;
@@ -409,6 +496,51 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
     assert!(leader_held);
     assert!(!harness.monitor_dir().exists());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn monitor_verifies_late_cleanup_during_stop_or_on_a_later_attempt() -> Result<()> {
+    let clock = clock::install_fake_for_test();
+    for retry in [false, true] {
+        let directory = tempdir()?;
+        let resume = directory.path().join("verified");
+        let harness = Harness::with_hooks(MonitorHooks {
+            unknown_group_check_until: Some(resume.clone()),
+            ..MonitorHooks::default()
+        })?;
+        let (fake, started) = harness.start_fake().await?;
+        fake.wait_for_start().await?;
+        let (stopped, ()) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(daemon::stop_recorded_gateway(&harness.paths).await) },
+            async {
+                let pending = harness
+                    .wait_for_state(|state| state.cleanup == MonitorCleanup::Unproven)
+                    .await?;
+                assert_eq!(pending.exit, Some(MonitorExit::Code(0)));
+                assert!(platform::process_is_zombie(started.runtime_pid)?);
+                if retry {
+                    clock
+                        .advance_when_waiting(&MONITOR_CLEANUP_VERIFICATION)
+                        .await?;
+                } else {
+                    state::fs::write_sensitive_file(&resume, "")?;
+                }
+                Ok(())
+            }
+        )?;
+        if retry {
+            assert_matches!(stopped, Err(DaemonError::RuntimeCleanupUnproven { pid, .. })
+                if pid == started.runtime_pid);
+            assert!(harness.monitor_dir().join("monitor.json").exists());
+            state::fs::write_sensitive_file(&resume, "")?;
+            daemon::stop_recorded_gateway(&harness.paths).await?;
+        } else {
+            stopped?;
+        }
+        assert_eq!(signals(&fake)?, ["SIGTERM"]);
+        assert!(!harness.monitor_dir().exists());
+    }
     Ok(())
 }
 
@@ -509,9 +641,15 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
     assert!(foreign_records);
     assert_matches!(
         changed_recovery,
-        Err(DaemonError::RuntimeProcessIdentityChanged { pid: refused }) if refused == pid
+        Err(DaemonError::UnverifiedProcessGroup { pid: refused }) if refused == pid
     );
     assert!(bystander.0.try_wait()?.is_none());
+    assert!(harness.monitor_dir().exists());
+
+    bystander.0.kill()?;
+    bystander.0.wait()?;
+    daemon::recover_monitor(&harness.paths, SUBJECT).await?;
+    assert!(!harness.monitor_dir().exists());
 
     Ok(())
 }

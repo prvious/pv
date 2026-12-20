@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -20,7 +21,7 @@ use state::{MonitorReservation, PvPaths, StateError, fs};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -28,10 +29,10 @@ use super::{
     MonitorExit, MonitorHooks, MonitorPause, MonitorStart, MonitorState, MonitorStop, rotation,
 };
 use crate::supervisor::{
-    clear_inherited_php_ini, reap_process_if_child, stop_process_group, subject_resource_name,
-    wait_for_process_group_exit,
+    MONITOR_CLEANUP_VERIFICATION, clear_inherited_php_ini, reap_process_if_child,
+    stop_process_group, subject_resource_name, wait_for_process_group_exit,
 };
-use crate::{DaemonError, Result, StopSignal, startup_error_after_cleanup};
+use crate::{DaemonError, Result, StopSignal, caddy_admin, startup_error_after_cleanup};
 
 const PROTOCOL_VERSION: u32 = 1;
 /// macOS keeps a Unix socket path in 104 bytes, including its terminating NUL.
@@ -49,6 +50,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const GATE_FAILURE_TIMEOUT: Limit = Limit::new("monitor gate failure", Duration::from_millis(100));
 const EXITING_LEADER_TIMEOUT: Limit = Limit::new("monitor exiting leader", Duration::from_secs(1));
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const FIRST_STOP_POLL: Duration = Duration::from_millis(1);
 /// 150 s of [`POLL_INTERVAL`]s.
 const PAUSE_POLLS: u32 = 15_000;
 const ROTATION_INTERVAL: Duration = Duration::from_secs(60);
@@ -194,12 +196,24 @@ pub async fn stop_monitor(
 ) -> Result<MonitorState> {
     request(paths, subject, Operation::Stop(stop)).await?;
 
+    // Local runtimes often exit within a few milliseconds of the stop request.
+    let mut delay = FIRST_STOP_POLL;
+    let mut verification = None;
     loop {
         let state = monitor_state(paths, subject).await?;
-        if state.cleanup != MonitorCleanup::Pending {
-            return Ok(state);
+        match state.cleanup {
+            MonitorCleanup::Complete => return Ok(state),
+            MonitorCleanup::Unproven => {
+                let deadline = verification
+                    .get_or_insert_with(|| Deadline::after(&MONITOR_CLEANUP_VERIFICATION));
+                if deadline.is_expired() {
+                    return Ok(state);
+                }
+            }
+            MonitorCleanup::Pending => {}
         }
-        clock::poll(POLL_INTERVAL).await;
+        clock::poll(delay).await;
+        delay = (delay * 2).min(POLL_INTERVAL);
     }
 }
 
@@ -237,15 +251,25 @@ async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<()> {
         match platform::inspect_process_start_identity(runtime.pid)? {
             Some(identity) if identity == runtime.start_identity => {
                 let postgres = subject_resource_name(subject) == "postgres";
-                stop_process_group(runtime.pid, record.fallback_stop, postgres, || {
-                    process_matches(runtime)
-                })
+                stop_process_group(
+                    runtime.pid,
+                    record.fallback_stop.signal,
+                    &record.fallback_stop.deadline(),
+                    postgres,
+                    None,
+                    || process_matches(runtime),
+                )
                 .await?;
             }
             // A leader that is exiting has no identity yet still counts as live: it may finish.
-            None if wait_for_process_group_exit(runtime.pid, &EXITING_LEADER_TIMEOUT).await? => {}
+            None if wait_for_process_group_exit(
+                runtime.pid,
+                &Deadline::after(&EXITING_LEADER_TIMEOUT),
+                None,
+            )
+            .await? => {}
             Some(_) | None => {
-                return Err(DaemonError::RuntimeProcessIdentityChanged { pid: runtime.pid });
+                return Err(DaemonError::UnverifiedProcessGroup { pid: runtime.pid });
             }
         }
     }
@@ -393,7 +417,7 @@ async fn request(paths: &PvPaths, subject: &str, operation: Operation) -> Result
         .await
         .map_err(|_elapsed| unavailable(subject, "connecting timed out"))?
         .map_err(|error| unavailable(subject, &format!("cannot connect: {error}")))?;
-    if !peer_is_monitor(&stream, &record)? {
+    if !peer_is_process(&stream, record.monitor, &record.boot_session_id)? {
         return Err(unavailable(
             subject,
             "the socket is not served by the recorded monitor",
@@ -423,15 +447,18 @@ async fn request(paths: &PvPaths, subject: &str, operation: Operation) -> Result
     Ok(reply.body)
 }
 
-fn peer_is_monitor(stream: &UnixStream, record: &MonitorRecord) -> Result<bool> {
+fn peer_is_process(
+    stream: &UnixStream,
+    expected: RecordedProcess,
+    boot: &BootSessionId,
+) -> Result<bool> {
     let credentials = stream.peer_cred()?;
     let peer_pid = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
 
     Ok(credentials.uid() == rustix::process::getuid().as_raw()
-        && peer_pid == Some(record.monitor.pid)
-        && platform::inspect_process_start_identity(record.monitor.pid)?
-            == Some(record.monitor.start_identity)
-        && platform::current_boot_session_id()? == record.boot_session_id)
+        && peer_pid == Some(expected.pid)
+        && process_matches(expected)?
+        && platform::current_boot_session_id()? == *boot)
 }
 
 async fn read_reply(
@@ -551,7 +578,8 @@ async fn start_runtime(
             stop: None,
             exit,
             cleanup: MonitorCleanup::Pending,
-            stopped: false,
+            leader_exit: Arc::new(Notify::new()),
+            stop_finished: false,
             executor: None,
             rotation: None,
             log_rotation_error: None,
@@ -738,7 +766,8 @@ async fn abandon_gate(paths: &PvPaths, subject: &str, pid: u32) {
         signal: StopSignal::Terminate,
         grace_ms: 0,
     };
-    let stopped = stop_process_group(pid, stop, false, || Ok(true)).await;
+    let stopped =
+        stop_process_group(pid, stop.signal, &stop.deadline(), false, None, || Ok(true)).await;
     if stopped.is_ok() && reap_process_if_child(pid).is_ok() {
         let _remove_result = remove_monitor_dir(paths, subject);
     }
@@ -815,8 +844,9 @@ struct Monitor {
     stop: Option<MonitorStop>,
     exit: Option<MonitorExit>,
     cleanup: MonitorCleanup,
-    /// Whether the stop executor proved the group empty, before the exit event arrived.
-    stopped: bool,
+    leader_exit: Arc<Notify>,
+    /// Once the executor is done, no more signals can race reaping the group leader.
+    stop_finished: bool,
     executor: Option<JoinHandle<Result<()>>>,
     rotation: Option<JoinHandle<Result<()>>>,
     log_rotation_error: Option<String>,
@@ -886,6 +916,10 @@ impl Monitor {
                 },
                 Some(command) = requests.recv() => match command {
                     Command::State(reply) => {
+                        // A previously live descendant can exit without another leader event.
+                        if self.cleanup == MonitorCleanup::Unproven && self.exit.is_some() {
+                            self.complete_cleanup(hooks);
+                        }
                         let _send_result = reply.send(self.state());
                     }
                     Command::Stop(stop) => {
@@ -934,7 +968,8 @@ impl Monitor {
         };
         self.watch = None;
         self.exit = Some(MonitorExit::from(status));
-        if self.stopped {
+        self.leader_exit.notify_one();
+        if self.stop_finished {
             self.complete_cleanup(hooks);
         } else {
             // The runtime exited on its own: stop whatever it left in its group.
@@ -945,10 +980,20 @@ impl Monitor {
     /// Starts the one stop executor of this instance, unless it already ran. A repeated stop
     /// never resets its deadline, and a client disconnecting never cancels it.
     fn start_cleanup(&mut self, stop: MonitorStop) {
-        if self.executor.is_some() || self.stopped || self.cleanup != MonitorCleanup::Pending {
+        if self.executor.is_some() || self.stop_finished {
             return;
         }
-        let pid = self.record.runtime.pid;
+        let runtime = self.record.runtime;
+        let gateway = (self.record.subject == "gateway"
+            && self.exit.is_none()
+            && stop.signal == StopSignal::Terminate
+            && stop.grace_ms > 0)
+            .then(|| {
+                (
+                    self.paths.gateway_admin_socket(),
+                    self.record.boot_session_id.clone(),
+                )
+            });
         let postgres = subject_resource_name(&self.record.subject) == "postgres";
         // ponytail: Linux contains runtimes with process groups only, the same as macOS.
         // The original plan (2026-09-29, step 8) was a child subreaper plus cgroups:
@@ -971,27 +1016,54 @@ impl Monitor {
         // - "cleanup unproven" errors appear
         // - a logout leaves Postgres monitor records that only a reboot clears (spec O1)
         // The unreaped leader pins the group's id, so the group is still the runtime's.
+        let leader_exit = self.leader_exit.clone();
         self.executor = Some(tokio::spawn(async move {
-            stop_process_group(pid, stop, postgres, || Ok(true)).await
+            let grace = stop.deadline();
+            if let Some((endpoint, boot)) = gateway {
+                // Give the whole group time to handle SIGTERM if Caddy stalls,
+                // leaves descendants, or we cannot confirm the group exited.
+                let admin = Deadline::after(&Limit::new("Gateway admin stop", stop.grace() / 4));
+                if caddy_admin::request_stop(&endpoint, &admin, |stream| {
+                    matches!(peer_is_process(stream, runtime, &boot), Ok(true))
+                })
+                .await
+                    && matches!(
+                        wait_for_process_group_exit(runtime.pid, &admin, Some(&leader_exit)).await,
+                        Ok(true)
+                    )
+                {
+                    return Ok(());
+                }
+            }
+            stop_process_group(
+                runtime.pid,
+                stop.signal,
+                &grace,
+                postgres,
+                Some(&leader_exit),
+                || Ok(true),
+            )
+            .await
         }));
     }
 
     fn finish_stop(&mut self, stopped: Result<()>, hooks: &MonitorHooks) {
-        if stopped.is_err() {
-            self.cleanup = MonitorCleanup::Unproven;
-            return;
-        }
-        self.stopped = true;
-        // The leader is a zombie now, so its exit event is already queued if not yet observed.
+        self.stop_finished = true;
         if self.exit.is_some() {
             self.complete_cleanup(hooks);
+        } else if stopped.is_err() {
+            // Keep watching. The exit event can arrive after the last signal wait.
+            self.cleanup = MonitorCleanup::Unproven;
         }
     }
 
     /// Proves the group empty one final time, then reaps the leader, exactly once.
     fn complete_cleanup(&mut self, hooks: &MonitorHooks) {
         let pid = self.record.runtime.pid;
-        let group_empty = !hooks.unknown_group_check
+        let group_empty = hooks
+            .unknown_group_check_until
+            .as_ref()
+            .is_none_or(|path| path.exists())
             && matches!(platform::process_group_has_live_members(pid), Ok(false));
         self.cleanup = if group_empty && reap_process_if_child(pid).is_ok() {
             MonitorCleanup::Complete

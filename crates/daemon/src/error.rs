@@ -290,9 +290,7 @@ pub enum DaemonError {
     )]
     UnprovenUnmonitoredRuntime { path: camino::Utf8PathBuf },
 
-    #[error(
-        "cannot confirm that `{subject}` stopped: {source}; restart your computer, then run `pv daemon:restart`"
-    )]
+    #[error("cannot confirm that `{subject}` stopped: {source}")]
     RuntimeReplacementBlocked {
         subject: String,
         #[source]
@@ -320,6 +318,11 @@ pub enum DaemonError {
 
     #[error("process {pid} stopped matching its recorded identity before cleanup")]
     RuntimeProcessIdentityChanged { pid: u32 },
+
+    #[error(
+        "PV could not verify ownership of process group {pid} and left it running. Once the group exits, run `pv daemon:disable` to finish disabling PV or `pv daemon:restart` to start it again"
+    )]
+    UnverifiedProcessGroup { pid: u32 },
 
     #[error("readiness check `{check}` timed out after {timeout_ms}ms; last error: {last_error:?}")]
     ReadinessTimedOut {

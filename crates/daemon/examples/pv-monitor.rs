@@ -64,14 +64,23 @@ fn start_clock_driver(paths: &PvPaths) -> daemon::Result<()> {
 }
 
 async fn advance_clock(clock: &'static FakeClock, directory: Utf8PathBuf) -> anyhow::Result<()> {
-    for (file, name) in [
+    // A restarted runtime has a new monitor but shares the same clock directory.
+    // Each monitor must handle each requested stage once.
+    let mut stages = vec![
+        ("gateway-stop", "Gateway admin stop"),
         ("stop-grace", "stop grace"),
         ("immediate-shutdown", "PostgreSQL immediate shutdown"),
-    ] {
-        let request = directory.join(file);
-        while !request.exists() {
+    ];
+    while !stages.is_empty() {
+        let Some(index) = stages
+            .iter()
+            .position(|(file, _)| directory.join(file).exists())
+        else {
             clock::poll(Duration::from_millis(10)).await;
-        }
+            continue;
+        };
+        let (file, name) = stages.remove(index);
+        let request = directory.join(file);
         let before = clock::now();
         // Polling clients keep connecting while the clock jumps past their request limit.
         clock
@@ -85,7 +94,6 @@ async fn advance_clock(clock: &'static FakeClock, directory: Utf8PathBuf) -> any
             &clock::elapsed(before).as_millis().to_string(),
         )?;
     }
-
     Ok(())
 }
 

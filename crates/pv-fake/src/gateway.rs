@@ -35,6 +35,7 @@ use rustls::sign::CertifiedKey;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -81,8 +82,7 @@ pub(crate) async fn start(
             if let Some(code) = settings.run_exit_code {
                 return Ok(Started::Exited(code));
             }
-            serve(&config_path, settings, events, inherited).await?;
-            Ok(Started::Serving)
+            serve(&config_path, settings, events, inherited).await
         }
         _ => {
             let _write_result = writeln!(io::stderr(), "pv-fake: unsupported command {argv:?}");
@@ -219,9 +219,9 @@ async fn serve(
     settings: &FakeSettings,
     events: &EventLog,
     inherited: InheritedListeners,
-) -> Result<()> {
+) -> Result<Started> {
     if settings.gateway_listeners == GatewayListeners::Nothing {
-        return Ok(());
+        return Ok(Started::Serving);
     }
     let source = state::fs::read_to_string(config_path)?;
     let config = GatewayConfig::parse(&source)?;
@@ -230,6 +230,7 @@ async fn serve(
         .admin
         .ok_or_else(|| anyhow!("{config_path} has no `admin \"unix/<path>|0600\"` setting"))?;
     let runtime = Arc::new(Runtime {
+        stop: Notify::new(),
         records: Records::beside(config_path)?,
         events: events.clone(),
         readiness_gate: Utf8PathBuf::from(format!("{config_path}.readiness-gate")),
@@ -250,10 +251,11 @@ async fn serve(
         let admin = UnixListener::bind(admin_socket.as_std_path())
             .with_context(|| format!("binding admin socket {admin_socket}"))?;
         state::fs::secure_sensitive_file(&admin_socket)?;
-        tokio::spawn(runtime.accept_admin(admin));
+        tokio::spawn(runtime.clone().accept_admin(admin));
     }
 
-    Ok(())
+    runtime.stop.notified().await;
+    Ok(Started::Exited(0))
 }
 
 #[derive(Debug)]
@@ -468,6 +470,7 @@ enum Endpoint {
 }
 
 struct Runtime {
+    stop: Notify,
     records: Records,
     events: EventLog,
     readiness_gate: Utf8PathBuf,
@@ -655,6 +658,15 @@ impl Runtime {
                 Ok(response(StatusCode::OK, Some("application/json"), "{}\n"))
             }
             (Endpoint::Admin, &Method::POST, "/load") => self.load(body, forced).await,
+            (Endpoint::Admin, &Method::POST, "/stop") => {
+                let stub = self.records.read_control()?.stop_status;
+                let status = StatusCode::from_u16(stub.unwrap_or(200))?;
+                self.records.request(method, path, status.as_u16(), "")?;
+                if stub.is_none() {
+                    self.stop.notify_one();
+                }
+                Ok(response(status, None, ""))
+            }
             (Endpoint::Service, &Method::GET, "/__pv/health") => self.health(),
             _ => self
                 .records
