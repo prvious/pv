@@ -362,6 +362,13 @@ jobs:
           else
             if [ "$(uname -s)" = Linux ]; then
               linux_build pv pv
+            elif [ "${{ matrix.rust_target }}" = aarch64-apple-darwin ]; then
+              # macOS 15+ can defer the watcher and trust frameworks until first use.
+              # Keep the older deployment target and ordinary Intel linking. The Intel
+              # delay stub can lose floating-point arguments on the first call.
+              cargo rustc --locked --release --package pv --bin pv --target "${{ matrix.rust_target }}" -- \
+                -C link-arg=-Wl,-delay_framework,CoreFoundation,-delay_framework,CoreServices,-delay_framework,Security
+              "target/${{ matrix.rust_target }}/release/pv" --version
             else
               cargo build --locked --release --package pv --bin pv --target "${{ matrix.rust_target }}"
             fi

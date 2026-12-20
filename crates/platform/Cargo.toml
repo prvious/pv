@@ -27,7 +27,6 @@ time = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 wait-timeout = { workspace = true }
-webbrowser = { version = "1.2.4", default-features = false }
 x509-parser = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -48,6 +47,7 @@ listenfd = "1.0.2"
 procfs = { version = "0.18.0", default-features = false }
 rtnetlink = "0.23.0"
 rustix = { workspace = true, features = ["net", "thread"] }
+webbrowser = { version = "1.2.4", default-features = false }
 zbus = "5.19.0"
 
 [dev-dependencies]
