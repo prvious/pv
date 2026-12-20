@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::io;
 
 use camino::Utf8Path;
@@ -8,6 +9,7 @@ use tokio::process::Command;
 use super::{ManagedResourceRuntimeContext, RESOURCE_HOST, sql, write_runtime_config};
 use crate::{DaemonError, ProcessSpec, Result};
 
+#[cfg(unix)]
 pub(super) const ZONEINFO: &str = "/usr/share/zoneinfo";
 pub(super) const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
 
@@ -17,6 +19,7 @@ pub(super) fn build_process_spec(
 ) -> Result<ProcessSpec> {
     let mysql_port = context.required_port("mysql")?;
     let run_dir = paths.run().join("resources");
+    #[cfg(unix)]
     let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
     let init_file_path = run_dir.join(format!("mysql-{}.init.sql", context.track));
     write_runtime_config(
@@ -32,6 +35,7 @@ pub(super) fn build_process_spec(
         paths,
         [
             ("mysql_port", mysql_port.into()),
+            #[cfg(unix)]
             ("socket", socket_path.as_str().into()),
             ("init_file", init_file_path.as_str().into()),
         ],
@@ -47,8 +51,12 @@ pub(super) fn build_process_spec(
             "--max-connections=300".to_string(),
             "--innodb-flush-log-at-trx-commit=2".to_string(),
             "--default-time-zone=+00:00".to_string(),
+            #[cfg(unix)]
             "--socket".to_string(),
+            #[cfg(unix)]
             socket_path.to_string(),
+            #[cfg(windows)]
+            "--console".to_string(),
             "--init-file".to_string(),
             init_file_path.to_string(),
         ],
@@ -64,12 +72,15 @@ pub(super) trait TimeZoneTables {
             return Ok(());
         }
 
-        self.import_time_zones(&artifact_path.join("bin/mysql_tzinfo_to_sql"))
-            .await?;
+        #[cfg(unix)]
+        let source = artifact_path.join("bin/mysql_tzinfo_to_sql");
+        #[cfg(windows)]
+        let source = artifact_path.join("share/timezone_posix.sql");
+        self.import_time_zones(&source).await?;
         // The converter succeeds even if it found no usable zone files.
         if !self.has_time_zones().await? {
             return Err(DaemonError::unexpected(format!(
-                "mysql_tzinfo_to_sql found no time zones in {ZONEINFO}"
+                "no time zones were imported from {source}"
             )));
         }
         Ok(())
@@ -84,6 +95,19 @@ impl TimeZoneTables for MySqlConnection {
             .is_some())
     }
 
+    #[cfg(windows)]
+    async fn import_time_zones(&mut self, source: &Utf8Path) -> Result<()> {
+        // Oracle distributes a preconverted POSIX dump for Windows.
+        let source = source.to_owned();
+        let script =
+            tokio::task::spawn_blocking(move || state::fs::read_to_string(&source)).await??;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+            .execute(self)
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
     async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<()> {
         let output = Command::new(converter)
             .arg(ZONEINFO)

@@ -7,6 +7,8 @@ use platform::clock::{self, Limit};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::{Connection, MySqlConnection};
+#[cfg(windows)]
+use state::fs;
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use super::{
@@ -17,6 +19,70 @@ use super::{
 use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, structured_log};
 
 const MYSQL_CONNECT_TIMEOUT: Limit = Limit::new("MySQL admin connection", Duration::from_secs(30));
+
+#[cfg(windows)]
+pub(crate) fn require_initializer_stopped(data: &Utf8Path) -> Result<()> {
+    if let Some(boot) = fs::read_optional_to_string(&data.with_extension("initializing"))?
+        && serde_json::from_str::<platform::BootSessionId>(&boot)?
+            == platform::current_boot_session_id()?
+    {
+        return Err(DaemonError::unexpected(format!(
+            "an initializer may still be writing to {data}. If initialization was interrupted, restart Windows before retrying"
+        )));
+    }
+    Ok(())
+}
+
+// Initializers run under the daemon's reconciliation lock, before there is
+// a monitor. A daemon crash releases that lock even if initdb has children.
+#[cfg(windows)]
+async fn prepare_windows(
+    engine: SqlEngine,
+    paths: &PvPaths,
+    mut context: ManagedResourceRuntimeContext,
+) -> Result<()> {
+    let data = context.data_dir.clone();
+    require_initializer_stopped(&data)?;
+    if fs::path_entry_exists(&data)? {
+        let sentinel = if context.resource_name == "mysql" {
+            "mysql"
+        } else {
+            "PG_VERSION"
+        };
+        if !fs::path_entry_exists(&data.join(sentinel))? {
+            return Err(DaemonError::unexpected(format!(
+                "refusing to initialize an existing database directory at {data}"
+            )));
+        }
+        return engine.prepare(paths, &context).await;
+    }
+
+    let marker = data.with_extension("initializing");
+    context.data_dir = data.with_extension("staging");
+    if fs::path_entry_exists(&marker)? {
+        fs::remove_dir_all_if_exists(&context.data_dir)?;
+    } else if fs::path_entry_exists(&context.data_dir)? {
+        return Err(DaemonError::unexpected(format!(
+            "unexpected staging directory at {}",
+            context.data_dir
+        )));
+    }
+    fs::write_sensitive_file(
+        &marker,
+        &serde_json::to_string(&platform::current_boot_session_id()?)?,
+    )?;
+    // Only publish a complete cluster. PG_VERSION and mysql/ can appear
+    // before the initializer exits, even when the initializer fails.
+    let result = engine
+        .prepare(paths, &context)
+        .await
+        .and_then(|()| Ok(fs::rename(&context.data_dir, &data)?));
+    if result.is_err() {
+        fs::remove_dir_all_if_exists(&context.data_dir)?;
+    }
+    fs::remove_file(&marker)?;
+    result
+}
 
 #[cfg(windows)]
 pub(crate) async fn shutdown_mysql(port: u16, data: &Utf8Path) -> io::Result<()> {
@@ -217,6 +283,16 @@ impl SqlAdmin for SqlEngine {
 }
 
 impl SqlEngine {
+    async fn prepare(self, paths: &PvPaths, context: &ManagedResourceRuntimeContext) -> Result<()> {
+        // Spawn on the same task as the other tracks' monitors, then await the slow work.
+        // Concurrent spawns on separate threads can leak a new output pipe into a monitor
+        // on macOS, leaving the initializer waiting for EOF until that monitor exits.
+        match self {
+            SqlEngine::Mysql => mysql::prepare_runtime(context).await,
+            SqlEngine::Postgres => postgres::prepare_runtime(paths, context).await,
+        }
+    }
+
     fn port_spec(self) -> &'static (&'static str, u16) {
         match self {
             Self::Mysql => &("mysql", 3306),
@@ -240,12 +316,13 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<()> {
-        // Spawn on the same task as the other tracks' monitors, then await the slow work.
-        // Concurrent spawns on separate threads can leak a new output pipe into a monitor
-        // on macOS, leaving the initializer waiting for EOF until that monitor exits.
-        match self.engine() {
-            SqlEngine::Mysql => mysql::prepare_runtime(context).await,
-            SqlEngine::Postgres => postgres::prepare_runtime(paths, context).await,
+        #[cfg(windows)]
+        {
+            prepare_windows(self.engine(), paths, context.clone()).await
+        }
+        #[cfg(unix)]
+        {
+            self.engine().prepare(paths, context).await
         }
     }
 

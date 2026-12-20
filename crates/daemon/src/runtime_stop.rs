@@ -227,6 +227,14 @@ pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<()> {
 /// The caller must hold exclusive lifecycle admission.
 pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<()> {
     MonitorReservation::require_none_held(paths).map_err(shutdown_reservation_error)?;
+    #[cfg(windows)]
+    for engine in ["mysql", "postgres"] {
+        for track in fs::read_dir_paths(&paths.resources().join(engine))? {
+            if fs::path_is_directory(&track)? {
+                crate::managed_resources::require_initializer_stopped(&track.join("data"))?;
+            }
+        }
+    }
     // A monitor may have published and exited since the initial shutdown scan. Read records
     // after checking reservations, as publication precedes permission for a runtime to start.
     if !monitor::recorded_monitor_subjects(paths)?.is_empty() {
