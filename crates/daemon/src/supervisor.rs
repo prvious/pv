@@ -917,20 +917,19 @@ fn signal_process_group(pid: u32, signal: Signal) -> Result<()> {
 /// Escalates only while `leader_still_owned` proves the group still belongs to the runtime.
 pub(crate) async fn stop_process_group(
     pid: u32,
-    stop: MonitorStop,
+    signal: StopSignal,
+    grace: &Deadline,
     postgres: bool,
     leader_exit: Option<&Notify>,
     leader_still_owned: impl Fn() -> Result<bool>,
 ) -> Result<()> {
-    let signal = match stop.signal {
+    let signal = match signal {
         StopSignal::Terminate => Signal::TERM,
         StopSignal::Interrupt => Signal::INT,
     };
     signal_process_group(pid, signal)?;
 
-    if wait_for_process_group_exit(pid, &Limit::new("stop grace", stop.grace()), leader_exit)
-        .await?
-    {
+    if wait_for_process_group_exit(pid, grace, leader_exit).await? {
         return Ok(());
     }
 
@@ -952,14 +951,15 @@ pub(crate) async fn stop_process_group(
             Ok(()) | Err(rustix::io::Errno::SRCH) => {}
             Err(error) => return Err(io::Error::from(error).into()),
         }
-        if wait_for_process_group_exit(pid, &POSTGRES_IMMEDIATE_SHUTDOWN_GRACE, leader_exit).await?
-        {
+        let immediate = Deadline::after(&POSTGRES_IMMEDIATE_SHUTDOWN_GRACE);
+        if wait_for_process_group_exit(pid, &immediate, leader_exit).await? {
             return Ok(());
         }
     }
     prove_ownership()?;
     signal_process_group(pid, Signal::KILL)?;
-    if wait_for_process_group_exit(pid, &PROCESS_GROUP_KILL_TIMEOUT, leader_exit).await? {
+    let kill = Deadline::after(&PROCESS_GROUP_KILL_TIMEOUT);
+    if wait_for_process_group_exit(pid, &kill, leader_exit).await? {
         return Ok(());
     }
 
@@ -972,11 +972,9 @@ pub(crate) async fn stop_process_group(
 
 pub(crate) async fn wait_for_process_group_exit(
     pid: u32,
-    limit: &Limit,
+    deadline: &Deadline,
     leader_exit: Option<&Notify>,
 ) -> Result<bool> {
-    let deadline = Deadline::after(limit);
-
     while !deadline.is_expired() {
         if process_group_has_exited(pid)? {
             return Ok(true);

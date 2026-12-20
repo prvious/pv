@@ -24,14 +24,14 @@ use daemon::{
 };
 use futures_util::poll;
 use insta::{Settings, assert_snapshot};
-use platform::clock;
+use platform::clock::{self, real};
 use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Lifeline, Persona, Scenario};
 use rustix::process::{Signal, kill_process, kill_process_group};
 use sqlx::{Connection, PgConnection};
 use state::testing::{initialized_home, test_home};
 use state::{MonitorReservation, PvPaths, StateError};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 
 const SUBJECT: &str = "gateway";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -211,6 +211,84 @@ async fn monitor_retains_an_exit_nobody_was_connected_for() -> Result<()> {
     assert_eq!(exited.cleanup, MonitorCleanup::Complete);
     assert!(!harness.monitor_dir().exists());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_gateway_receives_an_admin_stop_and_its_reply_cannot_prove_exit() -> Result<()> {
+    for (subject, reply) in [
+        (SUBJECT, None),
+        (SUBJECT, Some(503)),
+        (SUBJECT, Some(200)),
+        ("workers/php-8.4", None),
+    ] {
+        let harness = Harness::new()?;
+        let clock = monitor_clock(&harness.paths)?;
+        let socket = harness.paths.gateway_admin_socket();
+        let config = harness.paths.gateway_root_config();
+        pv_fake::write_fixture(&config, &format!("{{\n admin \"unix/{socket}|0600\"\n}}\n"))?;
+        pv_fake::write_gateway_control(&config, serde_json::json!({"stop_status": reply}))?;
+        let fake = pv_fake::install(&harness.paths.root().join("bin/caddy"), Persona::Caddy)?;
+        let mut start =
+            harness.start_for(fake.executable(), &["run", "--config", config.as_str()])?;
+        start.subject = subject.to_owned();
+        harness.start(start).await?;
+        wait_until(WAIT_TIMEOUT, async || Ok(socket.exists())).await?;
+
+        let (stopped, ()) = tokio::try_join!(
+            async {
+                Ok::<_, anyhow::Error>(
+                    daemon::stop_monitor(&harness.paths, subject, FALLBACK).await?,
+                )
+            },
+            async {
+                if reply == Some(200) {
+                    wait_until(WAIT_TIMEOUT, async || {
+                        Ok(!pv_fake::gateway_requests(&config)?.is_empty())
+                    })
+                    .await?;
+                    let state = daemon::monitor_state(&harness.paths, subject).await?;
+                    assert_eq!(state.cleanup, MonitorCleanup::Pending);
+                    assert_eq!(state.exit, None);
+                    advance_monitor_clock(&clock, "stop-grace", FALLBACK.grace_ms).await?;
+                }
+                Ok(())
+            }
+        )?;
+        daemon::release_monitor(&harness.paths, subject).await?;
+        assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
+        let requests = pv_fake::gateway_requests(&config)?;
+        if subject == SUBJECT {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(requests[0].path, "/stop");
+        } else {
+            assert!(requests.is_empty());
+        }
+        if reply != Some(200) {
+            assert_eq!(stopped.exit, Some(MonitorExit::Code(0)));
+            if subject == SUBJECT && reply.is_none() {
+                assert!(signals(&fake)?.is_empty());
+            } else {
+                assert_eq!(signals(&fake)?, ["SIGTERM"]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_stop_sends_no_bytes_to_a_substitute_admin_socket() -> Result<()> {
+    let harness = Harness::new()?;
+    let (fake, _) = harness.start_fake().await?;
+    fake.wait_for_start().await?;
+    let substitute = UnixListener::bind(harness.paths.gateway_admin_socket())?;
+    daemon::stop_recorded_gateway(&harness.paths).await?;
+    let (mut stream, _) = real::timeout(Duration::from_secs(1), substitute.accept()).await??;
+    let mut bytes = Vec::new();
+    real::timeout(Duration::from_secs(1), stream.read_to_end(&mut bytes)).await??;
+    assert!(bytes.is_empty());
+    assert_eq!(signals(&fake)?, ["SIGTERM"]);
     Ok(())
 }
 

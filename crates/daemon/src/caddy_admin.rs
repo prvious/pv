@@ -203,6 +203,31 @@ pub async fn wait_until_ready(endpoint: &Utf8Path, budget: &Limit) -> Result<(),
     .await
 }
 
+/// Send a stop only over the connection the monitor authenticated. The response
+/// tells the monitor whether to wait for graceful exit, never whether to release.
+pub(crate) async fn request_stop(
+    endpoint: &Utf8Path,
+    deadline: &Deadline,
+    owned: impl FnOnce(&UnixStream) -> bool,
+) -> bool {
+    let Ok(Ok(stream)) = deadline
+        .timeout(&CADDY_ADMIN_CONNECT_TIMEOUT, UnixStream::connect(endpoint))
+        .await
+    else {
+        return false;
+    };
+    if !owned(&stream) {
+        return false;
+    }
+    let request = Request::post("/stop")
+        .header(HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .expect("the stop URI and host are fixed and valid");
+    exchange_request(request, stream, false, deadline)
+        .await
+        .is_ok_and(|response| is_success(response.status))
+}
+
 async fn send(
     endpoint: &Utf8Path,
     caddyfile: Option<(&[u8], CaddyLoad)>,

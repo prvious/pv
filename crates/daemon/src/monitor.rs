@@ -16,6 +16,7 @@ use std::fmt;
 use std::time::Duration;
 
 use camino::Utf8PathBuf;
+use platform::clock::{Deadline, Limit};
 use serde::{Deserialize, Serialize};
 
 use crate::StopSignal;
@@ -86,6 +87,10 @@ pub struct MonitorStop {
 impl MonitorStop {
     pub(crate) fn grace(self) -> Duration {
         Duration::from_millis(self.grace_ms)
+    }
+
+    pub(crate) fn deadline(self) -> Deadline {
+        Deadline::after(&Limit::new("stop grace", self.grace()))
     }
 }
 

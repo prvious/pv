@@ -32,7 +32,7 @@ use crate::supervisor::{
     MONITOR_CLEANUP_VERIFICATION, clear_inherited_php_ini, reap_process_if_child,
     stop_process_group, subject_resource_name, wait_for_process_group_exit,
 };
-use crate::{DaemonError, Result, StopSignal, startup_error_after_cleanup};
+use crate::{DaemonError, Result, StopSignal, caddy_admin, startup_error_after_cleanup};
 
 const PROTOCOL_VERSION: u32 = 1;
 /// macOS keeps a Unix socket path in 104 bytes, including its terminating NUL.
@@ -251,14 +251,23 @@ async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<()> {
         match platform::inspect_process_start_identity(runtime.pid)? {
             Some(identity) if identity == runtime.start_identity => {
                 let postgres = subject_resource_name(subject) == "postgres";
-                stop_process_group(runtime.pid, record.fallback_stop, postgres, None, || {
-                    process_matches(runtime)
-                })
+                stop_process_group(
+                    runtime.pid,
+                    record.fallback_stop.signal,
+                    &record.fallback_stop.deadline(),
+                    postgres,
+                    None,
+                    || process_matches(runtime),
+                )
                 .await?;
             }
             // A leader that is exiting has no identity yet still counts as live: it may finish.
-            None if wait_for_process_group_exit(runtime.pid, &EXITING_LEADER_TIMEOUT, None)
-                .await? => {}
+            None if wait_for_process_group_exit(
+                runtime.pid,
+                &Deadline::after(&EXITING_LEADER_TIMEOUT),
+                None,
+            )
+            .await? => {}
             Some(_) | None => {
                 return Err(DaemonError::RuntimeProcessIdentityChanged { pid: runtime.pid });
             }
@@ -408,7 +417,7 @@ async fn request(paths: &PvPaths, subject: &str, operation: Operation) -> Result
         .await
         .map_err(|_elapsed| unavailable(subject, "connecting timed out"))?
         .map_err(|error| unavailable(subject, &format!("cannot connect: {error}")))?;
-    if !peer_is_monitor(&stream, &record)? {
+    if !peer_is_process(&stream, record.monitor, &record.boot_session_id)? {
         return Err(unavailable(
             subject,
             "the socket is not served by the recorded monitor",
@@ -438,15 +447,18 @@ async fn request(paths: &PvPaths, subject: &str, operation: Operation) -> Result
     Ok(reply.body)
 }
 
-fn peer_is_monitor(stream: &UnixStream, record: &MonitorRecord) -> Result<bool> {
+fn peer_is_process(
+    stream: &UnixStream,
+    expected: RecordedProcess,
+    boot: &BootSessionId,
+) -> Result<bool> {
     let credentials = stream.peer_cred()?;
     let peer_pid = credentials.pid().and_then(|pid| u32::try_from(pid).ok());
 
     Ok(credentials.uid() == rustix::process::getuid().as_raw()
-        && peer_pid == Some(record.monitor.pid)
-        && platform::inspect_process_start_identity(record.monitor.pid)?
-            == Some(record.monitor.start_identity)
-        && platform::current_boot_session_id()? == record.boot_session_id)
+        && peer_pid == Some(expected.pid)
+        && process_matches(expected)?
+        && platform::current_boot_session_id()? == *boot)
 }
 
 async fn read_reply(
@@ -754,7 +766,8 @@ async fn abandon_gate(paths: &PvPaths, subject: &str, pid: u32) {
         signal: StopSignal::Terminate,
         grace_ms: 0,
     };
-    let stopped = stop_process_group(pid, stop, false, None, || Ok(true)).await;
+    let stopped =
+        stop_process_group(pid, stop.signal, &stop.deadline(), false, None, || Ok(true)).await;
     if stopped.is_ok() && reap_process_if_child(pid).is_ok() {
         let _remove_result = remove_monitor_dir(paths, subject);
     }
@@ -970,7 +983,17 @@ impl Monitor {
         if self.executor.is_some() || self.stop_finished {
             return;
         }
-        let pid = self.record.runtime.pid;
+        let runtime = self.record.runtime;
+        let gateway = (self.record.subject == "gateway"
+            && self.exit.is_none()
+            && stop.signal == StopSignal::Terminate
+            && stop.grace_ms > 0)
+            .then(|| {
+                (
+                    self.paths.gateway_admin_socket(),
+                    self.record.boot_session_id.clone(),
+                )
+            });
         let postgres = subject_resource_name(&self.record.subject) == "postgres";
         // ponytail: Linux contains runtimes with process groups only, the same as macOS.
         // The original plan (2026-09-29, step 8) was a child subreaper plus cgroups:
@@ -995,7 +1018,26 @@ impl Monitor {
         // The unreaped leader pins the group's id, so the group is still the runtime's.
         let leader_exit = self.leader_exit.clone();
         self.executor = Some(tokio::spawn(async move {
-            stop_process_group(pid, stop, postgres, Some(&leader_exit), || Ok(true)).await
+            // The API request and signal fallback share the original grace period.
+            let grace = stop.deadline();
+            if let Some((endpoint, boot)) = gateway
+                && caddy_admin::request_stop(&endpoint, &grace, |stream| {
+                    matches!(peer_is_process(stream, runtime, &boot), Ok(true))
+                })
+                .await
+                && wait_for_process_group_exit(runtime.pid, &grace, Some(&leader_exit)).await?
+            {
+                return Ok(());
+            }
+            stop_process_group(
+                runtime.pid,
+                stop.signal,
+                &grace,
+                postgres,
+                Some(&leader_exit),
+                || Ok(true),
+            )
+            .await
         }));
     }
 
