@@ -50,7 +50,6 @@ macro_rules! pv_layout {
 pv_layout! {
     bin => "bin" {
         app_releases_dir => "releases",
-        active_pv_binary => "pv",
     }
     run => "run" {
         update_lock => "update.lock",
@@ -102,12 +101,26 @@ impl PvPaths {
         &self.db
     }
 
+    pub fn active_pv_binary(&self) -> Utf8PathBuf {
+        #[cfg(unix)]
+        let relative = "pv";
+        #[cfg(windows)]
+        let relative = "current/pv.exe";
+        self.bin().join(relative)
+    }
+
     pub fn app_release_binary(&self, version: &str) -> Utf8PathBuf {
-        self.app_releases_dir().join(version).join("pv")
+        let release = self.app_releases_dir().join(version);
+        #[cfg(unix)]
+        let relative = "pv";
+        #[cfg(windows)]
+        let relative = "bin/pv.exe";
+        release.join(relative)
     }
 
     pub fn app_release_helper(&self, version: &str) -> Utf8PathBuf {
-        self.app_releases_dir().join(version).join("pv-helper")
+        let name = format!("pv-helper{}", std::env::consts::EXE_SUFFIX);
+        self.app_releases_dir().join(version).join(name)
     }
 
     pub fn helper_lifecycle_lock(&self) -> Utf8PathBuf {

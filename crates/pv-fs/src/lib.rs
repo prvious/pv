@@ -1,13 +1,19 @@
 //! Filesystem operations shared by PV state, downloaded resources and project files.
 //! Only operations that explicitly create parents do so. Callers decide whether to harden them.
 
-use std::fs::{Metadata, Permissions};
+use std::fs::Metadata;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Builder, NamedUtf8TempFile};
+
+#[cfg(windows)]
+pub mod windows;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -83,6 +89,7 @@ pub fn metadata(path: &Utf8Path) -> Result<Metadata> {
     path.metadata().map_err(|source| Error::new(path, source))
 }
 
+#[cfg(unix)]
 pub fn file_mode(path: &Utf8Path) -> Result<u32> {
     Ok(metadata(path)?.permissions().mode() & 0o777)
 }
@@ -139,6 +146,7 @@ pub fn create_dir_all(path: &Utf8Path) -> Result<()> {
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns permission updates"
 )]
+#[cfg(unix)]
 pub fn set_mode(path: &Utf8Path, mode: u32) -> Result<()> {
     std::fs::set_permissions(path, Permissions::from_mode(mode))
         .map_err(|source| Error::new(path, source))
@@ -177,12 +185,14 @@ pub fn rename(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
     std::fs::rename(from, to).map_err(|source| Error::new(to, source))
 }
 
+#[cfg(unix)]
 pub fn sync_directory(path: &Utf8Path) -> Result<()> {
     open_file(path)?
         .sync_all()
         .map_err(|source| Error::new(path, source))
 }
 
+#[cfg(unix)]
 fn sync_parent_directory(path: &Utf8Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         sync_directory(parent)?;
@@ -192,11 +202,15 @@ fn sync_parent_directory(path: &Utf8Path) -> Result<()> {
 
 /// Exclusive, owner-only creation beside the destination keeps publication on the same device.
 pub fn temporary_file(path: &Utf8Path) -> Result<NamedUtf8TempFile> {
-    Builder::new()
-        .prefix(&format!("{}.", path.file_name().unwrap_or("pv")))
-        .suffix(".tmp")
-        .tempfile_in(path.parent().unwrap_or_else(|| Utf8Path::new(".")))
-        .map_err(|source| Error::new(path, source))
+    let mut builder = Builder::new();
+    let prefix = format!("{}.", path.file_name().unwrap_or("pv"));
+    builder.prefix(&prefix).suffix(".tmp");
+    let parent = path.parent().unwrap_or_else(|| Utf8Path::new("."));
+    #[cfg(unix)]
+    let file = builder.tempfile_in(parent);
+    #[cfg(windows)]
+    let file = builder.make_in(parent, windows::create_private_file);
+    file.map_err(|source| Error::new(path, source))
 }
 
 /// Publish only after the operation and file sync succeed. Drop removes an unfinished file.
@@ -209,30 +223,48 @@ pub fn replace_atomically<T, E: From<Error>>(
     file.as_file()
         .sync_all()
         .map_err(|source| Error::new(file.path(), source))?;
+    #[cfg(windows)]
+    windows::publish(file, path)?;
+    #[cfg(unix)]
     file.persist(path)
         .map_err(|error| Error::new(path, error.error))?;
+    #[cfg(unix)]
     sync_parent_directory(path)?;
     Ok(value)
 }
 
 pub fn write_with_mode(path: &Utf8Path, content: &str, mode: u32) -> Result<()> {
     replace_atomically(path, |file| {
+        #[cfg(unix)]
         file.as_file()
             .set_permissions(Permissions::from_mode(mode))
-            .and_then(|()| file.write_all(content.as_bytes()))
+            .map_err(|source| Error::new(file.path(), source))?;
+        #[cfg(windows)]
+        if mode & 0o077 == 0 {
+            windows::make_private(file.path())?;
+        }
+        file.write_all(content.as_bytes())
             .map_err(|source| Error::new(file.path(), source))
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns symlink creation"
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::disallowed_methods,
+        reason = "PV filesystem helper owns symlink creation"
+    )
 )]
 pub fn symlink(target: &Utf8Path, link: &Utf8Path) -> Result<()> {
-    std::os::unix::fs::symlink(target, link).map_err(|source| Error::new(link, source))
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_file(target, link);
+    result.map_err(|source| Error::new(link, source))
 }
 
 /// Swap a relative release pointer, never exposing an interval without a current release.
+#[cfg(unix)]
 pub fn replace_symlink(target: &Utf8Path, link: &Utf8Path) -> Result<()> {
     let parent = link.parent().unwrap_or_else(|| Utf8Path::new("."));
     Builder::new()
