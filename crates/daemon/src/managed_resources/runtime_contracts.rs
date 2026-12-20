@@ -420,14 +420,14 @@ async fn run_contract<Held>(
     let metadata_path = spec.metadata_path.clone();
     let mut runtimes = RuntimeGuard::new(paths)?;
     let checked = async {
-        let ready = start_or_adopt_runtime(
+        let start = start_or_adopt_runtime(
             paths,
             spec,
             adapter.readiness(&context)?,
-            Some(adapter.prepare_runtime(paths, &context)),
+            Some((adapter, &context)),
         )
         .await?;
-        ready.await?;
+        start.await?;
         check(&context).await
     }
     .await

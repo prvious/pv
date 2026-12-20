@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
-use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use platform::clock::{self, Limit};
 use platform::loopback_tcp_port_available;
 use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
@@ -1086,13 +1086,13 @@ struct CompletedResourceRuntime {
     readiness: Result<()>,
 }
 
-async fn prepare_resource_track(
-    paths: &PvPaths,
+async fn prepare_resource_track<'a>(
+    paths: &'a PvPaths,
     database: &mut Database,
-    catalog: &RuntimeCatalog,
+    catalog: &'a RuntimeCatalog,
     resource: &ResourceTrack,
     allocations: Vec<ResourceAllocationRecord>,
-) -> Result<Option<impl Future<Output = CompletedResourceRuntime> + use<>>> {
+) -> Result<Option<impl Future<Output = CompletedResourceRuntime> + use<'a>>> {
     let ResourceTrack {
         resource_name,
         track,
@@ -1134,14 +1134,7 @@ async fn prepare_resource_track(
         database.record_managed_resource_track_env_context(resource_name, track, &context.env)?;
         let spec = adapter.build_process_spec(paths, &context)?;
         let readiness = adapter.readiness(&context)?;
-        let start = start_or_adopt_runtime(
-            paths,
-            spec,
-            readiness,
-            Some(adapter.prepare_runtime(paths, &context)),
-        )
-        .await;
-        match start {
+        match start_or_adopt_runtime(paths, spec, readiness, Some((adapter, &context))).await {
             Ok(readiness) => {
                 return Ok(Some(async move {
                     CompletedResourceRuntime {
@@ -1300,15 +1293,19 @@ async fn ports_occupied_without_recorded_runtime(
         .any(|port| !loopback_tcp_port_available(*port)))
 }
 
-async fn start_or_adopt_runtime(
-    paths: &PvPaths,
+// Check ownership and port conflicts before returning so the caller can retry port
+// assignment. Initialization, launch and readiness then share one bounded slot.
+async fn start_or_adopt_runtime<'a>(
+    paths: &'a PvPaths,
     spec: ProcessSpec,
     readiness: ReadinessCheck,
-    prepare: Option<BoxFuture<'_, Result<()>>>,
-) -> Result<impl Future<Output = Result<()>> + use<>> {
-    let process = if supervisor::verify_ownership(paths, &spec)?.is_some() {
-        None
-    } else {
+    prepare: Option<(
+        &'a dyn ManagedResourceRuntimeAdapter,
+        &ManagedResourceRuntimeContext,
+    )>,
+) -> Result<impl Future<Output = Result<()>> + use<'a>> {
+    let adopted = supervisor::verify_ownership(paths, &spec)?.is_some();
+    if !adopted {
         // Whatever monitor the subject still has, including one a cancelled start left with no record.
         if supervisor::stop_subject(paths, &spec.metadata_path).await? {
             state::fs::remove_file_if_exists(&spec.metadata_path)?;
@@ -1318,18 +1315,19 @@ async fn start_or_adopt_runtime(
         {
             return Err(DaemonError::NonPvManagedResourceRuntimeListener { name: spec.name });
         }
+    }
 
-        if let Some(prepare) = prepare {
-            prepare.await?;
-        }
-        Some(supervisor::start(paths, &spec).await?)
-    };
-
-    // Only the name and cleanup paths need to outlive the launch.
+    let prepare = prepare
+        .filter(|_| !adopted)
+        .map(|(adapter, context)| (adapter, context.clone()));
     Ok(async move {
-        let Some(process) = process else {
+        if adopted {
             return readiness.wait(&RESOURCE_READINESS_TIMEOUT).await;
-        };
+        }
+        if let Some((adapter, context)) = prepare {
+            adapter.prepare_runtime(paths, &context).await?;
+        }
+        let process = supervisor::start(paths, &spec).await?;
         let error = match wait_for_started_runtime_readiness(
             &process,
             &spec.name,

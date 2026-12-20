@@ -2155,7 +2155,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     for track in tracks {
         seed_fake_mysql(&paths, track)?;
     }
-    let gate = ReadinessWaveGate::new(Some("8.4"), tracks.len());
+    let gate = ReadinessWaveGate::new(&["8.0", "8.4"], tracks.len());
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&gate));
     let plan = tracks.map(|track| (ResourceTrack::new("mysql", track), BTreeMap::new()));
     let mut database = Database::open(&paths)?;
@@ -2164,7 +2164,11 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
         reconcile_project_resources(&paths, &mut database, &catalog, &project, &plan, &demand);
     tokio::pin!(reconciliation);
 
-    drive_until(&mut reconciliation, &gate.probe.arrivals, 4).await?;
+    // The first track is still initializing its data directory. The other three can start.
+    drive_until(&mut reconciliation, &gate.preparation.arrivals, 1).await?;
+    drive_until(&mut reconciliation, &gate.probe.arrivals, 3).await?;
+    gate.preparation.resume.add_permits(1);
+    drive_until(&mut reconciliation, &gate.probe.arrivals, 1).await?;
     assert_eq!(gate.preparation.arrivals.available_permits(), 0);
     assert_eq!(gate.probe.arrivals.available_permits(), 0);
     gate.probe.resume.add_permits(1);
@@ -2194,7 +2198,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     for track in ready_tracks {
         seed_fake_mysql(&paths, track)?;
     }
-    let cancelled_gate = ReadinessWaveGate::new(None, 1);
+    let cancelled_gate = ReadinessWaveGate::new(&[], 1);
     let cancelled_catalog =
         RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&cancelled_gate));
     let plan = [
@@ -2241,7 +2245,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
         cancelled_pids.insert(track, pid);
     }
 
-    let gate = ReadinessWaveGate::new(None, 0);
+    let gate = ReadinessWaveGate::new(&[], 0);
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&gate));
     let result = {
         let reconciliation =
@@ -2773,7 +2777,7 @@ impl ManagedResourceRuntimeAdapter for Arc<ReadinessWaveGate> {
         _paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> crate::Result<()> {
-        if self.preparation_track == Some(context.track.as_str()) {
+        if self.preparation_tracks.contains(&context.track.as_str()) {
             self.preparation.pause().await;
         }
         Ok(())
@@ -2858,7 +2862,7 @@ impl Checkpoint {
 
 struct ReadinessWaveGate {
     phases: Mutex<BTreeMap<String, &'static str>>,
-    preparation_track: Option<&'static str>,
+    preparation_tracks: &'static [&'static str],
     preparation: Checkpoint,
     probe: Checkpoint,
     result: Checkpoint,
@@ -2867,10 +2871,10 @@ struct ReadinessWaveGate {
 }
 
 impl ReadinessWaveGate {
-    fn new(preparation_track: Option<&'static str>, allocations: usize) -> Arc<Self> {
+    fn new(preparation_tracks: &'static [&'static str], allocations: usize) -> Arc<Self> {
         Arc::new(Self {
             phases: Mutex::default(),
-            preparation_track,
+            preparation_tracks,
             preparation: Checkpoint::new(0),
             probe: Checkpoint::new(0),
             result: Checkpoint::new(0),

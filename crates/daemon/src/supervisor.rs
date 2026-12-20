@@ -23,6 +23,7 @@ use crate::{DaemonError, Result, structured_log};
 
 const ADMIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const FIRST_READINESS_RETRY: Duration = Duration::from_millis(5);
 /// The most one readiness probe may take before PV counts it as failed and probes again.
 pub const READINESS_PROBE_TIMEOUT: Limit = Limit::new("readiness probe", Duration::from_secs(1));
 /// How long past a stop's grace period to wait for its monitor: the SIGKILL wait and the final
@@ -644,13 +645,17 @@ pub(crate) async fn poll_readiness<E, F: Future<Output = std::result::Result<(),
     let deadline = Deadline::after(budget);
     let limit = probe_limit.unwrap_or(budget);
     let mut last_error = None;
+    // Many local listeners start just after the first probe. Back off to the
+    // usual interval while slower services initialize or recover.
+    let mut delay = FIRST_READINESS_RETRY.min(interval);
     loop {
         before_probe()?;
         match deadline.timeout(limit, probe()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
                 last_error = Some(error);
-                clock::poll(interval).await;
+                clock::poll(delay).await;
+                delay = (delay * 2).min(interval);
             }
             Err(elapsed) if probe_limit.is_none() => {
                 return Err(timed_out(Some(elapsed.to_string())));

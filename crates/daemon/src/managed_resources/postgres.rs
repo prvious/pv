@@ -1,3 +1,5 @@
+use std::io::Write as _;
+
 use camino::Utf8Path;
 use platform::clock;
 use resources::{ensure_postgres_user_config, postgres_user_config};
@@ -5,8 +7,7 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
 use sqlx::{Connection, FromRow, PgConnection};
 use state::PvPaths;
-use std::process::Command;
-use tokio::process::Command as AsyncCommand;
+use tokio::process::Command;
 
 use crate::jobs::ForegroundJobProgress;
 use crate::managed_resources::sql;
@@ -49,7 +50,7 @@ pub(super) async fn check_restart_config(
     let user_config = postgres_user_config(paths, &context.track);
     let output = clock::timeout(
         &RESOURCE_READINESS_TIMEOUT,
-        AsyncCommand::new(&spec.command)
+        Command::new(&spec.command)
             .args(&spec.arguments)
             .args(["-C", "max_locks_per_transaction"])
             .kill_on_drop(true)
@@ -156,12 +157,12 @@ where
     .and_then(|result| result.map_err(|error| error.to_string()))
 }
 
-pub(super) fn prepare_runtime(
+pub(super) async fn prepare_runtime(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
 ) -> Result<()> {
     ensure_postgres_user_config(paths, &context.track)?;
-    initialize_data_dir_if_missing(paths, context)?;
+    initialize_data_dir_if_missing(paths, context).await?;
     let config = postgres_config(paths, context);
     write_runtime_config(&context.data_dir.join("postgresql.conf"), &config)?;
     write_runtime_config(
@@ -188,7 +189,7 @@ pub(super) fn build_process_spec(
     })
 }
 
-fn initialize_data_dir_if_missing(
+async fn initialize_data_dir_if_missing(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
 ) -> Result<()> {
@@ -196,16 +197,20 @@ fn initialize_data_dir_if_missing(
         return Ok(());
     }
 
-    let password_file = paths.run().join(format!(
-        "resources/postgres-{}.initdb-password",
-        context.track
-    ));
-    state::fs::write_sensitive_file(&password_file, sql::PASSWORD)?;
-    run_initdb(context, &password_file)
-        .and(state::fs::remove_file_if_exists(&password_file).map_err(DaemonError::from))
+    // Dropping the future also removes the password file if the job is cancelled.
+    let mut password_file = pv_fs::temporary_file(&paths.run().join("initdb-password"))
+        .map_err(|error| error.source)?;
+    state::fs::secure_sensitive_file(password_file.path())?;
+    password_file.write_all(sql::PASSWORD.as_bytes())?;
+    run_initdb(context, password_file.path())
+        .await
+        .and(password_file.close().map_err(DaemonError::from))
 }
 
-fn run_initdb(context: &ManagedResourceRuntimeContext, password_file: &Utf8Path) -> Result<()> {
+async fn run_initdb(
+    context: &ManagedResourceRuntimeContext,
+    password_file: &Utf8Path,
+) -> Result<()> {
     let output = Command::new(context.artifact_path.join("bin/initdb"))
         .args([
             "-D",
@@ -227,7 +232,8 @@ fn run_initdb(context: &ManagedResourceRuntimeContext, password_file: &Utf8Path)
             "--auth-local",
             "trust",
         ])
-        .output()?;
+        .output()
+        .await?;
 
     if output.status.success() {
         return Ok(());

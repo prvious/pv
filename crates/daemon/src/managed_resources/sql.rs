@@ -190,14 +190,13 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<()> {
-        let engine = self.engine();
-        let paths = paths.clone();
-        let context = context.clone();
-        tokio::task::spawn_blocking(move || match engine {
-            SqlEngine::Mysql => mysql::prepare_runtime(&context),
-            SqlEngine::Postgres => postgres::prepare_runtime(&paths, &context),
-        })
-        .await?
+        // Spawn on the same task as the other tracks' monitors, then await the slow work.
+        // Concurrent spawns on separate threads can leak a new output pipe into a monitor
+        // on macOS, leaving the initializer waiting for EOF until that monitor exits.
+        match self.engine() {
+            SqlEngine::Mysql => mysql::prepare_runtime(context).await,
+            SqlEngine::Postgres => postgres::prepare_runtime(paths, context).await,
+        }
     }
 
     fn build_process_spec(
