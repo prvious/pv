@@ -100,6 +100,11 @@ pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
             output.failure("System keychain trust is denied. Run `pv ca:untrust` to clear those settings before trusting PV's CA.")?;
             return Err(ExecuteError::Reported);
         }
+        #[cfg(windows)]
+        TrustDomainState::Denied { .. } => {
+            output.failure("Windows explicitly distrusts this certificate. Check the Local Machine Disallowed store with your administrator.")?;
+            return Err(ExecuteError::Reported);
+        }
         #[cfg(target_os = "linux")]
         TrustDomainState::Denied { fingerprint } => install(Some(("denied", &fingerprint)))?,
         TrustDomainState::Stale {
@@ -109,6 +114,7 @@ pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
             return Err(ExecuteError::Reported);
         }
     }
+    #[cfg(unix)]
     for database in environment.browser_ca_databases(paths.home())? {
         environment.trust_browser_ca(&database, &paths.ca_certificate())?;
         output.success(Line::field("Trusted PV browser CA: ", &database))?;
@@ -155,6 +161,7 @@ pub(super) fn untrust(
     } else if !untrust_local_ca(environment, &paths, &local_state, output)? {
         return Err(ExecuteError::Reported);
     }
+    #[cfg(unix)]
     for database in environment.browser_ca_databases(paths.home())? {
         environment.untrust_browser_ca(&database)?;
         output.success(Line::field("Removed PV browser CA trust: ", &database))?;
@@ -223,7 +230,7 @@ fn untrust_local_ca(
             if environment.has_custom_macos_ca_trust(&paths.ca_certificate())? {
                 environment.untrust_system_ca(&expected_fingerprint)?;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "macos"))]
             let _ = expected_fingerprint;
             output.success(format!(
                 "Removed stale PV local CA trust from the {SYSTEM_STORE_LABEL}."
@@ -463,6 +470,8 @@ impl BrowserCaReport {
 /// The system trust store PV's CA goes into, as PV names it in output.
 pub(crate) const SYSTEM_STORE_LABEL: &str = if cfg!(target_os = "linux") {
     "System CA"
+} else if cfg!(windows) {
+    "Local Machine root store"
 } else {
     "System keychain"
 };
@@ -473,15 +482,24 @@ pub(crate) fn browser_ca_reports(
     paths: &PvPaths,
     metadata: Option<&LocalCaMetadata>,
 ) -> ExecuteResult<Vec<BrowserCaReport>> {
-    let Some(metadata) = metadata else {
-        return Ok(Vec::new());
-    };
-    Ok(environment
-        .browser_ca_databases(paths.home())?
-        .into_iter()
-        .map(|database| BrowserCaReport {
-            state: environment.inspect_browser_ca_trust(&database, metadata),
-            database,
-        })
-        .collect())
+    #[cfg(windows)]
+    {
+        // No separate NSS databases are managed on Windows.
+        let _ = (environment, paths, metadata);
+        Ok(Vec::new())
+    }
+    #[cfg(unix)]
+    {
+        let Some(metadata) = metadata else {
+            return Ok(Vec::new());
+        };
+        Ok(environment
+            .browser_ca_databases(paths.home())?
+            .into_iter()
+            .map(|database| BrowserCaReport {
+                state: environment.inspect_browser_ca_trust(&database, metadata),
+                database,
+            })
+            .collect())
+    }
 }

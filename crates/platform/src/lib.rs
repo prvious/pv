@@ -18,7 +18,6 @@ mod helper;
 pub mod hooks;
 #[cfg(target_os = "linux")]
 mod linux_host;
-#[cfg(unix)]
 mod low_port;
 mod managed_file;
 mod port;
@@ -70,7 +69,8 @@ pub use helper::{
 };
 #[cfg(target_os = "linux")]
 pub use linux_host::{check_linux_resolved_stub, check_linux_setup_host};
-#[cfg(unix)]
+#[cfg(windows)]
+pub use low_port::inspect_low_ports;
 pub use low_port::{LowPortInspection, LowPortState, PortOwner};
 pub use port::loopback_tcp_port_available;
 #[cfg(unix)]

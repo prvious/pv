@@ -207,3 +207,32 @@ addresses failed before any privileged operation. The missing experiment
 is an installation approved by a different administrator, followed by a
 second user's attempt to use or replace the service. A test with the same
 account on both sides of the elevation prompt would miss an ownership bug.
+
+### The first CLI run produced misleading diagnostics
+
+The build succeeded, but an empty profile reported an unreadable sign-in
+task and access denied for DNS. Repeating the same commands under the
+ordinary desktop token showed both as missing, as expected. Reproduce
+policy failures outside the restricted build token before recommending
+elevation. Keep the restricted run too. Its Task Scheduler error included
+raw PowerShell XML, which makes genuine failures hard to diagnose.
+
+### Failures that happy-path smoke tests would miss
+
+The resolver survived a malformed 4 KiB UDP packet and then served a valid
+request over both transports. The original 512-byte receive buffer would
+have treated truncation as fatal on Winsock. Also try a sender that closes
+before the reply arrives. A delayed ICMP error can surface on the next read.
+
+An active MySQL connection by itself is weak evidence of a graceful stop.
+The driver's default prepared-statement protocol can reject the shutdown
+command. Require evidence from the MySQL log and a clean reopen in the
+database trial. A subsequent forced job cleanup can mask this failure.
+
+### Launcher size is an open tradeoff
+
+For the first runnable build, each launcher gets its own copy of PV so
+that each file can keep the same private-file checks as the app. The debug
+build was about 44 MiB per copy. Measure a stripped release before deciding
+whether to ship a tiny separate forwarding executable. Hard links would
+require revisiting the private-file and replacement checks.

@@ -18,7 +18,7 @@ env:
 
 jobs:
   windows:
-    name: Windows state, resources, Projects and daemon
+    name: Windows native CLI and services
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
@@ -32,6 +32,8 @@ jobs:
       - run: cargo test --locked -p platform
       - run: cargo build --locked -p daemon --example pv-monitor
       - run: cargo test --locked -p daemon --test windows
+      - run: cargo build --locked -p pv -p pv-privileged-helper
+      - run: cargo clippy --locked -p pv -p cli --bins --lib -- -D warnings
       - run: cargo clippy --locked -p daemon --lib --test windows --example pv-monitor -- -D warnings
       - run: cargo clippy --locked -p platform -p pv-privileged-helper --all-targets -- -D warnings
       - run: cargo clippy --locked -p pv-fs --all-targets -- -D warnings

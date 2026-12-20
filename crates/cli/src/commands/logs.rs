@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::mpsc;
 
@@ -473,10 +474,14 @@ impl FollowedLog {
     /// Drains complete lines from the open log before switching to its replacement.
     fn read_new_lines(&mut self) -> ExecuteResult<Vec<u8>> {
         if let Some(file) = &self.file {
-            let metadata = file.metadata()?;
-            if state::fs::file_identity(&self.path)?
-                .is_none_or(|identity| identity == (metadata.dev(), metadata.ino()))
-            {
+            #[cfg(unix)]
+            let opened = {
+                let metadata = file.metadata()?;
+                (metadata.dev(), metadata.ino())
+            };
+            #[cfg(windows)]
+            let opened = pv_fs::windows::identity(file)?;
+            if state::fs::file_identity(&self.path)?.is_none_or(|identity| identity == opened) {
                 return self.read_open_file();
             }
             let Some(replacement) = state::fs::open_read_file(&self.path)? else {

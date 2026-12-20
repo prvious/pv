@@ -78,7 +78,7 @@ impl DoctorReport {
         let trust = super::ca::trust_state(environment, metadata);
         #[cfg(target_os = "macos")]
         let drift = super::ca::openssl_ca_drift(environment, &paths, &trust);
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         let drift = None;
         let mut routing = DoctorSection {
             title: "Routing",
@@ -393,7 +393,9 @@ fn database_check(paths: &PvPaths, database: Option<&Database>) -> DoctorCheck {
 }
 
 fn daemon_registration_check(state: &DaemonRegistrationFileState) -> DoctorCheck {
-    let name = if cfg!(target_os = "linux") {
+    let name = if cfg!(windows) {
+        "Daemon sign-in task"
+    } else if cfg!(target_os = "linux") {
         "Daemon service"
     } else {
         "Daemon LaunchAgent"

@@ -12,7 +12,7 @@ use crate::clock::{self, Limit};
 const POLICY_TIMEOUT: Limit = Limit::new("Windows policy operation", Duration::from_secs(12));
 
 /// Only compiled-in scripts may run here. Values never become PowerShell source.
-pub(super) async fn run(script: &'static str, variables: &[(&str, &str)]) -> io::Result<String> {
+pub(crate) async fn run(script: &'static str, variables: &[(&str, &str)]) -> io::Result<String> {
     run_with_limit(script, variables, &POLICY_TIMEOUT).await
 }
 
