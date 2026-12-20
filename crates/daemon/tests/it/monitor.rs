@@ -17,12 +17,14 @@ use crate::host::{pid_of, poll_until, process_is_alive, wait_until};
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
+use daemon::supervisor::MONITOR_CLEANUP_VERIFICATION;
 use daemon::{
     DaemonError, LiveRuntime, MonitorCleanup, MonitorErrorKind, MonitorExit, MonitorHooks,
     MonitorPause, MonitorStart, MonitorState, MonitorStop, StopSignal,
 };
 use futures_util::poll;
 use insta::{Settings, assert_snapshot};
+use platform::clock;
 use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Lifeline, Persona, Scenario};
 use rustix::process::{Signal, kill_process, kill_process_group};
 use sqlx::{Connection, PgConnection};
@@ -381,14 +383,21 @@ async fn monitor_cleans_up_a_killed_group_whose_member_is_still_exiting() -> Res
 
 #[tokio::test]
 async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()> {
+    let clock = clock::install_fake_for_test();
+    let directory = tempdir()?;
     let harness = Harness::with_hooks(MonitorHooks {
-        unknown_group_check: true,
+        unknown_group_check_until: Some(directory.path().join("verified")),
         ..MonitorHooks::default()
     })?;
     let (fake, started) = harness.start_fake().await?;
     fake.wait_for_start().await?;
 
-    let stopped = daemon::stop_monitor(&harness.paths, SUBJECT, STOP).await?;
+    let (stopped, advanced) = tokio::join!(
+        daemon::stop_monitor(&harness.paths, SUBJECT, STOP),
+        clock.advance_when_waiting(&MONITOR_CLEANUP_VERIFICATION),
+    );
+    advanced?;
+    let stopped = stopped?;
     let release = daemon::release_monitor(&harness.paths, SUBJECT).await;
     let records_kept = harness.monitor_dir().join("monitor.json").exists();
     let leader_held = platform::process_is_zombie(started.runtime_pid)?;
@@ -409,6 +418,51 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
     assert!(leader_held);
     assert!(!harness.monitor_dir().exists());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn monitor_verifies_late_cleanup_during_stop_or_on_a_later_attempt() -> Result<()> {
+    let clock = clock::install_fake_for_test();
+    for retry in [false, true] {
+        let directory = tempdir()?;
+        let resume = directory.path().join("verified");
+        let harness = Harness::with_hooks(MonitorHooks {
+            unknown_group_check_until: Some(resume.clone()),
+            ..MonitorHooks::default()
+        })?;
+        let (fake, started) = harness.start_fake().await?;
+        fake.wait_for_start().await?;
+        let (stopped, ()) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(daemon::stop_recorded_gateway(&harness.paths).await) },
+            async {
+                let pending = harness
+                    .wait_for_state(|state| state.cleanup == MonitorCleanup::Unproven)
+                    .await?;
+                assert_eq!(pending.exit, Some(MonitorExit::Code(0)));
+                assert!(platform::process_is_zombie(started.runtime_pid)?);
+                if retry {
+                    clock
+                        .advance_when_waiting(&MONITOR_CLEANUP_VERIFICATION)
+                        .await?;
+                } else {
+                    state::fs::write_sensitive_file(&resume, "")?;
+                }
+                Ok(())
+            }
+        )?;
+        if retry {
+            assert_matches!(stopped, Err(DaemonError::RuntimeCleanupUnproven { pid, .. })
+                if pid == started.runtime_pid);
+            assert!(harness.monitor_dir().join("monitor.json").exists());
+            state::fs::write_sensitive_file(&resume, "")?;
+            daemon::stop_recorded_gateway(&harness.paths).await?;
+        } else {
+            stopped?;
+        }
+        assert_eq!(signals(&fake)?, ["SIGTERM"]);
+        assert!(!harness.monitor_dir().exists());
+    }
     Ok(())
 }
 

@@ -156,8 +156,8 @@ pub struct MonitorHooks {
     /// `<point>.continue`.
     pub pause_dir: Option<Utf8PathBuf>,
     pub pauses: Vec<MonitorPause>,
-    /// Makes the final process-group check report an unknown outcome.
-    pub unknown_group_check: bool,
+    /// The final process-group check reports an unknown outcome until this file exists.
+    pub unknown_group_check_until: Option<Utf8PathBuf>,
     pub rotation_bytes: Option<u64>,
     pub rotation_interval_ms: Option<u64>,
     /// The test process's lifeline, for monitors whose controller passes none, such as those a

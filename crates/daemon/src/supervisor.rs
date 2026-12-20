@@ -34,6 +34,13 @@ const POSTGRES_IMMEDIATE_SHUTDOWN_GRACE: Limit =
     Limit::new("PostgreSQL immediate shutdown", Duration::from_secs(10));
 /// How long a process group gets to exit after SIGKILL.
 const PROCESS_GROUP_KILL_TIMEOUT: Limit = Limit::new("process group kill", Duration::from_secs(1));
+/// Use the remaining stop margin for late exit evidence, reserving time for the last reply.
+pub const MONITOR_CLEANUP_VERIFICATION: Limit = Limit::new(
+    "monitor cleanup verification",
+    MONITOR_STOP_MARGIN
+        .saturating_sub(PROCESS_GROUP_KILL_TIMEOUT.duration())
+        .saturating_sub(Duration::from_millis(50)),
+);
 const PRIVATE_ENVIRONMENT_REDACTION: &str = "<redacted>";
 const PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX: &str = "sha256:v1:";
 const POSTGRES_RECOVERY: &str = "Restart your computer, then run this command again.";
@@ -1095,15 +1102,20 @@ async fn stop_monitor_instance(
         Err(_elapsed) => {
             return Err(DaemonError::MonitorUnavailable {
                 subject: subject.to_owned(),
-                reason: "the monitor did not finish stopping its runtime".to_owned(),
+                reason: "the monitor did not finish verifying shutdown. PV kept its records. Retry this command to check again".to_owned(),
             });
         }
     };
     if state.cleanup != MonitorCleanup::Complete {
+        let detail = if state.exit.is_some() {
+            "The runtime exited, but PV could not confirm that its process group was empty."
+        } else {
+            "PV has not yet observed the runtime exit."
+        };
         return Err(DaemonError::RuntimeCleanupUnproven {
             pid: state.runtime_pid,
             reason: format!(
-                "PV could not prove that the runtime's processes exited, so it kept its monitor and records. {POSTGRES_RECOVERY}"
+                "{detail} PV kept the monitor and records. Retry this command to check again."
             ),
         });
     }

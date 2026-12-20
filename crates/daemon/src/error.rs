@@ -290,9 +290,7 @@ pub enum DaemonError {
     )]
     UnprovenUnmonitoredRuntime { path: camino::Utf8PathBuf },
 
-    #[error(
-        "cannot confirm that `{subject}` stopped: {source}; restart your computer, then run `pv daemon:restart`"
-    )]
+    #[error("cannot confirm that `{subject}` stopped: {source}")]
     RuntimeReplacementBlocked {
         subject: String,
         #[source]

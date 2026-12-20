@@ -28,8 +28,8 @@ use super::{
     MonitorExit, MonitorHooks, MonitorPause, MonitorStart, MonitorState, MonitorStop, rotation,
 };
 use crate::supervisor::{
-    clear_inherited_php_ini, reap_process_if_child, stop_process_group, subject_resource_name,
-    wait_for_process_group_exit,
+    MONITOR_CLEANUP_VERIFICATION, clear_inherited_php_ini, reap_process_if_child,
+    stop_process_group, subject_resource_name, wait_for_process_group_exit,
 };
 use crate::{DaemonError, Result, StopSignal, startup_error_after_cleanup};
 
@@ -194,10 +194,19 @@ pub async fn stop_monitor(
 ) -> Result<MonitorState> {
     request(paths, subject, Operation::Stop(stop)).await?;
 
+    let mut verification = None;
     loop {
         let state = monitor_state(paths, subject).await?;
-        if state.cleanup != MonitorCleanup::Pending {
-            return Ok(state);
+        match state.cleanup {
+            MonitorCleanup::Complete => return Ok(state),
+            MonitorCleanup::Unproven => {
+                let deadline = verification
+                    .get_or_insert_with(|| Deadline::after(&MONITOR_CLEANUP_VERIFICATION));
+                if deadline.is_expired() {
+                    return Ok(state);
+                }
+            }
+            MonitorCleanup::Pending => {}
         }
         clock::poll(POLL_INTERVAL).await;
     }
@@ -551,7 +560,7 @@ async fn start_runtime(
             stop: None,
             exit,
             cleanup: MonitorCleanup::Pending,
-            stopped: false,
+            stop_finished: false,
             executor: None,
             rotation: None,
             log_rotation_error: None,
@@ -815,8 +824,8 @@ struct Monitor {
     stop: Option<MonitorStop>,
     exit: Option<MonitorExit>,
     cleanup: MonitorCleanup,
-    /// Whether the stop executor proved the group empty, before the exit event arrived.
-    stopped: bool,
+    /// Once the executor is done, no more signals can race reaping the group leader.
+    stop_finished: bool,
     executor: Option<JoinHandle<Result<()>>>,
     rotation: Option<JoinHandle<Result<()>>>,
     log_rotation_error: Option<String>,
@@ -886,6 +895,10 @@ impl Monitor {
                 },
                 Some(command) = requests.recv() => match command {
                     Command::State(reply) => {
+                        // A previously live descendant can exit without another leader event.
+                        if self.cleanup == MonitorCleanup::Unproven && self.exit.is_some() {
+                            self.complete_cleanup(hooks);
+                        }
                         let _send_result = reply.send(self.state());
                     }
                     Command::Stop(stop) => {
@@ -934,7 +947,7 @@ impl Monitor {
         };
         self.watch = None;
         self.exit = Some(MonitorExit::from(status));
-        if self.stopped {
+        if self.stop_finished {
             self.complete_cleanup(hooks);
         } else {
             // The runtime exited on its own: stop whatever it left in its group.
@@ -945,7 +958,7 @@ impl Monitor {
     /// Starts the one stop executor of this instance, unless it already ran. A repeated stop
     /// never resets its deadline, and a client disconnecting never cancels it.
     fn start_cleanup(&mut self, stop: MonitorStop) {
-        if self.executor.is_some() || self.stopped || self.cleanup != MonitorCleanup::Pending {
+        if self.executor.is_some() || self.stop_finished {
             return;
         }
         let pid = self.record.runtime.pid;
@@ -977,21 +990,22 @@ impl Monitor {
     }
 
     fn finish_stop(&mut self, stopped: Result<()>, hooks: &MonitorHooks) {
-        if stopped.is_err() {
-            self.cleanup = MonitorCleanup::Unproven;
-            return;
-        }
-        self.stopped = true;
-        // The leader is a zombie now, so its exit event is already queued if not yet observed.
+        self.stop_finished = true;
         if self.exit.is_some() {
             self.complete_cleanup(hooks);
+        } else if stopped.is_err() {
+            // Keep watching. The exit event can arrive after the last signal wait.
+            self.cleanup = MonitorCleanup::Unproven;
         }
     }
 
     /// Proves the group empty one final time, then reaps the leader, exactly once.
     fn complete_cleanup(&mut self, hooks: &MonitorHooks) {
         let pid = self.record.runtime.pid;
-        let group_empty = !hooks.unknown_group_check
+        let group_empty = hooks
+            .unknown_group_check_until
+            .as_ref()
+            .is_none_or(|path| path.exists())
             && matches!(platform::process_group_has_live_members(pid), Ok(false));
         self.cleanup = if group_empty && reap_process_if_child(pid).is_ok() {
             MonitorCleanup::Complete
