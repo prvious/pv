@@ -234,7 +234,7 @@ pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<()> {
     let mut admission = Some(state::RuntimeLifecycleLock::acquire_shared(&paths)?);
     block_on(async {
         #[cfg(windows)]
-        let stop = platform::windows::pipe::Listener::bind(&paths.run().join("daemon-stop"))?;
+        let stop = platform::windows::registration::bind_stop(&paths)?;
         let daemon = RunningDaemon::start(paths.clone(), host).await?;
         let daemon = publish_started_daemon(&paths, daemon).await?;
         drop(admission.take());

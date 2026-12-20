@@ -36,7 +36,8 @@ fn read_the_sign_in_task_without_registering_anything() -> Result<()> {
 async fn cooperative_stop_is_scoped_to_the_daemon_home() -> Result<()> {
     let (_first, paths) = initialized_home()?;
     let (_second, other) = initialized_home()?;
-    let listener = pipe::Listener::bind(&paths.run().join("daemon-stop"))?;
+    state::fs::remove_dir_all_if_exists(paths.run())?;
+    let listener = registration::bind_stop(&paths)?;
     registration::request_stop(&other).await?;
     tokio::try_join!(
         registration::wait_for_stop(listener),

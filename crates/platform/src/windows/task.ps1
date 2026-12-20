@@ -34,7 +34,7 @@ function Get-State($definition) {
         !(Test-Owner $definition.Triggers.Item(1).UserId) -or !$definition.Triggers.Item(1).Enabled -or
         $settings.ExecutionTimeLimit -ne 'PT0S' -or $settings.RestartCount -lt 1 -or
         $settings.DisallowStartIfOnBatteries -or $settings.StopIfGoingOnBatteries -or
-        $settings.MultipleInstances -ne 2) { return 'stale' }
+        !$settings.AllowDemandStart -or $settings.MultipleInstances -ne 2) { return 'stale' }
     if (!$settings.Enabled) { return 'disabled' }
     return 'current'
 }
@@ -56,6 +56,7 @@ switch ($operation) {
         $action.Arguments = 'daemon:run'
         $settings = $definition.Settings
         $settings.ExecutionTimeLimit = 'PT0S'
+        $settings.AllowDemandStart = $true
         $settings.DisallowStartIfOnBatteries = $false
         $settings.StopIfGoingOnBatteries = $false
         $settings.MultipleInstances = 2 # Ignore new

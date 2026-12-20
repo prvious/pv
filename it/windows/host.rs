@@ -5,6 +5,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use camino::Utf8Path;
+use platform::windows::powershell;
+use platform::{KeychainTrustResult, PlatformError};
 use state::{PvPaths, fs};
 
 fn run(executable: &Utf8Path, args: &[&str]) -> Result<()> {
@@ -69,6 +71,36 @@ fn machine_lifecycle() -> Result<()> {
         run(&app, &["ca:untrust"])?;
         ensure!(platform::trusted_ca_certificates()?.is_empty());
         ensure!(fs::read_to_string(&defaults)? == "public roots");
+        // Bypass the CLI's preflight to exercise the service itself. A
+        // machine policy change can race with an earlier trust inspection.
+        let disallow = |add: bool| -> Result<()> {
+            let status = Command::new(powershell()?)
+                .env("PV_CERT", paths.ca_certificate())
+                .env("PV_DENY", if add { "add" } else { "remove" })
+                .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                    $ErrorActionPreference = 'Stop'
+                    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($env:PV_CERT)
+                    $store = [Security.Cryptography.X509Certificates.X509Store]::new('Disallowed', 'LocalMachine')
+                    $store.Open('ReadWrite, OpenExistingOnly')
+                    try {
+                        if ($env:PV_DENY -eq 'add') { $store.Add($cert) }
+                        else { $store.Remove($cert) }
+                    } finally { $store.Close() }
+                "#])
+                .status()?;
+            ensure!(status.success(), "cannot change test certificate policy");
+            Ok(())
+        };
+        disallow(true)?;
+        let refused = platform::trust_system_ca(&paths.ca_certificate());
+        let entries = platform::trusted_ca_certificates();
+        disallow(false)?;
+        ensure!(
+            matches!(refused, Err(PlatformError::PrivilegedHelperRejected { .. })),
+            "{refused:?}"
+        );
+        let entries = entries?;
+        ensure!(entries.len() == 1 && entries[0].trust == KeychainTrustResult::Deny);
         // Leave a trusted CA for uninstall to remove.
         run(&app, &["ca:trust"])?;
         Ok::<_, anyhow::Error>(())

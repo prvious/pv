@@ -467,3 +467,16 @@ The runner already had elevation and we installed the helper separately
 from the resource downloads. A standard account entering a different
 administrator's credentials, a real sign-out and a fresh setup against
 published resources still need their own runs.
+
+### A matching address can still be unusable
+
+We tried five combinations of local and effective DNS policy in memory.
+The same loopback address can be present in both views even when one
+requires DNSSEC validation. Treating that as a port or startup problem
+would send the user through a repair loop. Surface the policy conflict
+and leave the administrator's setting alone.
+
+The same distinction applies to certificate trust. A successful write to
+Root can coexist with an explicit entry in Disallowed. Checking in the CLI
+alone leaves a window while the request waits for the service. We added
+a hosted probe that skips the CLI preflight and checks both stores.
