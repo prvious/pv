@@ -79,6 +79,9 @@ pub const GATEWAY_CERTIFICATE_GRACE: Limit =
     Limit::new("Gateway health certificate", Duration::from_secs(1));
 // CertMagic's first retry interval for a failed obtain.
 const CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(60);
+// A retry still has to save the certificate and pass the next HTTPS probe.
+// We saw issuance take 26 ms on retry. The probe interval is 25 ms.
+const CERTIFICATE_RETRY_COMPLETION: Duration = Duration::from_millis(100);
 /// How long a started Gateway or worker gets to open its admin API, before PV waits for it to
 /// become ready.
 pub const RUNTIME_ADMIN_READINESS_TIMEOUT: Limit = Limit::new(
@@ -2289,8 +2292,10 @@ impl<'a> GatewayStart<'a> {
                     .and_then(|elapsed| SystemTime::UNIX_EPOCH.checked_add(elapsed));
                 return time
                     .filter(|at| (self.started..=clock::system_time()).contains(at))
-                    .and_then(|at| at.checked_add(CERTIFICATE_RETRY_DELAY))
-                    .is_some_and(|retry| retry >= service_deadline)
+                    .and_then(|at| {
+                        at.checked_add(CERTIFICATE_RETRY_DELAY + CERTIFICATE_RETRY_COMPLETION)
+                    })
+                    .is_some_and(|completion| completion >= service_deadline)
                     && record["level"] == "error"
                     && record["msg"] == "will retry"
                     && record["attempt"] == 1

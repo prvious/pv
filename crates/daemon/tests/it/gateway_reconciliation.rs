@@ -710,7 +710,7 @@ fn certificate_retry(host: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn fresh_gateway_waits_for_a_slow_certificate_without_forcing_a_reload() -> Result<()> {
+async fn fresh_gateway_reloads_only_for_failed_issuance_that_cannot_retry_in_time() -> Result<()> {
     let health = "pv-gateway.localhost";
     let clock = clock::install_fake_for_test();
     let mut replay = certificate_retry(health);
@@ -719,18 +719,26 @@ async fn fresh_gateway_waits_for_a_slow_certificate_without_forcing_a_reload() -
         "level":"info","logger":"tls.obtain","msg":"certificate obtained successfully",
         "identifier":health,
     });
-    for name in [
-        "quiet",
-        "replayed",
-        "short retry",
-        "delayed admin",
-        "renewal",
-        "busy",
-        "other site",
-        "truncated",
-        "already issued",
+    for (name, remaining, expected_loads) in [
+        ("quiet", None, 0),
+        ("replayed", None, 0),
+        ("short retry", None, 0),
+        ("delayed admin", Some(Duration::from_secs(14)), 0),
+        ("time to finish", Some(Duration::from_millis(250)), 0),
+        ("time only to start", Some(Duration::from_millis(5)), 1),
+        ("renewal", None, 0),
+        ("busy", None, 0),
+        ("other site", None, 0),
+        ("truncated", None, 0),
+        ("already issued", None, 0),
     ] {
         let mut retry = certificate_retry(health);
+        if let Some(remaining) = remaining {
+            // Both timers run for one minute. The time between the error and admin
+            // readiness is how much time Caddy has to finish after its retry starts.
+            let at = clock::system_time() + CADDY_ADMIN_REQUEST_TIMEOUT.duration() - remaining;
+            retry["ts"] = json!(at.duration_since(UNIX_EPOCH)?.as_secs_f64());
+        }
         match name {
             "short retry" => retry["retrying_in"] = json!(2),
             "renewal" => retry["logger"] = json!("tls.renew"),
@@ -748,7 +756,7 @@ async fn fresh_gateway_waits_for_a_slow_certificate_without_forcing_a_reload() -
         let root = paths.gateway_root_config();
         pv_fake::write_gateway_control(&root, json!({"certificate_pending": true}))?;
         let gate = Utf8PathBuf::from(format!("{root}.readiness-gate"));
-        if name == "delayed admin" {
+        if remaining.is_some() {
             write_fixture(&gate, "")?;
         }
         // A real error from an earlier start must not count, even on an otherwise quiet log.
@@ -757,7 +765,7 @@ async fn fresh_gateway_waits_for_a_slow_certificate_without_forcing_a_reload() -
         tokio::try_join!(
             async { Ok::<_, Error>(gateway.reconcile().await?) },
             async {
-                if name == "delayed admin" {
+                if remaining.is_some() {
                     // Caddy started its retry timer before the first admin probe completed.
                     clock
                         .advance_when_waiting(&CADDY_ADMIN_REQUEST_TIMEOUT)
@@ -786,7 +794,7 @@ async fn fresh_gateway_waits_for_a_slow_certificate_without_forcing_a_reload() -
                 pv_fake::write_gateway_control(&root, json!({}))
             }
         )?;
-        assert_eq!(gateway.load_count()?, 0, "{name}");
+        assert_eq!(gateway.load_count()?, expected_loads, "{name}");
         gateway.guard.cleanup().await?;
     }
     Ok(())
