@@ -119,6 +119,20 @@ keeping the pipe open after the shell exits. We moved that coordination
 into the shared runner. Keep shell-specific work limited to starting the
 interpreter and parsing its response when adding another shell.
 
+### Two Windows failures with misleading errors
+
+The daemon and CLI can use different capitalization for the very same
+profile. Hashing that text produced two independent listeners. Connecting
+through an uppercase spelling of the run directory now exercises the same
+listener. Use the directory identity when the question is whether two
+paths name the same state. Lowercasing a path can also merge distinct
+directories on a case-sensitive volume.
+
+A deleted daemon log can appear inaccessible as long as PV itself holds
+the last handle. Retrying the lookup with that handle cached would leave
+the log stuck. Reopening after releasing it also distinguishes a pending
+delete from an actual permission failure.
+
 ### An open process handle is weak evidence
 
 We kept a handle to a real PowerShell child after it exited. Windows could

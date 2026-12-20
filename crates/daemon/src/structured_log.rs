@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use camino::Utf8PathBuf;
 use platform::clock;
 use serde::Serialize;
+#[cfg(windows)]
+use state::StateError;
 use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, timestamp};
 use tokio::sync::watch;
 
@@ -638,7 +640,19 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<()> {
         .lock()
         .map_err(|error| io::Error::other(error.to_string()))?;
     if let Some(log) = &*cached
-        && (log.path != path || state::fs::file_identity(&path)? != Some(log.identity))
+        && (log.path != path
+            || match state::fs::file_identity(&path) {
+                Ok(identity) => identity != Some(log.identity),
+                // DeleteFile can defer deletion until our last handle closes. Drop
+                // the cache before reopening. Real permission errors still surface.
+                #[cfg(windows)]
+                Err(StateError::Filesystem { source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    true
+                }
+                Err(error) => return Err(error.into()),
+            })
     {
         *cached = None;
     }
