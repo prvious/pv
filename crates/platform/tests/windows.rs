@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use std::io::ErrorKind;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -8,10 +9,58 @@ use platform::clock::{self, Limit};
 use platform::hooks::{
     HookCommandContext, HookError, HookOutput, capture_environment, login_shell, run_commands,
 };
-use platform::windows::{Job, powershell};
+use platform::windows::{Job, pipe, powershell};
 use state::testing::initialized_home;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn private_pipe_serves_concurrent_requests_and_releases_its_name() -> Result<()> {
+    let (_directory, paths) = initialized_home()?;
+    let endpoint = paths.daemon_socket();
+    let limit = Limit::new("pipe round trip", Duration::from_secs(5));
+    clock::timeout(&limit, async {
+        let mut listener = pipe::Listener::bind(&endpoint).context("bind first")?;
+        assert!(pipe::Listener::bind(&endpoint).is_err());
+        let mut first = pipe::connect(&endpoint).await.context("connect first")?;
+        let (mut second, mut peer) = tokio::try_join!(pipe::connect(&endpoint), listener.accept())
+            .context("second connect")?;
+        let mut second_peer = listener.accept().await?;
+        assert_eq!(pipe::server_pid(&first)?, std::process::id());
+        first.write_u8(1).await?;
+        second.write_u8(2).await?;
+        assert_eq!(second_peer.read_u8().await?, 2);
+        assert_eq!(peer.read_u8().await?, 1);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    // Tokio can still have cancelled, overlapped I/O awaiting completion.
+    let _restarted = clock::timeout(&limit, async {
+        loop {
+            match pipe::Listener::bind(&endpoint) {
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                    clock::poll(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_rejects_a_pipe_with_default_permissions() -> Result<()> {
+    let (_directory, paths) = initialized_home()?;
+    let endpoint = paths.daemon_socket();
+    let name = pipe::name(&endpoint);
+    let _untrusted = ServerOptions::new().create(&name)?;
+    let err = pipe::connect(&endpoint).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err:?}");
+    Ok(())
+}
 
 #[tokio::test]
 async fn powershell_runs_multiline_steps_in_fresh_processes_and_stops_on_failure() -> Result<()> {

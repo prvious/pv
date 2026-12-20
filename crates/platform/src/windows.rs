@@ -1,4 +1,6 @@
 //! Each job has a single owner. Assignment precedes the first instruction in the child.
+pub mod pipe;
+
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
