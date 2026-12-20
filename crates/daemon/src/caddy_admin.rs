@@ -7,7 +7,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use http_body_util::BodyExt as _;
 use http_body_util::Full;
 use hyper::client::conn::http1;
-use hyper::header::HOST;
+use hyper::header::{CACHE_CONTROL, HOST};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use platform::clock::{Deadline, Limit};
@@ -141,12 +141,19 @@ impl CaddyAdminError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaddyLoad {
+    IfChanged,
+    Force,
+}
+
 /// Loads a complete active Caddyfile through its Unix-domain admin socket.
 pub async fn load_caddyfile(
     endpoint: &Utf8Path,
     bytes: impl AsRef<[u8]>,
+    mode: CaddyLoad,
 ) -> Result<(), CaddyAdminError> {
-    let response = send(endpoint, Some(bytes.as_ref())).await?;
+    let response = send(endpoint, Some((bytes.as_ref(), mode))).await?;
     if !is_success(response.status) {
         return Err(CaddyAdminError::LoadRejected {
             endpoint: endpoint.to_owned(),
@@ -198,18 +205,23 @@ pub async fn wait_until_ready(endpoint: &Utf8Path, budget: &Limit) -> Result<(),
 
 async fn send(
     endpoint: &Utf8Path,
-    caddyfile: Option<&[u8]>,
+    caddyfile: Option<(&[u8], CaddyLoad)>,
 ) -> Result<AdminResponse, CaddyAdminError> {
     let request = Request::builder().header(HOST, "localhost");
     let (operation, request) = match caddyfile {
-        Some(bytes) => (
-            CaddyAdminOperation::Load,
-            request
+        Some((bytes, mode)) => {
+            let mut request = request
                 .method(Method::POST)
                 .uri("/load")
-                .header("content-type", "text/caddyfile")
-                .body(Full::new(Bytes::copy_from_slice(bytes))),
-        ),
+                .header("content-type", "text/caddyfile");
+            if mode == CaddyLoad::Force {
+                request = request.header(CACHE_CONTROL, "must-revalidate");
+            }
+            (
+                CaddyAdminOperation::Load,
+                request.body(Full::new(Bytes::copy_from_slice(bytes))),
+            )
+        }
         None => (
             CaddyAdminOperation::Readiness,
             request

@@ -20,6 +20,7 @@ use bytes::Bytes;
 use camino::{Utf8Path, Utf8PathBuf};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::header::CACHE_CONTROL;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -32,7 +33,8 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde_json::json;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -554,6 +556,14 @@ impl Runtime {
             let runtime = self.clone();
             if let Some(acceptor) = tls.clone() {
                 tokio::spawn(async move {
+                    if runtime
+                        .records
+                        .read_control()
+                        .is_ok_and(|control| control.certificate_pending)
+                    {
+                        let _sent = certificate_pending_alert(stream).await;
+                        return;
+                    }
                     if let Ok(stream) = acceptor.accept(stream).await {
                         runtime
                             .serve_connection(TokioIo::new(stream), Endpoint::Service)
@@ -609,7 +619,11 @@ impl Runtime {
         let (parts, body) = request.into_parts();
         let method = parts.method;
         let path = parts.uri.path();
-        let result = self.route(endpoint, &method, path, body).await;
+        let forced = parts
+            .headers
+            .get(CACHE_CONTROL)
+            .is_some_and(|value| value == "must-revalidate");
+        let result = self.route(endpoint, &method, path, body, forced).await;
 
         Ok(result.unwrap_or_else(|error| {
             let message = format!("pv-fake: {method} {path}: {error:#}\n");
@@ -631,6 +645,7 @@ impl Runtime {
         method: &Method,
         path: &str,
         body: Incoming,
+        forced: bool,
     ) -> Result<Response<Full<Bytes>>> {
         let body = body.collect().await?.to_bytes();
         match (endpoint, method, path) {
@@ -639,7 +654,7 @@ impl Runtime {
                 self.hold_readiness().await;
                 Ok(response(StatusCode::OK, Some("application/json"), "{}\n"))
             }
-            (Endpoint::Admin, &Method::POST, "/load") => self.load(body).await,
+            (Endpoint::Admin, &Method::POST, "/load") => self.load(body, forced).await,
             (Endpoint::Service, &Method::GET, "/__pv/health") => self.health(),
             _ => self
                 .records
@@ -666,11 +681,11 @@ impl Runtime {
 
     /// Records the load, then finishes it in its own task: hyper drops a request's handler when
     /// the client disconnects, and Caddy still applies a load after its client stops waiting.
-    async fn load(self: Arc<Self>, body: Bytes) -> Result<Response<Full<Bytes>>> {
+    async fn load(self: Arc<Self>, body: Bytes, forced: bool) -> Result<Response<Full<Bytes>>> {
         let source = String::from_utf8_lossy(&body).into_owned();
         // Caddy adapts the config, reading its imports, as soon as it arrives.
         let adapted = adapt(&source);
-        let (status, apply) = self.records.take_load(adapted.is_ok())?;
+        let (status, apply) = self.records.take_load(adapted.is_ok(), forced)?;
         self.records
             .request(&Method::POST, "/load", status.as_u16(), &source)?;
 
@@ -776,6 +791,20 @@ fn tls_acceptor(certificate: &Utf8Path, private_key: &Utf8Path) -> Result<TlsAcc
     Ok(TlsAcceptor::from(Arc::new(
         config.with_cert_resolver(Arc::new(resolver)),
     )))
+}
+
+/// Read the ClientHello record before closing so the client sees the alert instead of a reset.
+async fn certificate_pending_alert(mut stream: TcpStream) -> io::Result<()> {
+    let mut header = [0; 5];
+    stream.read_exact(&mut header).await?;
+    let length = u16::from_be_bytes([header[3], header[4]]);
+    tokio::io::copy(
+        &mut (&mut stream).take(length.into()),
+        &mut tokio::io::sink(),
+    )
+    .await?;
+    // TLS alert record, TLS 1.2 legacy version, two bytes: fatal, internal_error.
+    stream.write_all(&[21, 3, 3, 0, 2, 2, 80]).await
 }
 
 struct LeafIssuer {

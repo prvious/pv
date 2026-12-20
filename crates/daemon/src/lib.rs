@@ -37,8 +37,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 pub use caddy_admin::{
-    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, MAX_RESPONSE_DETAIL_BYTES,
-    load_caddyfile, wait_until_ready,
+    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, CaddyLoad,
+    MAX_RESPONSE_DETAIL_BYTES, load_caddyfile, wait_until_ready,
 };
 pub use client::{
     CompletedJob, DAEMON_RESPONSE_TIMEOUT, JobDownloadProgress, JobEventHandler, ProtocolCheck,

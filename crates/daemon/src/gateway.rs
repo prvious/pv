@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fs::FileType;
-use std::io::{self, Write};
+use std::io::{self, Read as _, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt as _;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{
+    OnceLock,
     atomic::{AtomicU64, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{ProjectConfig, ProjectConfigFile};
@@ -22,6 +24,7 @@ use rustix::io::retry_on_intr;
 use rustix::process::Pid;
 #[cfg(target_os = "macos")]
 use rustix::process::test_kill_process_group;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use state::{
     Database, JobDiagnosticSubject, PortAssignment, PortOwner, ProjectMode, ProjectRecord, PvPaths,
@@ -54,8 +57,9 @@ use crate::supervisor::{
     wait_for_started_runtime_readiness,
 };
 use crate::{
-    CaddyAdminError, CaddyAdminOperation, DaemonError, GatewayListenerHolder, ProcessSpec,
-    ReadinessCheck, Result, load_caddyfile, supervisor, wait_until_ready,
+    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, CaddyLoad, DaemonError,
+    GatewayListenerHolder, ProcessSpec, ReadinessCheck, Result, load_caddyfile, supervisor,
+    wait_until_ready,
 };
 
 /// How long Caddy or FrankenPHP gets to validate a config before PV stops the validator.
@@ -70,6 +74,9 @@ const CONFIG_VALIDATION_REAP_TIMEOUT: Limit =
 /// installed binary can be slow while macOS scans it.
 pub const RUNTIME_START_READINESS_TIMEOUT: Limit =
     Limit::new("runtime start readiness", Duration::from_secs(60));
+/// Give a new Gateway time to issue its health certificate before retrying a stalled issuance.
+pub const GATEWAY_CERTIFICATE_GRACE: Limit =
+    Limit::new("Gateway health certificate", Duration::from_secs(1));
 /// How long a started Gateway or worker gets to open its admin API, before PV waits for it to
 /// become ready.
 pub const RUNTIME_ADMIN_READINESS_TIMEOUT: Limit = Limit::new(
@@ -2115,7 +2122,11 @@ async fn reconcile_runtime(
             previous_fingerprint = runtime.applied_config_fingerprint().map(str::to_owned);
             activation.reload().await
         }
-        Ok(_) => activation.start(gateway_listeners).await,
+        Ok(_) => {
+            activation
+                .start(gateway_listeners.map(|holder| (holder, &desired)))
+                .await
+        }
         Err(error) => Err(error.into()),
     };
 
@@ -2166,6 +2177,125 @@ struct RuntimeActivation<'a> {
 
 type ActivationResult = std::result::Result<(), RuntimeTransactionError>;
 
+enum StartReadiness<'a> {
+    Ready,
+    RetryCertificate(&'a DesiredRuntimeConfigTree),
+}
+
+// Caddy sends this alert when the certificate is unavailable. A trust or
+// hostname verification error must never trigger a reload.
+fn internal_tls_alert(error: &DaemonError) -> bool {
+    let DaemonError::Io(error) = error else {
+        return false;
+    };
+    matches!(
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::AlertReceived(
+            rustls::AlertDescription::InternalError
+        ))
+    )
+}
+
+// Caddy's error log survives restarts. Only consider complete entries appended
+// after the old process stopped, and never infer a failed issuance from silence.
+struct GatewayStart<'a> {
+    desired: &'a DesiredRuntimeConfigTree,
+    started: SystemTime,
+    log: Utf8PathBuf,
+    identity: Option<(u64, u64)>,
+    offset: AtomicU64,
+}
+
+impl<'a> GatewayStart<'a> {
+    fn checkpoint(paths: &PvPaths, desired: &'a DesiredRuntimeConfigTree) -> Option<Self> {
+        let log = paths.gateway_error_log();
+        let previous = pv_fs::optional(pv_fs::symlink_metadata(&log)).ok()?;
+        Some(Self {
+            desired,
+            started: clock::system_time(),
+            log,
+            identity: previous.as_ref().map(|entry| (entry.dev(), entry.ino())),
+            offset: AtomicU64::new(previous.map_or(0, |entry| entry.len())),
+        })
+    }
+
+    fn new_log_entries(&self) -> Option<String> {
+        let entry = pv_fs::symlink_metadata(&self.log).ok()?;
+        let offset = self.offset.load(Ordering::Relaxed);
+        // A large site batch may still be making progress. Leave it alone, and
+        // keep the normal readiness budget on rotation or ambiguous evidence.
+        if !entry.is_file()
+            || entry.len() <= offset
+            || self
+                .identity
+                .is_some_and(|id| id != (entry.dev(), entry.ino()))
+            || clock::system_time()
+                .duration_since(entry.modified().ok()?)
+                .ok()?
+                < GATEWAY_CERTIFICATE_GRACE.duration()
+        {
+            return None;
+        }
+        let mut file = pv_fs::open_file(&self.log).ok()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut lines = String::new();
+        (&mut file)
+            .take(entry.len() - offset)
+            .read_to_string(&mut lines)
+            .ok()?;
+        let read = file.metadata().ok()?;
+        if (entry.dev(), entry.ino(), entry.len()) != (read.dev(), read.ino(), read.len())
+            || !lines.ends_with('\n')
+        {
+            return None;
+        }
+        self.offset.store(entry.len(), Ordering::Relaxed);
+        Some(lines)
+    }
+
+    fn certificate_retry_pending(&self) -> bool {
+        let Some(lines) = self.new_log_entries() else {
+            return false;
+        };
+        // CertMagic names the failed certificate in the error prefix. A later
+        // event for that name (e.g. successful issuance) supersedes the failure.
+        let prefix = format!("[{GATEWAY_HEALTH_HOSTNAME}] Obtain: ");
+        for line in lines
+            .lines()
+            .rev()
+            .filter(|line| line.contains(GATEWAY_HEALTH_HOSTNAME))
+        {
+            let Ok(record) = serde_json::from_str::<Value>(line) else {
+                return false;
+            };
+            if record["logger"] != "tls.obtain" {
+                continue;
+            }
+            if record["identifier"] == GATEWAY_HEALTH_HOSTNAME {
+                return false;
+            }
+            if record["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with(&prefix))
+            {
+                // A rotated or restored log can contain old events at new offsets.
+                let time = record["ts"]
+                    .as_f64()
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                    .and_then(|elapsed| SystemTime::UNIX_EPOCH.checked_add(elapsed));
+                return time.is_some_and(|at| (self.started..=clock::system_time()).contains(&at))
+                    && record["level"] == "error"
+                    && record["msg"] == "will retry"
+                    && record["attempt"] == 1
+                    && record["retrying_in"] == 60;
+            }
+        }
+        false
+    }
+}
+
 impl RuntimeActivation<'_> {
     fn record(&self, update: ConfigUpdate<'_>) -> Result<()> {
         require_owned(self.spec, update.record(self.paths, self.spec)?)
@@ -2182,7 +2312,16 @@ impl RuntimeActivation<'_> {
         let content = pv_fs::read_bytes(&spec.config_path)
             .map_err(|error| DaemonError::from(error.source))?;
         self.record(Pending(self.fingerprint))?;
-        if let Err(error) = load_caddyfile(&self.readiness.admin_endpoint, content).await {
+        self.load(&content, CaddyLoad::IfChanged).await
+    }
+
+    async fn load(&self, content: &[u8], mode: CaddyLoad) -> ActivationResult {
+        if let Err(error) = load_caddyfile(&self.readiness.admin_endpoint, content, mode).await {
+            // A fresh process is already running the pending tree. There is no prior
+            // in-memory config to restore if its certificate retry is rejected.
+            if mode == CaddyLoad::Force {
+                return Err(PreservePending(error.into()));
+            }
             return Err(match error {
                 CaddyAdminError::RequestOutcomeUnknown {
                     operation: CaddyAdminOperation::Load,
@@ -2194,22 +2333,31 @@ impl RuntimeActivation<'_> {
                 },
             });
         }
-        // Caddy ignores an identical /load. An accepted but unready config must be
-        // replaced on the next reconciliation, even if ownership changes.
+        // An accepted but unready config must be replaced on the next reconciliation.
         self.verify().map_err(PreservePending)?;
-        self.wait_for_service(&RUNTIME_RELOAD_READINESS_TIMEOUT)
+        let check = &self.readiness.check;
+        check
+            .wait_while(
+                &RUNTIME_RELOAD_READINESS_TIMEOUT,
+                || self.verify(),
+                |check| format!("{check:?}"),
+                || check.probe_once(),
+            )
             .await
             .map_err(PreservePending)?;
         self.verify().map_err(PreservePending)?;
         self.commit()
     }
 
-    async fn start(&self, gateway_listeners: Option<&GatewayListenerHolder>) -> ActivationResult {
+    async fn start(
+        &self,
+        gateway: Option<(&GatewayListenerHolder, &DesiredRuntimeConfigTree)>,
+    ) -> ActivationResult {
         let (paths, spec, readiness) = (self.paths, self.spec, self.readiness);
         // Whatever monitor the subject still has, including one a cancelled start left with no record.
         let stopped_own_runtime = supervisor::stop_subject(paths, &spec.metadata_path).await?;
         // The Gateway's listeners are verified PV sockets, so only a worker's port can be foreign.
-        if gateway_listeners.is_none()
+        if gateway.is_none()
             && !stopped_own_runtime
             && foreign_listener_is_ready(&readiness.check).await
         {
@@ -2221,9 +2369,10 @@ impl RuntimeActivation<'_> {
         }
 
         fs::remove_file_if_exists(&readiness.admin_endpoint).map_err(DaemonError::from)?;
-        let process = match gateway_listeners {
+        let checkpoint = gateway.and_then(|(_, desired)| GatewayStart::checkpoint(paths, desired));
+        let process = match gateway {
             // Bound only now, once the previous Gateway has released the ports.
-            Some(holder) => {
+            Some((holder, _)) => {
                 let listeners = holder.for_start()?;
                 supervisor::start_gateway(paths, spec, &listeners).await?
             }
@@ -2238,29 +2387,43 @@ impl RuntimeActivation<'_> {
                     CaddyAdminError::runtime_ownership_changed(&spec.name).into()
                 });
             }
-            self.wait_for_start(&process).await.inspect_err(|error| {
-                record_runtime_readiness_diagnostics(paths, spec, &process, error)
-            })?;
+            let readiness = self
+                .wait_for_start(&process, checkpoint)
+                .await
+                .inspect_err(|error| {
+                    record_runtime_readiness_diagnostics(paths, spec, &process, error)
+                })?;
             if process.has_exited()? {
                 return Err(runtime_exited_before_readiness_error(&spec.name));
             }
-            Ok(())
+            if let StartReadiness::RetryCertificate(desired) = readiness {
+                if !active_runtime_config_matches(&spec.config_path, desired)? {
+                    return Err(DaemonError::unexpected(
+                        "Gateway config changed while waiting for its health certificate",
+                    ));
+                }
+                self.verify()?;
+            }
+            Ok(readiness)
         }
         .await;
-        if let Err(error) = ready {
-            return Err(self.cleanup_failed_start(process, error).await);
+        match ready {
+            Err(error) => Err(self.cleanup_failed_start(process, error).await),
+            Ok(StartReadiness::Ready) => self.commit(),
+            Ok(StartReadiness::RetryCertificate(desired)) => {
+                // CertMagic waits a minute after a failed write. One forced load starts
+                // issuance again and keeps the same pending config and process.
+                self.load(desired.active_content.as_bytes(), CaddyLoad::Force)
+                    .await
+            }
         }
-        self.commit()
     }
 
-    async fn wait_for_service(&self, budget: &Limit) -> Result<()> {
-        self.readiness
-            .check
-            .wait_while(budget, || self.verify(), |check| format!("{check:?}"))
-            .await
-    }
-
-    async fn wait_for_start(&self, process: &ManagedProcess) -> Result<()> {
+    async fn wait_for_start<'a>(
+        &self,
+        process: &ManagedProcess,
+        gateway: Option<GatewayStart<'a>>,
+    ) -> Result<StartReadiness<'a>> {
         // The admin and service probes each get their own start budget.
         let admin = async {
             wait_until_ready(
@@ -2273,7 +2436,33 @@ impl RuntimeActivation<'_> {
         let name = &self.spec.name;
         wait_for_started_runtime_readiness(process, name, admin, OWNED_READINESS_POLL_INTERVAL)
             .await?;
-        let service = self.wait_for_service(&RUNTIME_START_READINESS_TIMEOUT);
+        let check = &self.readiness.check;
+        let certificate_grace = OnceLock::new();
+        // Leave room for both the admin request and its readiness checks in the start budget.
+        let retry_before = clock::now() + RUNTIME_START_READINESS_TIMEOUT.duration()
+            - CADDY_ADMIN_REQUEST_TIMEOUT.duration()
+            - RUNTIME_RELOAD_READINESS_TIMEOUT.duration();
+        let service = check.wait_while(
+            &RUNTIME_START_READINESS_TIMEOUT,
+            || self.verify(),
+            |check| format!("{check:?}"),
+            || async {
+                let Err(error) = check.probe_once().await else {
+                    return Ok(StartReadiness::Ready);
+                };
+                if let Some(start) = &gateway
+                    && internal_tls_alert(&error)
+                    && clock::now() < retry_before
+                    && certificate_grace
+                        .get_or_init(|| Deadline::after(&GATEWAY_CERTIFICATE_GRACE))
+                        .is_expired()
+                    && start.certificate_retry_pending()
+                {
+                    return Ok(StartReadiness::RetryCertificate(start.desired));
+                }
+                Err(error)
+            },
+        );
         wait_for_started_runtime_readiness(process, name, service, OWNED_READINESS_POLL_INTERVAL)
             .await
     }

@@ -15,9 +15,10 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use config::{ConfigError, ProjectConfigFile};
 use daemon::gateway::{
-    CONFIG_VALIDATION_TIMEOUT, ProjectGatewayOutcome, RUNTIME_ADMIN_READINESS_TIMEOUT,
-    RUNTIME_RELOAD_READINESS_TIMEOUT, RUNTIME_START_READINESS_TIMEOUT, build_runtime_plan,
-    gateway_process_spec, reconcile_project_gateway_runtimes, validate_config, worker_process_spec,
+    CONFIG_VALIDATION_TIMEOUT, GATEWAY_CERTIFICATE_GRACE, ProjectGatewayOutcome,
+    RUNTIME_ADMIN_READINESS_TIMEOUT, RUNTIME_RELOAD_READINESS_TIMEOUT,
+    RUNTIME_START_READINESS_TIMEOUT, build_runtime_plan, gateway_process_spec,
+    reconcile_project_gateway_runtimes, validate_config, worker_process_spec,
 };
 use daemon::gateway_config::{
     GatewayUpstream, render_gateway_project_config, render_php_worker_project_config,
@@ -48,8 +49,9 @@ use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::future::Future;
+use std::io::Write;
 use std::slice;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::net::TcpStream;
 
 const GATEWAY_RECONCILIATION_SUMMARY: &str = "Gateway runtime reconciled";
@@ -692,6 +694,138 @@ async fn gateway_reconciliation_rolls_back_after_fresh_startup_failure() -> Resu
         runtime_guard.cleanup().await?;
     }
 
+    Ok(())
+}
+
+// Caddy 2.11 records the certificate name in the error prefix on a failed attempt.
+fn certificate_retry(host: &str) -> serde_json::Value {
+    // The fake clock jumps over the grace period. Put the event within it.
+    let at = clock::system_time() + GATEWAY_CERTIFICATE_GRACE.duration() / 2;
+    json!({
+        "ts": at.duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+        "level":"error", "logger":"tls.obtain", "msg":"will retry", "attempt":1,
+        "error":format!("[{host}] Obtain: saving assets: permission denied"), "retrying_in":60,
+    })
+}
+
+#[tokio::test]
+async fn fresh_gateway_waits_for_a_slow_certificate_without_forcing_a_reload() -> Result<()> {
+    let health = "pv-gateway.localhost";
+    let clock = clock::install_fake_for_test();
+    let mut replay = certificate_retry(health);
+    replay["ts"] = json!(0);
+    let issued = json!({
+        "level":"info","logger":"tls.obtain","msg":"certificate obtained successfully",
+        "identifier":health,
+    });
+    for name in [
+        "quiet",
+        "replayed",
+        "short retry",
+        "renewal",
+        "busy",
+        "other site",
+        "truncated",
+        "already issued",
+    ] {
+        let mut retry = certificate_retry(health);
+        match name {
+            "short retry" => retry["retrying_in"] = json!(2),
+            "renewal" => retry["logger"] = json!("tls.renew"),
+            "other site" => retry = certificate_retry("other.test"),
+            _ => {}
+        }
+        let records = match name {
+            "quiet" => String::new(),
+            "replayed" => format!("{replay}\n"),
+            "truncated" => retry.to_string(),
+            "already issued" => format!("{retry}\n{issued}\n"),
+            _ => format!("{retry}\n"),
+        };
+        let (_projects, paths, mut gateway) = TestGateway::home()?;
+        let root = paths.gateway_root_config();
+        pv_fake::write_gateway_control(&root, json!({"certificate_pending": true}))?;
+        // A real error from an earlier start must not count, even on an otherwise quiet log.
+        let mut log = fs::open_private_append_file(&paths.gateway_error_log())?;
+        writeln!(log, "{}", certificate_retry(health))?;
+        tokio::try_join!(
+            async { Ok::<_, Error>(gateway.reconcile().await?) },
+            async {
+                wait_until(Duration::from_secs(5), async || {
+                    Ok(clock.is_waiting(&GATEWAY_CERTIFICATE_GRACE))
+                })
+                .await?;
+                log.write_all(records.as_bytes())?;
+                log.set_modified(if name == "busy" {
+                    // Another site is still issuing at the end of the grace period.
+                    clock::system_time() + GATEWAY_CERTIFICATE_GRACE.duration()
+                } else {
+                    clock::system_time()
+                })?;
+                clock
+                    .advance_when_waiting(&GATEWAY_CERTIFICATE_GRACE)
+                    .await?;
+                let before = gateway_requests(&root)?.len();
+                wait_until(Duration::from_secs(5), async || {
+                    Ok(gateway_requests(&root)?.len() >= before + 2)
+                })
+                .await?;
+                pv_fake::write_gateway_control(&root, json!({}))
+            }
+        )?;
+        assert_eq!(gateway.load_count()?, 0, "{name}");
+        gateway.guard.cleanup().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_gateway_retries_stalled_certificate_issuance_once() -> Result<()> {
+    for issued in [true, false] {
+        let (_projects, paths, mut gateway) = TestGateway::home()?;
+        let root = paths.gateway_root_config();
+        pv_fake::write_gateway_control(
+            &root,
+            json!({"certificate_pending": true, "apply_load": [issued]}),
+        )?;
+        let clock = clock::install_fake_for_test();
+        let (result, ()) =
+            tokio::try_join!(async { Ok::<_, Error>(gateway.reconcile().await) }, async {
+                wait_until(Duration::from_secs(5), async || {
+                    Ok(clock.is_waiting(&GATEWAY_CERTIFICATE_GRACE))
+                })
+                .await?;
+                let mut log = fs::open_private_append_file(&paths.gateway_error_log())?;
+                writeln!(log, "{}", certificate_retry("pv-gateway.localhost"))?;
+                log.set_modified(clock::system_time())?;
+                clock
+                    .advance_when_waiting(&GATEWAY_CERTIFICATE_GRACE)
+                    .await?;
+                if !issued {
+                    clock
+                        .advance_when_waiting(&RUNTIME_RELOAD_READINESS_TIMEOUT)
+                        .await?;
+                }
+                Ok(())
+            })?;
+        let metadata = runtime_metadata(&paths.gateway_runtime_metadata())?;
+        if issued {
+            assert_eq!(result?, GATEWAY_RECONCILIATION_SUMMARY);
+            let pid = gateway.pid()?;
+            gateway.reconcile().await?;
+            assert_eq!(gateway.pid()?, pid);
+            assert_ne!(metadata["replacement_required"], true);
+            assert!(metadata["applied_config_fingerprint"].is_string());
+        } else {
+            assert_matches!(result, Err(DaemonError::ReadinessTimedOut { .. }));
+            assert_eq!(metadata["replacement_required"], true);
+            assert!(metadata["applied_config_fingerprint"].is_null());
+        }
+        let loads = recorded_loads(&root)?;
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].body, fs::read_to_string(&root)?);
+        gateway.guard.cleanup().await?;
+    }
     Ok(())
 }
 

@@ -29,6 +29,8 @@ pub(crate) struct Control {
     apply_load: VecDeque<bool>,
     /// Close the HTTP listener on its next connection and keep the process running.
     pub(crate) stop_service: bool,
+    /// Return Caddy's internal TLS alert until a forced load retries certificate issuance.
+    pub(crate) certificate_pending: bool,
 }
 
 /// Writes a Gateway fake's test controls next to `config_path`, rejecting keys the fake doesn't
@@ -80,7 +82,7 @@ impl Records {
     }
 
     /// Consume the response under the same lock the test takes to change it.
-    pub(crate) fn take_load(&self, adapted: bool) -> Result<(StatusCode, bool)> {
+    pub(crate) fn take_load(&self, adapted: bool, forced: bool) -> Result<(StatusCode, bool)> {
         self.with_control_lock(|| {
             let mut control = self.read_control()?;
             let next = control.load_statuses.pop_front();
@@ -94,7 +96,12 @@ impl Records {
             } else {
                 None
             };
-            if next.is_some() || apply.is_some() {
+            let issued =
+                control.certificate_pending && forced && apply.unwrap_or(status.is_success());
+            if issued {
+                control.certificate_pending = false;
+            }
+            if next.is_some() || apply.is_some() || issued {
                 self.write_control(&control)?;
             }
             Ok((status, apply.unwrap_or(status.is_success())))

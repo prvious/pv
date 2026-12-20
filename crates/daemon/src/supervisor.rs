@@ -563,17 +563,17 @@ impl ManagedProcess {
     }
 }
 
-pub(crate) async fn wait_for_started_runtime_readiness(
+pub(crate) async fn wait_for_started_runtime_readiness<T>(
     process: &ManagedProcess,
     runtime_name: &str,
-    readiness: impl Future<Output = Result<()>>,
+    readiness: impl Future<Output = Result<T>>,
     process_exit_poll_interval: Duration,
-) -> Result<()> {
+) -> Result<T> {
     tokio::pin!(readiness);
     loop {
         let failure = tokio::select! {
             result = &mut readiness => match result {
-                Ok(()) => return Ok(()),
+                Ok(value) => return Ok(value),
                 Err(error) => Some(error),
             },
             () = clock::poll(process_exit_poll_interval) => None,
@@ -634,14 +634,14 @@ impl OwnedRuntime {
 
 /// Probe at least once. Bounded probes keep the last completed error if the budget
 /// cuts off a retry. A probe allowed the whole budget reports its own timeout.
-pub(crate) async fn poll_readiness<E, F: Future<Output = std::result::Result<(), String>>>(
+pub(crate) async fn poll_readiness<T, E, F: Future<Output = std::result::Result<T, String>>>(
     budget: &Limit,
     probe_limit: Option<&Limit>,
     interval: Duration,
     mut before_probe: impl FnMut() -> std::result::Result<(), E>,
     mut probe: impl FnMut() -> F,
     timed_out: impl FnOnce(Option<String>) -> E,
-) -> std::result::Result<(), E> {
+) -> std::result::Result<T, E> {
     let deadline = Deadline::after(budget);
     let limit = probe_limit.unwrap_or(budget);
     let mut last_error = None;
@@ -651,7 +651,7 @@ pub(crate) async fn poll_readiness<E, F: Future<Output = std::result::Result<(),
     loop {
         before_probe()?;
         match deadline.timeout(limit, probe()).await {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(value)) => return Ok(value),
             Ok(Err(error)) => {
                 last_error = Some(error);
                 clock::poll(delay).await;
@@ -683,15 +683,17 @@ impl ReadinessCheck {
     }
 
     pub async fn wait(&self, budget: &Limit) -> Result<()> {
-        self.wait_while(budget, || Ok(()), Self::name).await
+        self.wait_while(budget, || Ok(()), Self::name, || self.probe_once())
+            .await
     }
 
-    pub(crate) async fn wait_while(
+    pub(crate) async fn wait_while<T, F: Future<Output = Result<T>>>(
         &self,
         budget: &Limit,
         before_probe: impl FnMut() -> Result<()>,
         describe: impl FnOnce(&Self) -> String,
-    ) -> Result<()> {
+        probe: impl Fn() -> F,
+    ) -> Result<T> {
         let (probe_limit, interval) = match self {
             Self::Admin(_) => (None, ADMIN_POLL_INTERVAL),
             _ => (Some(&READINESS_PROBE_TIMEOUT), READINESS_POLL_INTERVAL),
@@ -701,7 +703,7 @@ impl ReadinessCheck {
             probe_limit,
             interval,
             before_probe,
-            || async { self.probe_once().await.map_err(|error| error.to_string()) },
+            || async { probe().await.map_err(|error| error.to_string()) },
             |last_error| DaemonError::ReadinessTimedOut {
                 check: describe(self),
                 timeout_ms: budget.duration().as_millis(),
