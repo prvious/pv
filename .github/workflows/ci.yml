@@ -39,6 +39,8 @@ jobs:
         run: |
           ./scripts/release/package-windows.ps1 -BinaryDirectory target/debug -OutputDirectory target/windows-bundle -BaseUrl https://updates.prvious.test
           ./scripts/ci/windows-installation.ps1 -BundleDirectory target/windows-bundle
+      - name: Verify DNS, machine trust, sign-in and removal on a clean runner
+        run: ./scripts/ci/windows-host.ps1 -BundleDirectory target/windows-bundle
       - run: cargo clippy --locked -p pv -p cli --bins --lib -- -D warnings
       - run: cargo clippy --locked -p daemon --lib --test windows --example pv-monitor -- -D warnings
       - run: cargo clippy --locked -p platform -p pv-privileged-helper --all-targets -- -D warnings

@@ -41,11 +41,16 @@ try {
         Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $user
     }
     $credential = [PSCredential]::new("$env:COMPUTERNAME\$account", $secret)
+    # Loading a profile does not replace the parent's private TEMP directory.
+    $temp = (New-Item -ItemType Directory -Path "$workspace\temp").FullName
+    icacls.exe $temp /grant:r "*$($user.SID.Value):(OI)(CI)M"
+    if ($LASTEXITCODE) { throw 'Cannot give the probe its temporary directory.' }
     $launch = @{
         FilePath = "$workspace\probe.exe"
         ArgumentList = $arguments
         WorkingDirectory = $workspace
         Credential = $credential
+        Environment = @{ TEMP = $temp; TMP = $temp }
         LoadUserProfile = $true
         WindowStyle = 'Hidden'
         RedirectStandardOutput = "$workspace\stdout"
