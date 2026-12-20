@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -15,12 +15,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReade
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
-use super::{HookCommandContext, HookEnvironment, HookError, HookOutput, composer_env_overlay};
+use super::{CAPTURE_TIMEOUT, HookEnvironment, HookError, finish_cleanup};
 use crate::CommandGroup;
 use crate::clock::{self, Deadline, Limit};
 
-/// How long a login shell gets to print its environment before PV stops it.
-pub const CAPTURE_TIMEOUT: Limit = Limit::new("hook environment capture", Duration::from_secs(10));
 const CLEANUP_TIMEOUT: Limit = Limit::new("hook process-group cleanup", Duration::from_secs(5));
 const STDERR_TAIL_LENGTH: usize = 2048;
 const START_MARKER: &[u8] = b"__PV_HOOK_ENV_START__\0";
@@ -57,8 +55,8 @@ pub async fn capture_environment(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut process = HookProcess::spawn(&mut command)
-        .map_err(|error| environment_error(error.to_string(), &[]))?;
+    let mut process =
+        HookProcess::spawn(command).map_err(|error| environment_error(error.to_string(), &[]))?;
     let child = &mut process.child;
     let mut stdout = BufReader::new(child.stdout.take().ok_or_else(missing_output)?);
     let mut stderr = child.stderr.take().ok_or_else(missing_output)?;
@@ -215,111 +213,30 @@ fn environment_error(reason: impl Into<String>, stderr: &[u8]) -> HookError {
     }
 }
 
-pub async fn run_commands(
-    context: &HookCommandContext<'_>,
-    phase: &str,
-    commands: &[String],
-    shutdown: &CancellationToken,
-    mut announce: impl FnMut(&str) -> io::Result<()>,
-) -> Result<(), HookError> {
-    let mut log = match context.output {
-        HookOutput::Terminal => None,
-        HookOutput::Log(path) => {
-            let file = state::fs::open_private_append_file(path)?;
-            file.set_len(0)?;
-            Some(file)
-        }
-    };
-    let overlay = composer_env_overlay(
-        context.paths,
-        context
-            .environment
-            .values
-            .get(&OsString::from("PATH"))
-            .map(OsString::as_os_str),
-    )?;
-    for script in commands {
-        if shutdown.is_cancelled() {
-            return Err(HookError::Interrupted);
-        }
-        let announcement = format!("Running {phase}: {script}");
-        let mut command = Command::new(state::HOOK_SHELL);
-        command
-            .args(["-c", script])
-            .current_dir(context.project_path)
-            .env_clear()
-            .envs(&context.environment.values)
-            .envs(overlay.iter().cloned())
-            .stdin(Stdio::null());
-        if let Some(source) = context.source_path {
-            command.env("PV_SOURCE_PATH", source);
-        } else {
-            command.env_remove("PV_SOURCE_PATH");
-        }
-        if let Some(log) = log.as_mut() {
-            writeln!(log, "{announcement}")?;
-            command.stdout(log.try_clone()?).stderr(log.try_clone()?);
-        } else {
-            announce(&announcement)?;
-            command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-        }
-        let mut process = HookProcess::spawn(&mut command)?;
-        let result = tokio::select! {
-            result = process.child.wait() => result.map_err(HookError::from),
-            () = shutdown.cancelled() => Err(HookError::Interrupted),
-        };
-        let cleanup = process.stop().await;
-        let result = result.and_then(|status| {
-            if status.success() {
-                Ok(())
-            } else {
-                Err(HookError::CommandFailed {
-                    command: script.clone(),
-                    status: status.to_string(),
-                })
-            }
-        });
-        finish_cleanup(result, cleanup, shutdown.is_cancelled())?;
-    }
-    Ok(())
+pub(super) fn interpreter(script: &str) -> io::Result<Command> {
+    let mut command = Command::new(state::HOOK_SHELL);
+    command.args(["-c", script]);
+    Ok(command)
 }
 
-fn finish_cleanup<T>(
-    result: Result<T, HookError>,
-    cleanup: io::Result<()>,
-    interrupted: bool,
-) -> Result<T, HookError> {
-    let result = result.and_then(|value| {
-        if interrupted {
-            Err(HookError::Interrupted)
-        } else {
-            Ok(value)
-        }
-    });
-    match (result, cleanup) {
-        (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(HookError::CleanupFailed(error)),
-        (Err(original), Err(cleanup)) => Err(HookError::Cleanup {
-            original: Box::new(original),
-            cleanup,
-        }),
-    }
-}
-
-struct HookProcess {
+pub(super) struct HookProcess {
     group: CommandGroup,
     child: Child,
 }
 
 impl HookProcess {
-    fn spawn(command: &mut Command) -> io::Result<Self> {
-        detach_controlling_terminal(command);
+    pub(super) fn spawn(mut command: Command) -> io::Result<Self> {
+        detach_controlling_terminal(&mut command);
         let group = CommandGroup::start()?;
-        let child = group.spawn(command)?;
+        let child = group.spawn(&mut command)?;
         Ok(Self { group, child })
     }
 
-    async fn stop(&mut self) -> io::Result<()> {
+    pub(super) async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
+    pub(super) async fn stop(&mut self) -> io::Result<()> {
         self.group.signal()?;
         // A command can leave its process group, so also stop the direct child.
         self.child.start_kill()?;
@@ -415,7 +332,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut process = HookProcess::spawn(&mut command)?;
+        let mut process = HookProcess::spawn(command)?;
         let stdout = process.child.stdout.take().context("child stdout")?;
         let mut ready = String::new();
         real::timeout(

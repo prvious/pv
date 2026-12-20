@@ -5,22 +5,32 @@ use tokio::runtime::{Builder, Runtime};
 mod browser;
 mod ca;
 pub use pv_clock as clock;
+#[cfg(unix)]
 mod command;
+#[cfg(unix)]
 mod command_group;
+#[cfg(unix)]
 mod daemon_registration;
 mod error;
+#[cfg(unix)]
 mod gateway_listeners;
+#[cfg(unix)]
 mod helper;
 pub mod hooks;
 #[cfg(target_os = "linux")]
 mod linux_host;
+#[cfg(unix)]
 mod low_port;
+#[cfg(unix)]
 mod managed_file;
 mod port;
+#[cfg(unix)]
 mod process;
+#[cfg(unix)]
 mod resolver;
 #[cfg(target_os = "linux")]
 mod systemd;
+#[cfg(unix)]
 mod trust;
 #[cfg(target_os = "linux")]
 mod unprivileged_ports;
@@ -34,6 +44,7 @@ pub use ca::{
     generate_local_ca, generate_project_certificate, inspect_local_ca_files,
     sign_project_certificate,
 };
+#[cfg(unix)]
 pub use daemon_registration::{
     DAEMON_REGISTRATION_FILE_NAME, DAEMON_REGISTRATION_LABEL, DAEMON_REGISTRATION_NAME,
     DaemonRegistrationConfig, DaemonRegistrationFileState, daemon_registration_enabled,
@@ -42,6 +53,7 @@ pub use daemon_registration::{
     write_daemon_registration_file,
 };
 pub use error::{PlatformError, Result};
+#[cfg(unix)]
 pub use gateway_listeners::{
     GATEWAY_HTTP_PORT, GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_PORT, GATEWAY_HTTPS_SOCKET,
     GatewayListenerError, GatewayListenerSource, GatewayListeners,
@@ -49,7 +61,11 @@ pub use gateway_listeners::{
 #[cfg(target_os = "linux")]
 pub use helper::run_privileged_helper_lifecycle;
 
+#[cfg(unix)]
 pub use command_group::CommandGroup;
+#[cfg(windows)]
+pub mod windows;
+#[cfg(unix)]
 pub use helper::{
     HELPER_EXECUTABLE_PATH, HELPER_LAUNCH_DAEMON_PATH, HELPER_METADATA_PATH,
     HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH, PRIVILEGED_HELPER_VERSION, PrivilegedHelperClient,
@@ -58,8 +74,10 @@ pub use helper::{
 };
 #[cfg(target_os = "linux")]
 pub use linux_host::{check_linux_resolved_stub, check_linux_setup_host};
+#[cfg(unix)]
 pub use low_port::{LowPortInspection, LowPortState, PortOwner};
 pub use port::loopback_tcp_port_available;
+#[cfg(unix)]
 pub use process::{
     BootSessionId, ProcessEvents, ProcessExitWatch, ProcessIdentity, ProcessStartIdentity,
     current_boot_session_id, current_boot_time_secs, exec_replace, exec_replace_with_env,
@@ -68,6 +86,7 @@ pub use process::{
 };
 #[cfg(target_os = "macos")]
 pub use resolver::inspect_resolver_file;
+#[cfg(unix)]
 pub use resolver::{
     DNS_LISTEN_ADDRESS, ResolverConfig, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
     apply_system_resolver, inspect_system_resolver, remove_system_resolver,
@@ -84,6 +103,7 @@ pub use trust::openssl::{
     OPENSSL_CA_DIRECTORY, openssl_ca_fingerprints, openssl_ca_is_installed,
     openssl_ca_is_installed_with_hash, openssl_ca_subject_hash, remove_openssl_ca_files,
 };
+#[cfg(unix)]
 pub use trust::{
     KeychainCertificate, KeychainTrustResult, TrustDomainState, inspect_system_ca_trust,
     trust_system_ca, trusted_pv_ca_fingerprints, untrust_system_ca,

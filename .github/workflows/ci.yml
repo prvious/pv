@@ -29,6 +29,8 @@ jobs:
       - run: cargo test --locked -p state --lib --test windows
       - run: cargo test --locked -p resources --lib --test windows
       - run: cargo test --locked -p config --lib --test windows --test hooks
+      - run: cargo test --locked -p platform --test windows
+      - run: cargo clippy --locked -p platform --lib --test windows -- -D warnings
       - run: cargo clippy --locked -p pv-fs --all-targets -- -D warnings
       - run: cargo clippy --locked -p state --lib --test windows -- -D warnings
       - run: cargo clippy --locked -p resources --lib --test windows -- -D warnings
