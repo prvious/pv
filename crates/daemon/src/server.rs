@@ -216,9 +216,13 @@ pub(crate) async fn serve(
         Some(task) => handle_startup_task_result(paths, task.await),
         None => Ok(()),
     };
-    connections.abort_all();
+    {
+        // Dropping an initializer abandons its child while it can still be writing the
+        // data directory. Keep the job and its lock until the child has been reaped.
+        let _drained = jobs.runtime_catalog.initializers.write().await;
+        connections.shutdown().await;
+    }
     while background_tasks.join_next().await.is_some() {}
-    while connections.join_next().await.is_some() {}
 
     let hook_result = if hook_task_finished {
         Ok(())

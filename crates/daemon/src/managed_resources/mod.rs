@@ -35,6 +35,7 @@ use state::{
     PvPaths, RUNTIME_PORTS, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
     RuntimeObservedStatus, RuntimeSubject,
 };
+use tokio::sync::RwLock;
 
 use crate::jobs::{DaemonDownloadProgress, ForegroundJobProgress, JobSuccess};
 use crate::project_env::{PlannedResource, planned_allocations, record_project_env_failure};
@@ -205,6 +206,8 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
 
 pub struct RuntimeCatalog {
     adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>>,
+    // Initializers can run together, but the server must drain them before cancelling jobs.
+    pub(crate) initializers: RwLock<()>,
     manifest_url: String,
     pub(crate) target_platform: resources::TargetPlatform,
     http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
@@ -244,6 +247,7 @@ impl RuntimeCatalog {
     ) -> Result<Self> {
         Ok(Self {
             adapters: BTreeMap::new(),
+            initializers: RwLock::new(()),
             manifest_url: manifest_url.into(),
             target_platform: resources::TargetPlatform::current()?,
             http_client: Arc::new(client),
@@ -265,6 +269,16 @@ impl RuntimeCatalog {
 
     fn adapter(&self, resource_name: &str) -> Option<&dyn ManagedResourceRuntimeAdapter> {
         self.adapters.get(resource_name).map(Box::as_ref)
+    }
+
+    async fn prepare_runtime(
+        &self,
+        paths: &PvPaths,
+        adapter: &dyn ManagedResourceRuntimeAdapter,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<()> {
+        let _initializing = self.initializers.read().await;
+        adapter.prepare_runtime(paths, context).await
     }
 
     fn require_adapter(&self, resource_name: &str) -> Result<&dyn ManagedResourceRuntimeAdapter> {
@@ -478,7 +492,7 @@ pub(crate) async fn restart_running_resource(
     context.ports = assign_named_ports(&mut database, adapter, resource_name, track)?;
     let spec = adapter.build_process_spec(paths, &context)?;
     let readiness = adapter.readiness(&context)?;
-    adapter.prepare_runtime(paths, &context).await?;
+    catalog.prepare_runtime(paths, adapter, &context).await?;
     let mut warnings = Vec::new();
     if resource_name == "postgres" {
         warnings.extend(postgres::check_restart_config(paths, &context, &spec, &progress).await?);
@@ -499,7 +513,7 @@ pub(crate) async fn restart_running_resource(
             .await;
         async {
             // The restart prepared the config before stopping so Postgres could validate it.
-            let ready = start_or_adopt_runtime(paths, spec, readiness, None).await?;
+            let ready = start_or_adopt_runtime(paths, spec, readiness, async { Ok(()) }).await?;
             ready.await
         }
         .await
@@ -1147,7 +1161,11 @@ async fn prepare_resource_track<'a>(
         database.record_managed_resource_track_env_context(resource_name, track, &context.env)?;
         let spec = adapter.build_process_spec(paths, &context)?;
         let readiness = adapter.readiness(&context)?;
-        match start_or_adopt_runtime(paths, spec, readiness, Some((adapter, &context))).await {
+        let prepare = {
+            let context = context.clone();
+            async move { catalog.prepare_runtime(paths, adapter, &context).await }
+        };
+        match start_or_adopt_runtime(paths, spec, readiness, prepare).await {
             Ok(readiness) => {
                 return Ok(Some(async move {
                     CompletedResourceRuntime {
@@ -1312,11 +1330,8 @@ async fn start_or_adopt_runtime<'a>(
     paths: &'a PvPaths,
     spec: ProcessSpec,
     readiness: ReadinessCheck,
-    prepare: Option<(
-        &'a dyn ManagedResourceRuntimeAdapter,
-        &ManagedResourceRuntimeContext,
-    )>,
-) -> Result<impl Future<Output = Result<()>> + use<'a>> {
+    prepare: impl Future<Output = Result<()>> + 'a,
+) -> Result<impl Future<Output = Result<()>> + 'a> {
     let adopted = supervisor::verify_ownership(paths, &spec)?.is_some();
     if !adopted {
         // Whatever monitor the subject still has, including one a cancelled start left with no record.
@@ -1330,16 +1345,12 @@ async fn start_or_adopt_runtime<'a>(
         }
     }
 
-    let prepare = prepare
-        .filter(|_| !adopted)
-        .map(|(adapter, context)| (adapter, context.clone()));
-    Ok(async move {
+    // Keep the launch and readiness state off the foreground job's stack.
+    Ok(Box::pin(async move {
         if adopted {
             return readiness.wait(&RESOURCE_READINESS_TIMEOUT).await;
         }
-        if let Some((adapter, context)) = prepare {
-            adapter.prepare_runtime(paths, &context).await?;
-        }
+        prepare.await?;
         let process = supervisor::start(paths, &spec).await?;
         let error = match wait_for_started_runtime_readiness(
             &process,
@@ -1363,7 +1374,7 @@ async fn start_or_adopt_runtime<'a>(
         state::fs::remove_file_if_exists(&spec.metadata_path)?;
         state::fs::remove_file_if_exists(&spec.config_path)?;
         Err(error)
-    })
+    }))
 }
 
 async fn stop_undemanded_catalog_runtimes(

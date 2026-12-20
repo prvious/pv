@@ -437,7 +437,7 @@ async fn run_contract<Held>(
             paths,
             spec,
             adapter.readiness(&context)?,
-            Some((adapter, &context)),
+            adapter.prepare_runtime(paths, &context),
         )
         .await?;
         start.await?;
