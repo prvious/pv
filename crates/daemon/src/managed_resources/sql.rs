@@ -32,7 +32,8 @@ pub(crate) async fn shutdown_mysql(port: u16, data: &Utf8Path) -> io::Result<()>
     if data.canonicalize()? != Utf8Path::new(&actual).canonicalize()? {
         return Err(io::Error::other("MySQL is serving another data directory"));
     }
-    sqlx::query("SHUTDOWN")
+    // MySQL does not accept SHUTDOWN through the prepared-statement protocol.
+    sqlx::raw_sql("SHUTDOWN")
         .execute(&mut connection)
         .await
         .map_err(io::Error::other)?;

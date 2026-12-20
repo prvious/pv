@@ -666,7 +666,7 @@ impl Monitor {
                         &rotation_period,
                         clock::now() + rotation_period.duration(),
                     ));
-                    match self.start_rotation(hooks) {
+                    match rotation::start(&self.log, &self.record.log_path, hooks) {
                         Ok(rotation) => self.rotation = Some(rotation),
                         Err(error) => self.log_rotation_error = Some(error.to_string()),
                     }
@@ -796,19 +796,6 @@ impl Monitor {
         }
 
         Err("the runtime has not exited with its cleanup complete".to_owned())
-    }
-
-    fn start_rotation(&self, hooks: &MonitorHooks) -> Result<JoinHandle<Result<()>>> {
-        let log = self.log.try_clone()?;
-        let path = self.record.log_path.clone();
-        let threshold = hooks.rotation_bytes.unwrap_or(rotation::ROTATION_BYTES);
-        let hooks = hooks.clone();
-
-        Ok(tokio::task::spawn_blocking(move || {
-            rotation::rotate_if_needed(&log, &path, threshold, || {
-                pause_blocking(&hooks, MonitorPause::RotationCopy);
-            })
-        }))
     }
 }
 

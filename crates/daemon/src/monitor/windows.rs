@@ -18,9 +18,9 @@ use super::{
     ACCEPT_ERROR_BACKOFF, Command, MONITOR_RUN_COMMAND, Message, MonitorCleanup, MonitorErrorKind,
     MonitorExit, MonitorHooks, MonitorPause, MonitorRecord, MonitorStart, MonitorState,
     MonitorStop, PROTOCOL_VERSION, ROTATION_INTERVAL, ReplyResult, STARTUP_REPLY_TIMEOUT,
-    STARTUP_REQUEST_TIMEOUT, answer, monitor_socket, pause, pause_blocking, process_matches,
-    read_record, record_path, recorded_process, remove_monitor_dir, reservation_error, rotation,
-    send_startup, startup_failed,
+    STARTUP_REQUEST_TIMEOUT, answer, monitor_socket, pause, process_matches, read_record,
+    record_path, recorded_process, remove_monitor_dir, reservation_error, rotation, send_startup,
+    startup_failed,
 };
 use crate::supervisor::{clear_inherited_php_ini, subject_resource_name};
 use crate::{DaemonError, Result, StopSignal, caddy_admin, startup_error_after_cleanup};
@@ -254,6 +254,7 @@ impl Monitor {
         );
         let mut next = clock::now() + period.duration();
         let mut cleanup = None;
+        let mut rotating = None;
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => match accepted {
@@ -295,16 +296,16 @@ impl Monitor {
                         MonitorCleanup::Unproven
                     };
                 }
-                () = clock::sleep_until(&period, next) => {
+                () = clock::sleep_until(&period, next), if rotating.is_none() => {
                     next = clock::now() + period.duration();
-                    let log = self.log.try_clone()?;
-                    let path = self.record.log_path.clone();
-                    let hooks = hooks.clone();
-                    self.state.log_rotation_error = tokio::task::spawn_blocking(move || {
-                        rotation::rotate_if_needed(&log, &path,
-                            hooks.rotation_bytes.unwrap_or(rotation::ROTATION_BYTES),
-                            || pause_blocking(&hooks, MonitorPause::RotationCopy))
-                    }).await?.err().map(|error| error.to_string());
+                    match rotation::start(&self.log, &self.record.log_path, hooks) {
+                        Ok(handle) => rotating = Some(handle),
+                        Err(error) => self.state.log_rotation_error = Some(error.to_string()),
+                    }
+                }
+                Some(result) = futures_util::future::OptionFuture::from(rotating.as_mut()) => {
+                    rotating = None;
+                    self.state.log_rotation_error = result?.err().map(|error| error.to_string());
                 }
             }
         }
