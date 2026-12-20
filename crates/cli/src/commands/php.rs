@@ -246,14 +246,12 @@ pub(super) fn shim(
         ]
         .iter()
         .all(|key| environment.var_os(key).is_none())
-        && !resources::windows_php::has_custom_ca(&paths, &runtime.track)?
+        && !resources::windows_php::has_openssl_ca(&paths, &runtime.track)?
     {
-        env.push((
-            "COMPOSER_CAFILE".into(),
-            resources::windows_php::ca_bundle(&paths)
-                .into_std_path_buf()
-                .into_os_string(),
-        ));
+        // Composer discovers OpenSSL settings, not curl.cainfo. PHP expands
+        // the latter after scanning the user's INI files, including overrides.
+        // Keep PHP streams outside Composer on the Windows trust store.
+        args.splice(..0, ["-d".into(), "openssl.cafile=${curl.cainfo}".into()]);
     }
 
     // Admission covers initialization, not the lifetime of the PHP command.

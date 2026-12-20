@@ -16,9 +16,10 @@ RECIPES = HERE.parent / "recipes"
 PINS = json.loads((HERE / "sources.json").read_bytes())
 
 
-def source(cache, name):
+def source(cache, name, pin=None):
     path = cache / name
-    pin = PINS[name]
+    if pin is None:
+        pin = PINS[name]
     if not path.exists():
         subprocess.run(["curl.exe", "-fsSL", "--retry", "3", "-o", path, pin["url"]], check=True)
     with path.open("rb") as file:
@@ -33,7 +34,8 @@ def archive(root, output, resource, track):
     for legal in ["LICENSE", "NOTICE"]:
         if not (root / legal).exists():
             shutil.copyfile(RECIPES / recipe / legal, root / legal)
-    name = f"{resource}-{track}-windows-amd64"
+    platform = "any" if resource == "composer" else "windows-amd64"
+    name = f"{resource}-{track}-{platform}"
     destination = output / f"{name}.tar.gz"
     with tarfile.open(destination, "w:gz", compresslevel=1) as writer:
         writer.add(root, arcname=name)
@@ -174,13 +176,14 @@ def php(cache, work, output, track, version, server):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("resource", choices=["caddy", "mysql", "postgres", "mailpit", "rustfs", "php"])
+    parser.add_argument("resource", choices=["caddy", "composer", "mysql", "postgres", "mailpit", "rustfs", "php"])
     parser.add_argument("track")
     parser.add_argument("--cache", type=Path, default=Path("target/windows-upstream"))
     parser.add_argument("--output", type=Path, default=Path("target/windows-artifacts"))
     args = parser.parse_args()
     resource, track = args.resource, args.track
-    recipe = RECIPES / resource / ("tracks.toml" if resource == "php" else "recipe.toml")
+    recipes = {"php": "tracks.toml", "composer": "composer.toml"}
+    recipe = RECIPES / resource / recipes.get(resource, "recipe.toml")
     manifest = tomllib.loads(recipe.read_text(encoding="utf8"))
     tracks = {item["name"]: item for item in manifest["tracks"]}
     if track not in tracks:
@@ -194,6 +197,15 @@ def main():
             php(cache, work, output, track, tracks[track]["php_version"], manifest["frankenphp"])
             return
         version = tracks[track]["upstream_version"]
+        if resource == "composer":
+            # Reuse the portable PHAR and its existing recipe pins.
+            pin = tracks[track]
+            phar = source(cache, "composer.phar", {"sha256": pin["source_sha256"], "url": pin["source_url"]})
+            root = work / "composer"
+            root.mkdir()
+            shutil.copyfile(phar, root / "composer.phar")
+            archive(root, output, resource, track)
+            return
         database = resource in ("mysql", "postgres")
         pin = f"{resource}-{track}.zip" if database else f"{resource}.zip"
         if version not in PINS[pin]["url"]:

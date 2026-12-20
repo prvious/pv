@@ -106,7 +106,10 @@ pub fn refresh_ca_bundle(paths: &PvPaths) -> state::Result<()> {
     // Serialize the store lookup with publication. Otherwise a PHP launch
     // can restore a stale copy just after ca:untrust removed it.
     let path = paths.config().join("php/ca.lock");
-    let lock = fs::open_private_append_file(&path)?;
+    let lock = match fs::open_read_file(&path)? {
+        Some(file) => file,
+        None => fs::open_private_append_file(&path)?,
+    };
     lock.lock()
         .map_err(|source| StateError::Filesystem { path, source })?;
     let Some(mut roots) = fs::read_optional_to_string(&paths.config().join("php/public.pem"))?
@@ -128,8 +131,8 @@ pub fn refresh_ca_bundle(paths: &PvPaths) -> state::Result<()> {
     update(&ca_bundle(paths), &roots)
 }
 
-/// Composer checks the PHP configuration unless COMPOSER_CAFILE overrides it.
-pub fn has_custom_ca(paths: &PvPaths, track: &str) -> state::Result<bool> {
+/// Let Composer discover explicit OpenSSL file and directory settings itself.
+pub fn has_openssl_ca(paths: &PvPaths, track: &str) -> state::Result<bool> {
     let defaults = crate::php_track_defaults(paths, track)?;
     let additional = fs::read_dir_paths(&defaults.conf_dir)?;
     for file in std::iter::once(defaults.php_ini).chain(additional) {
@@ -139,7 +142,7 @@ pub fn has_custom_ca(paths: &PvPaths, track: &str) -> state::Result<bool> {
             && fs::path_is_file(&file)?
             && fs::read_to_string(&file)?.lines().any(|line| {
                 line.split_once('=').is_some_and(|(key, value)| {
-                    ["openssl.cafile", "openssl.capath", "curl.cainfo"]
+                    ["openssl.cafile", "openssl.capath"]
                         .iter()
                         .any(|name| name.eq_ignore_ascii_case(key.trim()))
                         && !value.trim().is_empty()
