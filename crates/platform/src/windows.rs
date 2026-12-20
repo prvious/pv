@@ -10,10 +10,12 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
+use process_wrap::tokio::{
+    ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop, resume_process,
+};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
 
 use crate::clock::{self, Limit};
 
@@ -23,14 +25,31 @@ pub struct Job(Box<dyn ChildWrapper>);
 
 impl Job {
     pub fn spawn(command: Command) -> io::Result<Self> {
+        Self::create(command, 0)
+    }
+
+    /// Record the assigned child before permitting its first instruction.
+    pub fn spawn_suspended(command: Command) -> io::Result<Self> {
+        Self::create(command, CREATE_SUSPENDED)
+    }
+
+    fn create(command: Command, flags: u32) -> io::Result<Self> {
         let child = CommandWrap::from(command)
             .wrap(KillOnDrop)
             // PV receives Ctrl+C and cancels the job. A child handling the same
             // event first could otherwise report interruption as a command failure.
-            .wrap(CreationFlags(CREATE_NEW_PROCESS_GROUP))
+            .wrap(CreationFlags(CREATE_NEW_PROCESS_GROUP | flags))
             .wrap(JobObject)
             .spawn()?;
         Ok(Self(child))
+    }
+
+    pub fn resume(&mut self) -> io::Result<()> {
+        let handle = self
+            .0
+            .process_handle()
+            .ok_or_else(|| io::Error::other("runtime exited before publication"))?;
+        resume_process(handle)
     }
 
     pub fn id(&self) -> Option<u32> {

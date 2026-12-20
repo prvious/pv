@@ -19,6 +19,50 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
+async fn runtime_waits_for_publication_and_dies_if_the_monitor_abandons_it() -> Result<()> {
+    let boot = platform::current_boot_session_id()?;
+    let (_directory, paths) = initialized_home()?;
+    let marker = paths.run().join("permitted");
+    let limit = Limit::new("runtime first instruction", Duration::from_secs(5));
+    for publish in [false, true] {
+        let mut command = Command::new(powershell()?);
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[IO.File]::WriteAllText($env:PV_MARKER, [string]$PID); Start-Sleep -Seconds 60",
+            ])
+            .env("PV_MARKER", &marker)
+            .stdin(Stdio::null());
+        let mut job = Job::spawn_suspended(command)?;
+        let pid = job.id().context("missing suspended child")?;
+        let start = inspect_process_start_identity(pid)?.context("child already exited")?;
+        assert!(!marker.exists());
+        if publish {
+            job.resume()?;
+            clock::timeout(&limit, async {
+                while !marker.exists() {
+                    clock::poll(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
+        drop(job);
+        clock::timeout(&limit, async {
+            while inspect_process_start_identity(pid)? == Some(start) {
+                clock::poll(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_eq!(marker.exists(), publish);
+        assert_eq!(platform::current_boot_session_id()?, boot);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn admin_uses_a_private_filesystem_socket() -> Result<()> {
     let (_directory, paths) = initialized_home()?;
     let endpoint = paths.run().join("pv café.sock");

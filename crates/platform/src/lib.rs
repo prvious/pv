@@ -118,7 +118,8 @@ pub use unprivileged_ports::{
 };
 #[cfg(windows)]
 pub use windows::process::{
-    ProcessIdentity, ProcessStartIdentity, inspect_process_identity, inspect_process_start_identity,
+    BootSessionId, ProcessIdentity, ProcessStartIdentity, current_boot_session_id,
+    inspect_process_identity, inspect_process_start_identity,
 };
 
 /// Build a runtime for a synchronous caller that drives its own I/O and timers.
