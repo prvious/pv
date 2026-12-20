@@ -32,7 +32,7 @@ pub(super) fn start(context: &mut CommandContext<'_>, reason: StartReason) -> Ex
     let restart = reason == StartReason::Restart;
 
     if matches!(state, Registration::Current { .. }) {
-        if cfg!(windows) || (restart && cfg!(target_os = "macos")) {
+        if restart && cfg!(any(windows, target_os = "macos")) {
             restart_daemon_without_reconciliation(
                 environment,
                 &paths,
@@ -40,7 +40,7 @@ pub(super) fn start(context: &mut CommandContext<'_>, reason: StartReason) -> Ex
                 ProtocolCheck::Current,
             )?;
         } else {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             environment.enable_daemon_registration(&path)?;
             environment.restart_daemon_registration()?;
         }

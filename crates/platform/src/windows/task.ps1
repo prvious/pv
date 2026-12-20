@@ -10,7 +10,7 @@ $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
 try { $task = $folder.GetTask($name) }
 catch {
-    if ($_.Exception.HResult -ne -2147024894) { throw }
+    if ($_.Exception.GetBaseException().HResult -ne -2147024894) { throw }
     $task = $null
 }
 
@@ -72,7 +72,7 @@ switch ($operation) {
     }
     'start' {
         if ($state -ne 'current') { throw 'Repair the PV sign-in task with pv daemon:enable.' }
-        [void]$task.Run($null)
+        if ($task.State -ne 4) { [void]$task.Run($null) }
     }
     'disable' { if ($task) { $task.Enabled = $false } }
     'remove' { if ($task) { $folder.DeleteTask($name, 0) } }

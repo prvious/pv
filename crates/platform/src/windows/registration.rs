@@ -5,6 +5,8 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use state::PvPaths;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
 
 use super::{pipe, system};
 use crate::clock::{self, Limit};
@@ -159,6 +161,22 @@ pub async fn wait_for_stop(mut listener: pipe::Listener) -> io::Result<()> {
         if let Ok(Ok(1)) = clock::timeout(&STOP_LIMIT, stream.read_u8()).await {
             let _acknowledged = stream.write_u8(1).await;
             return Ok(());
+        }
+    }
+}
+
+/// Task Scheduler starts a console executable in its own window. Never hide
+/// a terminal shared with an interactive shell or any other process.
+pub fn hide_private_console() {
+    let mut pid = 0;
+    // SAFETY: The process list buffer holds one DWORD. Only act on the
+    // current console when that one entry is the calling process itself.
+    unsafe {
+        if GetConsoleProcessList(&mut pid, 1) == 1 && pid == std::process::id() {
+            let window = GetConsoleWindow();
+            if !window.is_null() {
+                ShowWindow(window, SW_HIDE);
+            }
         }
     }
 }

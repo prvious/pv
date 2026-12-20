@@ -225,6 +225,8 @@ fn startup_error_after_cleanup(
 }
 
 pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<()> {
+    #[cfg(windows)]
+    platform::windows::registration::hide_private_console();
     // If bootstrap fails before identity publication, admission must outlive
     // runtime destruction too: canceled blocking work can still be running.
     let mut admission = Some(state::RuntimeLifecycleLock::acquire_shared(&paths)?);
