@@ -11,8 +11,8 @@ mod update_lock;
 pub use app_release::version_components;
 pub use database::{
     DNS_PREFERRED_PORT, Database, DatabaseInspection, DiscoveredWorktree, EnvContextValues,
-    JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput,
-    LinkProjectResult, LinkProjectStatus, ManagedResourceDesiredState,
+    HOOK_SHELL, JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput,
+    LinkProjectInput, LinkProjectResult, LinkProjectStatus, ManagedResourceDesiredState,
     ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PendingCleanupRecord,
     PortAssignment, PortOwner, PortRequest, ProjectConfigWatch, ProjectEnvAllocationContext,
     ProjectEnvIssue, ProjectEnvObservedStateRecord, ProjectEnvObservedStatus,

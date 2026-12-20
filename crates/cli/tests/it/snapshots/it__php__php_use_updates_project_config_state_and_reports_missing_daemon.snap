@@ -31,11 +31,17 @@ expression: "(output, fs_err::read_to_string(project.join(\"pv.yml\"))?, config_
         env: {},
         hooks: ProjectHooks {
             prepare: [
-                "cp template.env .env",
+                Shared(
+                    "cp template.env .env",
+                ),
             ],
             setup: [
-                "composer install",
-                "pnpm build",
+                Shared(
+                    "composer install",
+                ),
+                Shared(
+                    "pnpm build",
+                ),
             ],
         },
         resources: {},

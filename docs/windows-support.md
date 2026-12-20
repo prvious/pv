@@ -551,7 +551,7 @@ checks under a profile path containing spaces and non-ASCII characters.
 
 In both `prepare` and `setup`, a plain string runs on every platform. An
 entry with `os` and `run` runs only on the listed platforms. The
-[current parser](../crates/config/src/parser.rs) still accepts only strings.
+[parser](../crates/config/src/parser.rs) preserves all entries when PV rewrites the file.
 
 ```yaml
 hooks:

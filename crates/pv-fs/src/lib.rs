@@ -233,6 +233,26 @@ pub fn replace_atomically<T, E: From<Error>>(
     Ok(value)
 }
 
+/// Preserve access to an existing Project file without changing its parent directory.
+pub fn write_project_file(path: &Utf8Path, content: &str, new_mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mode = optional(file_mode(path))?.unwrap_or(new_mode);
+        write_with_mode(path, content, mode)
+    }
+    #[cfg(windows)]
+    {
+        if !path_entry_exists(path)? {
+            return write_with_mode(path, content, new_mode);
+        }
+        replace_atomically(path, |file| {
+            windows::copy_access(path, file.path())?;
+            file.write_all(content.as_bytes())
+                .map_err(|source| Error::new(file.path(), source))
+        })
+    }
+}
+
 pub fn write_with_mode(path: &Utf8Path, content: &str, mode: u32) -> Result<()> {
     replace_atomically(path, |file| {
         #[cfg(unix)]

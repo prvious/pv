@@ -1581,7 +1581,7 @@ Projects may declare prepare and setup shell commands. PV runs them only after t
 
 `hooks` is a top-level key in Project config:
 - It is a mapping with two optional keys, `prepare` and `setup`.
-- Each value is a list of non-empty strings, one shell command per item. A single string instead of a list is an error.
+- Each phase is a list of non-empty commands. A string runs everywhere. A mapping must have exactly `os` and `run`. Use `windows`, `macos`, `linux` or a nonempty list of those names for `os` and one command string for `run`. Validate all items and preserve them on config edits. Only matching commands participate in approval and execution, in their original order.
 - Unknown keys under `hooks` fail validation, like every other unknown key.
 - `hooks: {}` and empty lists are valid and mean no hooks.
 - It is valid in both serving modes.
@@ -1594,7 +1594,7 @@ A discovered worktree uses only its own `pv.yml`, as today. Its hooks are the on
 PV runs a hook command only after the user has approved its exact text for the Project's folder. Approvals are stored in `pv.db`, outside any repository, so nothing committed on a branch can approve a command.
 
 - **Approval folder.** It is the Project's folder in the repository's main checkout. For a Project inside a linked Git worktree, PV reads the worktree's `.git` file and that entry's `commondir` to find the main checkout, and keeps the Project's path relative to the worktree, so `<worktree>/apps/web` uses `<main>/apps/web`. The entry must sit inside that repository's `.git/worktrees/`, and the checkout folder its `gitdir` names must be the folder being linked once symlinks are resolved, so neither a hand-made `.git` file nor a `.git` symlinked to a real worktree's lets a folder claim a repository it doesn't belong to. A worktree anywhere on disk therefore shares its main checkout's approvals. Anything else, including a submodule, a bare repository's worktree or an entry PV can't read, uses the Project's own folder, which means PV asks again.
-- **Exact commands.** Each approval is one command's exact text. A changed or new command needs approval; removing or reordering commands doesn't.
+- **Exact commands.** Each approval covers the displayed interpreter and one command's exact text. A changed interpreter or command needs approval; removing or reordering commands doesn't.
 - **All or nothing.** Hooks run only when every command in both lists is approved. Otherwise PV skips both lists.
 - **Linking never waits for approval.** A Project whose hooks aren't approved is linked and provisioned as if it had no hooks.
 - **Terminal approval.** `pv link` and `pv hooks:trust` list the unapproved commands with their phase on stderr, next to the prompt, showing every character outside printable ASCII as an escape such as `\u{1b}` or `\u{200b}` and backslashes doubled, so control sequences, invisible characters and look-alike letters can't make two commands look the same, and ask once with default No. The exact text is still what's approved and run. There is no `--yes`. With `pv link`, Yes approves them and runs the hooks. No, or no terminal, links the Project without hooks, warns which commands were skipped and that `pv hooks:trust` in a terminal reviews them, and exits zero.
@@ -1619,9 +1619,9 @@ PV keeps no persistent completed-hook marker to decide whether to rerun hooks. A
 One hook run is one Project's `prepare` list or `setup` list. A `pv link` invocation is a single run that covers both.
 
 1. **Capture the environment.** Once per run, as described in the next section.
-2. **Run each command** as `/bin/sh -c '<command>'`:
+2. **Run each command** in a fresh `/bin/sh` process on macOS and Linux or Windows PowerShell 5.1 with `-NoProfile` on Windows.
    - The working directory is the Project root.
-   - stdin is `/dev/null`, everywhere, so a hook that works with `pv link` also works in the daemon.
+   - stdin is the null device everywhere, so a hook that works with `pv link` also works in the daemon.
    - Each command gets its own process group, so stopping a run stops everything it started.
    - When a command exits, PV stops anything it left running in its process group. A `php artisan serve &` started by a hook is stopped.
 3. **Stop at the first command that exits non-zero.** The run fails, naming the command and its exit status.

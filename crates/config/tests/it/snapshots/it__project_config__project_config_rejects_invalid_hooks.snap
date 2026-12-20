@@ -10,7 +10,7 @@ expression: errors
     "Project config field `hooks.setup` must be a sequence, found null",
     "Project config field `hooks.setup` must be a string, found number",
     "Project config field `hooks.setup` must be a string, found boolean",
-    "Project config field `hooks.setup` must be a string, found mapping",
+    "Project config field `hooks.setup` must be a string or a mapping with only os and run, found mapping",
     "Project config field `hooks.prepare` must be a string, found null",
     "Project config field `hooks.prepare` must not be empty",
     "Project config field `hooks.setup` must not be empty",

@@ -21,6 +21,10 @@ pub enum ConfigError {
         source: io::Error,
     },
 
+    #[cfg(windows)]
+    #[error("PV requires a Project on a local Windows drive: {path:?}")]
+    NonLocalProject { path: Utf8PathBuf },
+
     #[error("Project root must be an existing directory: {path:?}")]
     ProjectRootNotDirectory { path: Utf8PathBuf },
 
@@ -53,6 +57,9 @@ pub enum ConfigError {
 
     #[error("unknown Project config key `hooks.{key}`")]
     UnknownHookKey { key: String },
+
+    #[error("unknown hook OS `{name}`, expected windows, macos or linux")]
+    InvalidHookOs { name: String },
 
     #[error("unknown Project config key `{key}` under resource `{resource}`")]
     UnknownResourceKey { resource: String, key: String },

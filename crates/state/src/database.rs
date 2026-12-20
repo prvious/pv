@@ -18,6 +18,11 @@ use crate::{PvPaths, Result, StateError, fs, migrations, timestamp};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const RECENT_JOB_LIMIT: i64 = 100;
+#[cfg(unix)]
+pub const HOOK_SHELL: &str = "/bin/sh";
+#[cfg(windows)]
+pub const HOOK_SHELL: &str = "Windows PowerShell 5.1";
+
 pub const DNS_PREFERRED_PORT: u16 = 15353;
 pub const RUNTIME_PORTS: RangeInclusive<u16> = 15000..=18999;
 const PROJECT_ID_LENGTH: usize = 10;
@@ -1245,13 +1250,13 @@ impl Database {
         folder: &Utf8Path,
         commands: impl IntoIterator<Item = &'a String>,
     ) -> Result<Vec<String>> {
-        let mut approved = self
-            .connection
-            .prepare("SELECT 1 FROM hook_approvals WHERE folder = ?1 AND command = ?2")?;
+        let mut approved = self.connection.prepare(
+            "SELECT 1 FROM hook_approvals WHERE folder = ?1 AND command = ?2 AND shell = ?3",
+        )?;
         let mut unapproved = Vec::new();
         for command in commands {
             if !unapproved.contains(command)
-                && !approved.exists(params![folder.as_str(), command])?
+                && !approved.exists(params![folder.as_str(), command, HOOK_SHELL])?
             {
                 unapproved.push(command.clone());
             }
@@ -1270,9 +1275,12 @@ impl Database {
         let transaction = self.begin_write()?;
         for command in commands {
             transaction.execute(
-                "INSERT OR IGNORE INTO hook_approvals (folder, command, approved_at)
-                VALUES (?1, ?2, ?3)",
-                params![folder.as_str(), command, approved_at],
+                "INSERT INTO hook_approvals (folder, command, approved_at, shell)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(folder, command) DO UPDATE
+                 SET shell = excluded.shell, approved_at = excluded.approved_at
+                 WHERE shell <> excluded.shell",
+                params![folder.as_str(), command, approved_at, HOOK_SHELL],
             )?;
         }
         transaction.commit()?;

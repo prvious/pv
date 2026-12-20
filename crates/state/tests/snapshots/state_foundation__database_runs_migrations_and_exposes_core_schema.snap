@@ -26,6 +26,7 @@ DatabaseInspection {
         "017:hook_approvals",
         "018:remove_gateway_ports",
         "019:project_proxy_port",
+        "020:hook_shell",
     ],
     tables: [
         "global_php_default_track",

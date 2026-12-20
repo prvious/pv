@@ -276,16 +276,10 @@ pub fn write_project_env_file(
     rendered: &RenderedProjectEnv,
 ) -> Result<ManagedEnvBlockTransform> {
     let existing_content = pv_fs::read_optional_to_string(path)?;
-    let existing_mode = if existing_content.is_some() {
-        Some(pv_fs::file_mode(path)?)
-    } else {
-        None
-    };
     let transform = transform_managed_env_block(existing_content.as_deref(), rendered)?;
 
     if transform.changed {
-        let mode = existing_mode.unwrap_or(CREATED_PROJECT_ENV_FILE_MODE);
-        pv_fs::write_with_mode(path, &transform.content, mode)?;
+        pv_fs::write_project_file(path, &transform.content, CREATED_PROJECT_ENV_FILE_MODE)?;
     }
 
     Ok(transform)

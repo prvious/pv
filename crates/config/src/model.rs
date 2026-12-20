@@ -23,7 +23,7 @@ pub struct ProjectConfig {
     pub root: Option<Utf8PathBuf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "ProjectHooks::is_empty")]
+    #[serde(skip_serializing_if = "ProjectHooks::unconfigured")]
     pub hooks: ProjectHooks,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub resources: BTreeMap<String, ResourceConfig>,
@@ -47,19 +47,59 @@ impl Default for ProjectConfig {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ProjectHooks {
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub prepare: Vec<String>,
+    pub(crate) prepare: Vec<HookStep>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub setup: Vec<String>,
+    pub(crate) setup: Vec<HookStep>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum HookStep {
+    Shared(String),
+    Scoped { os: HookTargets, run: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum HookTargets {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl HookStep {
+    fn command(&self) -> Option<&String> {
+        let host = std::env::consts::OS;
+        match self {
+            Self::Shared(command) => Some(command),
+            Self::Scoped { os, run } => match os {
+                HookTargets::One(name) => (name == host).then_some(run),
+                HookTargets::Many(names) => names.iter().any(|name| name == host).then_some(run),
+            },
+        }
+    }
 }
 
 impl ProjectHooks {
-    /// All commands in approval order, including both phases.
+    // Writers must preserve steps that only run on a different operating system.
+    fn unconfigured(&self) -> bool {
+        self.prepare.is_empty() && self.setup.is_empty()
+    }
+
+    pub fn prepare(&self) -> impl Iterator<Item = &String> {
+        self.prepare.iter().filter_map(HookStep::command)
+    }
+
+    pub fn setup(&self) -> impl Iterator<Item = &String> {
+        self.setup.iter().filter_map(HookStep::command)
+    }
+
+    /// Host commands in approval order, including both phases.
     pub fn commands(&self) -> impl Iterator<Item = &String> {
-        self.prepare.iter().chain(&self.setup)
+        self.prepare().chain(self.setup())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.prepare.is_empty() && self.setup.is_empty()
+        self.commands().next().is_none()
     }
 }
 

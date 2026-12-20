@@ -95,6 +95,18 @@ pv link ~/Code/acme --hostname acme.test
 
 If you change a Project's hostname and its configuration cannot be applied, PV releases its old route the next time the Gateway applies an update. Fix the error shown by `pv status` to serve the Project at its new hostname.
 
+Use a plain command for every OS, or limit a hook to specific systems with `os` and `run`. PV checks the entire list and asks for approval only for commands that run on this system. Changing the shell or the command requires fresh approval.
+
+```yaml
+hooks:
+  setup:
+    - composer install
+    - os: [linux, macos]
+      run: ./scripts/setup.sh
+    - os: windows
+      run: php artisan migrate
+```
+
 When you add or edit `hooks.prepare` or `hooks.setup` commands in `pv.yml`, review them without re-linking:
 
 ```shell

@@ -41,6 +41,7 @@ pub const DEFAULT_MIGRATIONS: &[Migration] = &[
     migration!("017", "hook_approvals"),
     migration!("018", "remove_gateway_ports"),
     migration!("019", "project_proxy_port"),
+    migration!("020", "hook_shell"),
 ];
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
