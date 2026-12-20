@@ -1,13 +1,17 @@
 //! Where the daemon gets the Gateway's two listening sockets: launchd opens `127.0.0.1:80` and
 //! `:443` for PV's LaunchAgent on macOS, and on Linux the daemon binds them itself once the
-//! kernel's unprivileged-port setting allows it.
+//! kernel's unprivileged-port setting allows it. On Windows Caddy binds directly.
 
 use std::io;
+#[cfg(unix)]
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 
 /// The LaunchAgent's socket names for the Gateway's HTTP and HTTPS ports.
+#[cfg(unix)]
 pub const GATEWAY_HTTP_SOCKET: &str = "GatewayHttp";
+#[cfg(unix)]
 pub const GATEWAY_HTTPS_SOCKET: &str = "GatewayHttps";
 pub const GATEWAY_HTTP_PORT: u16 = 80;
 pub const GATEWAY_HTTPS_PORT: u16 = 443;
@@ -16,17 +20,21 @@ pub const GATEWAY_HTTPS_PORT: u16 = 443;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatewayListenerSource {
     /// macOS production: the LaunchAgent's `GatewayHttp`/`GatewayHttps` sockets.
+    #[cfg(unix)]
     Launchd,
-    /// Linux production uses ports 80 and 443; tests on any OS use two `pv_fake::port()`s.
+    /// Linux and Windows production use ports 80 and 443; tests on any OS use two `pv_fake::port()`s.
     Bind { http_port: u16, https_port: u16 },
 }
 
 impl GatewayListenerSource {
     /// `Launchd` on macOS, `Bind { 80, 443 }` everywhere else.
     pub const fn production() -> Self {
-        if cfg!(target_os = "macos") {
+        #[cfg(target_os = "macos")]
+        {
             Self::Launchd
-        } else {
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
             Self::Bind {
                 http_port: GATEWAY_HTTP_PORT,
                 https_port: GATEWAY_HTTPS_PORT,
@@ -37,6 +45,7 @@ impl GatewayListenerSource {
     /// The ports readiness probes use: 80/443 for `Launchd`, the given ports for `Bind`.
     pub const fn ports(self) -> (u16, u16) {
         match self {
+            #[cfg(unix)]
             Self::Launchd => (GATEWAY_HTTP_PORT, GATEWAY_HTTPS_PORT),
             Self::Bind {
                 http_port,
@@ -47,6 +56,7 @@ impl GatewayListenerSource {
 
     /// Obtains the listeners, by launchd activation or by binding, and checks that each is bound
     /// to exactly `127.0.0.1` and its port. Launchd activation works once per process.
+    #[cfg(unix)]
     pub fn open(self) -> Result<GatewayListeners, GatewayListenerError> {
         let listeners = match self {
             Self::Launchd => activate_launchd_listeners()?,
@@ -79,11 +89,13 @@ impl GatewayListenerSource {
 
 /// The two listening sockets the Gateway serves on. Both are close-on-exec.
 #[derive(Debug)]
+#[cfg(unix)]
 pub struct GatewayListeners {
     pub http: OwnedFd,
     pub https: OwnedFd,
 }
 
+#[cfg(unix)]
 impl GatewayListeners {
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
@@ -113,6 +125,7 @@ pub enum GatewayListenerError {
     Io(#[from] io::Error),
 }
 
+#[cfg(unix)]
 fn bind(port: u16) -> io::Result<OwnedFd> {
     use socket2::{Domain, Socket, Type};
 
@@ -125,6 +138,7 @@ fn bind(port: u16) -> io::Result<OwnedFd> {
     Ok(socket.into())
 }
 
+#[cfg(unix)]
 fn bind_failure(failures: [(u16, Option<io::Error>); 2]) -> GatewayListenerError {
     let mut unavailable = Vec::new();
     for (port, error) in failures {
@@ -143,6 +157,7 @@ fn bind_failure(failures: [(u16, Option<io::Error>); 2]) -> GatewayListenerError
 
 /// A socket launchd couldn't bind reports `0.0.0.0:0`, and calling `listen` on it would bind a
 /// random port on every address. Only an exact `127.0.0.1:<port>` reaches Caddy.
+#[cfg(unix)]
 fn bound_to_loopback_port(listener: &OwnedFd, port: u16) -> bool {
     socket2::SockRef::from(listener)
         .local_addr()
@@ -200,7 +215,7 @@ fn activate_launchd_listeners() -> Result<GatewayListeners, GatewayListenerError
     )))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 

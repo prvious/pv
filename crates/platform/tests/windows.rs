@@ -9,13 +9,47 @@ use platform::clock::{self, Limit};
 use platform::hooks::{
     HookCommandContext, HookError, HookOutput, capture_environment, login_shell, run_commands,
 };
-use platform::windows::{Job, pipe, powershell};
+use platform::windows::{Job, admin, pipe, powershell};
 use platform::{inspect_process_identity, inspect_process_start_identity};
+use socket2::{Domain, SockAddr, Socket, Type};
 use state::testing::initialized_home;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn admin_uses_a_private_filesystem_socket() -> Result<()> {
+    let (_directory, paths) = initialized_home()?;
+    let endpoint = paths.run().join("pv café.sock");
+    let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    listener.bind(&SockAddr::unix(&endpoint)?)?;
+    listener.listen(1)?;
+    let limit = Limit::new("admin round trip", Duration::from_secs(5));
+    clock::timeout(&limit, async {
+        let mut stream = admin::UnixStream::connect(endpoint.as_std_path()).await?;
+        let (mut server, _) = listener.accept()?;
+        server.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.write_all(b"GET /config/").await?;
+        let mut request = [0; 12];
+        std::io::Read::read_exact(&mut server, &mut request)?;
+        assert_eq!(&request, b"GET /config/");
+        std::io::Write::write_all(&mut server, b"ok")?;
+        let mut response = [0; 2];
+        stream.read_exact(&mut response).await?;
+        assert_eq!(&response, b"ok");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    drop(listener);
+    pv_fs::remove_file(&endpoint)?;
+    assert!(
+        admin::UnixStream::connect(endpoint.as_std_path())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
 
 #[test]
 fn exited_process_is_absent_even_while_its_handle_is_open() -> Result<()> {

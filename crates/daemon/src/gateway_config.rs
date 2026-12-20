@@ -16,8 +16,15 @@ const LOG_ROLL_SIZE: &str = "10MiB";
 
 pub(crate) const GATEWAY_HEALTH_RESPONSE: &str = "pv-gateway-health-v2";
 /// Caddy serves the Gateway from the listeners the daemon passes it at these descriptors.
+#[cfg(unix)]
 pub(crate) const GATEWAY_HTTP_LISTENER: &str = "fd/3";
+#[cfg(unix)]
 pub(crate) const GATEWAY_HTTPS_LISTENER: &str = "fd/4";
+
+#[cfg(windows)]
+pub(crate) const GATEWAY_HTTP_LISTENER: &str = "127.0.0.1";
+#[cfg(windows)]
+pub(crate) const GATEWAY_HTTPS_LISTENER: &str = "127.0.0.1";
 
 pub(crate) fn worker_health_response(port: u16) -> String {
     format!("pv-worker-health-v1:{port}")
@@ -41,6 +48,26 @@ pub fn render_gateway_config(
     storage_path: &Utf8Path,
     projects_dir: Option<&Utf8Path>,
 ) -> Result<String> {
+    render_gateway_with_ports(
+        paths,
+        storage_path,
+        projects_dir,
+        platform::GatewayListenerSource::production(),
+    )
+}
+
+pub(crate) fn render_gateway_with_ports(
+    paths: &PvPaths,
+    storage_path: &Utf8Path,
+    projects_dir: Option<&Utf8Path>,
+    listeners: platform::GatewayListenerSource,
+) -> Result<String> {
+    let ports = if cfg!(windows) {
+        let (http, https) = listeners.ports();
+        format!("    http_port {http}\n    https_port {https}\n")
+    } else {
+        String::new()
+    };
     let admin = admin_endpoint(&paths.gateway_admin_socket())?;
     let error_log = file_log(&paths.gateway_error_log())?;
     let storage = quoted_caddyfile_token(storage_path.as_str())?;
@@ -53,7 +80,7 @@ pub fn render_gateway_config(
     // Inherited listeners can't serve HTTP/3, and Caddy adds no automatic HTTPS redirect.
     Ok(format!(
         "{{
-    admin {admin}
+{ports}    admin {admin}
     persist_config off
     skip_install_trust
 {error_log}
@@ -486,6 +513,13 @@ fn quoted_caddyfile_token(value: &str) -> Result<String> {
         )));
     }
 
+    #[cfg(windows)]
+    let value = {
+        // Canonical Windows paths use the verbatim drive prefix. PHP rejects
+        // its question mark even if Caddy can read the same file.
+        let path = value.strip_prefix(r"\\?\").unwrap_or(value);
+        path.replace('\\', "/")
+    };
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
 
     Ok(format!("\"{escaped}\""))
@@ -506,7 +540,9 @@ fn file_log(path: &Utf8Path) -> Result<String> {
     ))
 }
 
-fn admin_endpoint(path: &Utf8Path) -> Result<String> {
+pub(crate) fn admin_endpoint(path: &Utf8Path) -> Result<String> {
+    #[cfg(windows)]
+    let path = path.as_str().strip_prefix(r"\\?\").unwrap_or(path.as_str());
     quoted_caddyfile_token(&format!("unix/{path}|0600"))
 }
 

@@ -145,3 +145,19 @@ of the same PID.
 This experiment only covers a single process. It does not establish that
 the last database writer has exited. Keep the monitor crash experiment
 separate, especially for launchers whose server has a different PID.
+
+### Caddy and PV need different local transports
+
+The private pipe work prompted a check of whether we needed to change
+Caddy's admin interface too. A native Winsock client exchanged bytes with
+a filesystem socket under a directory owned by the user. A space and a
+non-ASCII character in the path both worked. This lets us retain the same
+HTTP request and response handling. It leaves a length limit measured in
+UTF-8 bytes. Include a long Windows profile name in installer testing.
+
+The earlier Caddy reload experiment saw a disconnect on the first admin
+read after a successful load. We now check admin readiness again on
+Windows. To decide whether that check should be shared, measure failed
+requests during reload on all three platforms with the packaged binaries.
+Keep an unknown load result separate from a failed readiness check. Only
+the latter can safely be retried as a read.
