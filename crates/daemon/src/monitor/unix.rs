@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -20,7 +21,7 @@ use state::{MonitorReservation, PvPaths, StateError, fs};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -49,6 +50,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const GATE_FAILURE_TIMEOUT: Limit = Limit::new("monitor gate failure", Duration::from_millis(100));
 const EXITING_LEADER_TIMEOUT: Limit = Limit::new("monitor exiting leader", Duration::from_secs(1));
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const FIRST_STOP_POLL: Duration = Duration::from_millis(1);
 /// 150 s of [`POLL_INTERVAL`]s.
 const PAUSE_POLLS: u32 = 15_000;
 const ROTATION_INTERVAL: Duration = Duration::from_secs(60);
@@ -194,6 +196,8 @@ pub async fn stop_monitor(
 ) -> Result<MonitorState> {
     request(paths, subject, Operation::Stop(stop)).await?;
 
+    // Local runtimes often exit within a few milliseconds of the stop request.
+    let mut delay = FIRST_STOP_POLL;
     let mut verification = None;
     loop {
         let state = monitor_state(paths, subject).await?;
@@ -208,7 +212,8 @@ pub async fn stop_monitor(
             }
             MonitorCleanup::Pending => {}
         }
-        clock::poll(POLL_INTERVAL).await;
+        clock::poll(delay).await;
+        delay = (delay * 2).min(POLL_INTERVAL);
     }
 }
 
@@ -246,13 +251,14 @@ async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<()> {
         match platform::inspect_process_start_identity(runtime.pid)? {
             Some(identity) if identity == runtime.start_identity => {
                 let postgres = subject_resource_name(subject) == "postgres";
-                stop_process_group(runtime.pid, record.fallback_stop, postgres, || {
+                stop_process_group(runtime.pid, record.fallback_stop, postgres, None, || {
                     process_matches(runtime)
                 })
                 .await?;
             }
             // A leader that is exiting has no identity yet still counts as live: it may finish.
-            None if wait_for_process_group_exit(runtime.pid, &EXITING_LEADER_TIMEOUT).await? => {}
+            None if wait_for_process_group_exit(runtime.pid, &EXITING_LEADER_TIMEOUT, None)
+                .await? => {}
             Some(_) | None => {
                 return Err(DaemonError::RuntimeProcessIdentityChanged { pid: runtime.pid });
             }
@@ -560,6 +566,7 @@ async fn start_runtime(
             stop: None,
             exit,
             cleanup: MonitorCleanup::Pending,
+            leader_exit: Arc::new(Notify::new()),
             stop_finished: false,
             executor: None,
             rotation: None,
@@ -747,7 +754,7 @@ async fn abandon_gate(paths: &PvPaths, subject: &str, pid: u32) {
         signal: StopSignal::Terminate,
         grace_ms: 0,
     };
-    let stopped = stop_process_group(pid, stop, false, || Ok(true)).await;
+    let stopped = stop_process_group(pid, stop, false, None, || Ok(true)).await;
     if stopped.is_ok() && reap_process_if_child(pid).is_ok() {
         let _remove_result = remove_monitor_dir(paths, subject);
     }
@@ -824,6 +831,7 @@ struct Monitor {
     stop: Option<MonitorStop>,
     exit: Option<MonitorExit>,
     cleanup: MonitorCleanup,
+    leader_exit: Arc<Notify>,
     /// Once the executor is done, no more signals can race reaping the group leader.
     stop_finished: bool,
     executor: Option<JoinHandle<Result<()>>>,
@@ -947,6 +955,7 @@ impl Monitor {
         };
         self.watch = None;
         self.exit = Some(MonitorExit::from(status));
+        self.leader_exit.notify_one();
         if self.stop_finished {
             self.complete_cleanup(hooks);
         } else {
@@ -984,8 +993,9 @@ impl Monitor {
         // - "cleanup unproven" errors appear
         // - a logout leaves Postgres monitor records that only a reboot clears (spec O1)
         // The unreaped leader pins the group's id, so the group is still the runtime's.
+        let leader_exit = self.leader_exit.clone();
         self.executor = Some(tokio::spawn(async move {
-            stop_process_group(pid, stop, postgres, || Ok(true)).await
+            stop_process_group(pid, stop, postgres, Some(&leader_exit), || Ok(true)).await
         }));
     }
 

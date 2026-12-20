@@ -5,7 +5,7 @@ use std::time::Duration;
 use std::{fmt, future::Future, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, OptionFuture};
 use platform::clock::{self, Deadline, Limit};
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 use rustls::pki_types::ServerName;
@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use state::{MonitorReservation, PvPaths, fs, timestamp};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 
 use crate::monitor::{
@@ -918,6 +919,7 @@ pub(crate) async fn stop_process_group(
     pid: u32,
     stop: MonitorStop,
     postgres: bool,
+    leader_exit: Option<&Notify>,
     leader_still_owned: impl Fn() -> Result<bool>,
 ) -> Result<()> {
     let signal = match stop.signal {
@@ -926,7 +928,9 @@ pub(crate) async fn stop_process_group(
     };
     signal_process_group(pid, signal)?;
 
-    if wait_for_process_group_exit(pid, &Limit::new("stop grace", stop.grace())).await? {
+    if wait_for_process_group_exit(pid, &Limit::new("stop grace", stop.grace()), leader_exit)
+        .await?
+    {
         return Ok(());
     }
 
@@ -948,13 +952,14 @@ pub(crate) async fn stop_process_group(
             Ok(()) | Err(rustix::io::Errno::SRCH) => {}
             Err(error) => return Err(io::Error::from(error).into()),
         }
-        if wait_for_process_group_exit(pid, &POSTGRES_IMMEDIATE_SHUTDOWN_GRACE).await? {
+        if wait_for_process_group_exit(pid, &POSTGRES_IMMEDIATE_SHUTDOWN_GRACE, leader_exit).await?
+        {
             return Ok(());
         }
     }
     prove_ownership()?;
     signal_process_group(pid, Signal::KILL)?;
-    if wait_for_process_group_exit(pid, &PROCESS_GROUP_KILL_TIMEOUT).await? {
+    if wait_for_process_group_exit(pid, &PROCESS_GROUP_KILL_TIMEOUT, leader_exit).await? {
         return Ok(());
     }
 
@@ -965,7 +970,11 @@ pub(crate) async fn stop_process_group(
     .into())
 }
 
-pub(crate) async fn wait_for_process_group_exit(pid: u32, limit: &Limit) -> Result<bool> {
+pub(crate) async fn wait_for_process_group_exit(
+    pid: u32,
+    limit: &Limit,
+    leader_exit: Option<&Notify>,
+) -> Result<bool> {
     let deadline = Deadline::after(limit);
 
     while !deadline.is_expired() {
@@ -973,7 +982,11 @@ pub(crate) async fn wait_for_process_group_exit(pid: u32, limit: &Limit) -> Resu
             return Ok(true);
         }
 
-        clock::poll(READINESS_POLL_INTERVAL).await;
+        // An exit wakes the check, but descendants can still be running.
+        tokio::select! {
+            Some(()) = OptionFuture::from(leader_exit.map(Notify::notified)) => {}
+            () = clock::poll(READINESS_POLL_INTERVAL) => {}
+        }
     }
 
     process_group_has_exited(pid)
