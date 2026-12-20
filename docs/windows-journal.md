@@ -414,3 +414,24 @@ An offline Composer callback verified the default on 8.5, a cURL-only
 override on 8.4 and an explicit OpenSSL file on 8.3. The callback runs in
 Composer's PHP process. Executing a second PHP command from a Composer
 script would have missed settings unique to the parent.
+
+### What the next daemon cannot see after monitor loss
+
+We repeated the crash experiment with PV's own monitor and native binaries
+for MySQL 8.0, 8.4 and 9.7 and PostgreSQL 17 and 18. Each cluster first
+survived two normal shutdowns. On the third start, we checked the persisted
+data and terminated only the identified monitor. For PostgreSQL we left a
+client connected and recorded the identity of its backend as well.
+
+Every observed server and both observed backends exited. Each listening
+port could be rebound. The production recovery path still refused to reuse
+the record or authorize pruning on this boot. That difference matters. The
+test was present before the crash and chose which processes to watch. A
+replacement daemon cannot reconstruct the complete set of writers from a
+free port or a dead server PID.
+
+The next design question is whether Windows can leave a reliable indication
+that the whole job drained, without keeping it alive. The cost of getting
+this wrong is highest for databases. Look separately at whether stateless
+workers need the same refusal. None of these runs killed an initializer or
+measured durability of an in-flight transaction.
