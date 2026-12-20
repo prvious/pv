@@ -48,17 +48,26 @@ jobs:
           cargo test --locked -p resources --test windows -- install_native_archives --ignored
       - name: Initialize, query, stop and reopen through the real monitor
         if: matrix.resource == 'postgres' || matrix.resource == 'mysql'
-        run: |
-          $name = "$env:RESOURCE-$env:TRACK-windows-amd64"
-          tar.exe -xzf "target/windows-artifacts/$name.tar.gz" -C target
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Set-Item "env:PV_$($env:RESOURCE.ToUpperInvariant())_ROOT" (Resolve-Path "target/$name").Path
-          cargo build --locked -p daemon --example pv-monitor
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p daemon --test windows -- "databases::$env:RESOURCE" --ignored
+        run: ./scripts/ci/windows-standard-user.ps1 -Probe $env:RESOURCE -Track $env:TRACK
       - uses: actions/upload-artifact@v7
         with:
           name: windows-${{ matrix.resource }}-${{ matrix.track }}
           path: target/windows-artifacts/*.tar.gz
           if-no-files-found: error
           retention-days: 5
+
+  project:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: windows-*
+          merge-multiple: true
+          path: target/windows-artifacts
+      - name: Link projects and compare CLI and HTTPS versions
+        run: ./scripts/ci/windows-standard-user.ps1 -Probe project

@@ -516,8 +516,13 @@ fn cached_default_track(paths: &PvPaths, resource: &str) -> ExecuteResult<String
 }
 
 fn current_dir(environment: &dyn Environment) -> ExecuteResult<Utf8PathBuf> {
-    Utf8PathBuf::from_path_buf(environment.current_dir()?)
-        .map_err(|path| CliError::NonUtf8Path { path }.into())
+    let directory = Utf8PathBuf::from_path_buf(environment.current_dir()?)
+        .map_err(|path| CliError::NonUtf8Path { path })?;
+    // Linked roots are canonical. On Windows the process working directory
+    // normally lacks their verbatim prefix, even for the very same folder.
+    #[cfg(windows)]
+    let directory = state::fs::canonicalize(&directory)?;
+    Ok(directory)
 }
 
 fn resolve_project_path(

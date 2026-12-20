@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "windows/link.rs"]
+mod link;
+
 use std::process::Command;
 
 use anyhow::Result;
