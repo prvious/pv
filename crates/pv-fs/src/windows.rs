@@ -61,6 +61,10 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
     ))
 }
 
+pub fn entry_identity(path: &Utf8Path) -> io::Result<(u64, u64)> {
+    identity(&open_entry(path, 0).map_err(|error| error.source)?)
+}
+
 fn open_entry(path: &Utf8Path, rights: u32) -> Result<File> {
     OpenOptions::new()
         .access_mode(rights)

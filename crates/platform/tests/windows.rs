@@ -24,7 +24,8 @@ async fn private_pipe_serves_concurrent_requests_and_releases_its_name() -> Resu
     clock::timeout(&limit, async {
         let mut listener = pipe::Listener::bind(&endpoint).context("bind first")?;
         assert!(pipe::Listener::bind(&endpoint).is_err());
-        let mut first = pipe::connect(&endpoint).await.context("connect first")?;
+        let alternate = paths.root().join("RUN/pv.sock");
+        let mut first = pipe::connect(&alternate).await.context("connect first")?;
         let (mut second, mut peer) = tokio::try_join!(pipe::connect(&endpoint), listener.accept())
             .context("second connect")?;
         let mut second_peer = listener.accept().await?;
@@ -55,7 +56,7 @@ async fn private_pipe_serves_concurrent_requests_and_releases_its_name() -> Resu
 async fn client_rejects_a_pipe_with_default_permissions() -> Result<()> {
     let (_directory, paths) = initialized_home()?;
     let endpoint = paths.daemon_socket();
-    let name = pipe::name(&endpoint);
+    let name = pipe::name(&endpoint)?;
     let _untrusted = ServerOptions::new().create(&name)?;
     let err = pipe::connect(&endpoint).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err:?}");
