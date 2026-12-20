@@ -11,8 +11,11 @@ use hyper::header::{CACHE_CONTROL, HOST};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use platform::clock::{Deadline, Limit};
+#[cfg(windows)]
+use platform::windows::admin::UnixStream;
 use serde_json::{Deserializer, Value};
 use thiserror::Error;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 pub const MAX_RESPONSE_DETAIL_BYTES: usize = 4096;
