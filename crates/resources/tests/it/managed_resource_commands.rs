@@ -1,5 +1,6 @@
 use std::assert_matches;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -87,21 +88,29 @@ fn redis_repairs_reuses_and_updates_the_installed_release() -> Result<()> {
         &install_progress,
     )?;
 
-    assert_eq!(
-        fs::read_dir_paths(paths.downloads())?,
-        [paths.downloads().join("manifest.json")]
-    );
+    let cache = paths.downloads().join("manifest.json");
+    let current = current_path(&paths, "redis", "7.2");
+    assert_eq!(fs::read_dir_paths(paths.downloads())?, [cache.as_path()]);
+    let cached_manifest = fs::file_identity(&cache)?;
+    let pointer = pv_fs::symlink_metadata(&current)?.ino();
     let client = install_client
         .client
         .with_text(&manifest_with_artifacts(&[&first]));
     let reinstalled = commands.install(&adapter, TrackSelector::Latest, &client)?;
+    assert_eq!(client.text_requests(), [MANIFEST_URL, MANIFEST_URL]);
     assert_eq!(client.byte_request_count(), 1);
+    assert_eq!(fs::file_identity(&cache)?, cached_manifest);
+    assert_eq!(pv_fs::symlink_metadata(&current)?.ino(), pointer);
 
     let update_progress = RecordingDownloadProgress::default();
-    let client = client
-        .with_text(&manifest_with_artifacts(&[&first, &second]))
-        .with_bytes(&second.bytes);
+    let latest = manifest_with_artifacts(&[&first, &second]);
+    let client = client.with_text(&latest).with_bytes(&second.bytes);
     let updated = commands.update(&adapter, &client, &update_progress)?;
+    assert_eq!(fs::read_to_string(&cache)?, latest);
+    assert_eq!(
+        symlink_target(&current)?.as_deref(),
+        Some("releases/7.2.6-pv1")
+    );
     let listed_after_update = commands.list(Some(adapter.resource_name()))?;
     commands.uninstall(
         adapter.resource_name(),

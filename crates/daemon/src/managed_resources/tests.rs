@@ -2300,9 +2300,11 @@ async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> R
     let production = RuntimeCatalog::production()?;
     reconcile_project_env(&paths, &project.id, &production).await?;
     let database = Database::open(&paths)?;
+    let config = paths.resource_runtime_config("redis", REDIS_TRACK);
+    let original_file = state::fs::file_identity(&config)?.context("missing Redis config")?;
     let observed = (
         runtime_arguments(&paths, "redis", REDIS_TRACK)?,
-        state::fs::read_to_string(&paths.resource_runtime_config("redis", REDIS_TRACK))?,
+        state::fs::read_to_string(&config)?,
     );
     runtime_settings(tempdir.path(), &[(initial_port, "<redis_port>")]).bind(|| {
         assert_debug_snapshot!(
@@ -2340,6 +2342,7 @@ async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> R
 
     // Reconciliation updates the timestamp, but must reuse the ready prefix and its env.
     reconcile_project_env(&paths, &project.id, &production).await?;
+    assert_eq!(state::fs::file_identity(&config)?, Some(original_file));
     let (repeated, refreshed) = check_ready(initial_port)?;
     assert_eq!(repeated[0].id, original[0].id);
     assert_eq!(refreshed, context);
@@ -2352,6 +2355,7 @@ async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> R
 
     reconcile_project_env(&paths, &project.id, &catalog).await?;
     assert_ne!(initial_port, replacement_port);
+    assert_ne!(state::fs::read_to_string(&config)?, observed.1);
     check_ready(replacement_port)?;
     drop(redis_port_guard);
     write_project_config(&project, NO_RESOURCES)?;

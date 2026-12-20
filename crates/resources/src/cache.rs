@@ -69,11 +69,13 @@ impl ArtifactManifestCache {
             }
             Err(error) => return Err(error),
         };
-        write_atomically_with(&self.cache_path, |writer| {
-            writer
-                .write_all(json.as_bytes())
-                .map_err(|source| pv_fs::Error::new(&self.cache_path, source).into())
-        })?;
+        if !state::fs::sensitive_file_matches(&self.cache_path, &json) {
+            write_atomically_with(&self.cache_path, |writer| {
+                writer
+                    .write_all(json.as_bytes())
+                    .map_err(|source| pv_fs::Error::new(&self.cache_path, source).into())
+            })?;
+        }
 
         Ok(ArtifactManifestRefresh {
             manifest,

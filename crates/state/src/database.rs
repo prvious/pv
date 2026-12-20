@@ -1562,9 +1562,16 @@ impl Database {
 
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
-        let updated_at = timestamp()?;
-
         let mut removed = project_managed_resources_in_connection(&transaction, project_id)?;
+        // Avoid firing the usage-count triggers for every Project on every reconciliation.
+        if removed.len() == requirements.len()
+            && removed.iter().all(|track| requirements.contains(&track))
+        {
+            transaction.commit()?;
+            return Ok(Vec::new());
+        }
+
+        let updated_at = timestamp()?;
         removed.retain(|record| !desired_resources.contains(record.resource_name.as_str()));
         for requirement in requirements {
             let key = requirement.key();

@@ -6,7 +6,7 @@ use sqlx::MySqlConnection;
 use state::PvPaths;
 use tokio::process::Command as AsyncCommand;
 
-use super::{ManagedResourceRuntimeContext, RESOURCE_HOST, sql};
+use super::{ManagedResourceRuntimeContext, RESOURCE_HOST, sql, write_runtime_config};
 use crate::{DaemonError, ProcessSpec, Result};
 
 pub(super) const ZONEINFO: &str = "/usr/share/zoneinfo";
@@ -20,7 +20,7 @@ pub(super) fn build_process_spec(
     let run_dir = paths.run().join("resources");
     let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
     let init_file_path = run_dir.join(format!("mysql-{}.init.sql", context.track));
-    state::fs::write_sensitive_file(
+    write_runtime_config(
         &init_file_path,
         &format!(
             "ALTER USER '{}'@'localhost' IDENTIFIED BY '{}';\n",

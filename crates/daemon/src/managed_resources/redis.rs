@@ -5,6 +5,7 @@ use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use crate::managed_resources::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
+    write_runtime_config,
 };
 use crate::{ProcessSpec, ReadinessCheck, Result};
 
@@ -56,7 +57,7 @@ set-proc-title no
         let arguments = vec![config_path.as_str().to_string()];
 
         pv_fs::create_dir_all(&context.data_dir).map_err(|error| error.source)?;
-        state::fs::write_sensitive_file(&config_path, &config)?;
+        write_runtime_config(&config_path, &config)?;
 
         context.process_spec(paths, config_path, arguments)
     }

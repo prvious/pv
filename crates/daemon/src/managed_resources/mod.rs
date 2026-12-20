@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use platform::clock::{self, Limit};
 use platform::loopback_tcp_port_available;
@@ -110,7 +110,7 @@ impl ManagedResourceRuntimeContext {
         ]);
         config.extend(settings);
         let config_path = paths.resource_runtime_config(&self.resource_name, &self.track);
-        state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
+        write_runtime_config(&config_path, &serde_json::to_string_pretty(&config)?)?;
         self.process_spec(paths, config_path, arguments)
     }
 
@@ -133,6 +133,14 @@ impl ManagedResourceRuntimeContext {
             track: self.track.clone(),
         })
     }
+}
+
+// Every Project sharing a running track can prepare the same files in one reconciliation.
+fn write_runtime_config(path: &Utf8Path, content: &str) -> state::Result<()> {
+    if !state::fs::sensitive_file_matches(path, content) {
+        state::fs::write_sensitive_file(path, content)?;
+    }
+    Ok(())
 }
 
 #[async_trait]

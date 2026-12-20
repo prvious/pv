@@ -363,6 +363,30 @@ fn layout_creates_expected_directories_with_user_only_modes() -> Result<()> {
 }
 
 #[test]
+fn only_matching_private_files_can_be_reused() -> Result<()> {
+    let (_tempdir, paths) = initialized_home()?;
+    let path = paths.config().join("generated");
+    let alias = paths.config().join("alias");
+    state::fs::write_sensitive_file(&path, "one")?;
+    assert!(state::fs::sensitive_file_matches(&path, "one"));
+    assert!(!state::fs::sensitive_file_matches(&path, "two"));
+
+    state::fs::symlink_file(&path, &alias)?;
+    assert!(!state::fs::sensitive_file_matches(&alias, "one"));
+    state::fs::remove_file(&alias)?;
+    fs_err::hard_link(&path, &alias)?;
+    assert!(!state::fs::sensitive_file_matches(&path, "one"));
+    state::fs::remove_file(&alias)?;
+
+    pv_fs::set_mode(&path, 0o644)?;
+    assert!(!state::fs::sensitive_file_matches(&path, "one"));
+    pv_fs::set_mode(&path, 0o600)?;
+    pv_fs::set_mode(paths.config(), 0o755)?;
+    assert!(!state::fs::sensitive_file_matches(&path, "one"));
+    Ok(())
+}
+
+#[test]
 fn app_release_layout_activates_binaries_and_prunes_only_obsolete_releases() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let releases = || -> Result<Vec<String>> {
@@ -1031,6 +1055,13 @@ fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
         database.project_managed_resources(&acme.id)?,
         database.managed_resource_tracks()?,
     );
+
+    // Reordering declarations during a save doesn't change demand or usage counts.
+    let changes = query_i64(&database, "SELECT total_changes()")?;
+    let removed =
+        database.replace_project_managed_resources(&acme.id, after_initial.0.iter().rev())?;
+    assert!(removed.is_empty());
+    assert_eq!(query_i64(&database, "SELECT total_changes()")?, changes);
 
     database.replace_project_managed_resources(&acme.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.unlink_project(&other.id)?;

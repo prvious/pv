@@ -11,7 +11,7 @@ use tokio::process::Command as AsyncCommand;
 use crate::jobs::ForegroundJobProgress;
 use crate::managed_resources::sql;
 use crate::managed_resources::{
-    ManagedResourceRuntimeContext, RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT,
+    ManagedResourceRuntimeContext, RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT, write_runtime_config,
 };
 use crate::{DaemonError, ProcessSpec, Result};
 
@@ -163,8 +163,8 @@ pub(super) fn prepare_runtime(
     ensure_postgres_user_config(paths, &context.track)?;
     initialize_data_dir_if_missing(paths, context)?;
     let config = postgres_config(paths, context);
-    state::fs::write_sensitive_file(&context.data_dir.join("postgresql.conf"), &config)?;
-    state::fs::write_sensitive_file(
+    write_runtime_config(&context.data_dir.join("postgresql.conf"), &config)?;
+    write_runtime_config(
         &paths.resource_runtime_config(&context.resource_name, &context.track),
         &config,
     )?;
