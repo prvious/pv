@@ -67,9 +67,56 @@ fn incomplete_block() -> io::Error {
     )
 }
 
+#[derive(Default)]
+enum Encoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+}
+
+fn read_profile(path: &Utf8Path) -> io::Result<(Option<String>, Encoding)> {
+    let Some(bytes) = pv_fs::optional(pv_fs::read_bytes(path)).map_err(path_io_error)? else {
+        return Ok((None, Encoding::Utf8));
+    };
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported shell profile encoding at {path}"),
+        )
+    };
+    let (text, encoding) = if let Some(body) = bytes.strip_prefix(b"\xff\xfe") {
+        let (pairs, tail) = body.as_chunks::<2>();
+        if !tail.is_empty() {
+            return Err(invalid());
+        }
+        let units = pairs
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<Vec<_>>();
+        (
+            String::from_utf16(&units).map_err(|_| invalid())?,
+            Encoding::Utf16Le,
+        )
+    } else if let Some(body) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        (
+            str::from_utf8(body).map_err(|_| invalid())?.to_owned(),
+            Encoding::Utf8Bom,
+        )
+    } else {
+        (
+            String::from_utf8(bytes).map_err(|_| invalid())?,
+            Encoding::Utf8,
+        )
+    };
+    Ok((Some(text), encoding))
+}
+
 fn write_profile(
     path: &Utf8Path,
     previous: Option<&str>,
+    encoding: Encoding,
     next: &str,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<()> {
@@ -85,7 +132,18 @@ fn write_profile(
     if let Some(parent) = path.parent() {
         pv_fs::create_dir_all(parent).map_err(path_io_error)?;
     }
-    pv_fs::write_project_file(path, next, 0o600).map_err(path_io_error)?;
+    match encoding {
+        Encoding::Utf8 => pv_fs::write_project_file(path, next, 0o600),
+        Encoding::Utf8Bom => pv_fs::write_project_file(path, &format!("\u{feff}{next}"), 0o600),
+        Encoding::Utf16Le => {
+            let bytes = std::iter::once(0xfeff)
+                .chain(next.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            pv_fs::replace_preserving_access(path, &bytes)
+        }
+    }
+    .map_err(path_io_error)?;
     context
         .out
         .flow_step(Mark::Done, Line::field("Updated shell profile: ", path))?;
@@ -101,11 +159,9 @@ pub(super) fn edit_shell_integration(
     let mut integration = Integration::read(paths)?;
     let Some(args) = setup else {
         for profile in integration.profiles {
-            if let Some(original) =
-                pv_fs::read_optional_to_string(&profile.path).map_err(path_io_error)?
-            {
+            if let (Some(original), encoding) = read_profile(&profile.path)? {
                 let next = profile_content(&original, None)?;
-                write_profile(&profile.path, Some(&original), &next, context)?;
+                write_profile(&profile.path, Some(&original), encoding, &next, context)?;
             }
         }
         if integration.added_path {
@@ -121,8 +177,16 @@ pub(super) fn edit_shell_integration(
         context.out.follow_up(r#"Git Bash session only: eval "$("$(cygpath -u "$USERPROFILE")/.pv/bin/current/pv.exe" env --shell bash)""#)?;
         return Ok(());
     }
-    let profile = shell::discover(args.shell.map(Shell::name))?;
-    let original = pv_fs::read_optional_to_string(&profile.path).map_err(path_io_error)?;
+    let mut profile = shell::discover(args.shell.map(Shell::name))?;
+    let blocked = profile
+        .policy
+        .take()
+        .filter(|policy| matches!(policy.as_str(), "Restricted" | "AllSigned"));
+    if let Some(policy) = &blocked {
+        context.out.follow_up(format!("The {policy} execution policy prevents automatic PV activation. PV leaves this policy unchanged."))?;
+        context.out.follow_up(r#"Activate in this session with & "$env:USERPROFILE\.pv\bin\current\pv.exe" env --shell powershell | Out-String | Invoke-Expression"#)?;
+    }
+    let (original, encoding) = read_profile(&profile.path)?;
     let next = profile_content(original.as_deref().unwrap_or_default(), Some(&profile))?;
     let position = shell::path_position(&directory)?;
     if original.as_deref() == Some(&next)
@@ -163,10 +227,13 @@ pub(super) fn edit_shell_integration(
         .retain(|previous| previous.path != profile.path);
     integration.profiles.push(profile.clone());
     integration.save(paths)?;
-    write_profile(&profile.path, original.as_deref(), &next, context)?;
+    write_profile(&profile.path, original.as_deref(), encoding, &next, context)?;
     shell::update_path(&directory, true)?;
-    context
-        .out
-        .flow_step(Mark::Success, "User PATH configured. Open a new terminal.")?;
+    let message = if blocked.is_some() {
+        "User PATH configured. Activate PV manually in PowerShell."
+    } else {
+        "User PATH configured. Open a new terminal."
+    };
+    context.out.flow_step(Mark::Success, message)?;
     Ok(())
 }

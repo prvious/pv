@@ -245,12 +245,18 @@ pub fn write_project_file(path: &Utf8Path, content: &str, new_mode: u32) -> Resu
         if !path_entry_exists(path)? {
             return write_with_mode(path, content, new_mode);
         }
-        replace_atomically(path, |file| {
-            windows::copy_access(path, file.path())?;
-            file.write_all(content.as_bytes())
-                .map_err(|source| Error::new(file.path(), source))
-        })
+        replace_preserving_access(path, content.as_bytes())
     }
+}
+
+/// Replace an existing file while retaining its Windows access rules.
+#[cfg(windows)]
+pub fn replace_preserving_access(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
+    replace_atomically(path, |file| {
+        windows::copy_access(path, file.path())?;
+        file.write_all(bytes)
+            .map_err(|source| Error::new(file.path(), source))
+    })
 }
 
 pub fn write_with_mode(path: &Utf8Path, content: &str, mode: u32) -> Result<()> {

@@ -72,7 +72,7 @@ pub async fn capture_environment(
         // Let MSYS translate PATH when crossing back to a native executable.
         // Use the same UTF-8 serialization as a PowerShell login, without
         // loading an additional PowerShell profile.
-        command.args(["--login", "-c", r#"exec "$PV_CAPTURE_PS" -NoLogo -NoProfile -NonInteractive -EncodedCommand "$PV_CAPTURE_SCRIPT""#])
+        command.args(["--login", "-i", "-c", r#"cd -- "$(cygpath -u "$PV_HOOK_PROJECT")" && exec "$(cygpath -u "$PV_CAPTURE_PS")" -NoLogo -NoProfile -NonInteractive -EncodedCommand "$PV_CAPTURE_SCRIPT""#])
             .env("PV_CAPTURE_PS", powershell()?)
             .env("PV_CAPTURE_SCRIPT", encoded(CAPTURE));
     } else {

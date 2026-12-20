@@ -16,6 +16,8 @@ pub struct Profile {
     pub executable: Utf8PathBuf,
     pub path: Utf8PathBuf,
     pub shell: String,
+    #[serde(skip_serializing)]
+    pub policy: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
