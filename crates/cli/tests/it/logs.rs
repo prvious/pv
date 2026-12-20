@@ -145,6 +145,34 @@ fn logs_gateway_moves_from_combined_fallback_to_split_logs() -> anyhow::Result<(
 }
 
 #[test]
+fn logs_tail_handles_split_characters_and_stops_at_the_last_needed_archive() -> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = cli_home()?;
+    let logs = paths.logs();
+    // Reading this older archive would fail. All requested lines are available without it.
+    state::fs::ensure_user_dir(&logs.join("daemon.log.1"))?;
+    let long = "雪".repeat(24_000);
+    write_fixture(&logs.join("daemon.log.2"), &format!("older\n{long}\r\n\n"))?;
+    write_fixture(&logs.join("daemon.log"), "active\r\nlast")?;
+    for (count, expected) in [
+        ("0", String::new()),
+        ("1", "daemon | last\n".to_owned()),
+        (
+            "3",
+            "daemon | \ndaemon | active\ndaemon | last\n".to_owned(),
+        ),
+        (
+            "4",
+            format!("daemon | {long}\ndaemon | \ndaemon | active\ndaemon | last\n"),
+        ),
+    ] {
+        let output = run_pv(&["logs", "-n", count], &environment)?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+        assert_eq!(output.stdout, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn logs_gateway_tails_plain_rotated_access_and_error_logs() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = cli_home()?;
     let gateway_logs = paths.logs().join("gateway");
