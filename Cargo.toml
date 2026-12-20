@@ -125,12 +125,18 @@ insta = { workspace = true }
 platform = { path = "crates/platform", features = ["test-support"] }
 portable-pty = { workspace = true }
 protocol = { path = "crates/protocol" }
-pv-fake = { path = "crates/pv-fake" }
 resources = { path = "crates/resources", features = ["test-support"] }
 serde_json = { workspace = true }
 state = { path = "crates/state", features = ["test-support"] }
 tokio = { workspace = true }
 vt100 = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+pv-fake = { path = "crates/pv-fake" }
+
+[[test]]
+name = "windows"
+path = "it/windows.rs"
 
 [[test]]
 name = "cli"

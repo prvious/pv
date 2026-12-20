@@ -66,6 +66,10 @@ impl DoctorReport {
                 layout_check(&paths),
                 database_check(&paths, database),
                 privileged_helper_check(environment, &paths),
+                #[cfg(windows)]
+                launcher_check(environment, &paths, "php"),
+                #[cfg(windows)]
+                launcher_check(environment, &paths, "composer"),
             ],
         };
         let dns = dns_check(environment, database)?;
@@ -390,6 +394,39 @@ fn database_check(paths: &PvPaths, database: Option<&Database>) -> DoctorCheck {
         Err(error) => DoctorCheck::fail("Database", "pv.db could not be inspected", "pv setup")
             .with_detail(error.to_string()),
     }
+}
+
+#[cfg(windows)]
+fn launcher_check(
+    environment: &dyn Environment,
+    paths: &PvPaths,
+    name: &'static str,
+) -> DoctorCheck {
+    let expected = paths
+        .active_pv_binary()
+        .with_file_name(format!("{name}.exe"));
+    let path = environment.var_os("PATH").unwrap_or_default();
+    let resolved = std::env::split_paths(&path)
+        .flat_map(|directory| {
+            ["com", "exe", "bat", "cmd"]
+                .map(|extension| directory.join(format!("{name}.{extension}")))
+        })
+        .find(|file| file.is_file());
+    if let Some(file) = &resolved
+        && let (Ok(active), Ok(found)) = (expected.canonicalize(), file.canonicalize())
+        && active == found
+    {
+        return DoctorCheck::pass(name, format!("PV launcher resolves to {expected}"));
+    }
+    let found = resolved.map_or_else(
+        || "absent from PATH".to_owned(),
+        |path| path.display().to_string(),
+    );
+    DoctorCheck::warn(
+        name,
+        format!("{found}. Run {expected} or activate PV in this terminal."),
+        Some("pv setup"),
+    )
 }
 
 fn daemon_registration_check(state: &DaemonRegistrationFileState) -> DoctorCheck {

@@ -225,6 +225,49 @@ async fn client_rejects_a_pipe_with_default_permissions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn git_bash_activates_interactive_directory_hooks_before_capture() -> Result<()> {
+    let (_directory, paths) = initialized_home()?;
+    let project = paths.home().join("Client Café");
+    fs_err::create_dir(&project)?;
+    fs_err::write(
+        paths.home().join(".bash_profile"),
+        r#"
+[[ $- == *i* ]] || return
+cd() { builtin cd "$@" && export PROJECT_AT_CAPTURE="$(basename "$PWD")"; }
+"#,
+    )?;
+    let bash =
+        tokio::task::spawn_blocking(|| platform::windows::shell::discover(Some("bash"))).await??;
+    let shutdown = CancellationToken::new();
+    let environment = capture_environment(
+        bash.executable.as_std_path(),
+        paths.home(),
+        &project,
+        &shutdown,
+    )
+    .await?;
+    run_commands(
+        &HookCommandContext {
+            paths: &paths,
+            project_path: &project,
+            source_path: None,
+            environment: &environment,
+            output: HookOutput::Terminal,
+        },
+        "setup",
+        &["[IO.File]::WriteAllText((Join-Path $PWD 'captured'), $env:PROJECT_AT_CAPTURE)".into()],
+        &shutdown,
+        |_| Ok(()),
+    )
+    .await?;
+    assert_eq!(
+        fs_err::read_to_string(project.join("captured"))?,
+        "Client Café"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn powershell_runs_multiline_steps_in_fresh_processes_and_stops_on_failure() -> Result<()> {
     let (_directory, paths) = initialized_home()?;
     let project = paths.home().join("Client Café");

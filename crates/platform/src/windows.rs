@@ -6,6 +6,7 @@ pub(crate) mod process;
 pub mod registration;
 pub mod resolver;
 pub(crate) mod roots;
+pub mod shell;
 pub(crate) mod system;
 
 use std::ffi::OsString;

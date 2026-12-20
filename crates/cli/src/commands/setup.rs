@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::borrow::Cow;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,12 +17,19 @@ use crate::args::{SetupArgs, UninstallArgs};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metadata_path};
-use crate::output::{CommandContext, Line, Mark, Output, Tone};
+#[cfg(unix)]
+use crate::output::Output;
+use crate::output::{CommandContext, Line, Mark, Tone};
 use crate::progress::{DownloadProgressRenderer, step_spinner};
 use crate::prompt;
+#[cfg(unix)]
 use crate::shell::Shell;
+#[cfg(windows)]
+mod windows;
 #[cfg(unix)]
 use crate::shell::shell_quote;
+#[cfg(windows)]
+use windows::edit_shell_integration;
 
 const PV_ENV_START: &str = "# >>> PV ENV";
 const PV_ENV_END: &str = "# <<< PV ENV";
@@ -605,6 +613,7 @@ fn initialize_installed_php_default(
     Ok(selected.is_some())
 }
 
+#[cfg(unix)]
 fn edit_shell_integration(
     setup: Option<&SetupArgs>,
     paths: &PvPaths,
@@ -789,6 +798,7 @@ fn prune_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> ExecuteResu
     Ok(())
 }
 
+#[cfg(unix)]
 fn shell_profile_path(home: &Utf8Path, shell: Shell) -> Utf8PathBuf {
     match shell {
         Shell::Bash if cfg!(target_os = "linux") => home.join(".bashrc"),
@@ -799,6 +809,7 @@ fn shell_profile_path(home: &Utf8Path, shell: Shell) -> Utf8PathBuf {
     }
 }
 
+#[cfg(unix)]
 fn shell_profile_block(shell: Shell) -> String {
     let shell_name = shell.name();
     // Bash 3.2 with errexit can exit on an unreadable file even inside "if ! .".
@@ -834,6 +845,7 @@ end
     }
 }
 
+#[cfg(unix)]
 fn write_manual_shell_integration(output: &mut Output<'_>, shell: Option<Shell>) -> io::Result<()> {
     if output.surface.decorated {
         let command = |shell| match shell {
@@ -862,6 +874,7 @@ fn write_manual_shell_integration(output: &mut Output<'_>, shell: Option<Shell>)
 }
 
 // Borrow the original bytes if no block exists. A partial block cannot be edited safely.
+#[cfg(unix)]
 fn remove_pv_env_block(content: &str) -> Option<Cow<'_, str>> {
     if !content.contains(PV_ENV_START) {
         return Some(Cow::Borrowed(content));

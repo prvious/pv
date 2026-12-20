@@ -211,6 +211,14 @@ pub(crate) struct SetupArgs {
 
     #[arg(long, help = "Skip shell profile integration")]
     pub(crate) no_path: bool,
+
+    #[cfg(windows)]
+    #[arg(
+        long,
+        value_enum,
+        help = "Shell profile and environment for approved hooks"
+    )]
+    pub(crate) shell: Option<Shell>,
 }
 
 #[derive(Debug, clap::Args)]
