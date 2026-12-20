@@ -4,6 +4,7 @@ expression: session.screen()
 ---
 ⚠  Hook commands not approved for
    <tempdir>/acme
+   Shell: /bin/sh
    prepare  touch prepared
 ◆  Run them and remember the approval?
 │  ○ Yes / ● No

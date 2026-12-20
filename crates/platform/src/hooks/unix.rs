@@ -243,7 +243,7 @@ pub async fn run_commands(
             return Err(HookError::Interrupted);
         }
         let announcement = format!("Running {phase}: {script}");
-        let mut command = Command::new("/bin/sh");
+        let mut command = Command::new(state::HOOK_SHELL);
         command
             .args(["-c", script])
             .current_dir(context.project_path)

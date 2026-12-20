@@ -554,6 +554,11 @@ async fn execute(paths: &PvPaths, run: &HookRun) -> std::result::Result<(), Hook
         &run.cancellation,
     )
     .await?;
+    let commands: Vec<_> = if run.project_id.is_some() {
+        run.hooks.setup().cloned().collect()
+    } else {
+        run.hooks.prepare().cloned().collect()
+    };
     hooks::run_commands(
         &HookCommandContext {
             paths,
@@ -563,11 +568,7 @@ async fn execute(paths: &PvPaths, run: &HookRun) -> std::result::Result<(), Hook
             output: HookOutput::Log(&run.log),
         },
         run.phase(),
-        if run.project_id.is_some() {
-            &run.hooks.setup
-        } else {
-            &run.hooks.prepare
-        },
+        &commands,
         &run.cancellation,
         |_announcement| Ok(()),
     )

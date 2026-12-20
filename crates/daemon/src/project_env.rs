@@ -336,7 +336,11 @@ async fn reconcile_project(
             config_path: config_file.path,
             mode: config.project_mode(),
             proxy_port: config.active_proxy_port(),
-            setup_hook_log: (!config.hooks.setup.is_empty())
+            setup_hook_log: config
+                .hooks
+                .setup()
+                .next()
+                .is_some()
                 .then(|| paths.project_hook_log(project_id)),
             php_runtime: php_runtime.map(|runtime| runtime.selection),
             env_status: if has_warnings {

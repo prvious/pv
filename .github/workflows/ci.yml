@@ -18,7 +18,7 @@ env:
 
 jobs:
   windows:
-    name: Windows state and resource installation
+    name: Windows state, resources and Projects
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -28,6 +28,7 @@ jobs:
       - run: cargo test --locked -p pv-fs
       - run: cargo test --locked -p state --lib --test windows
       - run: cargo test --locked -p resources --lib --test windows
+      - run: cargo test --locked -p config --lib --test windows --test hooks
       - run: cargo clippy --locked -p pv-fs --all-targets -- -D warnings
       - run: cargo clippy --locked -p state --lib --test windows -- -D warnings
       - run: cargo clippy --locked -p resources --lib --test windows -- -D warnings

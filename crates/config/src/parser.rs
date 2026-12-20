@@ -5,6 +5,7 @@ use resources::{ResourceAllocationKind, ResourceDescriptor, TrackSelector, regis
 use yaml_serde::{Mapping, Value};
 
 use crate::env::{EnvPart, TLS_PLACEHOLDERS, env_parts, is_env_key};
+use crate::model::{HookStep, HookTargets};
 use crate::{
     AllocationConfig, ConfigError, PhpConfig, ProjectConfig, ProjectHooks, ResourceConfig, Result,
 };
@@ -104,9 +105,51 @@ fn parse_hooks(value: Value) -> Result<ProjectHooks> {
             "setup" => &mut hooks.setup,
             _ => return Err(ConfigError::UnknownHookKey { key }),
         };
-        *commands = string_sequence(&format!("hooks.{key}"), value)?;
+        let field = format!("hooks.{key}");
+        let Value::Sequence(items) = value else {
+            return Err(invalid_type(&field, "a sequence", &value));
+        };
+        for item in items {
+            commands.push(hook_step(&field, item)?);
+        }
     }
     Ok(hooks)
+}
+
+fn hook_step(field: &str, value: Value) -> Result<HookStep> {
+    let Value::Mapping(mut fields) = value else {
+        return non_empty_string(field, value).map(HookStep::Shared);
+    };
+    if fields.len() != 2 || !fields.contains_key("os") || !fields.contains_key("run") {
+        return Err(invalid_type(
+            field,
+            "a string or a mapping with only os and run",
+            &Value::Mapping(fields),
+        ));
+    }
+    let target = fields.remove("os").expect("checked os key");
+    let run = non_empty_string(
+        &format!("{field}.run"),
+        fields.remove("run").expect("checked run key"),
+    )?;
+    let os_field = format!("{field}.os");
+    let validate = |value| {
+        let name = non_empty_string(&os_field, value)?;
+        match name.as_str() {
+            "windows" | "linux" | "macos" => Ok(name),
+            _ => Err(ConfigError::InvalidHookOs { name }),
+        }
+    };
+    let os = match target {
+        Value::Sequence(items) if items.is_empty() => {
+            return Err(ConfigError::EmptyField { field: os_field });
+        }
+        Value::Sequence(items) => {
+            HookTargets::Many(items.into_iter().map(validate).collect::<Result<_>>()?)
+        }
+        name => HookTargets::One(validate(name)?),
+    };
+    Ok(HookStep::Scoped { os, run })
 }
 
 fn parse_resource_config(descriptor: &ResourceDescriptor, value: Value) -> Result<ResourceConfig> {

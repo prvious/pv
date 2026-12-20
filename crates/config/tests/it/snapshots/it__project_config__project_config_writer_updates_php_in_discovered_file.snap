@@ -31,7 +31,9 @@ expression: "(updated.path.file_name(), updated.exists, updated.config,)"
         hooks: ProjectHooks {
             prepare: [],
             setup: [
-                "php artisan migrate",
+                Shared(
+                    "php artisan migrate",
+                ),
             ],
         },
         resources: {

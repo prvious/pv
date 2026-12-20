@@ -3,6 +3,7 @@ source: it/terminal.rs
 expression: session.screen()
 ---
 ⚠  Hook commands not approved for <tempdir>/acme
+   Shell: /bin/sh
    setup    touch edited
 ◆  Remember the approval without running hooks?
 │  ○ Yes / ● No

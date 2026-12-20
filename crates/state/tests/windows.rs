@@ -7,6 +7,29 @@ use state::{
 };
 
 #[test]
+fn powershell_needs_fresh_approval_for_a_command_approved_in_sh() -> Result<()> {
+    let (_temp, paths) = initialized_home()?;
+    let mut database = Database::open(&paths)?;
+    let commands = ["echo $HOME".to_owned()];
+    state::testing::execute(
+        &mut database,
+        "INSERT INTO hook_approvals(folder, command, approved_at) VALUES (?1, ?2, 'previous')",
+        [paths.home().as_str(), &commands[0]],
+    )?;
+    assert_eq!(
+        database.unapproved_hook_commands(paths.home(), &commands)?,
+        commands
+    );
+    database.approve_hook_commands(paths.home(), &commands)?;
+    assert!(
+        database
+            .unapproved_hook_commands(paths.home(), &commands)?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
 fn database_and_logs_are_private_and_reject_extra_links() -> Result<()> {
     let (_temp, paths) = initialized_home()?;
     let db = Database::open(&paths)?;

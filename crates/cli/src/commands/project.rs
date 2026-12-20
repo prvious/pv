@@ -82,9 +82,15 @@ pub(crate) fn link(
     drop(database);
     let mut hook_run =
         LinkHookRun::new(&paths, &project_path, source_path, runtime_lifecycle_lock)?;
-    let prepare = hooks_enabled && !hooks.prepare.is_empty();
-    let setup = hooks_enabled && !hooks.setup.is_empty();
-    if prepare && let Err(error) = hook_run.run("prepare", &hooks.prepare, context)? {
+    let prepare = hooks_enabled && hooks.prepare().next().is_some();
+    let setup = hooks_enabled && hooks.setup().next().is_some();
+    if prepare
+        && let Err(error) = hook_run.run(
+            "prepare",
+            &hooks.prepare().cloned().collect::<Vec<_>>(),
+            context,
+        )?
+    {
         return match &existing {
             Some(project) => project_hooks::finish_run(&paths, project, Err(error), false),
             None => Err(error),
@@ -154,7 +160,11 @@ pub(crate) fn link(
         Err(error) => Err(error),
         Ok(Some(job_id)) if setup => match hook_run.wait_for_reconciliation(&job_id, context) {
             Err(error) => Err(error),
-            Ok(()) => hook_run.run("setup", &hooks.setup, context)?,
+            Ok(()) => hook_run.run(
+                "setup",
+                &hooks.setup().cloned().collect::<Vec<_>>(),
+                context,
+            )?,
         },
         Ok(_) => {
             if setup_skipped {
@@ -221,8 +231,9 @@ fn approve_hooks(
         Mark::Warning,
         Line::field("Hook commands not approved for ", visible(folder.as_str())),
     )?;
+    output.detail(Line::field("Shell: ", state::HOOK_SHELL))?;
     for command in &unapproved {
-        let phase = if hooks.prepare.contains(command) {
+        let phase = if hooks.prepare().any(|item| item == command) {
             "prepare"
         } else {
             "setup"

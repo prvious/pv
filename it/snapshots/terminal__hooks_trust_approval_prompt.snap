@@ -3,6 +3,7 @@ source: it/terminal.rs
 expression: session.screen()
 ---
 ⚠  Hook commands not approved for <tempdir>/acme
+   Shell: /bin/sh
    prepare  touch prepared
    setup    touch set-up # \u{1b}[2K\u{d}hidden
 ◆  Remember the approval without running hooks?

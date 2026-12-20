@@ -590,7 +590,7 @@ fn apply_change(
                 crate::hooks::hooks_approved(database, path, &config_file.config.hooks)?;
             // Prepare can replace the copied env file. Defer linking until the hook finishes
             // so it cannot erase the managed block written by reconciliation.
-            let prepare = hooks.filter(|_| !config_file.config.hooks.prepare.is_empty());
+            let prepare = hooks.filter(|_| config_file.config.hooks.prepare().next().is_some());
             if let Some(hooks) = prepare
                 && hooks_approved
                 && !hooks.is_prepared(source_project_id, worktree_id)

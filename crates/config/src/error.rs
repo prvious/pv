@@ -58,6 +58,9 @@ pub enum ConfigError {
     #[error("unknown Project config key `hooks.{key}`")]
     UnknownHookKey { key: String },
 
+    #[error("unknown hook OS `{name}`, expected windows, macos or linux")]
+    InvalidHookOs { name: String },
+
     #[error("unknown Project config key `{key}` under resource `{resource}`")]
     UnknownResourceKey { resource: String, key: String },
 
