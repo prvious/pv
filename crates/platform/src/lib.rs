@@ -20,16 +20,13 @@ pub mod hooks;
 mod linux_host;
 #[cfg(unix)]
 mod low_port;
-#[cfg(unix)]
 mod managed_file;
 mod port;
 #[cfg(unix)]
 mod process;
-#[cfg(unix)]
 mod resolver;
 #[cfg(target_os = "linux")]
 mod systemd;
-#[cfg(unix)]
 mod trust;
 #[cfg(target_os = "linux")]
 mod unprivileged_ports;
@@ -83,12 +80,13 @@ pub use process::{
     inspect_process_identity, inspect_process_start_identity, process_group_has_live_members,
     process_is_zombie,
 };
+#[cfg(unix)]
+pub use resolver::DNS_LISTEN_ADDRESS;
 #[cfg(target_os = "macos")]
 pub use resolver::inspect_resolver_file;
-#[cfg(unix)]
 pub use resolver::{
-    DNS_LISTEN_ADDRESS, ResolverConfig, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
-    apply_system_resolver, inspect_system_resolver, remove_system_resolver,
+    ResolverConfig, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH, apply_system_resolver,
+    inspect_system_resolver, remove_system_resolver,
 };
 #[cfg(target_os = "linux")]
 pub use resolver::{start_resolver_link, stop_resolver_link};
@@ -102,7 +100,6 @@ pub use trust::openssl::{
     OPENSSL_CA_DIRECTORY, openssl_ca_fingerprints, openssl_ca_is_installed,
     openssl_ca_is_installed_with_hash, openssl_ca_subject_hash, remove_openssl_ca_files,
 };
-#[cfg(unix)]
 pub use trust::{
     KeychainCertificate, KeychainTrustResult, TrustDomainState, inspect_system_ca_trust,
     trust_system_ca, trusted_pv_ca_fingerprints, untrust_system_ca,
@@ -117,10 +114,17 @@ pub use unprivileged_ports::{
     UNPRIVILEGED_PORTS_PATH, UnprivilegedPortsState, inspect_unprivileged_ports,
 };
 #[cfg(windows)]
+pub use windows::helper::{
+    HELPER_PROTOCOL_VERSION, PRIVILEGED_HELPER_VERSION, PrivilegedHelperClient,
+    PrivilegedHelperStatus,
+};
+#[cfg(windows)]
 pub use windows::process::{
     BootSessionId, ProcessIdentity, ProcessStartIdentity, current_boot_session_id,
     inspect_process_identity, inspect_process_start_identity,
 };
+#[cfg(windows)]
+pub use windows::roots::trusted_ca_certificates;
 
 /// Build a runtime for a synchronous caller that drives its own I/O and timers.
 pub fn current_thread_runtime() -> io::Result<Runtime> {

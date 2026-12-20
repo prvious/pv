@@ -2,6 +2,7 @@
 use clap::{Parser, Subcommand};
 #[cfg(target_os = "linux")]
 use platform::run_privileged_helper_lifecycle;
+#[cfg(unix)]
 use platform::serve_privileged_helper;
 #[cfg(target_os = "linux")]
 use platform::{start_resolver_link, stop_resolver_link};
@@ -60,5 +61,14 @@ fn main() -> anyhow::Result<()> {
         }
         None => serve_privileged_helper()?,
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    let owner = std::env::args()
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("missing PV helper owner SID"))?;
+    platform::windows::helper::serve(owner)?;
     Ok(())
 }

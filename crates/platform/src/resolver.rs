@@ -1,6 +1,7 @@
+#[cfg(unix)]
 use std::net::Ipv4Addr;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,9 @@ pub use linux::{start_resolver_link, stop_resolver_link};
 pub const SYSTEM_RESOLVER_TEST_PATH: &str = "/etc/systemd/system/pv-dns.service";
 #[cfg(target_os = "macos")]
 pub const SYSTEM_RESOLVER_TEST_PATH: &str = "/etc/resolver/test";
+#[cfg(windows)]
+pub const SYSTEM_RESOLVER_TEST_PATH: &str = "NRPT/.test";
+#[cfg(unix)]
 const PV_MARKER: &str = "# Managed by PV";
 /// Fixed DNS listener address; DNS A answers remain `127.0.0.1` on every platform.
 #[cfg(target_os = "linux")]
@@ -40,7 +44,7 @@ pub struct ResolverConfig {
 managed_file_state! {
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
     ResolverFileState(port, expected_port, actual_port): u16,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", all(test, unix)))]
     inspect_resolver_file(ResolverConfig, PV_MARKER, |config: ResolverConfig| config.port)
 }
 
@@ -49,6 +53,7 @@ impl ResolverConfig {
         Self { port }
     }
 
+    #[cfg(unix)]
     pub fn render(&self) -> String {
         format!(
             "{PV_MARKER}\nnameserver {}\nport {}\n",
@@ -57,6 +62,7 @@ impl ResolverConfig {
         )
     }
 
+    #[cfg(unix)]
     pub fn parse(content: &str) -> Option<Self> {
         let mut port = None;
         let mut has_nameserver = false;
@@ -96,6 +102,8 @@ impl ResolverConfig {
 /// The system's `.test` resolver configuration: `/etc/resolver/test` on macOS; `pv-dns.service` and
 /// the `pv0` link on Linux. Reading it needs no privileges.
 pub fn inspect_system_resolver(expected: Option<&ResolverConfig>) -> ResolverFileState {
+    #[cfg(windows)]
+    return crate::windows::resolver::inspect(expected);
     #[cfg(target_os = "linux")]
     return linux::inspect(expected);
     #[cfg(target_os = "macos")]
@@ -104,6 +112,9 @@ pub fn inspect_system_resolver(expected: Option<&ResolverConfig>) -> ResolverFil
 
 /// Points the system's `.test` lookups at PV's resolver on `port`, through the helper.
 pub fn apply_system_resolver(port: u16) -> Result<()> {
+    #[cfg(windows)]
+    return crate::windows::resolver::apply(port);
+    #[cfg(unix)]
     crate::PrivilegedHelperClient.apply_dns(&ResolverConfig::new(port))
 }
 
@@ -167,7 +178,7 @@ pub(crate) fn remove_resolver_config_privileged() -> Result<()> {
     run_system_command("/bin/rm", &["-f", SYSTEM_RESOLVER_TEST_PATH])
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use camino_tempfile::tempdir;
 

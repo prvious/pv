@@ -183,3 +183,27 @@ even a stateless service. The next experiment should kill a real monitor
 with a launcher and a separate server, then look for a durable completion
 signal that survives both monitor and daemon loss without keeping a second
 job handle open. A broken pipe and the launcher's exit status are insufficient.
+
+### DNS setup depends on the daemon
+
+The Unix order of operations does not transfer. On Windows a DNS rule names
+an address, and the daemon can only choose one after it has bound both
+transports. A successful UDP bind alone tells us nothing about TCP on that
+address. Let the daemon choose first. A second allocator in setup could
+publish a different answer.
+
+The temporary-home run resolved the same Project over UDP and TCP. That
+exercises neither the policy engine nor the resolver selected by a VPN.
+The installing account could read both local and effective NRPT policy on
+this machine, so diagnostics can still report conflicts with a dead helper.
+Both lists were empty. Try a managed machine with a conflicting policy
+before drawing conclusions about repair.
+
+### Keep elevation out of routine diagnostics
+
+Reading machine roots and identifying the calling account worked without
+installing a service. Malformed certificate data and out-of-range resolver
+addresses failed before any privileged operation. The missing experiment
+is an installation approved by a different administrator, followed by a
+second user's attempt to use or replace the service. A test with the same
+account on both sides of the elevation prompt would miss an ownership bug.

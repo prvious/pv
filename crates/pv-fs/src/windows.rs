@@ -17,7 +17,8 @@ use windows_sys::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetSecurityInfo,
+    ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
+    SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
@@ -368,6 +369,25 @@ type SidBuffer = [usize;
 type AclBuffer =
     [u32; (size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize)
         .div_ceil(4)];
+
+pub fn current_user_sid() -> io::Result<String> {
+    let identity = Identity::current()?;
+    let mut pointer = null_mut();
+    // SAFETY: The token owns a valid SID. On success Windows returns a
+    // null-terminated SID string allocated with LocalAlloc.
+    unsafe {
+        if ConvertSidToStringSidW(identity.user(), &mut pointer) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut length = 0;
+        while *pointer.add(length) != 0 {
+            length += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length));
+        LocalFree(pointer.cast());
+        Ok(text)
+    }
+}
 
 struct Identity {
     account: Box<SidBuffer>,

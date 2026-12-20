@@ -2,6 +2,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
+use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ClientOptions;
@@ -10,6 +11,12 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
 use super::pipe;
+use crate::ca::certificate_der_from_pem;
+use crate::{PlatformError, current_thread_runtime};
+mod service;
+pub use service::serve;
+pub const HELPER_PROTOCOL_VERSION: u32 = 5;
+pub const PRIVILEGED_HELPER_VERSION: &str = "5.0.0";
 use crate::clock::{self, Limit};
 
 pub const SERVICE_NAME: &str = "PVHelper";
@@ -20,12 +27,64 @@ const MAX_MESSAGE: usize = 16 * 1024;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", deny_unknown_fields)]
 enum Request {
+    Status,
     EnsureDns { address: Ipv4Addr },
+    RemoveDns,
+    Trust { der: String, fingerprint: String },
+    Untrust { fingerprint: String },
 }
 
 #[derive(Deserialize, Serialize)]
 struct Reply {
+    status: PrivilegedHelperStatus,
     result: Result<bool, String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PrivilegedHelperStatus {
+    pub protocol_version: u32,
+    pub version: String,
+    pub owner_sid: String,
+}
+
+pub struct PrivilegedHelperClient;
+
+impl PrivilegedHelperClient {
+    fn call(self, operation: Request) -> crate::Result<PrivilegedHelperStatus> {
+        let reply = current_thread_runtime()
+            .map_err(PlatformError::PrivilegedHelperIo)?
+            .block_on(request(operation))
+            .map_err(PlatformError::PrivilegedHelperIo)?;
+        reply
+            .result
+            .map_err(|message| PlatformError::PrivilegedHelperRejected { message })?;
+        Ok(reply.status)
+    }
+
+    pub fn status(self) -> crate::Result<PrivilegedHelperStatus> {
+        self.call(Request::Status)
+    }
+
+    pub fn remove_dns(self) -> crate::Result<()> {
+        self.call(Request::RemoveDns).map(drop)
+    }
+
+    pub(crate) fn apply_ca(self, certificate_pem: &str, fingerprint: &str) -> crate::Result<()> {
+        let der =
+            certificate_der_from_pem(certificate_pem).map_err(PlatformError::PrivilegedHelperIo)?;
+        self.call(Request::Trust {
+            der: BASE64.encode(&der),
+            fingerprint: fingerprint.to_owned(),
+        })
+        .map(drop)
+    }
+
+    pub(crate) fn remove_ca(self, fingerprint: &str) -> crate::Result<()> {
+        self.call(Request::Untrust {
+            fingerprint: fingerprint.to_owned(),
+        })
+        .map(drop)
+    }
 }
 
 pub fn resolver_addresses() -> impl Iterator<Item = Ipv4Addr> {
@@ -39,7 +98,10 @@ pub async fn ensure_dns(address: Ipv4Addr) -> io::Result<bool> {
             "invalid PV resolver address",
         ));
     }
-    request(Request::EnsureDns { address }).await
+    request(Request::EnsureDns { address })
+        .await?
+        .result
+        .map_err(io::Error::other)
 }
 
 fn service_pid() -> io::Result<u32> {
@@ -55,7 +117,7 @@ fn service_pid() -> io::Result<u32> {
         .ok_or_else(|| io::Error::other("PV helper is not running"))
 }
 
-async fn request(request: Request) -> io::Result<bool> {
+async fn request(request: Request) -> io::Result<Reply> {
     clock::timeout(&HELPER_TIMEOUT, async {
         let mut stream = loop {
             match ClientOptions::new().security_qos_flags(0).open(PIPE) {
@@ -72,7 +134,10 @@ async fn request(request: Request) -> io::Result<bool> {
                 "untrusted PV helper",
             ));
         }
-        let bytes = serde_json::to_vec(&request)?;
+        let bytes = serde_json::to_vec(&(HELPER_PROTOCOL_VERSION, request))?;
+        if bytes.len() > MAX_MESSAGE {
+            return Err(io::Error::other("oversized helper request"));
+        }
         stream.write_u32(bytes.len() as u32).await?;
         stream.write_all(&bytes).await?;
         let length = stream.read_u32().await? as usize;
@@ -85,7 +150,13 @@ async fn request(request: Request) -> io::Result<bool> {
         let mut bytes = vec![0; length];
         stream.read_exact(&mut bytes).await?;
         let reply: Reply = serde_json::from_slice(&bytes)?;
-        reply.result.map_err(io::Error::other)
+        if reply.status.owner_sid != pv_fs::windows::current_user_sid()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "PV belongs to another Windows account",
+            ));
+        }
+        Ok(reply)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PV helper timed out"))?
