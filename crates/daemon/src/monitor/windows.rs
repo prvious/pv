@@ -189,8 +189,18 @@ impl Monitor {
         let rotation = pv_fs::windows::rotation_handle(&log)?;
         let mut command = Process::new(&start.command);
         clear_inherited_php_ini(command.as_std_mut());
+        if subject_resource_name(subject) == "rustfs"
+            && let Some((volume, options)) = start.arguments.split_last()
+            && let Some(directory) = Utf8Path::new(volume).parent()
+            && let Some(name) = Utf8Path::new(volume).file_name()
+        {
+            // RustFS splits absolute volume paths at spaces even when the
+            // entire path is a single Windows argument.
+            command.current_dir(directory).args(options).arg(name);
+        } else {
+            command.args(&start.arguments);
+        }
         command
-            .args(&start.arguments)
             .env_remove(STARTUP_INSTANCE)
             .envs(&start.private_environment)
             .stdin(Stdio::null())

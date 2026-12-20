@@ -327,3 +327,39 @@ bundle. The reciprocal test still matters on a disposable host. Trust the
 root, issue a request through a long-lived worker, remove trust and try a
 fresh connection from the same worker. Connection reuse can hide a stale
 bundle.
+
+### The default version hid a broken project lookup
+
+Linking a single PHP 8.5 project looked correct. The same test with an 8.3
+project beside it returned 8.5 on the command line. A canonical Windows
+path carried a verbatim prefix that the process working directory lacked.
+The fallback to the global default had made the first result a false
+positive. Keep a project that differs from the default in acceptance runs.
+
+There was a second trap in the same experiment. The first HTTPS request
+failed with connection refused, independently with Windows curl and PHP
+cURL. The timestamps showed that the link command had returned while the
+daemon was still initializing databases. Waiting for the project's job
+made the site check reliable. An explicit way for automation to wait for
+the submitted job would also help outside Windows.
+
+With the home under a directory containing spaces, all three CLI and HTTPS
+pairs matched. The request pinned the temporary CA and resolved the hostname
+directly to loopback. That isolates the app path from the separate machine
+integration question.
+
+RustFS stopped with 0xC000013A under the real monitor. Mailpit stopped with
+zero. A released Job Object proves the old processes are gone, but gives no
+evidence that RustFS flushed in-flight writes. Explore an isolated console
+and Ctrl+C before treating the two shutdown paths as equivalent.
+
+An isolated daemon also failed before the recovery experiment began. The
+machine had different excluded TCP and UDP ranges. Ten attempts could land
+inside one excluded block when UDP picked the port first. Keep the isolated
+test independent of adjacent port availability. This observation says
+nothing about the availability of production port 53.
+
+After the daemon shut down, both live database monitors still answered.
+Starting a new daemon and reconciling all three projects left both monitor
+and runtime PIDs unchanged. This was an orderly daemon restart. Killing the
+monitor itself remains a separate failure with a different safety contract.

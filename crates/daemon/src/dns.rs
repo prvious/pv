@@ -230,10 +230,24 @@ async fn bind_assigned_dns_sockets(
     } else {
         0
     };
-    check_wildcard_binds(port)?;
+    if port != 0 {
+        check_wildcard_binds(port)?;
+    }
     let mut last_error = None;
     for ip in helper::resolver_addresses() {
         let bind = async {
+            // Windows allocates consecutive ephemeral UDP ports, sometimes
+            // inside a range reserved for TCP. Sample a fresh candidate for
+            // each isolated attempt, leaving production NRPT fixed at 53.
+            let port = if port == 0 {
+                let mut bytes = [0; 2];
+                getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+                let candidate = u16::from_ne_bytes(bytes) | 0xc000;
+                check_wildcard_binds(candidate)?;
+                candidate
+            } else {
+                port
+            };
             let udp = TokioUdpSocket::bind((ip, port)).await?;
             let tcp = TokioTcpListener::bind(udp.local_addr()?).await?;
             Ok::<_, io::Error>((udp, tcp))
