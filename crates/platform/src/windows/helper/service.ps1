@@ -37,8 +37,22 @@ try {
     if ($state -eq 'foreign') { throw 'Unrecognized PV helper service or installation directory.' }
     $existing = $state -eq 'owned'
     $sc = [IO.Path]::Combine([Environment]::SystemDirectory, 'sc.exe')
-    if (!$change.source) {
+    $staged = [IO.Path]::Combine($directory, 'pv-helper.staged')
+    $backup = [IO.Path]::Combine($directory, 'pv-helper.previous')
+    if ($existing -and [IO.Directory]::Exists($directory)) {
+        if (![IO.File]::Exists($binary) -and [IO.File]::Exists($backup)) {
+            [IO.File]::Move($backup, $binary)
+        }
+        [IO.File]::Delete($staged)
+    }
+    if ($change.remove -eq $true) {
         if ($existing) {
+            if ([IO.Directory]::Exists($directory)) {
+                foreach ($entry in [IO.Directory]::GetFileSystemEntries($directory)) {
+                    if ($entry -ne $binary -and $entry -ne $backup) { throw 'Unrecognized file in PV helper directory.' }
+                }
+                [IO.File]::Delete($backup)
+            }
             Stop-Service -Name $name -ErrorAction Stop
             & $sc delete $name
             if ($LASTEXITCODE) { throw 'Could not remove PV helper service.' }
@@ -50,8 +64,6 @@ try {
 
     $created = ![IO.Directory]::Exists($directory)
     if ($created) { [void][IO.Directory]::CreateDirectory($directory) }
-    $staged = [IO.Path]::Combine($directory, [IO.Path]::GetRandomFileName())
-    $backup = [IO.Path]::Combine($directory, [IO.Path]::GetRandomFileName())
     $registered = $false
     $replaced = $false
     try {
@@ -64,13 +76,20 @@ try {
         $destination = [IO.FileStream]::new($staged, 'CreateNew', [Security.AccessControl.FileSystemRights]::Write,
             [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $acl)
         try {
-            $source = [IO.File]::OpenRead($change.source)
-            try { $source.CopyTo($destination) } finally { $source.Dispose() }
+            $source = [IO.Pipes.NamedPipeClientStream]::new('.', $channel, 'In', 'None', 'Anonymous')
+            try {
+                $source.Connect(10000)
+                $source.CopyTo($destination)
+            } finally { $source.Dispose() }
         } finally { $destination.Dispose() }
         if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne $change.sha256) {
             throw 'PV helper checksum mismatch.'
         }
-        if ($existing) { Stop-Service -Name $name }
+        if ($existing) {
+            Set-Service -Name $name -StartupType Automatic
+            Stop-Service -Name $name
+            [IO.File]::Delete($backup)
+        }
         if ([IO.File]::Exists($binary)) {
             [IO.File]::Replace($staged, $binary, $backup)
         } else {
@@ -86,8 +105,8 @@ try {
         Start-Service -Name $name
     } catch {
         if ($registered) { & $sc delete $name }
-        if ([IO.File]::Exists($backup)) {
-            [IO.File]::Replace($backup, $binary, $null)
+        if ($replaced -and [IO.File]::Exists($backup)) {
+            [IO.File]::Replace($backup, $binary, [NullString]::Value)
         } elseif ($replaced) {
             [IO.File]::Delete($binary)
         }

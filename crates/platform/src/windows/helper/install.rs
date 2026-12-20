@@ -12,16 +12,7 @@ use crate::{PlatformError, Result, current_thread_runtime};
 const ELEVATION_TIMEOUT: Limit =
     Limit::new("Windows administrator approval", Duration::from_secs(180));
 const SCRIPT: &str = include_str!("service.ps1");
-const ELEVATE: &str = r#"
-$ErrorActionPreference = 'Stop'
-try {
-    $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$env:PV_ELEVATED_COMMAND) -Wait -PassThru
-    exit $child.ExitCode
-} catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
-    exit 1
-}
-"#;
+const ELEVATE: &str = include_str!("elevate.ps1");
 
 pub struct PrivilegedHelperInstallOutcome {
     pub status: PrivilegedHelperStatus,
@@ -31,7 +22,7 @@ pub struct PrivilegedHelperInstallOutcome {
 #[derive(Serialize)]
 struct Change<'a> {
     owner: String,
-    source: Option<&'a Utf8Path>,
+    remove: bool,
     sha256: Option<&'a str>,
 }
 
@@ -58,11 +49,11 @@ fn change(source: Option<&Utf8Path>, sha256: Option<&str>) -> Result<()> {
     let owner = pv_fs::windows::current_user_sid().map_err(PlatformError::PrivilegedHelperIo)?;
     let data = BASE64.encode(&serde_json::to_vec(&Change {
         owner,
-        source,
+        remove: source.is_none(),
         sha256,
     })?);
     // RunAs may use a different admin's profile and environment. Carry the
-    // original caller and candidate as encoded data, never executable text.
+    // original caller and digest as encoded data, never executable text.
     let script = format!("$payload = '{data}'\n{SCRIPT}");
     let encoded = BASE64.encode(
         &script
@@ -71,7 +62,7 @@ fn change(source: Option<&Utf8Path>, sha256: Option<&str>) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     current_thread_runtime().and_then(|runtime| runtime.block_on(system::run_with_limit(
-        ELEVATE, &[("PV_ELEVATED_COMMAND", &encoded)], &ELEVATION_TIMEOUT,
+        ELEVATE, &[("PV_ELEVATED_COMMAND", &encoded), ("PV_HELPER_SOURCE", source.map_or("", Utf8Path::as_str))], &ELEVATION_TIMEOUT,
     ))).map(drop).map_err(|error| PlatformError::PrivilegedHelperInstallation(format!(
         "Windows did not complete the PV helper change. Check administrator approval, the service owner and the helper checksum. {error}"
     )))
@@ -84,6 +75,14 @@ pub fn install_privileged_helper(
     expected_version: &str,
     expected_protocol_version: u32,
 ) -> Result<PrivilegedHelperInstallOutcome> {
+    if !candidate_path.is_absolute()
+        || expected_sha256.len() != 64
+        || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(PlatformError::PrivilegedHelperInstallation(
+            "invalid helper path or checksum".into(),
+        ));
+    }
     registered()?;
     change(Some(candidate_path), Some(expected_sha256))?;
     let status = PrivilegedHelperClient.status()?;
