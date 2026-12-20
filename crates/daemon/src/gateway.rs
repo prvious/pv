@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fs::FileType;
-use std::io;
+use std::io::{self, Write};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -17,6 +17,8 @@ use platform::{CommandGroup, GatewayListenerSource};
 use resources::{
     ManagedResourceCommandError, caddy_adapter, frankenphp_adapter, read_php_extension_metadata,
 };
+use rustix::fs::fsync;
+use rustix::io::retry_on_intr;
 use rustix::process::Pid;
 #[cfg(target_os = "macos")]
 use rustix::process::test_kill_process_group;
@@ -2012,17 +2014,31 @@ async fn promote_runtime_config_tree(
     spec: &ProcessSpec,
     desired: &DesiredRuntimeConfigTree,
 ) -> Result<PromotedConfigTree> {
-    let candidate = ConfigEntry::Fragments.guard(paths, &desired.candidate_dir);
+    let directory = &desired.candidate_dir;
+    let candidate = ConfigEntry::Fragments.guard(paths, directory);
     let result = async {
-        fs::remove_dir_all_if_exists(&desired.candidate_dir)?;
-        write_project_config_fragments(&desired.candidate_dir, &desired.fragments)?;
+        // The guard removes this private tree on failure. Only the complete, validated
+        // directory is promoted, so each file can be created exclusively in place.
+        fs::remove_dir_all_if_exists(directory)?;
+        fs::ensure_user_dir(directory)?;
+        for (name, content) in &desired.fragments {
+            let path = directory.join(name);
+            let mut file = fs::create_new_file(&path)?;
+            fs::secure_sensitive_file(&path)?;
+            file.write_all(content.as_bytes())
+                .and_then(|()| retry_on_intr(|| fsync(&file)).map_err(io::Error::from))
+                .map_err(|source| pv_fs::Error::new(&path, source))?;
+        }
+        // On macOS sync_all issues F_FULLFSYNC. One directory flush covers every
+        // file already fsynced on the same device (fcntl(2)).
+        pv_fs::sync_directory(directory)?;
         promote_validated_config_tree(
             paths,
             &spec.config_path,
             &desired.candidate_content,
             &desired.active_content,
             &desired.active_dir,
-            &desired.candidate_dir,
+            directory,
             async |candidate| validate_config(paths, spec, candidate).await,
         )
         .await
