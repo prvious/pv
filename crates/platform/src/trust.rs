@@ -132,6 +132,9 @@ pub fn trusted_pv_ca_fingerprints(certificates: Vec<KeychainCertificate>) -> Vec
 pub fn trust_system_ca(certificate_path: &Utf8Path) -> Result<()> {
     let certificate_pem = state::fs::read_to_string(certificate_path)?;
     let metadata = LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
+    #[cfg(windows)]
+    return crate::PrivilegedHelperClient.apply_ca(&certificate_pem, &metadata.fingerprint);
+    #[cfg(unix)]
     crate::PrivilegedHelperClient.apply_ca(&metadata.fingerprint)
 }
 

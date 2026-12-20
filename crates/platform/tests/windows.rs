@@ -18,6 +18,22 @@ use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn machine_roots_can_be_inspected_without_elevation() -> Result<()> {
+    let _roots = platform::trusted_ca_certificates()?;
+    assert!(pv_fs::windows::current_user_sid()?.starts_with("S-1-"));
+    Ok(())
+}
+
+#[test]
+fn read_effective_dns_policy_without_elevation() {
+    if let platform::ResolverFileState::Unreadable { message, .. } =
+        platform::inspect_system_resolver(None)
+    {
+        panic!("cannot inspect the local and effective NRPT rules: {message}");
+    }
+}
+
 #[tokio::test]
 async fn runtime_waits_for_publication_and_dies_if_the_monitor_abandons_it() -> Result<()> {
     let boot = platform::current_boot_session_id()?;

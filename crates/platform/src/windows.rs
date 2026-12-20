@@ -3,6 +3,9 @@ pub mod admin;
 pub mod helper;
 pub mod pipe;
 pub(crate) mod process;
+pub(crate) mod resolver;
+pub(crate) mod roots;
+pub(crate) mod system;
 
 use std::ffi::OsString;
 use std::io;
