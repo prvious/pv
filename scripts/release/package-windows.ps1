@@ -37,7 +37,8 @@ $description = Join-Path $folder 'pv-helper.json'
 Compress-Archive -LiteralPath $app.FullName,$helper.FullName,$description -DestinationPath $destination -Force
 $size = (Get-Item -LiteralPath $destination).Length
 $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText("$destination.sha256", "$hash  $bundle" + [Environment]::NewLine, $utf8)
+# The release handoff verifies this file with shasum on macOS.
+[IO.File]::WriteAllText("$destination.sha256", "$hash  $bundle`n", $utf8)
 $template = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'install-windows.ps1.in'))
 $installer = $template.Replace('@DOWNLOAD@', "$base/pv/$version/$bundle".Replace("'", "''")).Replace('@SIZE@', [string]$size).Replace('@HASH@', $hash)
 [IO.File]::WriteAllText((Join-Path $folder 'install.ps1'), $installer, $utf8)
