@@ -399,7 +399,7 @@ The APFS runs alternated order after each pair. The RAM disk runs tested the new
 
 ## Repeating the comparison
 
-Use the same locked toolchain and release profile for the starting revision and the updated worktree. The following commands reproduce the two-version CLI experiment in the first-pass archive. The top-level evidence README describes the three-build follow-up, including the real service probes and the timing and reliability checks. It generates independent SQLite fixtures, log rotations and Project trees in a temporary home and stores the raw times, output digests and return codes. The separate failure runner varies the proportion of failed jobs and missing env observations.
+The four Python scripts below are in the local first-pass `evidence.zip` archive. To obtain them, request the CLI measurement scripts on [PR #609](https://github.com/prvious/pv/pull/609). Build both revisions with `cargo build --release --locked -p pv` using the same toolchain. Run the commands from the directory containing the extracted scripts. They create temporary homes with SQLite fixtures, rotated logs and Project trees. The failure runner varies the proportion of failed jobs and missing env observations.
 
 ```sh
 python3 measure.py -r 35 --json commands.json /path/to/old/pv /path/to/new/pv

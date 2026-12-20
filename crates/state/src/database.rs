@@ -2151,7 +2151,7 @@ impl Database {
             issues.push(ProjectEnvIssue {
                 mode: ProjectMode::from_database(row.get(4)?)?,
                 slug: row.get(5)?,
-                primary_hostname: row.get(6)?,
+                primary_hostname: public_project_hostname(row.get(6)?),
                 observed,
             });
         }
@@ -2204,11 +2204,10 @@ impl Database {
             };
             let message: WorktreeDiscoveryMessage =
                 serde_json::from_str(&row.get::<_, String>(4)?).map_err(|_| invalid())?;
-            let hostname: String = row.get(2)?;
             observations.push(WorktreeDiscoveryObservation {
                 source_project_id,
                 slug: row.get(1)?,
-                hostname: (!is_internal_project_hostname(&hostname)).then_some(hostname),
+                hostname: public_project_hostname(row.get(2)?),
                 checkout: message.checkout,
                 status,
                 issues: message
@@ -3542,8 +3541,8 @@ fn internal_project_hostname(project_id: &str) -> String {
     format!("{project_id}.invalid")
 }
 
-fn is_internal_project_hostname(hostname: &str) -> bool {
-    hostname.ends_with(".invalid")
+fn public_project_hostname(hostname: String) -> Option<String> {
+    (!hostname.ends_with(".invalid")).then_some(hostname)
 }
 
 fn random_project_id(rng: &mut fastrand::Rng) -> String {
@@ -3714,7 +3713,6 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord> {
         .get::<_, Option<String>>(2)?
         .map(Utf8PathBuf::from)
         .unwrap_or_else(|| path.clone());
-    let hostname: String = row.get(3)?;
     let config_path = row
         .get::<_, Option<String>>(4)?
         .map(Utf8PathBuf::from)
@@ -3734,7 +3732,7 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord> {
             .filter(|_| mode == ProjectMode::Served),
         path,
         original_path,
-        primary_hostname: (!is_internal_project_hostname(&hostname)).then_some(hostname),
+        primary_hostname: public_project_hostname(row.get(3)?),
         config_path,
         php_runtime,
         worktree: match row.get(14)? {

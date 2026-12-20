@@ -1788,6 +1788,12 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
             database.project_by_slug(&project.slug)?.as_ref(),
             Some(&expected)
         );
+        let issue = database
+            .project_env_issues()?
+            .into_iter()
+            .find(|issue| issue.slug == project.slug)
+            .unwrap();
+        assert_eq!(issue.primary_hostname, expected.primary_hostname);
         if let Some(hostname) = &expected.primary_hostname {
             assert_eq!(
                 database.project_by_hostname(hostname)?.as_ref(),

@@ -218,11 +218,11 @@ fn write_initial_tail(
             }
             continue;
         }
-        let log = FollowedLog::new(source, prefix)?;
+        let mut log = FollowedLog::new(source, prefix)?;
         if log.file.is_some() || !archives.is_empty() {
             tails.push((log.prefix.clone(), log.tail_lines(archives, line_count)?));
         }
-        // Keep the same handle and offset. Lines can arrive during the archive reads or output.
+        // Lines can arrive during the archive reads or output. Keep the open handle.
         if follow {
             logs.push(log);
         }
@@ -251,7 +251,11 @@ fn write_initial_tail(
     Ok(logs)
 }
 
-fn read_tail(mut file: impl Read + Seek, end: u64, mut remaining: usize) -> io::Result<String> {
+fn read_tail(
+    mut file: impl Read + Seek,
+    end: u64,
+    mut remaining: usize,
+) -> io::Result<(String, u64)> {
     const BLOCK_SIZE: u64 = 32 * 1024;
     let mut start = 0;
     let mut offset = end;
@@ -275,8 +279,8 @@ fn read_tail(mut file: impl Read + Seek, end: u64, mut remaining: usize) -> io::
     }
     file.seek(SeekFrom::Start(start))?;
     let mut text = String::new();
-    file.take(end - start).read_to_string(&mut text)?;
-    Ok(text)
+    let read = file.take(end - start).read_to_string(&mut text)?;
+    Ok((text, start + read as u64))
 }
 
 fn rotated_log_paths(active_path: &Utf8Path) -> ExecuteResult<Vec<Utf8PathBuf>> {
@@ -422,14 +426,20 @@ impl FollowedLog {
         })
     }
 
-    fn tail_lines(&self, archives: Vec<Utf8PathBuf>, count: usize) -> ExecuteResult<Vec<String>> {
+    fn tail_lines(
+        &mut self,
+        archives: Vec<Utf8PathBuf>,
+        count: usize,
+    ) -> ExecuteResult<Vec<String>> {
         let mut lines = Vec::new();
         if count == 0 {
             return Ok(lines);
         }
         if let Some(file) = &self.file {
-            let text = read_tail(file, self.offset, count)
+            let (text, end) = read_tail(file, self.offset, count)
                 .map_err(|source| pv_fs::Error::new(&self.path, source))?;
+            // In-place rotation can shorten the file between opening it and reading the tail.
+            self.offset = end;
             lines.extend(text.lines().rev().take(count).map(str::to_owned));
         }
         for path in archives.into_iter().rev() {
@@ -439,7 +449,7 @@ impl FollowedLog {
             }
             if let Some(file) = state::fs::open_read_file(&path)? {
                 let end = file.metadata()?.len();
-                let text = read_tail(file, end, remaining)
+                let (text, _) = read_tail(file, end, remaining)
                     .map_err(|source| pv_fs::Error::new(&path, source))?;
                 lines.extend(text.lines().rev().take(remaining).map(str::to_owned));
             }
@@ -588,9 +598,14 @@ mod tests {
     fn followed_log_resumes_after_a_rotation_truncates_the_log() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let gateway_log = tempdir.path().join("gateway.log");
-        fs_err::write(&gateway_log, "")?;
+        fs_err::write(&gateway_log, "old line before rotation\n")?;
         let source = LogSource::new("gateway", gateway_log.clone());
         let mut log = FollowedLog::new(&source, String::new())?;
+        truncate_test_file(&gateway_log)?;
+        append_test_file(&gateway_log, "new line\n")?;
+        assert_eq!(log.tail_lines(Vec::new(), 1)?, ["new line"]);
+        assert!(log.read_new_lines()?.is_empty());
+
         append_test_file(&gateway_log, "before rotation\n")?;
         let mut stdout = log.read_new_lines()?;
         // Consume the first line before rotation: filesystem events may coalesce, and a
