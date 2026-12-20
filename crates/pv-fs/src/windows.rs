@@ -68,6 +68,22 @@ pub fn inspect(path: &Utf8Path) -> Result<Access> {
     access(&open_entry(path, READ_CONTROL)?, false).map_err(|source| Error::new(path, source))
 }
 
+/// Check the same object that will supply the bytes, without following a reparse point.
+pub fn open_private_read(path: &Utf8Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|source| Error::new(path, source))?;
+    if !access(&file, false)
+        .map_err(|source| Error::new(path, source))?
+        .private
+    {
+        return Err(Error::new(path, io::Error::other("file is not private")));
+    }
+    Ok(file)
+}
+
 pub fn make_private(path: &Utf8Path) -> Result<()> {
     if inspect(path)?.private {
         return Ok(());

@@ -1,22 +1,31 @@
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use camino::{Utf8Path, Utf8PathBuf};
 pub(crate) use pv_fs::create_dir_all;
+#[cfg(windows)]
+use pv_fs::windows;
 pub use pv_fs::{
     delete_dir_all, path_entry_exists, path_is_file, read_bytes, read_optional_to_string,
     read_to_string, remove_dir_all_if_exists, remove_file, remove_file_if_exists, rename,
     symlink as symlink_file,
 };
-use pv_fs::{file_mode, metadata, optional, set_mode};
+#[cfg(unix)]
+use pv_fs::{file_mode, set_mode};
+use pv_fs::{metadata, optional};
+#[cfg(unix)]
 use rustix::fs::OFlags;
 
 use crate::{PvPaths, Result, StateError, backup};
 
+#[cfg(unix)]
 const USER_ONLY_DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
 const SENSITIVE_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
 const EXECUTABLE_FILE_MODE: u32 = 0o700;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,11 +48,20 @@ pub fn inspect_layout(paths: &PvPaths) -> Result<Vec<LayoutInspection>> {
     let mut entries = Vec::new();
 
     for (name, directory) in paths.layout_directories() {
+        #[cfg(unix)]
         let entry = metadata(directory)?;
+        #[cfg(windows)]
+        let entry = windows::inspect(directory)?;
         entries.push(LayoutInspection {
             name,
             path: display_path(paths, directory),
+            #[cfg(windows)]
+            mode: if entry.private { "private" } else { "shared" }.to_owned(),
+            #[cfg(windows)]
+            owned_by_current_user: entry.owned,
+            #[cfg(unix)]
             mode: format!("{:o}", entry.mode() & 0o777),
+            #[cfg(unix)]
             owned_by_current_user: entry.uid() == current_uid(),
         });
     }
@@ -75,6 +93,25 @@ pub fn write_sensitive_file(path: &Utf8Path, content: &str) -> Result<()> {
     secure_sensitive_file(path)
 }
 
+#[cfg(windows)]
+pub fn sensitive_file_matches(path: &Utf8Path, content: &str) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !windows::inspect(parent).is_ok_and(|access| access.private) {
+        return false;
+    }
+    let Ok(file) = windows::open_private_read(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    file.take(content.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && bytes == content.as_bytes()
+}
+
+#[cfg(unix)]
 /// Reuse a generated file only if it already has the contents and protections a fresh
 /// atomic write would give it. Leave links and unreadable files to the normal writer.
 #[expect(
@@ -132,6 +169,17 @@ pub fn open_read_file(path: &Utf8Path) -> Result<Option<std::fs::File>> {
     Ok(optional(pv_fs::open_file(path))?)
 }
 
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "PV filesystem helper owns direct file handles"
+)]
+pub fn open_private_append_file(path: &Utf8Path) -> Result<std::fs::File> {
+    ensure_parent_dir(path)?;
+    Ok(windows::open_private_append(path)?)
+}
+
+#[cfg(unix)]
 /// Opens a file for reading and appending without following a symlink at `path`, then
 /// proves through the open descriptor that it is a regular file with one link that this user owns.
 #[expect(
@@ -170,6 +218,7 @@ pub fn open_private_append_file(path: &Utf8Path) -> Result<std::fs::File> {
 
 /// Opens the inherited pipe `fd` through `/dev/fd/<fd>`, which duplicates it, so the caller never
 /// owns a raw descriptor. Fails unless `fd` is a pipe.
+#[cfg(unix)]
 pub fn open_inherited_pipe(fd: i32) -> Result<io::PipeReader> {
     use rustix::fs::{FileType, Mode, OFlags};
 
@@ -219,6 +268,8 @@ pub fn create_new_file(path: &Utf8Path) -> Result<std::fs::File> {
 )]
 pub fn write_new_file(path: &Utf8Path, content: &str) -> Result<()> {
     let mut file = pv_fs::temporary_file(path)?;
+    #[cfg(windows)]
+    windows::make_private(file.path())?;
     file.write_all(content.as_bytes())
         .map_err(|source| StateError::filesystem(file.path(), source))?;
     std::fs::hard_link(file.path(), path).map_err(|source| StateError::filesystem(path, source))?;
@@ -247,7 +298,31 @@ fn utf8_path(path: PathBuf, message: &'static str) -> Result<Utf8PathBuf> {
     })
 }
 
+#[cfg(windows)]
+pub fn file_identity(path: &Utf8Path) -> Result<Option<(u64, u64)>> {
+    open_read_file(path)?
+        .as_ref()
+        .map(windows::identity)
+        .transpose()
+        .map_err(|source| StateError::filesystem(path, source))
+}
+
+#[cfg(windows)]
+pub fn secure_sensitive_file(path: &Utf8Path) -> Result<()> {
+    Ok(windows::make_private(path)?)
+}
+
+#[cfg(windows)]
+pub(crate) use secure_sensitive_file as secure_executable_file;
+
+#[cfg(windows)]
+pub fn ensure_user_dir(path: &Utf8Path) -> Result<()> {
+    create_dir_all(path)?;
+    Ok(windows::make_private(path)?)
+}
+
 /// The device and inode of the file at path, following symlinks.
+#[cfg(unix)]
 pub fn file_identity(path: &Utf8Path) -> Result<Option<(u64, u64)>> {
     Ok(optional(metadata(path))?.map(|entry| (entry.dev(), entry.ino())))
 }
@@ -276,11 +351,13 @@ pub(crate) fn secure_database_files(paths: &PvPaths) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn secure_sensitive_file(path: &Utf8Path) -> Result<()> {
     validate_owner(path)?;
     ensure_mode(path, SENSITIVE_FILE_MODE)
 }
 
+#[cfg(unix)]
 pub(crate) fn secure_executable_file(path: &Utf8Path) -> Result<()> {
     ensure_mode(path, EXECUTABLE_FILE_MODE)?;
     validate_owner(path)
@@ -288,6 +365,7 @@ pub(crate) fn secure_executable_file(path: &Utf8Path) -> Result<()> {
 
 /// Creates `path` if needed and makes it private to the current user. A directory that already
 /// has the right mode is left untouched, so a command over existing state writes nothing.
+#[cfg(unix)]
 pub fn ensure_user_dir(path: &Utf8Path) -> Result<()> {
     create_dir_all(path)?;
     validate_owner(path)?;
@@ -302,6 +380,7 @@ fn ensure_parent_dir(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn ensure_mode(path: &Utf8Path, expected: u32) -> Result<()> {
     if file_mode(path)? != expected {
         set_mode(path, expected)?;
@@ -319,6 +398,7 @@ fn ensure_mode(path: &Utf8Path, expected: u32) -> Result<()> {
     })
 }
 
+#[cfg(unix)]
 fn validate_owner(path: &Utf8Path) -> Result<()> {
     let expected = current_uid();
     let actual = metadata(path)?.uid();
@@ -375,6 +455,7 @@ fn display_path(paths: &PvPaths, path: &Utf8Path) -> String {
     }
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     rustix::process::getuid().as_raw()
 }
@@ -386,7 +467,7 @@ mod tests {
     use crate::StateError;
     use crate::testing::test_home;
 
-    use super::{secure_database_files, symlink_file, write_sensitive_file};
+    use super::{secure_database_files, write_sensitive_file};
 
     #[test]
     fn database_hardening_ignores_only_missing_sidecars() -> anyhow::Result<()> {
@@ -402,8 +483,15 @@ mod tests {
         let wal = paths.root().join("pv.db-wal");
         assert!(!wal.exists());
 
-        // A symlink loop is a real I/O error, not an absent WAL.
-        symlink_file(&wal, &wal)?;
+        // A redirected WAL must surface as an error even when symlinks require elevation.
+        #[cfg(unix)]
+        super::symlink_file(&wal, &wal)?;
+        #[cfg(windows)]
+        {
+            let other = paths.root().join("other");
+            write_sensitive_file(&other, "")?;
+            fs_err::hard_link(other, &wal)?;
+        }
         assert!(matches!(
             secure_database_files(&paths),
             Err(StateError::Filesystem { path, source })

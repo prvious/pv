@@ -24,6 +24,14 @@ pub fn activate(paths: &PvPaths, version: &str) -> Result<()> {
         });
     }
 
+    #[cfg(windows)]
+    {
+        let current = paths.bin().join("current");
+        if active_version(paths)?.as_deref() != Some(version) {
+            pv_fs::windows::activate_release(&current, &Utf8Path::new(version).join("bin"))?;
+        }
+    }
+    #[cfg(unix)]
     pv_fs::replace_symlink(
         Utf8Path::new(&format!("releases/{version}/pv")),
         &paths.active_pv_binary(),
@@ -31,6 +39,24 @@ pub fn activate(paths: &PvPaths, version: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn active_version(paths: &PvPaths) -> Result<Option<String>> {
+    let current = paths.bin().join("current");
+    if !fs::path_entry_exists(&current)? {
+        return Ok(None);
+    }
+    let target = pv_fs::windows::release_target(&current)?;
+    let version = target.parent().map(Utf8Path::as_str).unwrap_or_default();
+    if target.file_name() != Some("bin")
+        || version_components(version).is_none()
+        || !fs::path_is_file(&paths.app_release_binary(version))?
+    {
+        return Err(invalid_pointer(&current, target.as_str()));
+    }
+    Ok(Some(version.to_owned()))
+}
+
+#[cfg(unix)]
 pub fn active_version(paths: &PvPaths) -> Result<Option<String>> {
     let active_path = paths.active_pv_binary();
     if !fs::path_entry_exists(&active_path)? {
