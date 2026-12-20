@@ -5,7 +5,10 @@
 //! truncation is lost; that window is accepted.
 
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::clock;
@@ -77,7 +80,10 @@ fn copy_prefix(log: &std::fs::File, archive: &mut std::fs::File, size: u64) -> R
     while offset < size {
         let wanted =
             usize::try_from(size - offset).map_or(buffer.len(), |left| left.min(buffer.len()));
+        #[cfg(unix)]
         let read = log.read_at(&mut buffer[..wanted], offset)?;
+        #[cfg(windows)]
+        let read = log.seek_read(&mut buffer[..wanted], offset)?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

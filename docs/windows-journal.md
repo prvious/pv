@@ -108,3 +108,40 @@ installed app before deciding whether startup needs its own retry. Never
 work around this by joining an existing listener. The local tests cover
 one account. Repeat the impersonation and access checks with a second
 unprivileged account on a shared machine.
+
+### Shared shell capture caught a second implementation drifting
+
+The first PowerShell capture stopped reading stdout once it found the
+environment and discarded stderr. A profile that writes enough output at
+exit could then block waiting for PV, while PV waited for the shell. Unix
+already handled both that case and the reverse one, a background child
+keeping the pipe open after the shell exits. We moved that coordination
+into the shared runner. Keep shell-specific work limited to starting the
+interpreter and parsing its response when adding another shell.
+
+### Two Windows failures with misleading errors
+
+The daemon and CLI can use different capitalization for the very same
+profile. Hashing that text produced two independent listeners. Connecting
+through an uppercase spelling of the run directory now exercises the same
+listener. Use the directory identity when the question is whether two
+paths name the same state. Lowercasing a path can also merge distinct
+directories on a case-sensitive volume.
+
+A deleted daemon log can appear inaccessible as long as PV itself holds
+the last handle. Retrying the lookup with that handle cached would leave
+the log stuck. Reopening after releasing it also distinguishes a pending
+delete from an actual permission failure.
+
+### An open process handle is weak evidence
+
+We kept a handle to a real PowerShell child after it exited. Windows could
+still retain the process object during this interval. Checking its signaled
+state let PV distinguish a completed child from a live process without
+relying on a particular exit code. Checking creation time and the executable
+through one handle also avoids combining information from two generations
+of the same PID.
+
+This experiment only covers a single process. It does not establish that
+the last database writer has exited. Keep the monitor crash experiment
+separate, especially for launchers whose server has a different PID.

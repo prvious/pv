@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -8,6 +9,8 @@ use std::time::{Duration, Instant};
 use camino::Utf8PathBuf;
 use platform::clock;
 use serde::Serialize;
+#[cfg(windows)]
+use state::StateError;
 use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, timestamp};
 use tokio::sync::watch;
 
@@ -29,10 +32,14 @@ impl DaemonLog {
     fn open(path: Utf8PathBuf) -> Result<Self> {
         let file = state::fs::open_private_append_file(&path)?;
         let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let identity = (metadata.dev(), metadata.ino());
+        #[cfg(windows)]
+        let identity = pv_fs::windows::identity(&file)?;
         Ok(Self {
             path,
             file,
-            identity: (metadata.dev(), metadata.ino()),
+            identity,
             bytes: metadata.len(),
         })
     }
@@ -633,7 +640,19 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<()> {
         .lock()
         .map_err(|error| io::Error::other(error.to_string()))?;
     if let Some(log) = &*cached
-        && (log.path != path || state::fs::file_identity(&path)? != Some(log.identity))
+        && (log.path != path
+            || match state::fs::file_identity(&path) {
+                Ok(identity) => identity != Some(log.identity),
+                // DeleteFile can defer deletion until our last handle closes. Drop
+                // the cache before reopening. Real permission errors still surface.
+                #[cfg(windows)]
+                Err(StateError::Filesystem { source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    true
+                }
+                Err(error) => return Err(error.into()),
+            })
     {
         *cached = None;
     }
