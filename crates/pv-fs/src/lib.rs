@@ -277,3 +277,14 @@ pub fn replace_symlink(target: &Utf8Path, link: &Utf8Path) -> Result<()> {
         .map_err(|error| Error::new(link, error.error))?;
     sync_directory(parent)
 }
+
+/// Only for obsolete releases. Windows can keep executable images locked after
+/// activation, so leave those entries for the next pruning pass.
+pub fn prune_release(path: &Utf8Path) -> Result<()> {
+    match remove_dir_all_if_exists(path) {
+        Ok(_) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if matches!(error.source.raw_os_error(), Some(5 | 32)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}

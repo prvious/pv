@@ -19,3 +19,7 @@ anyhow = { workspace = true }
 futures-util = { workspace = true }
 insta = { workspace = true }
 pv-clock = { path = ".", features = ["test-support"] }
+
+# The self-dependency enables the same test clock used by the application crates.
+[package.metadata.cargo-shear]
+ignored = ["pv-clock"]

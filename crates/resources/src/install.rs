@@ -444,7 +444,7 @@ fn prune_old_releases(
             removed |= fs::remove_dir_all_if_exists(&release)?;
         }
         #[cfg(windows)]
-        fs::remove_dir_all_if_exists(&release)?;
+        fs::prune_release(&release)?;
     }
 
     #[cfg(unix)]
