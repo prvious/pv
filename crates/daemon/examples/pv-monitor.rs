@@ -8,7 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use camino::Utf8PathBuf;
-use daemon::{DaemonError, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, MonitorHooks};
+#[cfg(unix)]
+use daemon::MONITOR_GATE_COMMAND;
+use daemon::{DaemonError, MONITOR_RUN_COMMAND, MonitorHooks};
 use platform::clock::{self, FakeClock, Limit};
 use state::PvPaths;
 
@@ -25,10 +27,11 @@ fn main() -> ExitCode {
                     start_clock_driver(&paths)?;
                     daemon::run_monitor_blocking(paths, hooks)
                 }
+                #[cfg(unix)]
                 Some(MONITOR_GATE_COMMAND) => daemon::run_monitor_gate(&hooks),
                 _ => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("usage: pv-monitor {MONITOR_RUN_COMMAND}|{MONITOR_GATE_COMMAND}"),
+                    format!("usage: pv-monitor {MONITOR_RUN_COMMAND}"),
                 )
                 .into()),
             }

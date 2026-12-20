@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ::daemon::{
     DaemonError, HostIntegration, MonitorHooks, block_on, run_blocking, run_monitor_blocking,
-    run_monitor_gate, submit_job,
+    submit_job,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
@@ -65,7 +65,10 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
             run_monitor_blocking(PvPaths::default_home()?, MonitorHooks::default())
                 .map_err(Into::into)
         }
-        Command::MonitorGate => run_monitor_gate(&MonitorHooks::default()).map_err(Into::into),
+        #[cfg(unix)]
+        Command::MonitorGate => {
+            ::daemon::run_monitor_gate(&MonitorHooks::default()).map_err(Into::into)
+        }
         Command::ShimPhp(args) => {
             return php::shim(args.args, false, environment, runtime_lifecycle_lock);
         }
@@ -123,9 +126,10 @@ fn admit_command(
     let check_update = match command {
         // The controller holds admission during startup. A monitor outlives its command
         // and holding admission for that long would block daemon:disable.
+        #[cfg(unix)]
+        Command::MonitorGate => return Ok(None),
         Command::DaemonRun
         | Command::MonitorRun
-        | Command::MonitorGate
         | Command::Env(_)
         | Command::Completions(_)
         | Command::Init(_)

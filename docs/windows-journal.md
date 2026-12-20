@@ -161,3 +161,25 @@ Windows. To decide whether that check should be shared, measure failed
 requests during reload on all three platforms with the packaged binaries.
 Keep an unknown load result separate from a failed readiness check. Only
 the latter can safely be retried as a read.
+
+### The Windows startup gate has a smaller job than the Unix gate
+
+The Windows test launched PowerShell suspended and recorded the kernel's
+creation time. Dropping the job before granting permission left no marker.
+Resuming the second child let it write the marker with the same PID. The
+monitor can therefore publish the runtime directly, without a second PV
+process to stand in for it.
+
+There is one gap relative to the design. The process library creates a
+suspended child, assigns the job, then gives PV control. Death of the
+monitor between creation and assignment could strand a suspended child.
+It cannot execute Project code in that interval. Test abrupt death inside
+the spawn call and investigate creation-time job assignment upstream.
+
+The more serious open problem is proof of cleanup after a crash. For now,
+if the monitor disappears after publication and before releasing its
+record, same-boot recovery refuses to discard that record. This can block
+even a stateless service. The next experiment should kill a real monitor
+with a launcher and a separate server, then look for a durable completion
+signal that survives both monitor and daemon loss without keeping a second
+job handle open. A broken pipe and the launcher's exit status are insufficient.
