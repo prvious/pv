@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -54,6 +56,32 @@ pub async fn run_job(
     events.job_accepted(&id);
     let summary = read_job_completion(&mut transport, &id, events).await?;
     Ok(CompletedJob { id, summary })
+}
+
+/// libcurl can retain parsed CA stores after the bundle at that path changes.
+/// Restart each live track once, including its extension-specific workers.
+#[cfg(windows)]
+pub async fn restart_php_workers_after_trust_change(paths: &PvPaths) -> Result<()> {
+    let mut tracks = BTreeSet::new();
+    for subject in crate::recorded_monitor_subjects(paths)? {
+        if let Some(key) = subject.strip_prefix("workers/php-")
+            && crate::live_runtime(paths, &subject)?.is_some()
+        {
+            tracks.insert(
+                key.split_once('+')
+                    .map_or(key, |(track, _)| track)
+                    .to_owned(),
+            );
+        }
+    }
+    let mut failure = None;
+    for track in tracks {
+        let scope = format!("resource:php:{track}");
+        if let Err(error) = run_job(paths, "restart", &scope, &mut ()).await {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 pub async fn managed_resource_update_check(paths: &PvPaths) -> Result<ManagedResourceUpdateCheck> {
