@@ -117,6 +117,10 @@ pub use trust::{
 pub use unprivileged_ports::{
     UNPRIVILEGED_PORTS_PATH, UnprivilegedPortsState, inspect_unprivileged_ports,
 };
+#[cfg(windows)]
+pub use windows::process::{
+    ProcessIdentity, ProcessStartIdentity, inspect_process_identity, inspect_process_start_identity,
+};
 
 /// Build a runtime for a synchronous caller that drives its own I/O and timers.
 pub fn current_thread_runtime() -> io::Result<Runtime> {

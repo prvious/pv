@@ -33,7 +33,7 @@ pub struct DaemonProcess {
 impl DaemonProcess {
     pub fn wait_for_exit(&self) -> Result<()> {
         let deadline = Deadline::after(&DAEMON_EXIT_GRACE);
-        while self.matches_current_process()? && !platform::process_is_zombie(self.pid)? {
+        while self.is_running()? {
             if deadline.is_expired() {
                 return Err(DaemonError::RuntimeCleanupUnproven {
                     pid: self.pid,
@@ -43,6 +43,18 @@ impl DaemonProcess {
             clock::poll_blocking(Duration::from_millis(25));
         }
         Ok(())
+    }
+
+    fn is_running(&self) -> Result<bool> {
+        if !self.matches_current_process()? {
+            return Ok(false);
+        }
+        // Windows checks the process object's signaled state during identity lookup.
+        #[cfg(unix)]
+        if platform::process_is_zombie(self.pid)? {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn matches_current_process(&self) -> Result<bool> {
@@ -91,8 +103,7 @@ fn read_daemon_process_record(paths: &PvPaths) -> Result<Option<DaemonProcess>> 
 
 pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<()> {
     if let Some(record) = read_daemon_process_record(paths)?
-        && record.matches_current_process()?
-        && !platform::process_is_zombie(record.pid)?
+        && record.is_running()?
     {
         return Err(DaemonError::RuntimeCleanupUnproven {
             pid: record.pid,
@@ -157,7 +168,16 @@ fn verify_daemon_process(paths: &PvPaths, pid: u32) -> Result<platform::ProcessI
     let binaries = fs::canonicalize(paths.bin())?;
     #[cfg(target_os = "macos")]
     let binaries = paths.bin();
-    if identity.arguments != ["daemon:run"] || !identity.executable.starts_with(binaries) {
+    #[cfg(unix)]
+    let expected =
+        identity.arguments == ["daemon:run"] && identity.executable.starts_with(binaries);
+    // Windows waits for the recorded process or verified pipe server. It never
+    // signals a process by PID. A release switch may have moved "current".
+    #[cfg(windows)]
+    let expected = fs::canonicalize(&identity.executable)?
+        .starts_with(fs::canonicalize(&paths.app_releases_dir())?)
+        && identity.executable.file_name() == Some("pv.exe");
+    if !expected {
         return Err(DaemonError::RuntimeProcessIdentityChanged { pid });
     }
     Ok(identity)

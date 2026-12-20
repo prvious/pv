@@ -10,11 +10,49 @@ use platform::hooks::{
     HookCommandContext, HookError, HookOutput, capture_environment, login_shell, run_commands,
 };
 use platform::windows::{Job, pipe, powershell};
+use platform::{inspect_process_identity, inspect_process_start_identity};
 use state::testing::initialized_home;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+
+#[test]
+fn exited_process_is_absent_even_while_its_handle_is_open() -> Result<()> {
+    let program = powershell()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "retain the Windows handle after reaping this child"
+    )]
+    let mut child = std::process::Command::new(&program)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::ReadLine() | Out-Null",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let identity = inspect_process_identity(pid)?.context("missing live child")?;
+    assert!(
+        identity
+            .executable
+            .canonicalize()?
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&program.canonicalize()?.to_string_lossy())
+    );
+    assert_eq!(
+        inspect_process_start_identity(pid)?,
+        Some(identity.start_identity)
+    );
+    drop(child.stdin.take());
+    assert!(child.wait()?.success());
+    assert_eq!(inspect_process_start_identity(pid)?, None);
+    assert!(inspect_process_identity(pid)?.is_none());
+    Ok(())
+}
 
 #[tokio::test]
 async fn private_pipe_serves_concurrent_requests_and_releases_its_name() -> Result<()> {
