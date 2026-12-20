@@ -802,49 +802,61 @@ async fn fresh_gateway_reloads_only_for_failed_issuance_that_cannot_retry_in_tim
 
 #[tokio::test]
 async fn fresh_gateway_retries_stalled_certificate_issuance_once() -> Result<()> {
-    for issued in [true, false] {
+    for (status, issued) in [(200, true), (200, false), (422, false)] {
         let (_projects, paths, mut gateway) = TestGateway::home()?;
         let root = paths.gateway_root_config();
         pv_fake::write_gateway_control(
             &root,
-            json!({"certificate_pending": true, "apply_load": [issued]}),
+            json!({"certificate_pending": true, "load_statuses": [status], "apply_load": [issued]}),
         )?;
         let clock = clock::install_fake_for_test();
-        let (result, ()) =
+        let (result, (pid, config)) =
             tokio::try_join!(async { Ok::<_, Error>(gateway.reconcile().await) }, async {
                 wait_until(Duration::from_secs(5), async || {
                     Ok(clock.is_waiting(&GATEWAY_CERTIFICATE_GRACE))
                 })
                 .await?;
+                let pid = gateway.pid()?;
+                let config = fs::read_to_string(&root)?;
                 let mut log = fs::open_private_append_file(&paths.gateway_error_log())?;
                 writeln!(log, "{}", certificate_retry("pv-gateway.localhost"))?;
                 log.set_modified(clock::system_time())?;
                 clock
                     .advance_when_waiting(&GATEWAY_CERTIFICATE_GRACE)
                     .await?;
-                if !issued {
+                if status == 200 && !issued {
                     clock
                         .advance_when_waiting(&RUNTIME_RELOAD_READINESS_TIMEOUT)
                         .await?;
                 }
-                Ok(())
+                Ok((pid, config))
             })?;
-        let metadata = runtime_metadata(&paths.gateway_runtime_metadata())?;
         if issued {
             assert_eq!(result?, GATEWAY_RECONCILIATION_SUMMARY);
-            let pid = gateway.pid()?;
+            let metadata = runtime_metadata(&paths.gateway_runtime_metadata())?;
             gateway.reconcile().await?;
             assert_eq!(gateway.pid()?, pid);
             assert_ne!(metadata["replacement_required"], true);
             assert!(metadata["applied_config_fingerprint"].is_string());
         } else {
-            assert_matches!(result, Err(DaemonError::ReadinessTimedOut { .. }));
-            assert_eq!(metadata["replacement_required"], true);
-            assert!(metadata["applied_config_fingerprint"].is_null());
+            if status == 422 {
+                assert_matches!(
+                    result,
+                    Err(DaemonError::CaddyAdmin(CaddyAdminError::LoadRejected {
+                        status: 422,
+                        ..
+                    }))
+                );
+            } else {
+                assert_matches!(result, Err(DaemonError::ReadinessTimedOut { .. }));
+            }
+            assert!(!paths.gateway_runtime_metadata().exists());
+            assert!(!root.exists());
+            wait_for_process_exit(pid).await?;
         }
         let loads = recorded_loads(&root)?;
         assert_eq!(loads.len(), 1);
-        assert_eq!(loads[0].body, fs::read_to_string(&root)?);
+        assert_eq!(loads[0].body, config);
         gateway.guard.cleanup().await?;
     }
     Ok(())

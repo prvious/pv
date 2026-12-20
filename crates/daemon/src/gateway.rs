@@ -2322,31 +2322,32 @@ impl RuntimeActivation<'_> {
         let content = pv_fs::read_bytes(&spec.config_path)
             .map_err(|error| DaemonError::from(error.source))?;
         self.record(Pending(self.fingerprint))?;
-        self.load(&content, CaddyLoad::IfChanged).await
+        self.load(&content, None).await
     }
 
-    async fn load(&self, content: &[u8], mode: CaddyLoad) -> ActivationResult {
+    async fn load(&self, content: &[u8], starting: Option<ManagedProcess>) -> ActivationResult {
+        // Only a fresh Gateway retries the same configuration. It has never
+        // been ready, so a definite failure still belongs to startup cleanup.
+        let mode = if starting.is_some() {
+            CaddyLoad::Force
+        } else {
+            CaddyLoad::IfChanged
+        };
         if let Err(error) = load_caddyfile(&self.readiness.admin_endpoint, content, mode).await {
-            // A fresh process is already running the pending tree. There is no prior
-            // in-memory config to restore if its certificate retry is rejected.
-            if mode == CaddyLoad::Force {
+            if matches!(error, CaddyAdminError::RequestOutcomeUnknown { .. }) {
                 return Err(PreservePending(error.into()));
             }
-            return Err(match error {
-                CaddyAdminError::RequestOutcomeUnknown {
-                    operation: CaddyAdminOperation::Load,
-                    ..
-                } => PreservePending(error.into()),
-                _ => Rollback {
-                    error: error.into(),
-                    restore_marker: true,
-                },
+            if let Some(process) = starting {
+                return Err(self.cleanup_failed_start(process, error.into()).await);
+            }
+            return Err(Rollback {
+                error: error.into(),
+                restore_marker: true,
             });
         }
-        // An accepted but unready config must be replaced on the next reconciliation.
         self.verify().map_err(PreservePending)?;
         let check = &self.readiness.check;
-        check
+        if let Err(error) = check
             .wait_while(
                 &RUNTIME_RELOAD_READINESS_TIMEOUT,
                 || self.verify(),
@@ -2354,7 +2355,14 @@ impl RuntimeActivation<'_> {
                 || check.probe_once(),
             )
             .await
-            .map_err(PreservePending)?;
+        {
+            if let Some(process) = starting
+                && matches!(error, DaemonError::ReadinessTimedOut { .. })
+            {
+                return Err(self.cleanup_failed_start(process, error).await);
+            }
+            return Err(PreservePending(error));
+        }
         self.verify().map_err(PreservePending)?;
         self.commit()
     }
@@ -2421,9 +2429,7 @@ impl RuntimeActivation<'_> {
             Err(error) => Err(self.cleanup_failed_start(process, error).await),
             Ok(StartReadiness::Ready) => self.commit(),
             Ok(StartReadiness::RetryCertificate(desired)) => {
-                // CertMagic waits a minute after a failed write. One forced load starts
-                // issuance again and keeps the same pending config and process.
-                self.load(desired.active_content.as_bytes(), CaddyLoad::Force)
+                self.load(desired.active_content.as_bytes(), Some(process))
                     .await
             }
         }
