@@ -15,6 +15,6 @@ expression: "(unapproved, changed)"
             0,
         ),
         stdout: "Already linked acme (resource-only) -> <tempdir>/acme\n",
-        stderr: "Hook commands not approved for <tempdir>/acme\n  setup    touch set-up\nwarning: Hooks skipped because they aren't approved; run `pv hooks:trust` here in a terminal to review them\nwarning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
+        stderr: "Hook commands not approved for <tempdir>/acme\n  Shell: /bin/sh\n  setup    touch set-up\nwarning: Hooks skipped because they aren't approved; run `pv hooks:trust` here in a terminal to review them\nwarning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
 )
