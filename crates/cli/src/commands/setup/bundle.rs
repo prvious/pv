@@ -2,6 +2,7 @@ use std::io;
 use std::process::ExitCode;
 
 use camino::Utf8Path;
+use platform::windows::shell;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use state::{PvPaths, UpdateLock, app_release, fs};
@@ -111,12 +112,19 @@ pub(in crate::commands) fn bootstrap(
             command.push(flag.to_owned());
         }
     }
-    if let Some(shell) = args.shell {
-        command.extend(["--shell".to_owned(), shell.name().to_owned()]);
+    if !args.no_path {
+        // The installed process will see the extracted pv.exe as its parent.
+        let selected = match args.shell {
+            Some(shell) => shell.name().to_owned(),
+            None => shell::discover(None)?.shell,
+        };
+        command.extend(["--shell".to_owned(), selected]);
     }
-    context
-        .out
-        .follow_up(format!("To retry setup, run & \"{active}\" setup"))?;
+    context.out.follow_up(format!(
+        "To retry setup in PowerShell, run & '{}' {}",
+        active.as_str().replace('\'', "''"),
+        command.join(" ")
+    ))?;
     context
         .environment
         .exec(active.as_std_path(), &command, &[])
