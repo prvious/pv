@@ -8,6 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Component, Prefix};
 use std::ptr::{addr_of_mut, null_mut};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -20,23 +21,25 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation,
-    INHERITED_ACE, InitializeAcl, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+    GetSecurityDescriptorControl, GetTokenInformation, INHERITED_ACE, InitializeAcl,
+    InitializeSecurityDescriptor, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl,
     SetSecurityDescriptorOwner, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
+    FILE_SHARE_WRITE, GetDriveTypeW, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 
 use crate::{Error, Result, remove_file};
 
@@ -478,4 +481,77 @@ pub fn remove_release_pointer(link: &Utf8Path) -> Result<()> {
         std::fs::remove_dir(link).map_err(|source| Error::new(link, source))?;
     }
     Ok(())
+}
+
+/// Copy an existing project file's DACL to its unpublished replacement before
+/// writing any secrets. Protected ACLs must remain protected from inheritance.
+pub(super) fn copy_access(path: &Utf8Path, replacement: &Utf8Path) -> Result<()> {
+    let original = open_entry(path, READ_CONTROL)?;
+    let staged = open_entry(replacement, READ_CONTROL | WRITE_DAC)?;
+    let mut descriptor = null_mut();
+    let mut acl = null_mut();
+    // SAFETY: GetSecurityInfo returns a descriptor that owns the DACL. The descriptor
+    // stays allocated until after the synchronous SetSecurityInfo call.
+    let status = unsafe {
+        let status = GetSecurityInfo(
+            original.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
+        );
+        if status != 0 {
+            return Err(Error::new(
+                path,
+                io::Error::from_raw_os_error(status as i32),
+            ));
+        }
+        let mut control = 0;
+        let mut revision = 0;
+        if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0 {
+            let error = io::Error::last_os_error();
+            LocalFree(descriptor);
+            return Err(Error::new(path, error));
+        }
+        let protected = if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            0
+        };
+        let status = SetSecurityInfo(
+            staged.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | protected,
+            null_mut(),
+            null_mut(),
+            acl,
+            null_mut(),
+        );
+        LocalFree(descriptor);
+        status
+    };
+    if status != 0 {
+        return Err(Error::new(
+            replacement,
+            io::Error::from_raw_os_error(status as i32),
+        ));
+    }
+    Ok(())
+}
+
+/// Check a resolved path so a local junction cannot disguise a remote checkout.
+pub fn on_local_drive(path: &Utf8Path) -> bool {
+    let Some(Component::Prefix(prefix)) = path.as_std_path().components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return false;
+    };
+    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a NUL-terminated UTF-16 drive root.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE)
 }

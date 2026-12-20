@@ -20,6 +20,12 @@ impl ProjectConfigFile {
 
     pub fn read_from_root(project_root: &Utf8Path) -> Result<Self> {
         let canonical_root = canonicalize_utf8(project_root)?;
+        #[cfg(windows)]
+        if !pv_fs::windows::on_local_drive(&canonical_root) {
+            return Err(ConfigError::NonLocalProject {
+                path: canonical_root,
+            });
+        }
         if !metadata(&canonical_root)?.is_dir() {
             return Err(ConfigError::ProjectRootNotDirectory {
                 path: canonical_root,

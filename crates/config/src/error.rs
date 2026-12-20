@@ -21,6 +21,10 @@ pub enum ConfigError {
         source: io::Error,
     },
 
+    #[cfg(windows)]
+    #[error("PV requires a Project on a local Windows drive: {path:?}")]
+    NonLocalProject { path: Utf8PathBuf },
+
     #[error("Project root must be an existing directory: {path:?}")]
     ProjectRootNotDirectory { path: Utf8PathBuf },
 
