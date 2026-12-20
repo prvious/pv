@@ -1,0 +1,21 @@
+[package]
+name = "pv-clock"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+futures-util = { workspace = true }
+insta = { workspace = true }
+pv-clock = { path = ".", features = ["test-support"] }

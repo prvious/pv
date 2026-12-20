@@ -19,7 +19,7 @@ serde_ignored = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
 flate2 = "1.1.9"
-platform = { path = "../platform" }
+pv-clock = { path = "../pv-clock" }
 pv-fs = { path = "../pv-fs" }
 state = { path = "../state" }
 tar = "0.4.45"
@@ -31,6 +31,6 @@ url = { workspace = true }
 [dev-dependencies]
 fs-err = { workspace = true }
 insta = { workspace = true }
-platform = { path = "../platform", features = ["test-support"] }
+pv-clock = { path = "../pv-clock", features = ["test-support"] }
 resources = { path = ".", features = ["test-support"] }
 state = { path = "../state", features = ["test-support"] }
