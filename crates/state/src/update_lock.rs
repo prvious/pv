@@ -53,6 +53,13 @@ impl MonitorReservation {
         Ok(Self { file, path })
     }
 
+    /// End a controller-only check. A concurrent spawn can hold a copy of the file until exec,
+    /// so closing it alone can leave the next check seeing our own lock. Never unlock a
+    /// reservation passed to a monitor, which needs the lock until it exits.
+    pub fn finish_check(self) -> Result<()> {
+        unlock(&self.file, &self.path)
+    }
+
     /// Checks existing reservations without waiting. An unlocked file is harmless.
     pub fn require_none_held(paths: &PvPaths) -> Result<()> {
         for path in fs::read_dir_paths(&paths.monitors())? {
@@ -184,7 +191,11 @@ fn require_lock_not_held(path: &Utf8Path) -> Result<()> {
         Err(error) => return Err(error),
     };
     lock(&file, path, NonBlockingLockShared)?;
-    flock(&file, Unlock).map_err(|error| StateError::filesystem(path.to_owned(), error.into()))
+    unlock(&file, path)
+}
+
+fn unlock(file: &OwnedFd, path: &Utf8Path) -> Result<()> {
+    flock(file, Unlock).map_err(|error| StateError::filesystem(path.to_owned(), error.into()))
 }
 
 fn lock(file: &OwnedFd, path: &Utf8Path, operation: FlockOperation) -> Result<()> {

@@ -207,7 +207,7 @@ pub async fn stop_monitor(
 /// The monitor removes its own records before it exits; its reservation proves it has exited.
 pub async fn release_monitor(paths: &PvPaths, subject: &str) -> Result<()> {
     request(paths, subject, Operation::Release).await?;
-    drop(wait_for_reservation(paths, subject).await?);
+    wait_for_reservation(paths, subject).await?.finish_check()?;
 
     Ok(())
 }
@@ -218,10 +218,10 @@ pub async fn release_monitor(paths: &PvPaths, subject: &str) -> Result<()> {
 pub async fn recover_monitor(paths: &PvPaths, subject: &str) -> Result<()> {
     let reservation = MonitorReservation::acquire(paths, subject)
         .map_err(|error| reservation_error(subject, error))?;
-    let result = recover_reserved(paths, subject).await;
-    drop(reservation);
+    recover_reserved(paths, subject).await?;
+    reservation.finish_check()?;
 
-    result
+    Ok(())
 }
 
 async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<()> {

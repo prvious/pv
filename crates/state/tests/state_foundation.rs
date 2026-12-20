@@ -30,8 +30,8 @@ use state::testing::{
 };
 use state::{
     Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
-    ManagedResourceDesiredState, ManagedResourceTrackInstallInput, PortOwner, PortRequest,
-    ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
+    ManagedResourceDesiredState, ManagedResourceTrackInstallInput, MonitorReservation, PortOwner,
+    PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock, RuntimeSubject, StateError,
     UpdateLock, app_release, php_runtime_input,
@@ -472,6 +472,28 @@ fn update_and_jobs_locks_ignore_stale_files_and_exclude_only_their_own_holders()
     drop((update, jobs));
     let _update = UpdateLock::acquire(&paths)?;
     let _jobs = JobsLock::acquire(&paths)?;
+    Ok(())
+}
+
+#[test]
+fn a_concurrent_spawn_cannot_extend_a_monitor_check_but_can_hold_a_handoff() -> Result<()> {
+    let (_tempdir, paths) = test_home()?;
+    let subject = "resources/redis/8.8";
+    let check = MonitorReservation::acquire(&paths, subject)?;
+    // A concurrent spawn can hold a copy until exec closes its inherited descriptors.
+    let bystander = check.child_stdio()?;
+    check.finish_check()?;
+    let controller = MonitorReservation::acquire(&paths, subject)?;
+    drop(bystander);
+
+    let monitor = controller.child_stdio()?;
+    drop(controller);
+    assert!(matches!(
+        MonitorReservation::acquire(&paths, subject),
+        Err(StateError::CoordinationLockHeld { path }) if path == paths.monitor_lock(subject)
+    ));
+    drop(monitor);
+    let _replacement = MonitorReservation::acquire(&paths, subject)?;
     Ok(())
 }
 

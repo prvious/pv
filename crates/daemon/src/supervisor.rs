@@ -239,7 +239,7 @@ async fn start_with_listeners(
     // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
     stop_subject(paths, &spec.metadata_path).await?;
     if let Some(track) = subject.strip_prefix("resources/postgres/") {
-        let _reservation = MonitorReservation::acquire(paths, &subject)?;
+        let reservation = MonitorReservation::acquire(paths, &subject)?;
         let data = paths.resource_data_dir("postgres", track);
         match read_postgres_lock(&data)? {
             Some(PostgresLock::EarlierBoot(path)) => {
@@ -252,6 +252,7 @@ async fn start_with_listeners(
             // Postgres handles stale locks and checks for surviving backends on startup.
             Some(PostgresLock::Stale) | None => {}
         }
+        reservation.finish_check()?;
     }
 
     let state = monitor::start_monitor(
@@ -332,7 +333,7 @@ pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<b
         source: Box::new(source),
     };
     let Some(instance) = monitor::recorded_monitor_instance(paths, &subject)? else {
-        let _reservation =
+        let reservation =
             MonitorReservation::acquire(paths, &subject).map_err(|error| blocked(error.into()))?;
         if let Some(instance) = monitor::recorded_monitor_instance(paths, &subject)? {
             return Err(blocked(DaemonError::MonitorUnresolved {
@@ -341,6 +342,9 @@ pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<b
             }));
         }
         require_no_unmonitored_runtime(paths, metadata_path, &subject)?;
+        reservation
+            .finish_check()
+            .map_err(|error| blocked(error.into()))?;
         return Ok(false);
     };
     stop_monitored_runtime(
