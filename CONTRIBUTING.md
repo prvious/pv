@@ -259,6 +259,35 @@ fn write_atomically(...) {
 
 Do not add broad Clippy ignores for convenience.
 
+## Windows development
+
+Use an x64 MSVC Rust toolchain and a non-elevated PowerShell session on
+a local drive. The Unix fixture binary `pv-fake` is excluded on Windows.
+
+```powershell
+cargo check --locked --workspace --exclude pv-fake
+cargo build --locked -p pv -p pv-privileged-helper
+cargo build --locked -p daemon --example pv-monitor
+cargo test --locked -p pv-fs
+cargo test --locked -p platform -p config -p state -p daemon -p resources -p pv --test windows
+```
+
+The manual [Windows resource workflow](.github/workflows/windows-artifacts.yml)
+builds candidate archives and runs the real database and Project probes.
+To repeat the Project probe locally, put all the trusted candidate archives
+in `target/windows-artifacts`, including Composer. It runs the binaries
+in a temporary PV home with isolated ports.
+
+```powershell
+$env:PV_WINDOWS_ARCHIVES = (Resolve-Path target/windows-artifacts).Path
+cargo test --locked -p resources --test windows -- install_native_archives --ignored
+cargo test --locked -p pv --test windows -- link_native_project --ignored
+```
+
+The machine lifecycle probe changes DNS, certificate trust and services.
+It runs only on a disposable GitHub-hosted runner. See the
+[Windows journal](docs/windows-journal.md) for the limits of these probes.
+
 ## Linux development
 
 Build the pinned Ubuntu 22.04 builder on the host's native architecture:
