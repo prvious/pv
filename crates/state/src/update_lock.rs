@@ -338,10 +338,20 @@ fn open_lock_file(path: &Utf8Path, create: bool) -> Result<LockFile> {
     if create && let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    // Lifecycle locks live outside the protected PV directory and must be
+    // private from creation, including on elevated accounts with a group owner.
+    #[cfg(windows)]
+    if create {
+        match pv_fs::windows::create_private_file(path) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(StateError::filesystem(path, error)),
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .create(create)
+        .create(cfg!(unix) && create)
         .truncate(false)
         .open(path)
         .map_err(|source| StateError::filesystem(path.to_owned(), source))?;

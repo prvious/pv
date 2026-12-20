@@ -414,7 +414,7 @@ fn create_private<T>(
     create(name.as_ptr(), &attributes)
 }
 
-pub(super) fn temporary(path: &Utf8Path) -> io::Result<File> {
+pub fn create_private_file(path: &Utf8Path) -> io::Result<File> {
     create_private(path, 0, |name, attributes| {
         // SAFETY: create_private provides the terminated path and live descriptor.
         let handle = unsafe {

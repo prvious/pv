@@ -209,7 +209,7 @@ pub fn temporary_file(path: &Utf8Path) -> Result<NamedUtf8TempFile> {
     #[cfg(unix)]
     let file = builder.tempfile_in(parent);
     #[cfg(windows)]
-    let file = builder.make_in(parent, windows::temporary);
+    let file = builder.make_in(parent, windows::create_private_file);
     file.map_err(|source| Error::new(path, source))
 }
 
