@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+#[path = "windows/host.rs"]
+mod host;
 #[path = "windows/link.rs"]
 mod link;
 
