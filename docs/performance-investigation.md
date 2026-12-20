@@ -6,7 +6,7 @@ On this Mac, a fresh start for ten full-stack Projects went from **4.95 s to 3.5
 
 The roughly 300 ms figure measures a [hostname change](#where-the-315-ms-went). A [regular HTTPS request](#ordinary-page-requests) to a tiny PHP page over an open connection took 0.25 ms.
 
-**Startup reliability.** Parallel startup exposed an existing lock race. Faster RustFS retries introduced a second failure. Both fixes passed stress tests. The [original Gateway timeout](#why-a-failed-certificate-write-can-outlast-gateway-readiness) remains unexplained. The new [certificate retry checks](#when-pv-can-safely-retry) recovered 40 temporary write failures in real Caddy. All 80 ordinary and deliberately slow starts ran without a forced reload. The [failure analysis](#why-an-apparently-successful-start-left-services-unready) distinguishes what we reproduced from what we still don’t know.
+**Startup reliability.** Parallel startup exposed an existing lock race. Faster RustFS retries introduced a second failure. Both fixes passed stress tests. The [original Gateway timeout](#why-a-failed-certificate-write-can-outlast-gateway-readiness) remains unexplained. After the [deadline check](#when-pv-can-safely-retry) was added, 37 of 38 temporary write failures recovered in real Caddy. One retry started too close to the deadline to finish. None of 12 ordinary or deliberately slow starts forced a reload. The [failure analysis](#why-an-apparently-successful-start-left-services-unready) distinguishes what we reproduced from what we still don’t know.
 
 **Opening a terminal.** With the new [shell integration](#opening-a-terminal-without-launching-pv), clean zsh on this Mac went from 7.00 to 2.20 ms. Bare zsh took 2.07 ms. The [Apple silicon release build](#starting-the-apple-silicon-executable) also cut about two milliseconds from common commands.
 
@@ -160,7 +160,7 @@ PV now requires a new, complete Caddy event for `pv-gateway.localhost`. The even
 
 PV verifies process ownership and the promoted configuration again before asking the same process to reload the same configuration once. PV still checks the CA, the hostname and both health responses. The daemon retains the pending configuration on a persistent failure. Workers and ordinary configuration changes use their existing paths.
 
-The final series used real Caddy 2.11.4, an instrumented daemon and the optimized PV binary as the process monitor. All 124 trials ran in isolated homes. The fixture checked the health endpoint, actual page responses for web Projects, reload count, configuration state and shutdown.
+The series before the deadline check used real Caddy 2.11.4, an instrumented daemon and the optimized PV binary as the process monitor. All 124 trials ran in isolated homes. The fixture checked the health endpoint, actual page responses for web Projects, reload count, configuration state and shutdown.
 
 | Scenario | Starts | Forced reloads | Result |
 | --- | ---: | ---: | --- |
@@ -180,6 +180,10 @@ The slow cases include 12 starts with a pre-existing retry event and 12 with an 
 | 500 | 2 | 19.40 s | 19.34–19.47 s |
 
 These are end-to-end startup times, including configuration and service work. The tests were run alongside other checks, so use this series for reliability. The controlled before-and-after timings above show the effect of retrying sooner. A failed initial write is one reproducible explanation for a one-minute delay. We cannot attribute the original spontaneous incident to it.
+
+**Checking when the retry is due.** Caddy can start its timer before the admin API answers. PV now compares the logged failure time plus the retry delay with the service deadline, which starts after the admin check. If Caddy plans to retry before that deadline, PV leaves it alone. In a test with a 15-second admin delay this removed an unnecessary reload that would have reduced the remaining readiness budget to five seconds.
+
+Across 51 follow-up starts with real Caddy 2.11.4 in isolated homes, PV recovered 37 of 38 temporary failures. None of the 12 ordinary or deliberately slow starts forced a reload. The persistent failure remained unready. In the one missed recovery, Caddy logged its failure about 5 ms before receiving the first admin probe. The certificate became available about 26 ms after the minute-long timer expired, too late for the last readiness check. A tighter polling experiment also missed a recovery under load. We kept the original polling schedule and deadline. A retry that starts in time can still finish too late.
 
 **Separate shutdown finding.** In one earlier 500-Project trial, page and health checks passed, then PV could not prove shutdown within its limit while Caddy was issuing certificates. The process subsequently exited. Four repeats that waited for all 1,001 certificates and four repeats that stopped during issuance with the release monitor confirmed shutdown. We kept the existing shutdown deadlines and ownership checks.
 

@@ -77,6 +77,8 @@ pub const RUNTIME_START_READINESS_TIMEOUT: Limit =
 /// Give a new Gateway time to issue its health certificate before retrying a stalled issuance.
 pub const GATEWAY_CERTIFICATE_GRACE: Limit =
     Limit::new("Gateway health certificate", Duration::from_secs(1));
+// CertMagic's first retry interval for a failed obtain.
+const CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// How long a started Gateway or worker gets to open its admin API, before PV waits for it to
 /// become ready.
 pub const RUNTIME_ADMIN_READINESS_TIMEOUT: Limit = Limit::new(
@@ -2255,7 +2257,7 @@ impl<'a> GatewayStart<'a> {
         Some(lines)
     }
 
-    fn certificate_retry_pending(&self) -> bool {
+    fn certificate_retry_misses_deadline(&self, service_deadline: SystemTime) -> bool {
         let Some(lines) = self.new_log_entries() else {
             return false;
         };
@@ -2285,11 +2287,14 @@ impl<'a> GatewayStart<'a> {
                     .as_f64()
                     .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
                     .and_then(|elapsed| SystemTime::UNIX_EPOCH.checked_add(elapsed));
-                return time.is_some_and(|at| (self.started..=clock::system_time()).contains(&at))
+                return time
+                    .filter(|at| (self.started..=clock::system_time()).contains(at))
+                    .and_then(|at| at.checked_add(CERTIFICATE_RETRY_DELAY))
+                    .is_some_and(|retry| retry >= service_deadline)
                     && record["level"] == "error"
                     && record["msg"] == "will retry"
                     && record["attempt"] == 1
-                    && record["retrying_in"] == 60;
+                    && record["retrying_in"] == CERTIFICATE_RETRY_DELAY.as_secs();
             }
         }
         false
@@ -2438,6 +2443,8 @@ impl RuntimeActivation<'_> {
             .await?;
         let check = &self.readiness.check;
         let certificate_grace = OnceLock::new();
+        // Caddy can schedule the retry while PV is still waiting for the admin API.
+        let service_deadline = clock::system_time() + RUNTIME_START_READINESS_TIMEOUT.duration();
         // Leave room for both the admin request and its readiness checks in the start budget.
         let retry_before = clock::now() + RUNTIME_START_READINESS_TIMEOUT.duration()
             - CADDY_ADMIN_REQUEST_TIMEOUT.duration()
@@ -2456,7 +2463,7 @@ impl RuntimeActivation<'_> {
                     && certificate_grace
                         .get_or_init(|| Deadline::after(&GATEWAY_CERTIFICATE_GRACE))
                         .is_expired()
-                    && start.certificate_retry_pending()
+                    && start.certificate_retry_misses_deadline(service_deadline)
                 {
                     return Ok(StartReadiness::RetryCertificate(start.desired));
                 }

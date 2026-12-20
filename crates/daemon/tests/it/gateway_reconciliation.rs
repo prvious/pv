@@ -24,7 +24,8 @@ use daemon::gateway_config::{
     GatewayUpstream, render_gateway_project_config, render_php_worker_project_config,
 };
 use daemon::{
-    CaddyAdminError, DaemonError, GatewayListenerHolder, ReconciliationPhaseLog, supervisor,
+    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, DaemonError, GatewayListenerHolder,
+    ReconciliationPhaseLog, supervisor,
 };
 use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
@@ -722,6 +723,7 @@ async fn fresh_gateway_waits_for_a_slow_certificate_without_forcing_a_reload() -
         "quiet",
         "replayed",
         "short retry",
+        "delayed admin",
         "renewal",
         "busy",
         "other site",
@@ -745,12 +747,23 @@ async fn fresh_gateway_waits_for_a_slow_certificate_without_forcing_a_reload() -
         let (_projects, paths, mut gateway) = TestGateway::home()?;
         let root = paths.gateway_root_config();
         pv_fake::write_gateway_control(&root, json!({"certificate_pending": true}))?;
+        let gate = Utf8PathBuf::from(format!("{root}.readiness-gate"));
+        if name == "delayed admin" {
+            write_fixture(&gate, "")?;
+        }
         // A real error from an earlier start must not count, even on an otherwise quiet log.
         let mut log = fs::open_private_append_file(&paths.gateway_error_log())?;
         writeln!(log, "{}", certificate_retry(health))?;
         tokio::try_join!(
             async { Ok::<_, Error>(gateway.reconcile().await?) },
             async {
+                if name == "delayed admin" {
+                    // Caddy started its retry timer before the first admin probe completed.
+                    clock
+                        .advance_when_waiting(&CADDY_ADMIN_REQUEST_TIMEOUT)
+                        .await?;
+                    fs::remove_file(&gate)?;
+                }
                 wait_until(Duration::from_secs(5), async || {
                     Ok(clock.is_waiting(&GATEWAY_CERTIFICATE_GRACE))
                 })
