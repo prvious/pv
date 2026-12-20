@@ -4,7 +4,13 @@ use crate::{PvPaths, Result, StateError, fs};
 
 pub fn install_binary(paths: &PvPaths, version: &str, source: &Utf8Path) -> Result<()> {
     validate_app_release_version(version)?;
-    install_executable(source, &paths.app_release_binary(version))
+    let binary = paths.app_release_binary(version);
+    install_executable(source, &binary)?;
+    #[cfg(windows)]
+    for name in ["php.exe", "composer.exe"] {
+        install_executable(&binary, &binary.with_file_name(name))?;
+    }
+    Ok(())
 }
 
 pub fn install_helper(paths: &PvPaths, version: &str, source: &Utf8Path) -> Result<Utf8PathBuf> {

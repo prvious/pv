@@ -2,7 +2,13 @@ use std::io;
 
 use camino::Utf8Path;
 use platform::{ResolverConfig, ResolverFileState};
-use state::{Database, PortOwner, PortRequest};
+use state::Database;
+#[cfg(unix)]
+use state::{PortOwner, PortRequest};
+#[cfg(windows)]
+use std::net::{Ipv4Addr, ToSocketAddrs};
+#[cfg(windows)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::pv_paths;
 use crate::error::{ExecuteError, ExecuteResult};
@@ -28,7 +34,41 @@ pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn configure(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let resolver = context
+        .environment
+        .inspect_system_resolver(Some(&ResolverConfig::new(53)));
+    if !matches!(resolver, ResolverFileState::Current { .. }) {
+        write_resolver_state(&mut context.out, "Windows DNS policy", &resolver)?;
+        context
+            .out
+            .failure("Check Group Policy and VPN rules for .test, then run pv setup again.")?;
+        return Err(ExecuteError::Reported);
+    }
+    // Go through the system resolver, with a fresh name to bypass cached answers.
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!("pv-{nonce}.test.");
+    let resolved = (name.as_str(), 80)
+        .to_socket_addrs()
+        .is_ok_and(|addresses| {
+            let mut addresses = addresses.peekable();
+            addresses.peek().is_some()
+                && addresses.all(|address| address.ip() == Ipv4Addr::LOCALHOST)
+        });
+    if !resolved {
+        context.out.failure("Windows did not resolve a fresh .test name to 127.0.0.1. Check VPN and DNS policies, then run pv setup again.")?;
+        return Err(ExecuteError::Reported);
+    }
+    context.out.success("Windows resolves .test through PV")?;
+    Ok(())
+}
+
 /// Assigns PV's DNS port when `pv.db` has none, then points the system's `.test` lookups at it.
+#[cfg(unix)]
 pub(crate) fn configure(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let environment = context.environment;
     let paths = pv_paths(environment)?;
@@ -140,6 +180,7 @@ pub(crate) fn remove(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
 }
 
 /// Releases a DNS port this run assigned, so a failed setup leaves `pv.db` as it found it.
+#[cfg(unix)]
 fn release_new_dns_port(database: &mut Database, assigned: Option<u16>) -> ExecuteResult<()> {
     if assigned.is_none() {
         database.release_port(PortOwner::Dns)?;
@@ -199,6 +240,12 @@ fn write_resolver_state(
 }
 
 /// The DNS port PV's resolver listens on, from `pv.db`.
+#[cfg(unix)]
 pub(super) fn assigned_dns_port(database: Option<&Database>) -> state::Result<Option<u16>> {
     database.map_or(Ok(None), Database::dns_port)
+}
+
+#[cfg(windows)]
+pub(super) fn assigned_dns_port(_database: Option<&Database>) -> ExecuteResult<Option<u16>> {
+    Ok(platform::windows::resolver::address()?.map(|address| address.port()))
 }

@@ -19,10 +19,13 @@ use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metad
 use crate::output::{CommandContext, Line, Mark, Output, Tone};
 use crate::progress::{DownloadProgressRenderer, step_spinner};
 use crate::prompt;
-use crate::shell::{Shell, shell_quote};
+use crate::shell::Shell;
+#[cfg(unix)]
+use crate::shell::shell_quote;
 
 const PV_ENV_START: &str = "# >>> PV ENV";
 const PV_ENV_END: &str = "# <<< PV ENV";
+#[cfg(unix)]
 const SHIM_FILE_MODE: u32 = 0o700;
 
 const DEFAULT_SETUP_RESOURCES: &[&str] = &[
@@ -48,7 +51,13 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
     let linux = cfg!(target_os = "linux");
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
-    let authentication = if linux { "sudo" } else { "macOS" };
+    let authentication = if cfg!(windows) {
+        "Windows will ask for administrator approval."
+    } else if linux {
+        "sudo will ask for your password."
+    } else {
+        "macOS will ask for your password."
+    };
 
     context
         .out
@@ -57,6 +66,7 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
         Mark::Done,
         Line::field("Ensured PV state layout: ", paths.root()),
     )?;
+    #[cfg(unix)]
     install_command_shims(environment, &paths)?;
     let plan = refresh_setup_artifact_manifest(&paths, context)?;
 
@@ -70,7 +80,7 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
             context,
             CliError::HelperConfirmationRequired,
             &format!(
-                "Allow PV to configure local HTTPS and .test domains?\nInstalls PV's administrator helper. {authentication} will ask for your password."
+                "Allow PV to configure local HTTPS and .test domains?\nInstalls PV's administrator helper. {authentication}"
             ),
             true,
         )?
@@ -89,6 +99,7 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
     }
     let mut replay = Ok(());
     edit_shell_integration(Some(&args), &paths, context)?;
+    #[cfg(unix)]
     run_required_step("DNS resolver setup", context, &mut replay, dns::configure)?;
     run_required_step("port setup", context, &mut replay, |context| {
         ensure_low_ports(&paths, context)
@@ -98,6 +109,9 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
     run_required_step("daemon registration", context, &mut replay, |context| {
         daemon_command::start(context, daemon_command::StartReason::Setup)
     })?;
+    // The Windows daemon chooses the NRPT address only after both sockets bind.
+    #[cfg(windows)]
+    run_required_step("DNS resolver setup", context, &mut replay, dns::configure)?;
     let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
     let completed = block_on(run_job(&paths, "reconcile", "system", &mut progress));
     drop(progress);
@@ -208,6 +222,7 @@ fn resolve_plan(
     })
 }
 
+#[cfg(unix)]
 fn install_command_shims(environment: &dyn Environment, paths: &PvPaths) -> ExecuteResult<()> {
     let executable = shell_quote(current_executable(environment)?.as_str());
     for name in ["php", "composer"] {
@@ -331,6 +346,15 @@ fn ensure_low_ports(paths: &PvPaths, context: &mut CommandContext<'_>) -> Execut
             for port in inspection.ports.iter().filter(|port| !port.available) {
                 output.detail(port.conflict_message())?;
                 if port.owners.is_empty() {
+                    #[cfg(windows)]
+                    output.hint(
+                        "find it",
+                        &format!(
+                            "Get-NetTCPConnection -State Listen -LocalPort {}",
+                            port.port
+                        ),
+                    )?;
+                    #[cfg(unix)]
                     output.hint(
                         "find it",
                         &format!("sudo lsof -nP -iTCP:{} -sTCP:LISTEN", port.port),
@@ -516,7 +540,8 @@ fn helper_to_install(
     let path = if let Some(active_version) = app_release::active_version(paths)? {
         paths.app_release_helper(&active_version)
     } else {
-        current_executable(environment)?.with_file_name("pv-helper")
+        current_executable(environment)?
+            .with_file_name(format!("pv-helper{}", std::env::consts::EXE_SUFFIX))
     };
     let metadata_path = helper_metadata_path(&path);
     if !state::fs::path_entry_exists(&metadata_path)? {

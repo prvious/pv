@@ -4,7 +4,7 @@ pub mod helper;
 pub mod pipe;
 pub(crate) mod process;
 pub mod registration;
-pub(crate) mod resolver;
+pub mod resolver;
 pub(crate) mod roots;
 pub(crate) mod system;
 

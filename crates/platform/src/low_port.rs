@@ -59,7 +59,12 @@ impl LowPortState {
     }
 }
 
-/// Root decides availability with a bind probe; listener inspection supplies diagnostics only.
+#[cfg(windows)]
+pub fn inspect_low_ports() -> Result<LowPortInspection> {
+    inspect_loopback_ports(&[crate::GATEWAY_HTTP_PORT, crate::GATEWAY_HTTPS_PORT])
+}
+
+/// A bind probe decides availability; listener inspection supplies diagnostics only.
 pub(crate) fn inspect_loopback_ports(ports: &[u16]) -> Result<LowPortInspection> {
     let mut inspection = LowPortInspection {
         ports: ports
@@ -90,6 +95,32 @@ pub(crate) fn inspect_loopback_ports(ports: &[u16]) -> Result<LowPortInspection>
     #[cfg(target_os = "linux")]
     linux::populate_owners(&mut inspection.ports)
         .map_err(|source| PlatformError::LowPortProcfs(Box::new(source)))?;
+    #[cfg(windows)]
+    {
+        use crate::windows::system;
+        // Binding is authoritative. Reporting an unavailable listener's name
+        // can fail for a protected process or a reserved port range.
+        const LISTENERS: &str = r#"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Get-NetTCPConnection -State Listen -LocalPort 80,443 -ErrorAction SilentlyContinue |
+    Where-Object { $_.LocalAddress -in '127.0.0.1','0.0.0.0','::' } | ForEach-Object {
+        $process = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue
+        if ($process) { [Console]::WriteLine("$($_.LocalPort) $($_.OwningProcess) $($process.Name)") }
+    }
+"#;
+        if let Ok(output) = crate::current_thread_runtime()
+            .and_then(|runtime| runtime.block_on(system::run(LISTENERS, &[])))
+        {
+            for line in output.lines() {
+                if let Some((port, rest)) = line.split_once(' ')
+                    && let Some((pid, name)) = rest.split_once(' ')
+                    && let (Ok(port), Ok(pid)) = (port.parse(), pid.parse())
+                {
+                    record_owner(&mut inspection.ports, port, pid, name);
+                }
+            }
+        }
+    }
     Ok(inspection)
 }
 

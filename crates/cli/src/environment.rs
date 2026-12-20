@@ -186,6 +186,7 @@ pub trait Environment {
         Ok(Vec::new())
     }
 
+    #[cfg(unix)]
     fn inspect_browser_ca_trust(
         &self,
         database: &Utf8Path,
@@ -194,6 +195,7 @@ pub trait Environment {
         platform::inspect_browser_ca_trust(database, metadata)
     }
 
+    #[cfg(unix)]
     fn trust_browser_ca(
         &self,
         database: &Utf8Path,
@@ -202,6 +204,7 @@ pub trait Environment {
         platform::trust_browser_ca(database, certificate)
     }
 
+    #[cfg(unix)]
     fn untrust_browser_ca(&self, database: &Utf8Path) -> platform::Result<()> {
         platform::untrust_browser_ca(database)
     }
@@ -268,6 +271,9 @@ impl Environment for ProcessEnvironment {
     }
 
     fn inspect_low_ports(&self) -> platform::Result<platform::LowPortInspection> {
+        #[cfg(windows)]
+        return platform::inspect_low_ports();
+        #[cfg(unix)]
         platform::PrivilegedHelperClient.inspect_low_ports()
     }
 
@@ -367,6 +373,17 @@ impl Environment for ProcessEnvironment {
         args: &[String],
         env: &[(OsString, OsString)],
     ) -> io::Result<ExitCode> {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new(program)
+                .args(args)
+                .envs(env.iter().cloned())
+                .status()?;
+            // Stable ExitCode only accepts eight bits. Like exec on Unix, the
+            // shim must preserve the complete exit status of the delegated process.
+            std::process::exit(status.code().unwrap_or(1))
+        }
+        #[cfg(unix)]
         platform::exec_replace_with_env(program, args, env)
     }
 }

@@ -103,6 +103,9 @@ fn switching_and_rolling_back_a_release_keeps_open_files_on_the_old_version() ->
             Some(version)
         );
         assert_eq!(fs::read_to_string(&active)?, version);
+        for shim in ["php.exe", "composer.exe"] {
+            assert_eq!(fs::read_to_string(&active.with_file_name(shim))?, version);
+        }
         assert_eq!(pv_fs::windows::identity(&open)?, original);
     }
     assert_eq!(fs::file_identity(&active)?, Some(original));
