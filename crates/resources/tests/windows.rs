@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
-use anyhow::Result;
-use camino::Utf8Path;
+use anyhow::{Context, Result, ensure};
+use camino::{Utf8Path, Utf8PathBuf};
 use resources::testing::{
     FixtureArtifact, TarEntry::File, archive_bytes, manifest_with_resources, single_track,
 };
@@ -10,6 +10,46 @@ use resources::{
     TargetPlatform, TrackName, php_runtime_environment,
 };
 use state::testing::initialized_home;
+
+#[test]
+#[ignore = "requires locally built Windows candidate archives in PV_WINDOWS_ARCHIVES"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "explicitly selected local artifact inputs"
+)]
+fn install_native_archives() -> Result<()> {
+    let directory = Utf8PathBuf::from(std::env::var("PV_WINDOWS_ARCHIVES")?);
+    let platform = TargetPlatform::current()?;
+    let mut installed = 0;
+    for archive in state::fs::read_dir_paths(&directory)? {
+        let Some(name) = archive
+            .file_name()
+            .and_then(|file| file.strip_suffix("-windows-amd64.tar.gz"))
+        else {
+            continue;
+        };
+        let (resource, track) = name.split_once('-').context("invalid candidate name")?;
+        let (_directory, paths) = initialized_home()?;
+        let adapter = ResourceAdapter::for_target(resource, platform)?;
+        let fixture = FixtureArtifact::new(resource, "1.0.0-pv1", platform.as_str())
+            .with_archive(fs_err::read(&archive)?);
+        let manifest = ArtifactManifest::parse(&manifest_with_resources(&[single_track(
+            resource,
+            track,
+            &[&fixture],
+        )]))?;
+        let track = TrackName::new(track)?;
+        let selected = manifest.select_latest(adapter.resource_name(), &track, platform)?;
+        let installer = ArtifactInstaller::new(paths.resources());
+        let release = installer
+            .install(&adapter, &track, selected.artifact, &archive)
+            .with_context(|| format!("installing {archive}"))?;
+        adapter.validate_installation(release.release_path())?;
+        installed += 1;
+    }
+    ensure!(installed > 0, "no candidate archives in {directory}");
+    Ok(())
+}
 
 #[test]
 fn install_switch_and_repair_a_windows_track() -> Result<()> {
