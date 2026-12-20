@@ -1,6 +1,7 @@
 //! Opt-in probes for official, unpacked Windows binaries. Each run creates
 //! an independent cluster and never accepts a connection string or data path.
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::process::Command;
 use std::time::Duration;
@@ -248,17 +249,26 @@ async fn lose_monitor(
         )
         .output()?;
     ensure!(result.status.success(), "{result:?}");
-    clock::timeout(&STOP, async {
+    let _available = clock::timeout(&STOP, async {
         for (pid, start) in processes {
             while platform::inspect_process_start_identity(pid)? == Some(start) {
                 clock::poll(Duration::from_millis(50)).await;
             }
         }
-        Ok::<_, anyhow::Error>(())
+        // Winsock can still own the endpoint after the process handle
+        // signals exit. Require a real bind within the same shutdown budget.
+        loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return Ok::<_, anyhow::Error>(listener),
+                Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                    clock::poll(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     })
     .await
-    .context("database survived its monitor")??;
-    let _available = TcpListener::bind(("127.0.0.1", port))?;
+    .with_context(|| format!("database processes or port {port} outlived the shutdown budget"))??;
     let recovery = daemon::recover_monitor(paths, &running.subject).await;
     ensure!(
         matches!(recovery, Err(DaemonError::RuntimeCleanupUnproven { .. })),

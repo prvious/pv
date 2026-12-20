@@ -7,8 +7,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use assert_cmd::cargo::cargo_bin;
 use camino::{Utf8Path, Utf8PathBuf};
-use daemon::{HostIntegration, RunningDaemon};
+use daemon::{
+    HostIntegration, MonitorCleanup, MonitorExit, MonitorStop, RunningDaemon, StopSignal,
+};
 use platform::clock::real;
+use platform::windows::admin;
 use resources::testing::{
     FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
@@ -244,7 +247,25 @@ async fn recover_databases(paths: &PvPaths, ports: [u16; 2]) -> Result<()> {
     }
     .await;
     restarted.shutdown().await?;
-    result
+    result?;
+    let gateway = daemon::monitor_state(paths, "gateway").await?;
+    let connection = admin::UnixStream::connect(paths.gateway_admin_socket().as_std_path()).await?;
+    ensure!(connection.peer_pid()? == gateway.runtime_pid);
+    drop(connection);
+    let stopped = daemon::stop_monitor(
+        paths,
+        "gateway",
+        MonitorStop {
+            signal: StopSignal::Terminate,
+            grace_ms: 10_000,
+        },
+    )
+    .await?;
+    ensure!(
+        stopped.exit == Some(MonitorExit::Code(0)) && stopped.cleanup == MonitorCleanup::Complete,
+        "gateway shutdown: {stopped:?}"
+    );
+    Ok(())
 }
 
 async fn check_project(

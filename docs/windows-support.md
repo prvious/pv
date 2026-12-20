@@ -3,12 +3,11 @@
 See the [engineering journal](windows-journal.md) for failed experiments,
 changes of approach and follow-up investigations.
 
-Last updated 2026-12-20. Implementation reviewed at `b740d99469a2`.
-Rechecked Gateway reloads, PHP updates and resource tracks against
-[`main` at `f1141067`](https://github.com/prvious/pv/tree/f11410674ef44fdbf4bee19b2c73fb325636b79d).
-The notes on shell startup, database initialization and Gateway certificate
-retries also consider [open PR #609](https://github.com/prvious/pv/pull/609)
-at [`cd2db0e9`](https://github.com/prvious/pv/commit/cd2db0e90ba3a4a48bb52bb5c4a405b043649530).
+Last updated 2026-12-20. The Windows stack now builds on
+[`main` at `3dce3434`](https://github.com/prvious/pv/tree/3dce3434b0cf3798cc26296af33d1d3f29cffbf5),
+including [startup and reconciliation changes](https://github.com/prvious/pv/pull/609)
+and [verified Gateway shutdown](https://github.com/prvious/pv/pull/622).
+See [Windows development](../CONTRIBUTING.md#windows-development) to run the probes.
 
 **Windows support is in development.** [PV currently supports macOS and Linux](../DESIGN.md#platform-scope).
 [Simplification decision 7](simplification-plan.md#6-decisions) dropped the Windows
@@ -67,9 +66,10 @@ parts that need Windows APIs.
 
 ## Windows compatibility
 
-The table lists planned x64 coverage. PV has yet to pass these checks on
-Windows. Setup should identify missing prerequisites and explain how to fix
-them. An edition name alone should never block installation.
+The table lists planned x64 coverage. We have exercised native Projects on
+Windows 11 Pro and machine integration on a hosted Windows Server 2025
+runner. No edition has completed the whole release checklist yet. Setup
+should report missing prerequisites and explain how to fix them.
 
 | System | Coverage |
 | --- | --- |

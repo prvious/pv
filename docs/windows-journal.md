@@ -435,3 +435,35 @@ that the whole job drained, without keeping it alive. The cost of getting
 this wrong is highest for databases. Look separately at whether stateless
 workers need the same refusal. None of these runs killed an initializer or
 measured durability of an in-flight transaction.
+
+One MySQL run exposed another timing boundary. We could no longer find
+the original process, but the first attempt to bind its port failed with
+Winsock error 10048. Measure both observations within the shutdown budget.
+Neither says whether another process can still write to the cluster.
+
+### Bringing the stack back onto main
+
+The startup changes in [#609](https://github.com/prvious/pv/pull/609)
+made a second Windows path for launching SQL initializers unnecessary.
+The remaining difference is what happens if PV disappears halfway through.
+Async cancellation alone cannot tell the next daemon whether an initializer
+is still writing. Keep that question separate from how we schedule starts.
+
+The verified shutdown in [#622](https://github.com/prvious/pv/pull/622)
+looked Unix-specific until we tested Winsock's `SIO_AF_UNIX_GETPEERPID`.
+It returned the correct process ID and reported zero bytes written. Checking
+the byte count would silently send every stop down the fallback path. We
+checked the identity against a real Caddy instance after restarting the
+daemon and observed exit code zero and complete monitor cleanup.
+
+### What the hosted runner established
+
+The [first disposable machine run](https://github.com/prvious/pv/actions/runs/50645169735/job/156274033824)
+resolved fresh .test names through Windows across a daemon restart. We also
+removed trust, restored it, then let uninstall remove it. This caught a gap
+in our local experiments, which used isolated DNS ports and an explicit CA.
+
+The runner already had elevation and we installed the helper separately
+from the resource downloads. A standard account entering a different
+administrator's credentials, a real sign-out and a fresh setup against
+published resources still need their own runs.
