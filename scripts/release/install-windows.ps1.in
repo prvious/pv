@@ -1,0 +1,32 @@
+# PV for Windows x64. Run as the user who will own PV.
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$flags = @($args)
+foreach ($flag in $flags) {
+    if ($flag -notin '--yes','--non-interactive','--no-setup','--no-path') {
+        throw "Unsupported installation option '$flag'."
+    }
+}
+if (![Environment]::Is64BitOperatingSystem -or
+    ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64')) {
+    throw 'PV requires x64 Windows.'
+}
+$temporary = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'pv-' + [Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($temporary)
+try {
+    $archive = Join-Path $temporary 'pv.zip'
+    Invoke-WebRequest -UseBasicParsing -Uri '@DOWNLOAD@' -OutFile $archive
+    if ((Get-Item -LiteralPath $archive).Length -ne @SIZE@ -or
+        (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '@HASH@') {
+        throw 'PV download failed size or checksum verification.'
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath $temporary
+    & (Join-Path $temporary 'pv.exe') setup @flags
+    if ($LASTEXITCODE) {
+        $installed = Join-Path $env:USERPROFILE '.pv\bin\current\pv.exe'
+        if (Test-Path -LiteralPath $installed) { throw "PV setup failed. Retry with & ""$installed"" setup" }
+        throw 'PV installation failed.'
+    }
+} finally {
+    [IO.Directory]::Delete($temporary, $true)
+}

@@ -34,6 +34,11 @@ jobs:
       - run: cargo test --locked -p daemon --test windows
       - run: cargo build --locked -p pv -p pv-privileged-helper
       - run: cargo test --locked -p pv --test windows
+      - name: Exercise both Windows installation paths in isolated profiles
+        shell: powershell
+        run: |
+          ./scripts/release/package-windows.ps1 -BinaryDirectory target/debug -OutputDirectory target/windows-bundle -BaseUrl https://updates.prvious.test
+          ./scripts/ci/windows-installation.ps1 -BundleDirectory target/windows-bundle
       - run: cargo clippy --locked -p pv -p cli --bins --lib -- -D warnings
       - run: cargo clippy --locked -p daemon --lib --test windows --example pv-monitor -- -D warnings
       - run: cargo clippy --locked -p platform -p pv-privileged-helper --all-targets -- -D warnings

@@ -38,7 +38,7 @@ pub enum CliError {
 
     #[error(
         "pv setup --non-interactive requires {} authentication to install or replace the privileged helper.\nRun `pv setup` interactively, then rerun with `--non-interactive`.",
-        if cfg!(target_os = "linux") { "sudo" } else { "macOS" }
+        if cfg!(windows) { "Windows administrator" } else if cfg!(target_os = "linux") { "sudo" } else { "macOS" }
     )]
     SetupHelperRequiresAuthentication,
 

@@ -256,3 +256,16 @@ The ordinary account transferred the built helper over a single-use pipe
 and a second process verified the digest. A deliberately mismatched result
 failed. These processes used the same account. Repeat with separate tokens
 and an interrupted transfer before relying on this during an upgrade.
+
+### The extracted directory was expendable
+
+With a modified helper, setup rejected the bundle before there was an
+active junction. A fresh extraction then installed twice into a profile
+with spaces and an accented character. Renaming the extraction directory
+out of the way still left a working CLI. The generated installer also ran
+in Windows PowerShell 5.1 using the local ZIP as its download.
+
+That establishes the handoff to the installed CLI. It does not establish
+publisher identity. A checksum beside an executable in the same archive
+can detect damage but cannot authenticate its source. Verify the outer
+download independently before running the extracted program.

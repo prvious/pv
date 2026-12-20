@@ -48,6 +48,12 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
     }
     let runtime_lifecycle_lock = admit_command(&cli.command, environment)?;
 
+    #[cfg(windows)]
+    if let Command::Setup(args) = &cli.command
+        && let Some(status) = setup::bundle::bootstrap(args, context)?
+    {
+        return Ok(status);
+    }
     let result = match cli.command {
         Command::Env(args) => env::run(args, environment, context.out.writer()),
         Command::Completions(args) => {
