@@ -17,7 +17,7 @@ use serde::Serialize;
 use state::fs::remove_file_if_exists;
 use state::{PvPaths, app_release};
 
-use super::{acquire_jobs_lock, coordination_lock_error, pv_paths, with_resource_http_client};
+use super::{acquire_jobs_lock, coordination_lock_error, env, pv_paths, with_resource_http_client};
 use crate::args::UpdateArgs;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
@@ -66,7 +66,12 @@ pub(crate) fn run_managed_resource_continuation(
     // This process continues the flow the updating `pv update` opened.
     context.out.flow_resume(UPDATE_TITLE);
     let paths = pv_paths(environment)?;
-    validate_active_release(&paths)?;
+    {
+        // Publish this release's scripts only after the new binary has taken over.
+        let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
+        validate_active_release(&paths)?;
+        env::install_files(&paths)?;
+    }
     // The previous version normalized the registration against its own template. This version's
     // LaunchAgent declares the Gateway's sockets, which launchd opens only when it loads it.
     let (registration_path, rewritten) = normalize_daemon_registration(environment, &paths)?;
@@ -299,6 +304,9 @@ fn run_app_update_phase(
     let helper = asset.helper();
     let helper_plan = helper_update_plan(&current_version, latest, &installed_helper, helper)?;
     let app_update_required = latest > &current_version;
+    if !app_update_required {
+        env::install_files(paths)?;
+    }
     let older_manifest = latest < &current_version;
     let helper_rollback = matches!(helper_plan, UpdateStatus::UpdateAvailable)
         .then(|| prepare_helper_rollback(paths, &current_version, &installed_helper))
@@ -722,7 +730,8 @@ fn activate_app_update(
             protocol,
         )
     };
-    let Err(error) = app_release::activate(paths, release)
+    let Err(error) = env::remove_files(paths)
+        .and_then(|()| app_release::activate(paths, release))
         .map_err(ExecuteError::from)
         .and_then(|()| restart(ProtocolCheck::AllowMismatch))
     else {
@@ -747,6 +756,13 @@ fn activate_app_update(
             }
         },
     };
+    if rollback_errors.is_empty()
+        && let Err(error) = env::install_files(paths)
+    {
+        let _ = context
+            .err
+            .warning(&format!("Could not restore shell settings: {error}"));
+    }
     if rollback_errors.is_empty()
         && let Some(rollback) = helper_rollback
     {

@@ -128,17 +128,9 @@ Setup edits only the detected shell's profile file for PATH setup. macOS uses `~
 
 If the detected shell profile file does not exist, setup may create it with only the `PV ENV` block after confirmation. No backup is needed when creating a new file, but the action is reported.
 
-Setup uses `PV ENV` delimiters for shell profile edits. The PV-managed block loads `pv env` so PV shims and Composer work in new shells. It calls the PV binary by absolute path and passes an explicit `--shell <shell>` for the detected profile so shell startup works even before `~/.pv/bin` has been added to PATH and does not rely on runtime shell detection. For POSIX-style shells, the block is:
+Setup writes the same global exports that `pv env` prints to private files under `~/.pv/bin` for Bash and zsh, and for fish. A new shell reads the matching file directly when PV is installed. If the file is missing, unreadable or a symlink, the managed block calls `~/.pv/bin/pv env` with the profile's explicit shell instead. This works before PV is on PATH.
 
-```sh
-# >>> PV ENV
-if [ -x "$HOME/.pv/bin/pv" ]; then
-  eval "$("$HOME/.pv/bin/pv" env --shell zsh)"
-fi
-# <<< PV ENV
-```
-
-Fish uses equivalent syntax with the same `PV ENV` delimiter labels.
+The `PV ENV` delimiters identify the managed block in the profile. App updates refresh the exports without editing the profile. An interrupted update or a rollback must leave new shells using the active release's settings.
 
 `pv setup` may repair a stale PV-managed `PV ENV` shell profile block, but only after confirmation because shell profiles are user-owned. `pv setup --yes` consents to this repair without prompting. `pv setup --non-interactive` fails instead of prompting for confirmation, shell profile repair, or privileged-helper lifecycle authentication. `pv setup --no-path` disables shell profile edits, including stale `PV ENV` block repair, but still prints manual shell integration instructions. When repairing the `PV ENV` block, PV replaces the block wholesale and does not preserve user edits inside it.
 

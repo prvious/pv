@@ -46,6 +46,16 @@ where
     Argument: Into<OsString>,
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+    // A successful shell startup needs neither the command tree nor terminal detection.
+    if let Some(invocation) = commands::env::shell_invocation(&args) {
+        let Err(error) = commands::env::run(invocation, environment, stdout) else {
+            return Ok(ExitCode::SUCCESS);
+        };
+        let presentation = Presentation::detect(&args, environment);
+        let mut context = CommandContext::new(environment, stdout, stderr, presentation);
+        return finish_execution(Err(error), &mut context);
+    }
+
     let presentation = Presentation::detect(&args, environment);
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,

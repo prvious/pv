@@ -212,6 +212,8 @@ install_binaries() {
   helper_tmp="${PV_RELEASE_HELPER}.tmp.$$"
   mv "${app_download}" "${release_tmp}"
   mv "${helper_download}" "${helper_tmp}"
+  # An existing profile must use the active pv env until setup publishes this release's files.
+  rm -f "${PV_BIN_DIR}/env.sh" "${PV_BIN_DIR}/env.fish"
   mv -f "${release_tmp}" "${PV_RELEASE_BIN}"
   mv -f "${helper_tmp}" "${PV_RELEASE_HELPER}"
 

@@ -87,6 +87,13 @@ fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result
         ("x86_64", "1", PV_BINARY),
     ] {
         let mut fixture = InstallerFixture::new()?;
+        // Reinstalling without setup must leave existing profiles on the pv env fallback.
+        for name in ["env.sh", "env.fish"] {
+            write_file(
+                &fixture.home.join(".pv/bin").join(name),
+                "previous installation",
+            )?;
+        }
         let output = fixture
             .command
             .arg("--no-setup")
@@ -95,6 +102,9 @@ fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result
             .output()?;
         assert_command_success(&output, machine)?;
         fixture.assert_installed(binary)?;
+        for name in ["env.sh", "env.fish"] {
+            assert!(!fixture.home.join(".pv/bin").join(name).exists());
+        }
         assert!(!fixture.pv_log.exists());
         for profile in [".zprofile", ".bash_profile", ".config/fish/config.fish"] {
             assert!(!fixture.home.join(profile).exists());

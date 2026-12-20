@@ -755,9 +755,16 @@ mod update_tests {
             (false, false, false, current + 1),
         ] {
             let (_tempdir, paths) = installed_app()?;
+            for file in ["env.sh", "env.fish"] {
+                state::fs::write_sensitive_file(&paths.bin().join(file), "old release")?;
+            }
             // Activation prunes the older release and retains the one it replaced.
             install_binary(&paths, "0.0.9", b"pv 0.0.9\n")?;
             let mut environment = TestEnvironment::new_app(&paths).on_first_kickstart(|paths| {
+                // The new binary is active before its continuation has run.
+                for file in ["env.sh", "env.fish"] {
+                    assert!(!paths.bin().join(file).exists());
+                }
                 assert!(matches!(
                     state::UpdateLock::acquire(paths),
                     Err(state::StateError::CoordinationLockHeld { .. })
@@ -876,6 +883,7 @@ mod update_tests {
                 )],
             )?;
 
+            assert_shell_files(&paths)?;
             assert!(environment.operations().is_empty(), "{name}");
             environment.assert_no_requests();
             assert_update_snapshot(name, output);
@@ -1023,6 +1031,7 @@ mod update_tests {
                 ],
             )?;
 
+            assert_shell_files(&paths)?;
             assert_original_app(&paths)?;
             assert_eq!(
                 environment.operations(),
@@ -1266,6 +1275,15 @@ mod update_tests {
         let source = paths.downloads().join(format!("pv-{version}"));
         fs_err::write(&source, content)?;
         app_release::install_binary(paths, version, &source)?;
+        Ok(())
+    }
+
+    fn assert_shell_files(paths: &PvPaths) -> anyhow::Result<()> {
+        for file in ["env.sh", "env.fish"] {
+            let path = paths.bin().join(file);
+            assert_eq!(pv_fs::file_mode(&path)?, 0o600);
+            assert!(pv_fs::metadata(&path)?.len() > 0);
+        }
         Ok(())
     }
 

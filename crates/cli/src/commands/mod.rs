@@ -25,7 +25,7 @@ mod completions;
 mod daemon;
 mod dns;
 mod doctor;
-mod env;
+pub(crate) mod env;
 mod init;
 mod jobs;
 mod linux_distribution;
@@ -49,7 +49,7 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
     let runtime_lifecycle_lock = admit_command(&cli.command, environment)?;
 
     let result = match cli.command {
-        Command::Env(args) => env::run(args, context),
+        Command::Env(args) => env::run(args, environment, context.out.writer()),
         Command::Completions(args) => {
             completions::run(args, context);
             Ok(())
