@@ -322,6 +322,11 @@ pub(crate) fn uninstall(
     edit_shell_integration(None, &paths, context)?;
 
     run_required_step("PV state removal", context, &mut replay, |context| {
+        #[cfg(windows)]
+        {
+            ::daemon::require_runtimes_stopped(&paths)?;
+            app_release::detach_running_release(&paths)?;
+        }
         if args.prune {
             prune_state(&paths, context)
         } else {

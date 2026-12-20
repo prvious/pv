@@ -1,3 +1,6 @@
+#[cfg(windows)]
+use std::io;
+
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::{PvPaths, Result, StateError, fs};
@@ -6,6 +9,33 @@ use crate::{PvPaths, Result, StateError, fs};
 pub const POWERSHELL_ENV: &str = include_str!("app_release/env.ps1");
 #[cfg(windows)]
 pub const GIT_BASH_ENV: &str = include_str!("app_release/env.sh");
+
+/// Windows keeps a running executable mapped. Move the installed image
+/// out of the state tree and let the OS finish cleanup when this CLI exits.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "check the same process image self-replace will move"
+)]
+pub fn detach_running_release(paths: &PvPaths) -> Result<()> {
+    let active = paths.active_pv_binary();
+    if !fs::path_entry_exists(&active)? {
+        return Ok(());
+    }
+    let executable =
+        std::env::current_exe().map_err(|source| StateError::filesystem(&active, source))?;
+    let executable = Utf8PathBuf::from_path_buf(executable).map_err(|_| {
+        StateError::filesystem(&active, io::Error::other("invalid executable path"))
+    })?;
+    let image = fs::canonicalize(&executable)?;
+    if image == fs::canonicalize(&active)?
+        && image.starts_with(fs::canonicalize(&paths.app_releases_dir())?)
+    {
+        self_replace::self_delete_outside_path(paths.root())
+            .map_err(|source| StateError::filesystem(executable, source))?;
+    }
+    Ok(())
+}
 
 pub fn install_binary(paths: &PvPaths, version: &str, source: &Utf8Path) -> Result<()> {
     validate_app_release_version(version)?;

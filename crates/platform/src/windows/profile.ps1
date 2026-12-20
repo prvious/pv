@@ -28,9 +28,14 @@ try {
             if ((Split-Path $root -Leaf) -in 'mingw64', 'ucrt64') { $root = Split-Path $root }
             $program = Join-Path $root 'bin\bash.exe'
             if (!(Test-Path -LiteralPath $program -PathType Leaf)) { throw 'Git for Windows Bash was not found.' }
-            $path = Join-Path $env:USERPROFILE '.bash_profile'
+            $bashHome = $env:USERPROFILE
+            if ($env:HOME) {
+                $bashHome = & (Join-Path $root 'usr\bin\cygpath.exe') -aw -- $env:HOME
+                if ($LASTEXITCODE -or !$bashHome) { throw 'Cannot resolve Git Bash HOME.' }
+            }
+            $path = Join-Path $bashHome '.bash_profile'
             foreach ($file in '.bash_profile','.bash_login','.profile') {
-                $candidate = Join-Path $env:USERPROFILE $file
+                $candidate = Join-Path $bashHome $file
                 if (Test-Path -LiteralPath $candidate -PathType Leaf) { $path = $candidate; break }
             }
         }

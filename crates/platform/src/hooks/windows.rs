@@ -65,10 +65,18 @@ pub async fn capture_environment(
         return Err(HookError::Interrupted);
     }
     let mut command = Command::new(shell);
+    let mut login_home = home.to_owned();
     if shell
         .file_stem()
         .is_some_and(|name| name.eq_ignore_ascii_case("bash"))
     {
+        let integration = Integration::read(&PvPaths::for_home(home))?;
+        if let Some(profile) = integration.profiles.last()
+            && profile.shell == "bash"
+            && let Some(directory) = profile.path.parent()
+        {
+            login_home = directory.to_owned();
+        }
         // Let MSYS translate PATH when crossing back to a native executable.
         // Use the same UTF-8 serialization as a PowerShell login, without
         // loading an additional PowerShell profile.
@@ -81,9 +89,9 @@ pub async fn capture_environment(
             .arg(encoded(CAPTURE));
     }
     command
-        .env("HOME", home)
+        .env("HOME", &login_home)
         .env("PV_HOOK_PROJECT", project_path)
-        .current_dir(home)
+        .current_dir(login_home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -123,6 +123,18 @@ fn write_profile(
     if previous.unwrap_or_default() == next {
         return Ok(());
     }
+    // Keep the startup path in the integration record. Resolve a dotfiles
+    // link before replacing its contents, so the link itself survives.
+    let resolved;
+    let path = if pv_fs::optional(pv_fs::symlink_metadata(path))
+        .map_err(path_io_error)?
+        .is_some_and(|metadata| metadata.is_symlink())
+    {
+        resolved = state::fs::canonicalize(path)?;
+        &resolved
+    } else {
+        path
+    };
     if previous.is_some() {
         let backup = backup_user_file(path)?;
         context
