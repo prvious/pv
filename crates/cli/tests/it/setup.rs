@@ -399,6 +399,8 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     let fixture = Fixture::new()?;
     seed_bundled_helper_metadata(&fixture)?;
     script_setup_manifest(&fixture);
+    // An unavailable shell cache must not prevent independent system setup.
+    fs_err::create_dir_all(fixture.paths.bin().join("env.sh"))?;
 
     let output = fixture.setup(&["setup", "--no-path"])?;
     assert_setup_tracks(&fixture.paths, &DEFAULT_TRACKS)?;

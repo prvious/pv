@@ -81,8 +81,9 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
     ensure_privileged_helper(&paths, helper_installation_required, context)?;
     // Setup can have waited for an application switch while asking for confirmation.
-    if app_release::active_version(&paths)?
-        .is_none_or(|version| version == env!("CARGO_PKG_VERSION"))
+    if !args.no_path
+        && app_release::active_version(&paths)?
+            .is_none_or(|version| version == env!("CARGO_PKG_VERSION"))
     {
         env::install_files(&paths)?;
     }

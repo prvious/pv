@@ -128,7 +128,7 @@ Setup edits only the detected shell's profile file for PATH setup. macOS uses `~
 
 If the detected shell profile file does not exist, setup may create it with only the `PV ENV` block after confirmation. No backup is needed when creating a new file, but the action is reported.
 
-Setup writes the same global exports that `pv env` prints to private files under `~/.pv/bin` for Bash and zsh, and for fish. A new shell reads the matching file directly when PV is installed. If the file is missing, unreadable or a symlink, the managed block calls `~/.pv/bin/pv env` with the profile's explicit shell instead. This works before PV is on PATH.
+Unless you pass `--no-path`, setup writes the global exports printed by `pv env` to private files under `~/.pv/bin` for Bash and zsh, and for fish. Once setup installs or repairs the managed block, new shells read the matching file directly. Older blocks keep calling `pv env` until repaired. If the file is missing, unreadable or a symlink, the managed block calls `~/.pv/bin/pv env` with the profile's explicit shell instead. This works before PV is on PATH.
 
 The `PV ENV` delimiters identify the managed block in the profile. App updates refresh the exports without editing the profile. An interrupted update or a rollback must leave new shells using the active release's settings.
 
@@ -790,7 +790,13 @@ While `update.lock` is held, mutating commands that perform the update preflight
 
 After a successful PV application self-update, PV keeps the current app release plus one previous app release under `~/.pv/bin/releases/`. Older app releases are pruned. Pruning never removes the active release or the previous rollback release. If pruning fails after a successful app update and healthy daemon restart, `pv update` exits zero and reports the cleanup failure as a warning on stderr.
 
-To roll back a reinstall while the previous release is still present, run `ln -sfn "releases/$version/pv" "$HOME/.pv/bin/pv"` with `version` set to the previous release, then run `~/.pv/bin/pv setup --no-path` to restore that release's helper and restart the daemon.
+To roll back a reinstall, set `version` to a previous release still present under `~/.pv/bin/releases/`. Clear the generated shell exports before switching releases so new shells ask the active executable for its settings. Then restore the previous helper and restart the daemon.
+
+```sh
+rm -f "$HOME/.pv/bin/env.sh" "$HOME/.pv/bin/env.fish" &&
+  ln -sfn "releases/$version/pv" "$HOME/.pv/bin/pv" &&
+  "$HOME/.pv/bin/pv" setup --no-path
+```
 
 `pv restart` asks the daemon to restart all currently running PV-managed runtime processes, including the Gateway, Project-serving workers, and running Managed Resource processes, then reconcile desired state. Desired-but-stopped runtime processes are started during that reconciliation. It streams progress and exits when restart/reconciliation completes or fails. `pv daemon:restart` is the lower-level command for restarting the daemon/LaunchAgent itself.
 
