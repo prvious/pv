@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use process_wrap::tokio::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
 use crate::clock::{self, Limit};
 
@@ -20,6 +21,9 @@ impl Job {
     pub fn spawn(command: Command) -> io::Result<Self> {
         let child = CommandWrap::from(command)
             .wrap(KillOnDrop)
+            // PV receives Ctrl+C and cancels the job. A child handling the same
+            // event first could otherwise report interruption as a command failure.
+            .wrap(CreationFlags(CREATE_NEW_PROCESS_GROUP))
             .wrap(JobObject)
             .spawn()?;
         Ok(Self(child))
