@@ -2427,17 +2427,22 @@ impl RuntimeActivation<'_> {
         self.verify().map_err(PreservePending)?;
         // The Windows listener can briefly disconnect after an accepted /load.
         // Retry only the read. Replaying the load would make its outcome ambiguous.
+        let budget = RUNTIME_RELOAD_READINESS_TIMEOUT;
         #[cfg(windows)]
-        wait_until_ready(
-            &self.readiness.admin_endpoint,
-            &RUNTIME_RELOAD_READINESS_TIMEOUT,
-        )
-        .await
-        .map_err(|error| PreservePending(error.into()))?;
+        let budget = {
+            let started = clock::now();
+            wait_until_ready(&self.readiness.admin_endpoint, &budget)
+                .await
+                .map_err(|error| PreservePending(error.into()))?;
+            Limit::new(
+                budget.name(),
+                budget.duration().saturating_sub(clock::elapsed(started)),
+            )
+        };
         let check = &self.readiness.check;
         if let Err(error) = check
             .wait_while(
-                &RUNTIME_RELOAD_READINESS_TIMEOUT,
+                &budget,
                 || self.verify(),
                 |check| format!("{check:?}"),
                 || check.probe_once(),

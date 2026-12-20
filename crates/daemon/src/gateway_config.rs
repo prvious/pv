@@ -514,7 +514,12 @@ fn quoted_caddyfile_token(value: &str) -> Result<String> {
     }
 
     #[cfg(windows)]
-    let value = value.replace('\\', "/");
+    let value = {
+        // Canonical Windows paths use the verbatim drive prefix. PHP rejects
+        // its question mark even if Caddy can read the same file.
+        let path = value.strip_prefix(r"\\?\").unwrap_or(value);
+        path.replace('\\', "/")
+    };
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
 
     Ok(format!("\"{escaped}\""))
@@ -536,6 +541,8 @@ fn file_log(path: &Utf8Path) -> Result<String> {
 }
 
 pub(crate) fn admin_endpoint(path: &Utf8Path) -> Result<String> {
+    #[cfg(windows)]
+    let path = path.as_str().strip_prefix(r"\\?\").unwrap_or(path.as_str());
     quoted_caddyfile_token(&format!("unix/{path}|0600"))
 }
 
