@@ -13,6 +13,14 @@ const POLICY_TIMEOUT: Limit = Limit::new("Windows policy operation", Duration::f
 
 /// Only compiled-in scripts may run here. Values never become PowerShell source.
 pub(super) async fn run(script: &'static str, variables: &[(&str, &str)]) -> io::Result<String> {
+    run_with_limit(script, variables, &POLICY_TIMEOUT).await
+}
+
+pub(super) async fn run_with_limit(
+    script: &'static str,
+    variables: &[(&str, &str)],
+    limit: &'static Limit,
+) -> io::Result<String> {
     let executable = powershell()?;
     let shell = executable
         .parent()
@@ -55,7 +63,7 @@ pub(super) async fn run(script: &'static str, variables: &[(&str, &str)]) -> io:
             stderr.read_to_end(&mut errors)
         )
     };
-    let (status, _, _) = clock::timeout(&POLICY_TIMEOUT, run).await.map_err(|_| {
+    let (status, _, _) = clock::timeout(limit, run).await.map_err(|_| {
         io::Error::new(
             io::ErrorKind::TimedOut,
             "Windows policy operation timed out",

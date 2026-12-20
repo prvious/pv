@@ -14,7 +14,11 @@ use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use super::pipe;
 use crate::ca::certificate_der_from_pem;
 use crate::{PlatformError, current_thread_runtime};
+mod install;
 mod service;
+pub use install::{
+    PrivilegedHelperInstallOutcome, install_privileged_helper, remove_privileged_helper,
+};
 pub use service::serve;
 pub const HELPER_PROTOCOL_VERSION: u32 = 5;
 pub const PRIVILEGED_HELPER_VERSION: &str = "5.0.0";
@@ -63,7 +67,20 @@ impl PrivilegedHelperClient {
     }
 
     pub fn status(self) -> crate::Result<PrivilegedHelperStatus> {
-        self.call(Request::Status)
+        match self.call(Request::Status) {
+            Err(PlatformError::PrivilegedHelperIo(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                if !install::registered()? {
+                    return Err(PlatformError::PrivilegedHelperUnavailable);
+                }
+                Err(PlatformError::PrivilegedHelperIo(error))
+            }
+            other => other,
+        }
     }
 
     pub fn remove_dns(self) -> crate::Result<()> {

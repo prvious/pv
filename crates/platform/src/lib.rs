@@ -116,7 +116,8 @@ pub use unprivileged_ports::{
 #[cfg(windows)]
 pub use windows::helper::{
     HELPER_PROTOCOL_VERSION, PRIVILEGED_HELPER_VERSION, PrivilegedHelperClient,
-    PrivilegedHelperStatus,
+    PrivilegedHelperInstallOutcome, PrivilegedHelperStatus, install_privileged_helper,
+    remove_privileged_helper,
 };
 #[cfg(windows)]
 pub use windows::process::{
