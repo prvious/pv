@@ -269,3 +269,25 @@ That establishes the handoff to the installed CLI. It does not establish
 publisher identity. A checksum beside an executable in the same archive
 can detect damage but cannot authenticate its source. Verify the outer
 download independently before running the extracted program.
+
+### A successful command could still leave an unusable database
+
+The first native PostgreSQL cluster failed before there was a server to
+monitor. Windows rejected the Unix locale name. Selecting PostgreSQL's
+built-in UTF-8 collation worked on 17 and 18. Both loaded locally compiled
+pgvector and evaluated a vector after restart. Compare sorting of non-ASCII
+project data before promising identical ordering across hosts.
+
+The MySQL converter was more misleading. On all three Windows builds it
+returned success and emitted 169 bytes of truncations after skipping every
+zone file. A city-to-city conversion after restart is a better check than
+the exit status or a nonempty script. Oracle's preconverted data also
+removes the dependency on an OS zoneinfo directory.
+
+Starting the servers directly under PV's monitors isolated shutdown from
+provisioning. It exposed a blind spot in what that experiment can prove.
+The initializer runs before the monitor owns anything, and the first
+cluster files can predate success. Test a daemon crash during initialization
+separately from a monitor crash during writes. A same-boot refusal is costly
+for an interrupted first install. Investigate a kernel lifetime guarantee
+for the whole initializer tree before relaxing it.

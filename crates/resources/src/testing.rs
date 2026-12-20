@@ -75,11 +75,23 @@ pub fn postgres_support_files(target: TargetPlatform) -> impl Iterator<Item = &'
             "lib/postgresql/sslinfo.so",
         ],
     };
-    iter::once("share/postgres.bki").chain(libraries).chain([
-        "share/extension/pg_trgm.control",
-        "share/extension/pgcrypto.control",
-        "share/extension/sslinfo.control",
-    ])
+    let windows = if target == TargetPlatform::WindowsAmd64 {
+        &[
+            "bin/pg_ctl.exe",
+            "lib/vector.dll",
+            "share/extension/vector.control",
+        ][..]
+    } else {
+        &[]
+    };
+    iter::once("share/postgres.bki")
+        .chain(libraries)
+        .chain(windows.iter().copied())
+        .chain([
+            "share/extension/pg_trgm.control",
+            "share/extension/pgcrypto.control",
+            "share/extension/sslinfo.control",
+        ])
 }
 
 /// Write PHP modules in artifact order, which can differ from the project's request.

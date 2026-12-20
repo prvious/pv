@@ -13,7 +13,7 @@ mod tests;
 
 pub(crate) use mailpit::MailpitRuntimeAdapter;
 #[cfg(windows)]
-pub(crate) use sql::shutdown_mysql;
+pub(crate) use sql::{require_initializer_stopped, shutdown_mysql};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -108,8 +108,11 @@ impl ManagedResourceRuntimeContext {
     }
 
     fn executable(&self) -> Result<Utf8PathBuf> {
-        let descriptor = resources::registry::resolve_canonical(&self.resource_name)?;
-        Ok(self.artifact_path.join(descriptor.executable))
+        let adapter = resources::ResourceAdapter::for_target(
+            &self.resource_name,
+            resources::TargetPlatform::current()?,
+        )?;
+        Ok(adapter.executable_path(&self.artifact_path))
     }
 
     fn json_process_spec(
@@ -1388,6 +1391,14 @@ async fn stop_undemanded_catalog_runtimes(
     for track in database.managed_resource_tracks()? {
         if !catalog.has_adapter(&track.resource_name) {
             continue;
+        }
+        #[cfg(windows)]
+        if matches!(track.resource_name.as_str(), "mysql" | "postgres")
+            && track.desired_state == ManagedResourceDesiredState::Removed
+        {
+            require_initializer_stopped(
+                &paths.resource_data_dir(&track.resource_name, &track.track),
+            )?;
         }
         let prune_postgres_config = track.resource_name == "postgres"
             && track.desired_state == ManagedResourceDesiredState::Removed

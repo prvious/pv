@@ -211,7 +211,16 @@ async fn run_initdb(
     context: &ManagedResourceRuntimeContext,
     password_file: &Utf8Path,
 ) -> Result<()> {
-    let output = Command::new(context.artifact_path.join("bin/initdb"))
+    let mut command = Command::new(
+        context
+            .artifact_path
+            .join(format!("bin/initdb{}", std::env::consts::EXE_SUFFIX)),
+    );
+    // Windows rejects the Unix libc locale C.UTF-8. Both supported
+    // PostgreSQL majors provide this collation through the builtin provider.
+    #[cfg(windows)]
+    command.args(["--locale-provider=builtin", "--builtin-locale=C.UTF-8"]);
+    let output = command
         .args([
             "-D",
             context.data_dir.as_str(),
@@ -220,6 +229,8 @@ async fn run_initdb(
             "--locale",
             if cfg!(target_os = "macos") {
                 "en_US.UTF-8"
+            } else if cfg!(windows) {
+                "C"
             } else {
                 "C.UTF-8"
             },

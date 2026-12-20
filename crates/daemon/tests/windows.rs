@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+#[path = "windows/databases.rs"]
+mod databases;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
 use std::time::Duration;

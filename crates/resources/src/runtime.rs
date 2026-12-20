@@ -13,6 +13,8 @@ impl ResourceAdapter {
     pub fn for_target(name: &str, target: TargetPlatform) -> Result<Self> {
         if name == "postgres" {
             postgres_adapter(target)
+        } else if name == "mysql" && target == TargetPlatform::WindowsAmd64 {
+            Ok(runtime_adapter(name, target)?.required_file("share/timezone_posix.sql"))
         } else {
             runtime_adapter(name, target)
         }
@@ -90,6 +92,12 @@ fn postgres_adapter(target_platform: TargetPlatform) -> Result<ResourceAdapter> 
         ));
     }
 
+    if windows {
+        adapter = adapter
+            .required_file("bin/pg_ctl.exe")
+            .required_file("lib/vector.dll")
+            .required_file("share/extension/vector.control");
+    }
     Ok(adapter
         .required_file("share/extension/pg_trgm.control")
         .required_file("share/extension/pgcrypto.control")
