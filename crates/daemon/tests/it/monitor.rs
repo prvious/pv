@@ -641,9 +641,15 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
     assert!(foreign_records);
     assert_matches!(
         changed_recovery,
-        Err(DaemonError::RuntimeProcessIdentityChanged { pid: refused }) if refused == pid
+        Err(DaemonError::UnverifiedProcessGroup { pid: refused }) if refused == pid
     );
     assert!(bystander.0.try_wait()?.is_none());
+    assert!(harness.monitor_dir().exists());
+
+    bystander.0.kill()?;
+    bystander.0.wait()?;
+    daemon::recover_monitor(&harness.paths, SUBJECT).await?;
+    assert!(!harness.monitor_dir().exists());
 
     Ok(())
 }

@@ -319,6 +319,11 @@ pub enum DaemonError {
     #[error("process {pid} stopped matching its recorded identity before cleanup")]
     RuntimeProcessIdentityChanged { pid: u32 },
 
+    #[error(
+        "PV could not verify ownership of process group {pid} and left it running. Once the group exits, run `pv daemon:restart`"
+    )]
+    UnverifiedProcessGroup { pid: u32 },
+
     #[error("readiness check `{check}` timed out after {timeout_ms}ms; last error: {last_error:?}")]
     ReadinessTimedOut {
         check: String,

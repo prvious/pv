@@ -269,7 +269,7 @@ async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<()> {
             )
             .await? => {}
             Some(_) | None => {
-                return Err(DaemonError::RuntimeProcessIdentityChanged { pid: runtime.pid });
+                return Err(DaemonError::UnverifiedProcessGroup { pid: runtime.pid });
             }
         }
     }
