@@ -7,11 +7,22 @@ use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncodable;
 use platform::clock;
+#[cfg(windows)]
+use platform::windows::helper;
+#[cfg(unix)]
 use platform::{
     DNS_LISTEN_ADDRESS, ResolverConfig, ResolverFileState, loopback_tcp_port_available,
 };
-use state::{Database, PortOwner, PortRequest, PvPaths};
+use state::PvPaths;
+#[cfg(windows)]
+use state::fs;
+#[cfg(unix)]
+use state::{Database, PortOwner, PortRequest};
+#[cfg(windows)]
+use std::net::{Ipv4Addr, TcpListener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(windows)]
+use tokio::net::TcpSocket;
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream, UdpSocket as TokioUdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -20,8 +31,11 @@ use crate::{DaemonError, DaemonTask, DnsRepair, Result, structured_log};
 
 pub const DNS_TTL_SECONDS: u32 = 5;
 const DNS_TCP_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+#[cfg(unix)]
 const DNS_BIND_ATTEMPTS: usize = 10;
-const UDP_PACKET_BUFFER_BYTES: usize = 512;
+// Winsock fails recv_from on truncation. Receive a whole datagram even for
+// EDNS clients and malformed requests so one packet cannot stop the resolver.
+const UDP_PACKET_BUFFER_BYTES: usize = u16::MAX as usize;
 
 pub(super) async fn start(paths: &PvPaths, dns_repair: DnsRepair) -> Result<DaemonTask> {
     let (udp_socket, tcp_listener) = bind_assigned_dns_sockets(paths, dns_repair).await?;
@@ -30,6 +44,7 @@ pub(super) async fn start(paths: &PvPaths, dns_repair: DnsRepair) -> Result<Daem
     }))
 }
 
+#[cfg(unix)]
 async fn bind_assigned_dns_sockets(
     paths: &PvPaths,
     dns_repair: DnsRepair,
@@ -66,6 +81,7 @@ async fn bind_assigned_dns_sockets(
 /// Another program took the assigned DNS port. Binds the next free candidate, points the system's
 /// `.test` lookups at it through the helper, and only then records it in `pv.db`. When the helper
 /// fails, the candidate is dropped and startup fails as it would without the move.
+#[cfg(unix)]
 async fn move_dns_port(
     paths: &PvPaths,
     assigned: u16,
@@ -105,12 +121,14 @@ async fn move_dns_port(
 
 /// What the health tick does about the system's `.test` resolver configuration.
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(unix)]
 enum ResolverRepair {
     LeaveAlone,
     Apply,
     Report,
 }
 
+#[cfg(unix)]
 fn resolver_repair(state: &ResolverFileState) -> ResolverRepair {
     match state {
         ResolverFileState::Current { .. } => ResolverRepair::LeaveAlone,
@@ -126,6 +144,7 @@ fn resolver_repair(state: &ResolverFileState) -> ResolverRepair {
 /// Points the system's `.test` lookups back at PV's DNS port when they're missing or stale, through
 /// the helper. Another tool's configuration and a failed read are only logged. The next tick tries
 /// again; `pv status` and `pv doctor` keep reporting what's wrong.
+#[cfg(unix)]
 pub(crate) async fn keep_system_resolver(paths: &PvPaths) {
     // Read-only, so the tick never takes the write lock a migration check would.
     let assigned = Database::open_read_only(paths)
@@ -168,6 +187,7 @@ pub(crate) async fn keep_system_resolver(paths: &PvPaths) {
     }
 }
 
+#[cfg(unix)]
 async fn bind_dns_sockets(port: u16) -> Result<(TokioUdpSocket, TokioTcpListener)> {
     let address = SocketAddrV4::new(DNS_LISTEN_ADDRESS, port);
     let udp_socket =
@@ -190,11 +210,94 @@ async fn bind_dns_sockets(port: u16) -> Result<(TokioUdpSocket, TokioTcpListener
     Ok((udp_socket, tcp_listener))
 }
 
+#[cfg(unix)]
 fn dns_bind_error_is_addr_in_use(error: &DaemonError) -> bool {
     matches!(
         error,
         DaemonError::DnsBind { source, .. } if source.kind() == io::ErrorKind::AddrInUse
     )
+}
+
+#[cfg(windows)]
+async fn bind_assigned_dns_sockets(
+    paths: &PvPaths,
+    dns_repair: DnsRepair,
+) -> Result<(TokioUdpSocket, TokioTcpListener)> {
+    // NRPT selects an IP, never a port. Hold both sockets before asking the
+    // helper to change policy. Isolated daemons use an ephemeral port.
+    let port = if dns_repair == DnsRepair::Helper {
+        53
+    } else {
+        0
+    };
+    check_wildcard_binds(port)?;
+    let mut last_error = None;
+    for ip in helper::resolver_addresses() {
+        let bind = async {
+            let udp = TokioUdpSocket::bind((ip, port)).await?;
+            let tcp = TokioTcpListener::bind(udp.local_addr()?).await?;
+            Ok::<_, io::Error>((udp, tcp))
+        };
+        match bind.await {
+            Ok((udp, tcp)) => {
+                if dns_repair == DnsRepair::Helper {
+                    helper::ensure_dns(ip).await?;
+                }
+                fs::write_sensitive_file(
+                    &paths.run().join("dns-address"),
+                    &udp.local_addr()?.to_string(),
+                )?;
+                return Ok((udp, tcp));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                last_error = Some(error)
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(io::Error::other(format!(
+        "could not bind PV DNS on a loopback address at port {port}: {}",
+        last_error.expect("the resolver address range is nonempty")
+    ))
+    .into())
+}
+
+#[cfg(windows)]
+pub(crate) async fn keep_system_resolver(paths: &PvPaths) {
+    let repair = async {
+        let address: SocketAddrV4 = fs::read_to_string(&paths.run().join("dns-address"))?
+            .parse()
+            .map_err(io::Error::other)?;
+        Ok::<_, DaemonError>(helper::ensure_dns(*address.ip()).await?)
+    };
+    match repair.await {
+        Ok(true) => structured_log::dns_resolver_repaired(paths, 53),
+        Ok(false) => {}
+        Err(error) => structured_log::dns_resolver_not_repaired(paths, 53, &error.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn check_wildcard_binds(port: u16) -> io::Result<()> {
+    // Same-account Winsock binds can shadow a wildcard listener on a
+    // specific address. Probe the wildcard separately without listening.
+    let address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+    drop(UdpSocket::bind(address)?);
+    TcpSocket::new_v4()?.bind(address.into())
+}
+
+#[cfg(windows)]
+pub fn dns_port_available(port: u16) -> bool {
+    check_wildcard_binds(port).is_ok()
+        && helper::resolver_addresses().any(|ip| {
+            let address = SocketAddrV4::new(ip, port);
+            UdpSocket::bind(address).is_ok() && TcpListener::bind(address).is_ok()
+        })
 }
 
 fn response_bytes(request: &[u8]) -> Result<Vec<u8>> {
@@ -258,6 +361,12 @@ async fn run_dns_resolver(
                 return Ok(());
             }
             received = udp_socket.recv_from(&mut udp_buffer) => {
+                // ICMP port unreachable for a previous reply can surface on
+                // the next Windows receive after that client closed its socket.
+                #[cfg(windows)]
+                if matches!(&received, Err(error) if error.kind() == io::ErrorKind::ConnectionReset) {
+                    continue;
+                }
                 let (length, address) = received?;
                 handle_udp_datagram(&udp_socket, &udp_buffer[..length], address).await;
             }
@@ -312,6 +421,7 @@ async fn handle_tcp_connection(mut stream: TcpStream) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn dns_port_available(port: u16) -> bool {
     let address = SocketAddrV4::new(DNS_LISTEN_ADDRESS, port);
     let Ok(_udp_socket) = UdpSocket::bind(address) else {
@@ -328,7 +438,7 @@ fn is_test_name(name: &Name) -> bool {
     normalized_name == "test" || normalized_name.ends_with(".test")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use insta::assert_debug_snapshot;
     use platform::ResolverFileState;

@@ -512,6 +512,7 @@ event!(
 );
 
 /// Records the daemon moving its DNS resolver off a port another program took.
+#[cfg(unix)]
 pub(crate) fn dns_port_moved(paths: &PvPaths, from: u16, to: u16) {
     let _append_result = append(
         paths,

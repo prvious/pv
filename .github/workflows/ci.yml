@@ -18,9 +18,9 @@ env:
 
 jobs:
   windows:
-    name: Windows state, resources and Projects
+    name: Windows state, resources, Projects and daemon
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,6 +30,9 @@ jobs:
       - run: cargo test --locked -p resources --lib --test windows
       - run: cargo test --locked -p config --lib --test windows --test hooks
       - run: cargo test --locked -p platform
+      - run: cargo build --locked -p daemon --example pv-monitor
+      - run: cargo test --locked -p daemon --test windows
+      - run: cargo clippy --locked -p daemon --lib --test windows --example pv-monitor -- -D warnings
       - run: cargo clippy --locked -p platform --all-targets -- -D warnings
       - run: cargo clippy --locked -p pv-fs --all-targets -- -D warnings
       - run: cargo clippy --locked -p state --lib --test windows -- -D warnings

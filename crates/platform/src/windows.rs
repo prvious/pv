@@ -1,5 +1,6 @@
 //! Each job has a single owner. Assignment precedes the first instruction in the child.
 pub mod admin;
+pub mod helper;
 pub mod pipe;
 pub(crate) mod process;
 

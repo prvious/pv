@@ -4,6 +4,7 @@ use std::io;
 use config::ConfigError;
 use hickory_proto::ProtoError;
 use hickory_proto::serialize::binary::DecodeError;
+#[cfg(unix)]
 use platform::DNS_LISTEN_ADDRESS;
 use protocol::ProtocolError;
 use resources::{ManagedResourceCommandError, ManagedResourceUpdate, ResourcesError};
@@ -132,6 +133,7 @@ pub enum DaemonError {
     #[error("DNS response encode error: {0}")]
     DnsEncode(#[from] ProtoError),
 
+    #[cfg(unix)]
     #[error("DNS resolver failed to bind {protocol} on {DNS_LISTEN_ADDRESS}:{port}: {source}")]
     DnsBind {
         protocol: &'static str,
