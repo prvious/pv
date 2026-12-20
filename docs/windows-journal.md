@@ -236,3 +236,23 @@ that each file can keep the same private-file checks as the app. The debug
 build was about 44 MiB per copy. Measure a stripped release before deciding
 whether to ship a tiny separate forwarding executable. Hard links would
 require revisiting the private-file and replacement checks.
+
+### Shell discovery and user boundaries
+
+Both PowerShell editions on the development machine reported profiles
+under redirected Documents folders. Guessing a path under the user's
+home would have edited files neither shell loaded. Git for Windows was
+installed too, but asking Windows for the first bash.exe found the WSL
+launcher. Keep discovery tied to the selected shell distribution.
+
+The three shells kept PV first after two consecutive activations with a
+space and an accented character in the temporary profile. This isolates
+session precedence. A separate trial still needs to start new terminals
+after a persistent user PATH change and check a restrictive execution policy.
+
+An access-control decision also affected the elevation flow. A different
+administrator cannot be assumed to read an owner-only helper candidate.
+The ordinary account transferred the built helper over a single-use pipe
+and a second process verified the digest. A deliberately mismatched result
+failed. These processes used the same account. Repeat with separate tokens
+and an interrupted transfer before relying on this during an upgrade.

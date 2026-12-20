@@ -730,8 +730,13 @@ fn activate_app_update(
             protocol,
         )
     };
-    let Err(error) = env::remove_files(paths)
-        .and_then(|()| app_release::activate(paths, release))
+    // Windows switches both launchers and scripts with the same directory junction.
+    let activate = || {
+        #[cfg(unix)]
+        env::remove_files(paths)?;
+        app_release::activate(paths, release)
+    };
+    let Err(error) = activate()
         .map_err(ExecuteError::from)
         .and_then(|()| restart(ProtocolCheck::AllowMismatch))
     else {

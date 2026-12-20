@@ -2,6 +2,11 @@ use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::{PvPaths, Result, StateError, fs};
 
+#[cfg(windows)]
+pub const POWERSHELL_ENV: &str = include_str!("app_release/env.ps1");
+#[cfg(windows)]
+pub const GIT_BASH_ENV: &str = include_str!("app_release/env.sh");
+
 pub fn install_binary(paths: &PvPaths, version: &str, source: &Utf8Path) -> Result<()> {
     validate_app_release_version(version)?;
     let binary = paths.app_release_binary(version);
@@ -9,6 +14,22 @@ pub fn install_binary(paths: &PvPaths, version: &str, source: &Utf8Path) -> Resu
     #[cfg(windows)]
     for name in ["php.exe", "composer.exe"] {
         install_executable(&binary, &binary.with_file_name(name))?;
+    }
+    #[cfg(windows)]
+    install_env_files(paths, version)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn install_env_files(paths: &PvPaths, version: &str) -> Result<()> {
+    validate_app_release_version(version)?;
+    let binary = paths.app_release_binary(version);
+    for (name, script) in [("env.ps1", POWERSHELL_ENV), ("env.sh", GIT_BASH_ENV)] {
+        let path = binary.with_file_name(name);
+        let content = script.replace("\r\n", "\n");
+        if !fs::sensitive_file_matches(&path, &content) {
+            fs::write_sensitive_file(&path, &content)?;
+        }
     }
     Ok(())
 }

@@ -33,6 +33,7 @@ jobs:
       - run: cargo build --locked -p daemon --example pv-monitor
       - run: cargo test --locked -p daemon --test windows
       - run: cargo build --locked -p pv -p pv-privileged-helper
+      - run: cargo test --locked -p pv --test windows
       - run: cargo clippy --locked -p pv -p cli --bins --lib -- -D warnings
       - run: cargo clippy --locked -p daemon --lib --test windows --example pv-monitor -- -D warnings
       - run: cargo clippy --locked -p platform -p pv-privileged-helper --all-targets -- -D warnings

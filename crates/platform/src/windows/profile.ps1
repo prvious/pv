@@ -1,0 +1,39 @@
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try {
+    $shell = $env:PV_SHELL
+    if (!$shell) {
+        $caller = Get-CimInstance Win32_Process -Filter "ProcessId=$env:PV_PROCESS"
+        $parent = Get-Process -Id $caller.ParentProcessId -ErrorAction SilentlyContinue
+        $shell = if ($parent.Name -in 'pwsh', 'bash') { $parent.Name } else { 'powershell' }
+    }
+    switch ($shell) {
+        'powershell' {
+            $program = Join-Path $PSHOME 'powershell.exe'
+            $path = $PROFILE.CurrentUserCurrentHost
+        }
+        'pwsh' {
+            $program = (Get-Command -Name pwsh.exe -CommandType Application | Select-Object -First 1).Source
+            $encoded = & $program -NoLogo -NoProfile -NonInteractive -Command '[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($PROFILE.CurrentUserCurrentHost))'
+            $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
+        }
+        'bash' {
+            $git = (Get-Command -Name git.exe -CommandType Application | Select-Object -First 1).Source
+            $root = Split-Path (Split-Path $git)
+            if ((Split-Path $root -Leaf) -eq 'mingw64') { $root = Split-Path $root }
+            $program = Join-Path $root 'bin\bash.exe'
+            if (!(Test-Path -LiteralPath $program -PathType Leaf)) { throw 'Git for Windows Bash was not found.' }
+            $path = Join-Path $env:USERPROFILE '.bash_profile'
+            foreach ($file in '.bash_profile','.bash_login','.profile') {
+                $candidate = Join-Path $env:USERPROFILE $file
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $path = $candidate; break }
+            }
+        }
+        default { throw 'Unsupported Windows shell.' }
+    }
+    [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{ executable = $program; path = $path; shell = $shell }))
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}

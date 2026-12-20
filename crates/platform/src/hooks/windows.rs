@@ -12,10 +12,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::{HookEnvironment, HookError, capture};
 pub(super) use crate::windows::Job as HookProcess;
-use crate::windows::powershell;
+use crate::windows::{powershell, shell::Integration};
+use state::PvPaths;
 
 pub fn login_shell() -> Result<PathBuf, HookError> {
-    Ok(powershell()?)
+    let configured = Integration::read(&PvPaths::default_home()?)?;
+    match configured.profiles.last() {
+        Some(shell) => Ok(shell.executable.clone().into_std_path_buf()),
+        None => Ok(powershell()?),
+    }
 }
 
 fn encoded(script: &str) -> String {
@@ -44,6 +49,7 @@ const CAPTURE: &str = r#"
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $env:PV_HOOK_PROJECT
 Remove-Item Env:PV_HOOK_PROJECT
+Remove-Item Env:PV_CAPTURE_PS, Env:PV_CAPTURE_SCRIPT -ErrorAction SilentlyContinue
 $json = ConvertTo-Json -Compress -InputObject ([Environment]::GetEnvironmentVariables())
 [Console]::WriteLine()
 [Console]::WriteLine('__PV_ENVIRONMENT__' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
@@ -59,9 +65,23 @@ pub async fn capture_environment(
         return Err(HookError::Interrupted);
     }
     let mut command = Command::new(shell);
+    if shell
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bash"))
+    {
+        // Let MSYS translate PATH when crossing back to a native executable.
+        // Use the same UTF-8 serialization as a PowerShell login, without
+        // loading an additional PowerShell profile.
+        command.args(["--login", "-c", r#"exec "$PV_CAPTURE_PS" -NoLogo -NoProfile -NonInteractive -EncodedCommand "$PV_CAPTURE_SCRIPT""#])
+            .env("PV_CAPTURE_PS", powershell()?)
+            .env("PV_CAPTURE_SCRIPT", encoded(CAPTURE));
+    } else {
+        command
+            .args(["-NoLogo", "-NonInteractive", "-EncodedCommand"])
+            .arg(encoded(CAPTURE));
+    }
     command
-        .args(["-NoLogo", "-NonInteractive", "-EncodedCommand"])
-        .arg(encoded(CAPTURE))
+        .env("HOME", home)
         .env("PV_HOOK_PROJECT", project_path)
         .current_dir(home)
         .stdin(Stdio::null())

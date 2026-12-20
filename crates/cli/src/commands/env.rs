@@ -2,17 +2,26 @@ use std::ffi::OsString;
 use std::io::Write;
 
 use clap::ValueEnum;
-use state::{PvPaths, fs};
+use state::PvPaths;
+#[cfg(unix)]
+use state::fs;
 
 use crate::args::EnvArgs;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteResult};
 use crate::shell::Shell;
 
+#[cfg(windows)]
+pub(super) fn install_files(paths: &PvPaths) -> state::Result<()> {
+    state::app_release::install_env_files(paths, env!("CARGO_PKG_VERSION"))
+}
+
 // Bash and zsh use the same exports. Keep the files private and replace each
 // one atomically so a shell always reads a complete script.
+#[cfg(unix)]
 const ENV_FILES: [(&str, Shell); 2] = [("env.sh", Shell::Zsh), ("env.fish", Shell::Fish)];
 
+#[cfg(unix)]
 pub(super) fn install_files(paths: &PvPaths) -> state::Result<()> {
     for (name, shell) in ENV_FILES {
         let path = paths.bin().join(name);
@@ -25,6 +34,7 @@ pub(super) fn install_files(paths: &PvPaths) -> state::Result<()> {
 
 // Between activation and the new executable taking over, even if interrupted,
 // the profile falls back to the active executable's pv env.
+#[cfg(unix)]
 pub(super) fn remove_files(paths: &PvPaths) -> state::Result<()> {
     for (name, _) in ENV_FILES {
         fs::remove_file_if_exists(&paths.bin().join(name))?;
@@ -60,12 +70,19 @@ pub(crate) fn run(
         Some(shell) => shell,
         None => detect_shell(environment)?,
     };
+    #[cfg(windows)]
+    stdout.write_all(shell.env_script().replace("\r\n", "\n").as_bytes())?;
+    #[cfg(unix)]
     stdout.write_all(shell.env_script().as_bytes())?;
 
     Ok(())
 }
 
 fn detect_shell(environment: &dyn Environment) -> Result<Shell, CliError> {
+    #[cfg(windows)]
+    if environment.var_os("SHELL").is_none() {
+        return Ok(Shell::Powershell);
+    }
     let shell_path = environment.var_os("SHELL").ok_or(CliError::MissingShell)?;
     Shell::detect(&shell_path).ok_or_else(|| CliError::UnsupportedDetectedShell {
         shell: shell_path.to_string_lossy().into_owned(),
