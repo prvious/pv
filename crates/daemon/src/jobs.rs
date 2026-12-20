@@ -10,7 +10,7 @@ use crate::gateway::{
     restart_running_php_workers,
 };
 use crate::hooks::DaemonHooks;
-use crate::ipc::LocalStream;
+use crate::ipc::LocalPeer;
 use crate::managed_resources::{
     ManagedResourceUpdateReport, RuntimeCatalog, install_missing_resource_tracks,
     reconcile_persisted_resource_track, reconcile_system_resources,
@@ -259,7 +259,7 @@ fn artifact_subject(artifact: &resources::ManifestArtifact) -> String {
 pub(crate) async fn run_job(
     gateway_listeners: &GatewayListenerHolder,
     queue: Arc<ReconciliationQueue>,
-    mut transport: DaemonTransport<LocalStream>,
+    mut transport: DaemonTransport<LocalPeer>,
     kind: &str,
     scope: &str,
     runtime_catalog: &RuntimeCatalog,
@@ -542,7 +542,7 @@ async fn wait_for_foreground_turn<Stream: AsyncWrite + Unpin>(
 }
 
 async fn stream_foreground_job(
-    transport: &mut DaemonTransport<LocalStream>,
+    transport: &mut DaemonTransport<LocalPeer>,
     queued: QueuedReconciliation,
     runtime_catalog: &RuntimeCatalog,
     gateway_listeners: &GatewayListenerHolder,

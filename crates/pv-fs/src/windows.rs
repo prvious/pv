@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+    GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
@@ -59,6 +59,10 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
         u64::from(info.dwVolumeSerialNumber),
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
+}
+
+pub fn entry_identity(path: &Utf8Path) -> io::Result<(u64, u64)> {
+    identity(&open_entry(path, 0).map_err(|error| error.source)?)
 }
 
 fn open_entry(path: &Utf8Path, rights: u32) -> Result<File> {
@@ -144,60 +148,17 @@ fn access(file: &File, repair: bool) -> io::Result<Access> {
         ));
     }
 
-    let identity = Identity::current()?;
-    let user = identity.user();
-    let mut descriptor = null_mut();
-    let mut owner = null_mut();
-    let mut acl = null_mut();
-    // SAFETY: Both output pointers refer into the descriptor allocated by GetSecurityInfo.
-    let status = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            &mut acl,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-
     let inheritance = if directory {
         CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
     } else {
         0
     };
-    let mut entry = null_mut();
-    // SAFETY: The descriptor owns the SID, ACL and entries until LocalFree. Check the
-    // ACE type before reading the larger ACCESS_ALLOWED_ACE and its inline SID.
-    let (owned, private) = unsafe {
-        let private = !acl.is_null()
-            && (*acl).AceCount == 1
-            && GetAce(acl, 0, &mut entry) != 0
-            && u32::from((*entry.cast::<ACE_HEADER>()).AceType) == ACCESS_ALLOWED_ACE_TYPE
-            && {
-                let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
-                let flags = u32::from((*ace).Header.AceFlags);
-                flags & !INHERITED_ACE == inheritance
-                    && (*ace).Mask == FILE_ALL_ACCESS
-                    && EqualSid(addr_of_mut!((*ace).SidStart).cast(), user) != 0
-            };
-        // SQLite and the standard library use the token's default owner. An elevated
-        // account may default to a group. A group SID alone never proves ownership.
-        let owned = !owner.is_null()
-            && (EqualSid(owner, user) != 0
-                || (private && EqualSid(owner, identity.default_owner()) != 0));
-        LocalFree(descriptor);
-        (owned, owned && private)
-    };
-    if !repair || private {
-        return Ok(Access { owned, private });
+    let identity = Identity::current()?;
+    let access = inspect_handle(file, &identity, inheritance, SE_FILE_OBJECT)?;
+    if !repair || access.private {
+        return Ok(access);
     }
-    if !owned {
+    if !access.owned {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "PV state belongs to another account",
@@ -221,9 +182,76 @@ fn access(file: &File, repair: bool) -> io::Result<Access> {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     Ok(Access {
-        owned,
+        owned: true,
         private: true,
     })
+}
+
+/// A predictable pipe name may already have been claimed by another account.
+pub fn verify_private_pipe(pipe: &impl AsRawHandle) -> io::Result<()> {
+    if inspect_handle(pipe, &Identity::current()?, 0, SE_KERNEL_OBJECT)?.private {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted PV pipe",
+        ))
+    }
+}
+
+fn inspect_handle(
+    file: &impl AsRawHandle,
+    identity: &Identity,
+    inheritance: u32,
+    object_type: SE_OBJECT_TYPE,
+) -> io::Result<Access> {
+    let user = identity.user();
+    let mut descriptor = null_mut();
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    // SAFETY: Both output pointers refer into the descriptor allocated by GetSecurityInfo.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            object_type,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+
+    let mut entry = null_mut();
+    // SAFETY: The descriptor owns the SID, ACL and entries until LocalFree. Check the
+    // ACE type before reading the larger ACCESS_ALLOWED_ACE and its inline SID.
+    let (owned, private) = unsafe {
+        let private = !acl.is_null()
+            && (*acl).AceCount == 1
+            && GetAce(acl, 0, &mut entry) != 0
+            && u32::from((*entry.cast::<ACE_HEADER>()).AceType) == ACCESS_ALLOWED_ACE_TYPE
+            && {
+                let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+                let flags = u32::from((*ace).Header.AceFlags);
+                flags & !INHERITED_ACE == inheritance
+                    && (*ace).Mask == FILE_ALL_ACCESS
+                    && EqualSid(addr_of_mut!((*ace).SidStart).cast(), user) != 0
+            };
+        // SQLite and the standard library use the token's default owner. An elevated
+        // account may default to a group. A group SID alone never proves ownership.
+        let owned = !owner.is_null()
+            && (EqualSid(owner, user) != 0
+                || (object_type == SE_FILE_OBJECT
+                    && private
+                    && EqualSid(owner, identity.default_owner()) != 0));
+        LocalFree(descriptor);
+        (owned, owned && private)
+    };
+    Ok(Access { owned, private })
 }
 
 /// The file was flushed before publication. Request write-through on the move itself,
@@ -395,12 +423,19 @@ fn create_private<T>(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
     }
     let name: Vec<_> = path.as_str().encode_utf16().chain([0]).collect();
+    with_private_security(flags, |attributes| create(name.as_ptr(), attributes))
+}
+
+pub fn with_private_security<T>(
+    flags: u32,
+    create: impl FnOnce(&mut SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
     let identity = Identity::current()?;
     let acl = identity.private_acl(flags)?;
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let pointer = addr_of_mut!(descriptor).cast();
     // SAFETY: This absolute descriptor borrows the account SID and ACL. All three
-    // allocations stay live until the file or directory has been created.
+    // allocations stay live until the creation call returns.
     unsafe {
         if InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION) == 0
             || SetSecurityDescriptorOwner(pointer, identity.user(), 0) == 0
@@ -410,12 +445,12 @@ fn create_private<T>(
         }
     }
     descriptor.Control |= SE_DACL_PROTECTED;
-    let attributes = SECURITY_ATTRIBUTES {
+    let mut attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: addr_of_mut!(descriptor).cast(),
         bInheritHandle: 0,
     };
-    create(name.as_ptr(), &attributes)
+    create(&mut attributes)
 }
 
 pub fn create_private_file(path: &Utf8Path) -> io::Result<File> {

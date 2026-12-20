@@ -92,3 +92,19 @@ was append-only, so truncating through it was invalid. This made the whole
 hook look like a command failure. We changed the order so a fresh private
 log exists before it is opened for appends. A future cleanup could give
 log creation and log continuation distinct operations across both platforms.
+
+### A pipe name can outlive the listener
+
+The first local test failed two different ways. Reading the pipe's security
+descriptor as a file returned invalid input. Querying the connected handle
+as a kernel object let the client distinguish a private listener from a
+lookalike created with default permissions. Keep that check before sending
+the first command. A predictable name alone proves nothing about its owner.
+
+In a second run, immediately reclaiming the name after both clients and
+the listener dropped returned access denied. A bounded retry succeeded.
+This matters for daemon replacement. Exercise fast stop and start in the
+installed app before deciding whether startup needs its own retry. Never
+work around this by joining an existing listener. The local tests cover
+one account. Repeat the impersonation and access checks with a second
+unprivileged account on a shared machine.

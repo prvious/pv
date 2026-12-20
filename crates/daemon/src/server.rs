@@ -24,7 +24,7 @@ use crate::health::{
     RUNTIME_HEALTH_SCAN, RuntimeHealthScan, RuntimeRecoveryBackoff, scan_runtime_health,
 };
 use crate::hooks::DaemonHooks;
-use crate::ipc::{LocalListener, LocalStream};
+use crate::ipc::{LocalListener, LocalPeer};
 use crate::jobs::{
     JobError, JobResult, ScheduledReconciliation, complete_queued_background_reconciliation_job,
     enqueue_background_reconciliation_job, record_background_reconciliation_error, run_job,
@@ -53,7 +53,7 @@ struct ServerJobs {
 
 pub(crate) async fn serve(
     paths: PvPaths,
-    listener: LocalListener,
+    mut listener: LocalListener,
     mut shutdown: oneshot::Receiver<()>,
     runtime_catalog: Arc<RuntimeCatalog>,
     gateway_listeners: Arc<GatewayListenerHolder>,
@@ -182,8 +182,8 @@ pub(crate) async fn serve(
                         handle_background_reconciliation_result(&queue.paths, &scope_text, job.await);
                 });
             }
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _address)) => {
+            accepted = crate::ipc::accept(&mut listener) => match accepted {
+                Ok(stream) => {
                     connections.spawn(jobs.clone().handle_connection(stream));
                 }
                 Err(_error) => clock::poll(ACCEPT_ERROR_BACKOFF).await,
@@ -378,7 +378,7 @@ impl ServerJobs {
         }
     }
 
-    async fn handle_connection(self, stream: LocalStream) -> Result<()> {
+    async fn handle_connection(self, stream: LocalPeer) -> Result<()> {
         let mut transport = protocol::transport(stream);
         let request = match read_request_line(&mut transport).await {
             Ok(Some(line)) => serde_json::from_str::<DaemonRequest>(&line).map_err(|error| {
