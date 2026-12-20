@@ -226,13 +226,20 @@ impl DaemonHooks {
             return Ok(false);
         }
         let mut database = Database::open(&self.paths)?;
+        let mut registrations = worktrees::Registrations::default();
         let mut obsolete = Vec::new();
         for (scope, prepare) in &state.prepares {
             let source = database.project_by_id(&prepare.source_project_id)?;
             let summary = if database.project_by_path(&prepare.path)?.is_some() {
                 Some("prepare skipped: linked as an ordinary Project")
             } else if self
-                .registered_path(source, &prepare.path, &prepare.worktree_id, scope)
+                .registered_path(
+                    &mut registrations,
+                    source,
+                    &prepare.path,
+                    &prepare.worktree_id,
+                    scope,
+                )
                 .is_none()
             {
                 Some("prepare skipped: worktree removed")
@@ -257,7 +264,13 @@ impl DaemonHooks {
                 let source = database.project_by_id(&run.source_project_id)?;
                 if database.project_by_id(project_id)?.is_none()
                     || self
-                        .registered_path(source, &run.project_path, &run.worktree_id, &run.scope)
+                        .registered_path(
+                            &mut registrations,
+                            source,
+                            &run.project_path,
+                            &run.worktree_id,
+                            &run.scope,
+                        )
                         .is_none()
                 {
                     obsolete.push(run.scope.clone());
@@ -316,6 +329,7 @@ impl DaemonHooks {
                 .map(|project| project.path)
         } else {
             self.registered_path(
+                &mut worktrees::Registrations::default(),
                 database.project_by_id(&run.source_project_id)?,
                 &run.project_path,
                 &run.worktree_id,
@@ -354,12 +368,13 @@ impl DaemonHooks {
 
     fn registered_path(
         &self,
+        registrations: &mut worktrees::Registrations,
         source: Option<ProjectRecord>,
         path: &Utf8Path,
         worktree_id: &str,
         scope: &str,
     ) -> Option<Utf8PathBuf> {
-        match worktrees::registered_worktree_path(&source?.path, path, worktree_id) {
+        match registrations.registered_path(source?.path, path, worktree_id) {
             Ok(registered) => registered,
             Err(error) => {
                 // An unreadable Git entry is not evidence of removal. Discovery skips new
