@@ -29,6 +29,12 @@ try {
         throw 'Another DNS rule controls .test. PV left the rules unchanged.'
     }
     $effective = @(Get-DnsClientNrptPolicy -Effective | Where-Object { Test-PvNamespace $_ })
+    # A local listener cannot satisfy mandatory DNSSEC validation. Never
+    # weaken the administrator's settings to make the address look current.
+    if (@($owned + $effective | Where-Object { $_.DnsSecValidationRequired }).Count) {
+        if ($env:PV_DNS_ACTION -eq 'inspect') { [Console]::WriteLine('conflict'); exit 0 }
+        throw 'DNS policy requires DNSSEC validation for .test. Check with your administrator.'
+    }
     if (@($effective | Where-Object { $_.Namespace -notcontains '.test' -or @($_.Namespace).Count -ne 1 }).Count) {
         if ($env:PV_DNS_ACTION -eq 'inspect') { [Console]::WriteLine('conflict'); exit 0 }
         throw 'A more specific system policy controls part of .test.'
@@ -61,7 +67,8 @@ try {
         }
         $server = $actual
     }
-    if ($effective.Count -ne 1 -or ($effective[0].NameServers -join ',') -ne $server) {
+    if ($effective.Count -ne 1 -or $effective[0].DnsSecValidationRequired -or
+        ($effective[0].NameServers -join ',') -ne $server) {
         throw 'Effective DNS policy does not route .test to PV. Check Group Policy or VPN settings.'
     }
     if ($changed) { [Console]::WriteLine('changed') } else { [Console]::WriteLine('current') }

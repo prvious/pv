@@ -140,6 +140,13 @@ pub fn stop_daemon_registration() -> Result<()> {
 
 // Task Scheduler's hard stop can also terminate descendants. Only the
 // daemon listens on this private endpoint. Its monitors remain independent.
+pub fn bind_stop(paths: &PvPaths) -> Result<pipe::Listener> {
+    // A sign-in can follow cleanup of transient state. The pipe name
+    // depends on the directory's file ID, even before the database opens.
+    state::fs::ensure_user_dir(paths.run()).map_err(integration_error)?;
+    pipe::Listener::bind(&paths.run().join("daemon-stop")).map_err(integration_error)
+}
+
 pub async fn request_stop(paths: &PvPaths) -> io::Result<()> {
     let send = async {
         let mut client = match pipe::connect(&paths.run().join("daemon-stop")).await {

@@ -6,14 +6,19 @@ try {
         [BitConverter]::ToString($sha.ComputeHash($certificate.RawData)).Replace('-', '').ToLowerInvariant()
     }
     $inspect = $env:PV_ROOT_ACTION -eq 'inspect'
-    $names = if ($inspect) { 'Root', 'Disallowed' } else { 'Root' }
+    $names = if ($inspect) { 'Root', 'Disallowed' }
+        elseif ($env:PV_ROOT_ACTION -eq 'trust') { 'Disallowed', 'Root' }
+        else { 'Root' }
     foreach ($name in $names) {
         $store = [Security.Cryptography.X509Certificates.X509Store]::new($name, 'LocalMachine')
         try {
-            if ($inspect) {
+            if ($inspect -or $name -eq 'Disallowed') {
                 $store.Open('ReadOnly, OpenExistingOnly')
                 foreach ($certificate in $store.Certificates) {
-                    if ($certificate.Subject -like '*PV Local Development CA*') {
+                    if (!$inspect -and (Get-Fingerprint $certificate) -eq $env:PV_ROOT_SHA256) {
+                        throw 'Windows explicitly distrusts this certificate. Check the Local Machine Disallowed store with your administrator.'
+                    }
+                    if ($inspect -and $certificate.Subject -like '*PV Local Development CA*') {
                         [Console]::WriteLine($name + ' ' + [Convert]::ToBase64String($certificate.RawData))
                     }
                 }
