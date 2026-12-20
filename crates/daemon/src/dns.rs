@@ -31,7 +31,9 @@ pub const DNS_TTL_SECONDS: u32 = 5;
 const DNS_TCP_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const DNS_BIND_ATTEMPTS: usize = 10;
-const UDP_PACKET_BUFFER_BYTES: usize = 512;
+// Winsock fails recv_from on truncation. Receive a whole datagram even for
+// EDNS clients and malformed requests so one packet cannot stop the resolver.
+const UDP_PACKET_BUFFER_BYTES: usize = u16::MAX as usize;
 
 pub(super) async fn start(paths: &PvPaths, dns_repair: DnsRepair) -> Result<DaemonTask> {
     let (udp_socket, tcp_listener) = bind_assigned_dns_sockets(paths, dns_repair).await?;

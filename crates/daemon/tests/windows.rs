@@ -16,7 +16,7 @@ use hickory_proto::serialize::binary::BinEncodable;
 use platform::clock::{self, Limit};
 use platform::windows::powershell;
 use state::testing::initialized_home;
-use state::{MonitorReservation, fs};
+use state::{MonitorReservation, PvPaths, fs};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -44,6 +44,7 @@ async fn daemon_serves_private_requests_and_dns_on_both_transports() -> Result<(
         let bytes = request.to_bytes()?;
         let udp = UdpSocket::bind("127.0.0.1:0").await?;
         udp.connect(address).await?;
+        udp.send(&[0xff; 4096]).await?;
         udp.send(&bytes).await?;
         let mut reply = [0; 512];
         let count = udp.recv(&mut reply).await?;
@@ -78,6 +79,38 @@ fn monitor_example() -> Result<Utf8PathBuf> {
         .context("build the pv-monitor example first")
 }
 
+struct Cleanup<'a> {
+    paths: &'a PvPaths,
+    subject: &'a str,
+    stop: MonitorStop,
+    released: bool,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        // The monitor survives the test runtime. Use an independent runtime
+        // to clean up even during unwinding or after the first stop timed out.
+        std::thread::scope(|scope| {
+            let _cleanup = scope
+                .spawn(|| {
+                    let _result: Result<()> = daemon::block_on(async {
+                        clock::timeout(&DEADLINE, async {
+                            let _stop =
+                                daemon::stop_monitor(self.paths, self.subject, self.stop).await;
+                            daemon::release_monitor(self.paths, self.subject).await
+                        })
+                        .await??;
+                        Ok(())
+                    });
+                })
+                .join();
+        });
+    }
+}
+
 #[tokio::test]
 async fn independent_monitor_owns_the_runtime_and_releases_only_after_stop() -> Result<()> {
     let (_directory, paths) = initialized_home()?;
@@ -103,6 +136,12 @@ async fn independent_monitor_owns_the_runtime_and_releases_only_after_stop() -> 
     };
     let monitor = monitor_example()?;
     let running = daemon::start_monitor(&paths, &monitor, request.clone()).await?;
+    let mut cleanup = Cleanup {
+        paths: &paths,
+        subject,
+        stop,
+        released: false,
+    };
     let check = async {
         assert_ne!(running.monitor_pid, std::process::id());
         assert_eq!(daemon::monitor_state(&paths, subject).await?, running);
@@ -127,6 +166,7 @@ async fn independent_monitor_owns_the_runtime_and_releases_only_after_stop() -> 
     let stopped = clock::timeout(&DEADLINE, daemon::stop_monitor(&paths, subject, stop)).await??;
     assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
     daemon::release_monitor(&paths, subject).await?;
+    cleanup.released = true;
     MonitorReservation::require_none_held(&paths)?;
     assert_eq!(daemon::live_runtime(&paths, subject)?, None);
     assert_eq!(
