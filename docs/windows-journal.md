@@ -1,0 +1,94 @@
+# Windows port journal
+
+The [support plan](windows-support.md) records the intended behavior. This journal
+keeps the experiments and wrong turns that might change how we build it.
+
+## 2026-12-20
+
+### A failed write had already changed the file
+
+An isolated run of the existing Rust writer returned access denied, but reading
+the destination gave us the new contents. The write and rename had succeeded.
+The error came from opening the parent directory to flush it. A caller that
+retried on every error could now apply an update twice.
+
+We moved the Windows durability request into the rename. Holding a reader
+that denied deletion gave us the other half of the experiment. The replacement
+failed, the old bytes survived, and releasing the reader let the next attempt
+succeed. This checks visibility and cleanup. Power loss during publication is
+still untested.
+
+### A sandbox, a standard account and an elevated CI runner
+
+The restricted development sandbox denied a permission change. The same test
+passed with the developer's normal token. The hosted Windows runner then
+failed an ownership check on files it had just created. An elevated token can
+have a group as its default owner. Accepting that group on every file would
+let one account mistake another account's state for its own.
+
+The useful distinction was between objects PV creates and objects other
+programs create inside a private directory. We can supply the account and
+permissions at creation for the first group. This also closes the window in
+which another account could have opened a temporary file before we restricted
+it. For SQLite's files, a group owner alone proves nothing. Check the inherited
+access list against the individual account.
+
+The second CI run got past SQLite and failed on a lifecycle lock. That lock
+lives beside the PV directory so it survives uninstall. It never inherits the
+directory's permissions. Keep that location in the two-account setup and
+uninstall experiments.
+
+### The wrong handle passed the monitor check
+
+A separate reader could open the same reservation file while a monitor held
+it. Both handles gave the same file identity, and a third open reported a
+sharing violation. Neither observation proved that the reader would keep the
+reservation alive. We now also require write access on the inherited handle.
+Test the eventual handoff with an actual monitor dying while another process
+retains an unrelated reader.
+
+### Junctions behaved differently during repair
+
+Repeated forward and backward switches passed. Removing a damaged release
+and installing it again failed. Deleting the junction's reparse data had left
+an ordinary directory named `current`. Removing the junction entry itself
+fixed the repair. A second experiment kept an old executable open and showed
+why retiring a release must be independent of activating the next one.
+
+A useful follow-up is to run a real worker from A while installing B and C.
+Check that A can still load a DLL on demand. A partially pruned directory
+could leave the process alive but unusable.
+
+### Downloading an archive pulled in the whole host
+
+A build of the resource installer reached Unix daemon registration, signal
+handling and DNS. Its only dependency on those platform modules was indirect.
+It needed the shared clock. Moving that clock out unchanged let us test
+archive selection, installation and repair before a Windows service existed.
+Keep the same fake clock for the downloader and daemon so advancing a deadline
+in one component remains visible to the other.
+
+### A skipped hook can disappear on the next edit
+
+Filtering hooks while parsing looked attractive until we traced a PHP version
+change. That command serializes the whole Project configuration. Filtering
+during parsing would silently delete a teammate's commands for a different
+OS. We keep the complete configuration and filter when selecting commands
+for approval and execution. The round-trip case where every command is
+skipped is the one most likely to catch this regression.
+
+### A shell can exit before its child releases a file
+
+A real PowerShell process started a second PowerShell process, waited for it
+to open a file exclusively and exited. Waiting for the whole job at that
+point would have stalled the hook. Observing the leader first let PV stop the
+remaining job. Even after the job reported no active processes, an immediate
+delete could still get a sharing violation. A bounded retry observed release
+of the file. Keep process exit, job completion and file availability separate
+when testing updates.
+
+The same run hit access denied before the first hook command. The log handle
+was append-only, so truncating through it was invalid. This made the whole
+hook look like a command failure. We changed the order so a fresh private
+log exists before it is opened for appends. A future cleanup could give
+log creation and log continuation distinct operations across both platforms.
