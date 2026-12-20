@@ -9,7 +9,7 @@ use platform::clock::{self, Limit};
 use platform::hooks::{
     HookCommandContext, HookError, HookOutput, capture_environment, login_shell, run_commands,
 };
-use platform::windows::{Job, admin, pipe, powershell};
+use platform::windows::{Job, admin, pipe, powershell, registration};
 use platform::{inspect_process_identity, inspect_process_start_identity};
 use socket2::{Domain, SockAddr, Socket, Type};
 use state::testing::initialized_home;
@@ -17,6 +17,34 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
+
+#[test]
+fn read_the_sign_in_task_without_registering_anything() -> Result<()> {
+    let (home, paths) = initialized_home()?;
+    let label = platform::daemon_registration_path(home.path().as_std_path());
+    let target = platform::DaemonRegistrationConfig::for_paths(&paths);
+    let path = label.to_str().context("invalid registration path")?;
+    if let platform::DaemonRegistrationFileState::Unreadable { message, .. } =
+        platform::inspect_daemon_registration_file(path.into(), Some(&target))
+    {
+        panic!("cannot inspect sign-in task: {message}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cooperative_stop_is_scoped_to_the_daemon_home() -> Result<()> {
+    let (_first, paths) = initialized_home()?;
+    let (_second, other) = initialized_home()?;
+    let listener = pipe::Listener::bind(&paths.run().join("daemon-stop"))?;
+    registration::request_stop(&other).await?;
+    tokio::try_join!(
+        registration::wait_for_stop(listener),
+        registration::request_stop(&paths)
+    )?;
+    registration::request_stop(&paths).await?;
+    Ok(())
+}
 
 #[test]
 fn machine_roots_can_be_inspected_without_elevation() -> Result<()> {
