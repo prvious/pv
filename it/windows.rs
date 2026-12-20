@@ -10,6 +10,21 @@ use state::app_release;
 use state::testing::initialized_home;
 
 #[test]
+fn a_local_ca_file_alone_does_not_make_php_trust_it() -> Result<()> {
+    let (_directory, paths) = initialized_home()?;
+    let root = platform::generate_local_ca()?;
+    state::fs::write_sensitive_file(&paths.ca_certificate(), &root.certificate_pem)?;
+    let public = paths.config().join("php/public.pem");
+    state::fs::write_sensitive_file(&public, "public roots")?;
+    resources::windows_php::refresh_ca_bundle(&paths)?;
+    assert_eq!(
+        state::fs::read_to_string(&resources::windows_php::ca_bundle(&paths))?,
+        "public roots"
+    );
+    Ok(())
+}
+
+#[test]
 fn activation_moves_the_launchers_to_the_front_exactly_once() -> Result<()> {
     let (_directory, paths) = initialized_home()?;
     let binary = Utf8Path::from_path(cargo_bin!("pv")).unwrap();

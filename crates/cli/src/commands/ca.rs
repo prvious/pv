@@ -114,6 +114,8 @@ pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
             return Err(ExecuteError::Reported);
         }
     }
+    #[cfg(windows)]
+    resources::windows_php::refresh_ca_bundle(&paths)?;
     #[cfg(unix)]
     for database in environment.browser_ca_databases(paths.home())? {
         environment.trust_browser_ca(&database, &paths.ca_certificate())?;
@@ -161,6 +163,8 @@ pub(super) fn untrust(
     } else if !untrust_local_ca(environment, &paths, &local_state, output)? {
         return Err(ExecuteError::Reported);
     }
+    #[cfg(windows)]
+    resources::windows_php::refresh_ca_bundle(&paths)?;
     #[cfg(unix)]
     for database in environment.browser_ca_databases(paths.home())? {
         environment.untrust_browser_ca(&database)?;

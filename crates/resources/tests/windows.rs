@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+use std::process::Command;
+
 use anyhow::{Context, Result, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::testing::{
@@ -45,6 +47,42 @@ fn install_native_archives() -> Result<()> {
             .install(&adapter, &track, selected.artifact, &archive)
             .with_context(|| format!("installing {archive}"))?;
         adapter.validate_installation(release.release_path())?;
+        if resource == "php" {
+            let root = release.release_path();
+            resources::ensure_php_track_defaults(&paths, track.as_str())?;
+            let environment =
+                php_runtime_environment(&paths, track.as_str(), track.as_str(), root, &[])?;
+            let result = Command::new(adapter.executable_path(root))
+                .envs(environment)
+                .args(["-r", r#"
+                    foreach (['curl','openssl','mbstring','exif','gd','pdo_mysql','pdo_pgsql','pdo_sqlite','zip','Zend OPcache'] as $ext) {
+                        if (!extension_loaded($ext)) {fwrite(STDERR, $ext); exit(1);}
+                    }
+                    if (!is_file(ini_get('curl.cainfo'))) exit(2);
+                    echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;
+                "#])
+                .output()?;
+            ensure!(
+                result.status.success() && result.stderr.is_empty(),
+                "{result:?}"
+            );
+            assert_eq!(String::from_utf8(result.stdout)?, track.as_str());
+            let defaults = resources::php_track_defaults(&paths, track.as_str())?;
+            state::fs::write_sensitive_file(
+                &defaults.conf_dir.join("user.ini"),
+                "curl.cainfo=\"C:/Team roots/approved.pem\"\n",
+            )?;
+            let environment =
+                php_runtime_environment(&paths, track.as_str(), track.as_str(), root, &[])?;
+            let custom = Command::new(adapter.executable_path(root))
+                .envs(environment)
+                .args(["-r", "echo ini_get('curl.cainfo');"])
+                .output()?;
+            assert_eq!(
+                String::from_utf8(custom.stdout)?,
+                "C:/Team roots/approved.pem"
+            );
+        }
         installed += 1;
     }
     ensure!(installed > 0, "no candidate archives in {directory}");
@@ -92,21 +130,25 @@ fn composer_stays_portable_and_php_reads_both_configuration_directories() -> Res
     let root = paths.resources().join("php/8.5/current");
     let composer = ResourceAdapter::for_target("composer", platform)?;
     assert_eq!(composer.executable_path(&root), root.join("composer.phar"));
+    state::fs::write_sensitive_file(&root.join("bin/cacert.pem"), "public")?;
     let modules = [PhpExtensionModule {
-        name: "curl".into(),
+        name: "soap".into(),
         load_kind: PhpExtensionLoadKind::Extension,
-        relative_path: "bin/ext/php_curl.dll".into(),
+        relative_path: "bin/ext/php_soap.dll".into(),
     }];
-    let env = php_runtime_environment(&paths, "8.5", "8.5-curl", &root, &modules)?;
+    let env = php_runtime_environment(&paths, "8.5", "8.5-soap", &root, &modules)?;
     let entries = env["PHP_INI_SCAN_DIR"]
         .split(';')
         .map(Utf8Path::new)
         .collect::<Vec<_>>();
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0], paths.resources().join("php/8.5/etc/conf.d"));
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[1], paths.resources().join("php/8.5/etc/conf.d"));
     assert_eq!(
-        fs_err::read_to_string(entries[1].join("50-pv-extensions.ini"))?,
-        format!("extension={}\n", root.join("bin/ext/php_curl.dll"))
+        fs_err::read_to_string(entries[2].join("50-pv-extensions.ini"))?,
+        format!(
+            "extension=\"{}/bin/ext/php_soap.dll\"\n",
+            root.as_str().replace('\\', "/")
+        )
     );
     Ok(())
 }

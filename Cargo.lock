@@ -3704,6 +3704,7 @@ dependencies = [
  "pv-clock",
  "pv-fs",
  "resources",
+ "schannel",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -3714,6 +3715,7 @@ dependencies = [
  "time",
  "ureq",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

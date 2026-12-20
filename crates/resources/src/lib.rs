@@ -18,6 +18,8 @@ pub mod registry;
 pub mod runtime;
 #[cfg(feature = "test-support")]
 pub mod testing;
+#[cfg(windows)]
+pub mod windows_php;
 
 pub use allocation::{ResourceAllocationKind, generated_allocation_name};
 pub use cache::{

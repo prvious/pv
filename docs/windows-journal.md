@@ -312,3 +312,18 @@ loopback HTTP from a directory named with spaces and an accent. On the next
 SDK update, try dropping the two header edits first. Revisit the cache change
 when 8.6 enters the matrix. Keep a request in this check because the worker's
 version banner is set during linking.
+
+### A read-only question that asked for too much access
+
+Running PHP with a generated but untrusted CA as an ordinary user exposed
+an access-denied failure. The certificate library's convenience opener
+requested more access than a trust lookup needs. Opening only existing
+machine stores read-only fixed the same experiment without elevation.
+
+All three installed PHP versions loaded the database drivers, cURL, OpenSSL,
+OPcache and the other probed modules. A project-specific CA file in conf.d
+won over PV's default. A generated CA on disk was absent from the managed
+bundle. The reciprocal test still matters on a disposable host. Trust the
+root, issue a request through a long-lived worker, remove trust and try a
+fresh connection from the same worker. Connection reuse can hide a stale
+bundle.
