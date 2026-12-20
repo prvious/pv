@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::{self, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -29,10 +30,14 @@ impl DaemonLog {
     fn open(path: Utf8PathBuf) -> Result<Self> {
         let file = state::fs::open_private_append_file(&path)?;
         let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let identity = (metadata.dev(), metadata.ino());
+        #[cfg(windows)]
+        let identity = pv_fs::windows::identity(&file)?;
         Ok(Self {
             path,
             file,
-            identity: (metadata.dev(), metadata.ino()),
+            identity,
             bytes: metadata.len(),
         })
     }
