@@ -363,3 +363,24 @@ After the daemon shut down, both live database monitors still answered.
 Starting a new daemon and reconciling all three projects left both monitor
 and runtime PIDs unchanged. This was an orderly daemon restart. Killing the
 monitor itself remains a separate failure with a different safety contract.
+
+### Trust has three separate lifetimes
+
+The first experiment checked a new client after replacing a PEM. Review
+exposed two blind spots. A simultaneous PHP startup can publish an earlier
+trust decision after removal. And a worker can cache parsed certificates
+even when its next connection reads from a new socket. A stable file name
+alone does not bound either lifetime.
+
+We repeated the isolated three-project run and saw all three workers
+replaced through the daemon. That establishes eviction of process-local
+state, without opening the machine store for writes. It leaves a cost to
+revisit. An explicit untrust also restarts live tracks on a retry, since
+the previous command may have removed the root and failed before restarting
+every worker. A future worker configuration identity could include the trust
+generation if repeated restarts become disruptive.
+
+One more implicit input surfaced in review. The last uninstall subprocess
+inherits the directory where the user typed the command. A cleanup library
+that resolves a system executable by name can therefore execute project
+code. Audit this assumption at process boundaries, including dependencies.

@@ -107,6 +107,10 @@ impl Job {
 }
 
 pub fn powershell() -> io::Result<PathBuf> {
+    Ok(system_directory()?.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+}
+
+pub fn system_directory() -> io::Result<PathBuf> {
     let mut buffer = [0u16; 32768];
     // SAFETY: The writable buffer holds the reported number of UTF-16 code units.
     let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
@@ -116,6 +120,5 @@ pub fn powershell() -> io::Result<PathBuf> {
     if len >= buffer.len() {
         return Err(io::Error::other("Windows system directory is too long"));
     }
-    Ok(PathBuf::from(OsString::from_wide(&buffer[..len]))
-        .join(r"WindowsPowerShell\v1.0\powershell.exe"))
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..len])))
 }

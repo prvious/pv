@@ -325,6 +325,9 @@ pub(crate) fn uninstall(
         #[cfg(windows)]
         {
             ::daemon::require_runtimes_stopped(&paths)?;
+            // The final cleanup process inherits this working directory and
+            // resolves cmd.exe by name. Never search the invoking project.
+            std::env::set_current_dir(platform::windows::system_directory()?)?;
             app_release::detach_running_release(&paths)?;
         }
         if args.prune {
