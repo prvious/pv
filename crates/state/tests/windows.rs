@@ -1,10 +1,42 @@
 #![cfg(windows)]
 
+use std::process::Command;
+
 use anyhow::Result;
+use camino::Utf8PathBuf;
 use state::testing::initialized_home;
 use state::{
-    Database, MonitorReservation, RuntimeLifecycleLock, StateError, UpdateLock, app_release, fs,
+    Database, MonitorReservation, PvPaths, RuntimeLifecycleLock, StateError, UpdateLock,
+    app_release, fs,
 };
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "launch an isolated copy of this executable through the active junction"
+)]
+fn uninstall_detaches_only_the_active_executable() -> Result<()> {
+    if let Ok(home) = std::env::var("PV_DETACH_PROBE_HOME") {
+        let paths = PvPaths::for_home(Utf8PathBuf::from(home));
+        app_release::detach_running_release(&paths)?;
+        assert!(!paths.active_pv_binary().exists());
+        return Ok(());
+    }
+    let (_temp, paths) = initialized_home()?;
+    let source = Utf8PathBuf::from_path_buf(std::env::current_exe()?).unwrap();
+    app_release::install_binary(&paths, "1.0.0", &source)?;
+    app_release::activate(&paths, "1.0.0")?;
+    app_release::detach_running_release(&paths)?;
+    assert!(source.is_file());
+    let output = Command::new(paths.active_pv_binary())
+        .args(["--exact", "uninstall_detaches_only_the_active_executable"])
+        .env("PV_DETACH_PROBE_HOME", paths.home())
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!paths.active_pv_binary().exists());
+    assert!(source.is_file());
+    Ok(())
+}
 
 #[test]
 fn powershell_needs_fresh_approval_for_a_command_approved_in_sh() -> Result<()> {
