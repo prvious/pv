@@ -42,6 +42,7 @@ pub fn timestamp() -> std::result::Result<String, time::error::Format> {
 pub mod testing {
     use camino::Utf8Path;
     use camino_tempfile::{Utf8TempDir, tempdir};
+    pub use pv_fs::copy_file;
     use rusqlite::{Params, Transaction};
 
     pub use crate::migrations::{DEFAULT_MIGRATIONS, Migration};

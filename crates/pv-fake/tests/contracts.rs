@@ -30,6 +30,10 @@ fn long_running_fake_reports_its_identity_and_exits_cleanly_without_a_pipe() -> 
     for descriptor in [None, Some(0)] {
         let tempdir = tempdir()?;
         let fake = install(tempdir.path(), "caddy", Persona::LongRunning, descriptor)?;
+        assert_ne!(
+            state::fs::file_identity(fake.executable())?,
+            state::fs::file_identity(Utf8Path::new(env!("CARGO_BIN_EXE_pv-fake")))?
+        );
         let mut child = spawn(&fake, true)?;
         assert!(!wait_for_start(&fake, &mut child)?);
         #[cfg(target_os = "macos")]
