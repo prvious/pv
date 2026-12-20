@@ -17,6 +17,9 @@ use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
 use time::{OffsetDateTime, PlainDateTime, SignedDuration};
 
+use tokio::task::JoinHandle;
+
+use super::{MonitorHooks, MonitorPause, pause_blocking};
 use crate::Result;
 
 /// How many archives a log keeps.
@@ -27,6 +30,27 @@ const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const STAMP_LENGTH: usize = 19;
 const STAMP_FORMAT: &[BorrowedFormatItem<'_>] =
     format_description!("[year][month][day]-[hour][minute][second]-[subsecond digits:3]");
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the monitor retains a file handle for rotation"
+)]
+pub(super) fn start(
+    log: &std::fs::File,
+    path: &Utf8Path,
+    hooks: &MonitorHooks,
+) -> Result<JoinHandle<Result<()>>> {
+    let log = log.try_clone()?;
+    let path = path.to_owned();
+    let threshold = hooks.rotation_bytes.unwrap_or(ROTATION_BYTES);
+    let hooks = hooks.clone();
+
+    Ok(tokio::task::spawn_blocking(move || {
+        rotate_if_needed(&log, &path, threshold, || {
+            pause_blocking(&hooks, MonitorPause::RotationCopy);
+        })
+    }))
+}
 
 /// Once `log` reaches `threshold` bytes, archives exactly those bytes as
 /// `<stem>-YYYYMMDD-HHMMSS-mmm.log` in UTC, beside `path`, truncates `log`, and keeps the

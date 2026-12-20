@@ -5,8 +5,11 @@ use std::time::Duration;
 use std::{fmt, future::Future, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use futures_util::future::{BoxFuture, OptionFuture};
+use futures_util::future::BoxFuture;
+#[cfg(unix)]
+use futures_util::future::OptionFuture;
 use platform::clock::{self, Deadline, Limit};
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,7 @@ use sha2::{Digest, Sha256};
 use state::{MonitorReservation, PvPaths, fs, timestamp};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 
@@ -47,6 +51,7 @@ const PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX: &str = "sha256:v1:";
 const POSTGRES_RECOVERY: &str = "Restart your computer, then run this command again.";
 // ponytail: A forward clock step larger than this margin can still misclassify a live lock.
 // Record the boot session ID beside the data directory when PV starts Postgres to remove that limit.
+#[cfg(unix)]
 const POSTGRES_BOOT_TIME_MARGIN_SECS: u64 = 10 * 60;
 pub(crate) const RUNTIME_READINESS_CONCURRENCY_LIMIT: usize = 4;
 
@@ -258,6 +263,7 @@ async fn start_with_listeners(
         let reservation = MonitorReservation::acquire(paths, &subject)?;
         let data = paths.resource_data_dir("postgres", track);
         match read_postgres_lock(&data)? {
+            #[cfg(unix)]
             Some(PostgresLock::EarlierBoot(path)) => {
                 let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
                 fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
@@ -413,7 +419,7 @@ pub(crate) fn require_no_unmonitored_runtime(
         .and_then(|pid| u32::try_from(pid).ok())
         .filter(|pid| *pid != 0)
         .ok_or_else(unproven)?;
-    if platform::inspect_process_start_identity(pid)?.is_some() || !process_group_has_exited(pid)? {
+    if runtime_may_be_live(pid)? {
         return Err(unproven());
     }
     Ok(())
@@ -898,6 +904,7 @@ fn tls_client_config(ca_certificate_path: &Utf8Path) -> Result<Arc<rustls::Clien
     ))
 }
 
+#[cfg(unix)]
 fn process_group_pid(pid: u32) -> Result<Pid> {
     let raw_pid =
         i32::try_from(pid).map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
@@ -910,6 +917,7 @@ fn process_group_pid(pid: u32) -> Result<Pid> {
     })
 }
 
+#[cfg(unix)]
 fn signal_process_group(pid: u32, signal: Signal) -> Result<()> {
     let process_group = process_group_pid(pid)?;
     match kill_process_group(process_group, signal) {
@@ -923,6 +931,7 @@ fn signal_process_group(pid: u32, signal: Signal) -> Result<()> {
 
 /// Signals `pid`'s process group, waits for graceful shutdown, then escalates if needed.
 /// Escalates only while `leader_still_owned` proves the group still belongs to the runtime.
+#[cfg(unix)]
 pub(crate) async fn stop_process_group(
     pid: u32,
     signal: StopSignal,
@@ -978,6 +987,7 @@ pub(crate) async fn stop_process_group(
     .into())
 }
 
+#[cfg(unix)]
 pub(crate) async fn wait_for_process_group_exit(
     pid: u32,
     deadline: &Deadline,
@@ -1146,6 +1156,8 @@ pub(crate) fn exit_description(exit: Option<MonitorExit>) -> String {
     match exit {
         Some(MonitorExit::Code(code)) => format!("exit code {code}"),
         Some(MonitorExit::Signal(signal)) => format!("signal {signal}"),
+        #[cfg(windows)]
+        Some(MonitorExit::Forced) => "forced job termination".to_owned(),
         None => "unknown".to_owned(),
     }
 }
@@ -1192,6 +1204,7 @@ fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetada
 }
 
 pub(crate) enum PostgresLock {
+    #[cfg(unix)]
     EarlierBoot(Utf8PathBuf),
     Live(Utf8PathBuf),
     Stale,
@@ -1212,6 +1225,7 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
         .ok_or_else(|| DaemonError::UnprovenPostgresLock { path: path.clone() })?;
     // PostgreSQL stores the postmaster's Unix start time on line three. A PID can
     // refer to an unrelated live process if the lock file survived a reboot.
+    #[cfg(unix)]
     if let Some(started_at) = lines.nth(1).and_then(|line| line.parse::<u64>().ok())
         && started_at != 0
         && started_at
@@ -1219,16 +1233,25 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
     {
         return Ok(Some(PostgresLock::EarlierBoot(path)));
     }
-    if platform::inspect_process_start_identity(pid)?.is_some() || !process_group_has_exited(pid)? {
+    if runtime_may_be_live(pid)? {
         return Ok(Some(PostgresLock::Live(path)));
     }
     Ok(Some(PostgresLock::Stale))
 }
 
+fn runtime_may_be_live(pid: u32) -> Result<bool> {
+    let live = platform::inspect_process_start_identity(pid)?.is_some();
+    #[cfg(unix)]
+    let live = live || !process_group_has_exited(pid)?;
+    Ok(live)
+}
+
+#[cfg(unix)]
 fn process_group_has_exited(pid: u32) -> Result<bool> {
     Ok(!platform::process_group_has_live_members(pid)?)
 }
 
+#[cfg(unix)]
 pub(crate) fn reap_process_if_child(pid: u32) -> Result<()> {
     let process = process_group_pid(pid)?;
     match waitpid(Some(process), WaitOptions::NOHANG) {

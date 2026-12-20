@@ -53,6 +53,7 @@ pub(crate) enum Command {
     )]
     MonitorRun,
 
+    #[cfg(unix)]
     #[command(
         name = "monitor:gate",
         about = "Start a runtime for an internal PV runtime monitor",

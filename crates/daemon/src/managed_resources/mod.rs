@@ -12,6 +12,8 @@ mod sql;
 mod tests;
 
 pub(crate) use mailpit::MailpitRuntimeAdapter;
+#[cfg(windows)]
+pub(crate) use sql::shutdown_mysql;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;

@@ -3,6 +3,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
+use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -14,6 +15,41 @@ use windows_sys::Win32::System::Threading::{
 /// Keep all 100 ns ticks from the kernel. Use this only in combination with the PID.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProcessStartIdentity(u64);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BootSessionId([u8; 16]);
+
+/// Query the kernel's boot GUID. Wall clock changes must never authorize recovery.
+pub fn current_boot_session_id() -> io::Result<BootSessionId> {
+    // SYSTEM_BOOT_ENVIRONMENT_INFORMATION starts with BootIdentifier, followed
+    // by FirmwareType, padding and BootFlags. Fail closed on a different ABI.
+    const SYSTEM_BOOT_ENVIRONMENT_INFORMATION: i32 = 90;
+    #[repr(C)]
+    #[derive(Default)]
+    struct BootEnvironment {
+        identifier: [u8; 16],
+        firmware: u32,
+        flags: u64,
+    }
+    let mut environment = BootEnvironment::default();
+    let mut returned = 0;
+    let length = size_of::<BootEnvironment>() as u32;
+    // SAFETY: Both output buffers are writable, aligned, and valid for the call.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_BOOT_ENVIRONMENT_INFORMATION,
+            std::ptr::from_mut(&mut environment).cast(),
+            length,
+            &mut returned,
+        )
+    };
+    if status != 0 || returned != length || environment.identifier == [0; 16] {
+        return Err(io::Error::other(format!(
+            "could not identify Windows boot session ({status:#x}, {returned} bytes)"
+        )));
+    }
+    Ok(BootSessionId(environment.identifier))
+}
 
 #[derive(Debug)]
 pub struct ProcessIdentity {
