@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
-use indexmap::IndexMap;
+use indexmap::IndexSet;
 use rusqlite::{
     Connection, MAIN_DB, OpenFlags, OptionalExtension, Params, Row, Transaction,
     TransactionBehavior, ffi, params, types::FromSql,
@@ -637,6 +637,14 @@ impl ProjectEnvWarning {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectEnvIssue {
+    pub mode: ProjectMode,
+    pub slug: String,
+    pub primary_hostname: Option<String>,
+    pub observed: Option<ProjectEnvObservedStateRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectEnvObservedStateRecord {
     pub project_id: String,
     pub status: ProjectEnvObservedStatus,
@@ -940,53 +948,46 @@ impl Database {
     }
 
     pub fn unresolved_job_failures(&self) -> Result<Vec<UnresolvedJobFailure>> {
-        let jobs = self.recent_jobs()?;
-        let mut by_id = jobs
-            .iter()
-            .map(|job| (job.id.as_str(), (job, false)))
-            .collect::<IndexMap<_, _>>();
-
-        // Newest first. Keep the first outcome per subject in completion order.
-        // A success reserves the subject without reporting a failure.
-        let mut latest = IndexMap::new();
+        // A single successful system job can cover every Project. Start with failures in
+        // the history window and look up later successes by subject, even outside that window.
         let mut statement = self.connection.prepare(
-            "SELECT job_id, subject_kind, subject_id, outcome
-             FROM job_diagnostic_outcomes ORDER BY sequence DESC",
+            "WITH recent AS (
+                SELECT id, kind, scope, status, started_at, finished_at, summary, error
+                FROM jobs ORDER BY started_at DESC, id DESC LIMIT ?1
+             )
+             SELECT recent.*, failure.sequence, failure.subject_kind, failure.subject_id
+             FROM recent LEFT JOIN job_diagnostic_outcomes AS failure
+                 ON failure.job_id = recent.id AND failure.outcome = 'failure'
+             WHERE recent.status = 'failed'
+             ORDER BY failure.sequence DESC, recent.started_at DESC, recent.id DESC",
         )?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let subject = JobDiagnosticSubject::from_database(row.get(1)?, row.get(2)?);
-            let outcome: String = row.get(3)?;
-            if outcome == "success" {
-                latest.entry(subject).or_insert(None);
-            } else if outcome == "failure"
-                && let Some((job, recorded)) = by_id.get_mut(id.as_str())
-            {
-                *recorded = true;
-                latest.entry(subject).or_insert(Some(*job));
-            }
-        }
-
-        // Unsequenced failures come last, in recent-job order.
-        for (job, recorded) in by_id.into_values() {
-            if !recorded && job.status == JobStatus::Failed {
-                let subject = JobDiagnosticSubject::from_job_identity(&job.kind, &job.scope);
-                latest.entry(subject).or_insert(Some(job));
-            }
-        }
-
         let runtime_states = self.runtime_observed_states()?;
+        let mut success = self.connection.prepare(
+            "SELECT 1 FROM job_diagnostic_outcomes
+             WHERE subject_kind = ?1 AND subject_id = ?2 AND outcome = 'success' AND sequence > ?3",
+        )?;
         let mut unresolved = Vec::new();
-        for (subject, job) in latest {
-            if let Some(job) = job
-                && !self.has_newer_healthy_observation(job, &subject, &runtime_states)?
+        // Read the recovery checks while the failure cursor still holds its SQLite snapshot.
+        let mut seen = IndexSet::new();
+        let mut rows = statement.query([RECENT_JOB_LIMIT])?;
+        while let Some(row) = rows.next()? {
+            let job = job_from_row(row)?;
+            let sequence: Option<i64> = row.get(8)?;
+            // Unsequenced failures follow all recorded outcomes, in recent-job order.
+            let subject = if sequence.is_some() {
+                JobDiagnosticSubject::from_database(row.get(9)?, row.get(10)?)
+            } else {
+                JobDiagnosticSubject::from_job_identity(&job.kind, &job.scope)
+            };
+            if !seen.insert(subject.clone()) {
+                continue;
+            }
+            let (kind, id) = subject.database_identity();
+            if !success.exists(params![kind, id, sequence.unwrap_or(0)])?
+                && !self.has_newer_healthy_observation(&job, &subject, &runtime_states)?
                 && self.hook_failure_is_linked(&subject)?
             {
-                unresolved.push(UnresolvedJobFailure {
-                    job: job.clone(),
-                    subject,
-                });
+                unresolved.push(UnresolvedJobFailure { job, subject });
             }
         }
         Ok(unresolved)
@@ -1033,14 +1034,20 @@ impl Database {
                 &resource.resource_name,
                 &resource.track,
             )),
-            JobDiagnosticSubject::Project(id) => {
-                self.project_env_observed_state(id)?.is_some_and(|state| {
-                    matches!(
-                        state.status,
-                        ProjectEnvObservedStatus::Rendered | ProjectEnvObservedStatus::Warning
-                    ) && state.observed_at.as_str() > failure_at
-                })
-            }
+            JobDiagnosticSubject::Project(id) => self
+                .connection
+                .prepare_cached(
+                    "SELECT 1 FROM observed_states
+                 WHERE subject_kind = ?1 AND subject_id = ?2 AND observed_at > ?3
+                 AND status IN (?4, ?5)",
+                )?
+                .exists([
+                    PROJECT_ENV_OBSERVED_SUBJECT_KIND,
+                    id,
+                    failure_at,
+                    ProjectEnvObservedStatus::Rendered.as_str(),
+                    ProjectEnvObservedStatus::Warning.as_str(),
+                ])?,
             JobDiagnosticSubject::SystemReconciliation
             | JobDiagnosticSubject::UpdateAssessment
             | JobDiagnosticSubject::Other { .. } => false,
@@ -1473,14 +1480,20 @@ impl Database {
     /// linked worktree, submodule or nested repository inside a linked Project never resolves to
     /// that Project.
     pub fn nearest_project_for_path(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>> {
-        let checkout_root = fs::git_checkout_root(path)?;
+        // SQLite compares the stored path as text. Match path components even with a trailing
+        // slash or a "." component, without requiring the directory to still exist.
+        let path = path.components().collect::<Utf8PathBuf>();
+        let checkout_root = fs::git_checkout_root(&path)?;
 
-        Ok(self
-            .projects()?
-            .into_iter()
-            .filter(|project| path.starts_with(&project.path))
-            .filter(|project| checkout_root.is_none_or(|root| project.path.starts_with(root)))
-            .max_by_key(|project| project.path.as_str().len()))
+        for ancestor in path.ancestors() {
+            if let Some(project) = self.project_by_path(ancestor)? {
+                return Ok(Some(project));
+            }
+            if Some(ancestor) == checkout_root {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     pub fn projects(&self) -> Result<Vec<ProjectRecord>> {
@@ -2099,30 +2112,66 @@ impl Database {
         &self,
         project_id: &str,
     ) -> Result<Option<ProjectEnvObservedStateRecord>> {
-        const WARNINGS: &str = "SELECT project_id, warning_kind, message, observed_at
-             FROM project_env_observed_warnings WHERE project_id = ?1
-             ORDER BY warning_kind, message";
         query_optional(
             &self.connection,
             "SELECT subject_id, status, message, observed_at
              FROM observed_states WHERE subject_kind = ?1 AND subject_id = ?2",
             [PROJECT_ENV_OBSERVED_SUBJECT_KIND, project_id],
-            |row| {
-                let project_id: String = row.get(0)?;
-                let warnings = self
-                    .connection
-                    .prepare_cached(WARNINGS)?
-                    .query_and_then([&project_id], project_env_warning_from_row)?
-                    .collect::<Result<_>>()?;
-                Ok(ProjectEnvObservedStateRecord {
-                    project_id,
-                    status: ProjectEnvObservedStatus::from_database(row.get(1)?)?,
-                    message: row.get(2)?,
-                    observed_at: row.get(3)?,
-                    warnings,
-                })
-            },
+            |row| self.project_env_observed_from_row(row, row.get(0)?),
         )
+    }
+
+    /// System status lists only Projects with missing, pending or unsuccessful env renders.
+    pub fn project_env_issues(&self) -> Result<Vec<ProjectEnvIssue>> {
+        let mut statement = self.connection.prepare(
+            "SELECT env.subject_id, env.status, env.message, env.observed_at,
+                    projects.serves_http, projects.project_slug, projects.primary_hostname
+             FROM projects LEFT JOIN observed_states AS env
+                ON env.subject_kind = ?1 AND env.subject_id = projects.id
+             WHERE env.status IS NULL OR env.status != ?2
+             ORDER BY projects.project_slug",
+        )?;
+        let mut rows = statement.query([
+            PROJECT_ENV_OBSERVED_SUBJECT_KIND,
+            ProjectEnvObservedStatus::Rendered.as_str(),
+        ])?;
+        let mut issues = Vec::new();
+        while let Some(row) = rows.next()? {
+            let observed = row
+                .get::<_, Option<String>>(0)?
+                .map(|id| self.project_env_observed_from_row(row, id))
+                .transpose()?;
+            issues.push(ProjectEnvIssue {
+                mode: ProjectMode::from_database(row.get(4)?)?,
+                slug: row.get(5)?,
+                primary_hostname: row.get(6)?,
+                observed,
+            });
+        }
+        Ok(issues)
+    }
+
+    fn project_env_observed_from_row(
+        &self,
+        row: &Row<'_>,
+        project_id: String,
+    ) -> Result<ProjectEnvObservedStateRecord> {
+        let warnings = self
+            .connection
+            .prepare_cached(
+                "SELECT project_id, warning_kind, message, observed_at
+                 FROM project_env_observed_warnings WHERE project_id = ?1
+                 ORDER BY warning_kind, message",
+            )?
+            .query_and_then([&project_id], project_env_warning_from_row)?
+            .collect::<Result<_>>()?;
+        Ok(ProjectEnvObservedStateRecord {
+            project_id,
+            status: ProjectEnvObservedStatus::from_database(row.get(1)?)?,
+            message: row.get(2)?,
+            observed_at: row.get(3)?,
+            warnings,
+        })
     }
 
     pub fn worktree_discovery_observations(&self) -> Result<Vec<WorktreeDiscoveryObservation>> {
@@ -3363,13 +3412,12 @@ fn validate_project_hostname_owner(
 }
 
 fn project_owner_for_hostname(connection: &Connection, hostname: &str) -> Result<Option<String>> {
-    Ok(connection
-        .query_row(
-            "SELECT project_id FROM project_hostnames WHERE hostname = ?1",
-            [hostname],
-            |row| row.get(0),
-        )
-        .optional()?)
+    query_optional(
+        connection,
+        "SELECT project_id FROM project_hostnames WHERE hostname = ?1",
+        [hostname],
+        |row| Ok(row.get(0)?),
+    )
 }
 
 fn generate_project_id(transaction: &Transaction<'_>) -> Result<String> {

@@ -1943,7 +1943,10 @@ fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
         database.link_project(project_input(path, hostname, None))?;
     }
     for (path, hostname) in [
+        (main.clone(), Some("acme.test")),
         (main.join("app/Models"), Some("acme.test")),
+        (main.join("apps/apiary"), Some("acme.test")),
+        (main.join("apps/./api/"), Some("api.acme.test")),
         (member.join("src"), Some("api.acme.test")),
         (worktree.join("apps/api/src"), None),
         (submodule.join("src"), None),
@@ -2195,6 +2198,29 @@ fn project_failures_follow_completion_order_and_can_recur() -> Result<()> {
     assert_eq!(unresolved.len(), 1);
     assert_eq!(unresolved[0].job.id, recurring.id);
     assert_eq!(unresolved[0].subject, project);
+    Ok(())
+}
+
+#[test]
+fn a_late_success_outside_recent_jobs_resolves_only_its_own_subject() -> Result<()> {
+    let (_tempdir, _, mut database) = test_database()?;
+    let slow = database.start_job("reconcile", "system")?;
+    let failure = database.start_job("reconcile", "system")?;
+    let project = Project("project_1".into());
+    database.finish_job(
+        &failure.id,
+        Err("failed"),
+        &[project.clone(), GatewayRuntime],
+    )?;
+    for _ in 0..99 {
+        database.start_job("reconcile", "system")?;
+    }
+    database.finish_job(&slow.id, Ok("ready"), &[GatewayRuntime])?;
+    assert!(!database.recent_jobs()?.iter().any(|job| job.id == slow.id));
+    let failures = database.unresolved_job_failures()?;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].subject, project);
+    assert_eq!(failures[0].job.id, failure.id);
     Ok(())
 }
 

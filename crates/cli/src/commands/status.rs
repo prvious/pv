@@ -614,8 +614,8 @@ fn runtime_statuses(
 
 fn project_statuses(database: &Database) -> ExecuteResult<Vec<ProjectStatus>> {
     let mut statuses = Vec::new();
-    for project in database.projects()? {
-        let observed = database.project_env_observed_state(&project.id)?;
+    for project in database.project_env_issues()? {
+        let observed = project.observed;
         let status = observed
             .as_ref()
             .map_or(ProjectEnvObservedStatus::Pending, |state| state.status);
