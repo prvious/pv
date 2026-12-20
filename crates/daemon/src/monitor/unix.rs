@@ -1018,16 +1018,22 @@ impl Monitor {
         // The unreaped leader pins the group's id, so the group is still the runtime's.
         let leader_exit = self.leader_exit.clone();
         self.executor = Some(tokio::spawn(async move {
-            // The API request and signal fallback share the original grace period.
             let grace = stop.deadline();
-            if let Some((endpoint, boot)) = gateway
-                && caddy_admin::request_stop(&endpoint, &grace, |stream| {
+            if let Some((endpoint, boot)) = gateway {
+                // Give the whole group time to handle SIGTERM if Caddy stalls,
+                // leaves descendants, or we cannot confirm the group exited.
+                let admin = Deadline::after(&Limit::new("Gateway admin stop", stop.grace() / 4));
+                if caddy_admin::request_stop(&endpoint, &admin, |stream| {
                     matches!(peer_is_process(stream, runtime, &boot), Ok(true))
                 })
                 .await
-                && wait_for_process_group_exit(runtime.pid, &grace, Some(&leader_exit)).await?
-            {
-                return Ok(());
+                    && matches!(
+                        wait_for_process_group_exit(runtime.pid, &admin, Some(&leader_exit)).await,
+                        Ok(true)
+                    )
+                {
+                    return Ok(());
+                }
             }
             stop_process_group(
                 runtime.pid,

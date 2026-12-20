@@ -250,7 +250,9 @@ async fn only_the_gateway_receives_an_admin_stop_and_its_reply_cannot_prove_exit
                     let state = daemon::monitor_state(&harness.paths, subject).await?;
                     assert_eq!(state.cleanup, MonitorCleanup::Pending);
                     assert_eq!(state.exit, None);
-                    advance_monitor_clock(&clock, "stop-grace", FALLBACK.grace_ms).await?;
+                    // A successful reply from a still-running Gateway must leave
+                    // time for the process group to handle SIGTERM.
+                    advance_monitor_clock(&clock, "gateway-stop", 250).await?;
                 }
                 Ok(())
             }
@@ -265,13 +267,11 @@ async fn only_the_gateway_receives_an_admin_stop_and_its_reply_cannot_prove_exit
         } else {
             assert!(requests.is_empty());
         }
-        if reply != Some(200) {
-            assert_eq!(stopped.exit, Some(MonitorExit::Code(0)));
-            if subject == SUBJECT && reply.is_none() {
-                assert!(signals(&fake)?.is_empty());
-            } else {
-                assert_eq!(signals(&fake)?, ["SIGTERM"]);
-            }
+        assert_eq!(stopped.exit, Some(MonitorExit::Code(0)));
+        if subject == SUBJECT && reply.is_none() {
+            assert!(signals(&fake)?.is_empty());
+        } else {
+            assert_eq!(signals(&fake)?, ["SIGTERM"]);
         }
     }
     Ok(())
