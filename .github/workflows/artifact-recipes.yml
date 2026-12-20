@@ -248,6 +248,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-php-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
@@ -319,6 +320,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-caddy-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
@@ -394,6 +396,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-composer-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
@@ -462,6 +465,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-redis-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
@@ -530,6 +534,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-mysql-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
@@ -611,6 +616,7 @@ jobs:
       - name: Hand off validated OpenSSL bundle
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-postgres-openssl-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-postgres-dependencies/openssl.tar.gz
@@ -737,6 +743,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-postgres-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
@@ -805,6 +812,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-mailpit-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
@@ -873,6 +881,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-rustfs-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
@@ -932,6 +941,7 @@ jobs:
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: pv-artifact-recipes-${{ matrix.resource }}-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz

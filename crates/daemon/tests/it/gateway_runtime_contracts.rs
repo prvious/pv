@@ -17,7 +17,7 @@ use daemon::gateway_config::{
     GatewayUpstream, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config,
 };
-use daemon::{ReadinessCheck, load_caddyfile, supervisor, wait_until_ready};
+use daemon::{CaddyLoad, ReadinessCheck, load_caddyfile, supervisor, wait_until_ready};
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
 use pv_fake::Persona;
@@ -118,7 +118,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
                 GatewayUpstream::Php(worker_port),
             )?,
         )?;
-        load_caddyfile(&endpoint, config.as_bytes()).await?;
+        load_caddyfile(&endpoint, config.as_bytes(), CaddyLoad::IfChanged).await?;
         identity.wait(&RELOAD).await?;
         ensure_ports_closed(&[default_http_port, default_https_port])?;
         Ok::<(), anyhow::Error>(())
@@ -176,7 +176,12 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
             &fragment_path,
             &render_php_worker_project_config("contract.test", &project_root, moved_port)?,
         )?;
-        load_caddyfile(&endpoint, worker_config(moved_port)?.as_bytes()).await?;
+        load_caddyfile(
+            &endpoint,
+            worker_config(moved_port)?.as_bytes(),
+            CaddyLoad::IfChanged,
+        )
+        .await?;
         worker_identity(moved_port).wait(&RELOAD).await?;
         Ok::<(), anyhow::Error>(())
     }

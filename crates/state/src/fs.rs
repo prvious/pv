@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -11,6 +11,7 @@ pub use pv_fs::{
     symlink as symlink_file,
 };
 use pv_fs::{file_mode, metadata, optional, set_mode};
+use rustix::fs::OFlags;
 
 use crate::{PvPaths, Result, StateError, backup};
 
@@ -74,6 +75,48 @@ pub fn write_sensitive_file(path: &Utf8Path, content: &str) -> Result<()> {
     secure_sensitive_file(path)
 }
 
+/// Reuse a generated file only if it already has the contents and protections a fresh
+/// atomic write would give it. Leave links and unreadable files to the normal writer.
+#[expect(
+    clippy::disallowed_types,
+    reason = "PV filesystem helper owns direct file handles"
+)]
+pub fn sensitive_file_matches(path: &Utf8Path, content: &str) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let owner = current_uid();
+    if !pv_fs::symlink_metadata(parent).is_ok_and(|directory| {
+        directory.is_dir()
+            && directory.uid() == owner
+            && directory.mode() & 0o7777 == USER_ONLY_DIR_MODE
+    }) {
+        return false;
+    }
+    // Check and read the same descriptor. A substituted symlink or FIFO must not redirect
+    // or block a reconciliation.
+    let Ok(flags) = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits()) else {
+        return false;
+    };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+    else {
+        return false;
+    };
+    let size = content.len() as u64;
+    let mut bytes = Vec::new();
+    file.metadata().is_ok_and(|entry| {
+        entry.is_file()
+            && entry.uid() == owner
+            && entry.nlink() == 1
+            && entry.mode() & 0o7777 == SENSITIVE_FILE_MODE
+            && entry.len() == size
+    }) && file.take(size + 1).read_to_end(&mut bytes).is_ok()
+        && bytes == content.as_bytes()
+}
+
 pub fn copy_file_atomically(source: &Utf8Path, target: &Utf8Path) -> Result<()> {
     ensure_parent_dir(target)?;
     Ok(pv_fs::replace_atomically(target, |file| {
@@ -97,7 +140,7 @@ pub fn open_read_file(path: &Utf8Path) -> Result<Option<std::fs::File>> {
 )]
 pub fn open_private_append_file(path: &Utf8Path) -> Result<std::fs::File> {
     ensure_parent_dir(path)?;
-    let no_follow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
+    let no_follow = i32::try_from(OFlags::NOFOLLOW.bits())
         .map_err(|error| StateError::filesystem(path, io::Error::other(error)))?;
     let file = std::fs::OpenOptions::new()
         .read(true)

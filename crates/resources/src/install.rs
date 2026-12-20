@@ -102,7 +102,9 @@ impl ArtifactInstaller {
             version,
             previous_release.as_ref().map(ArtifactVersion::as_str),
         )?;
-        update_current_pointer(&track_dir, version)?;
+        if previous_release.as_ref() != Some(version) {
+            update_current_pointer(&track_dir, version)?;
+        }
         Ok(Some(ArtifactInstall {
             resource_name: resource.clone(),
             track: track.clone(),
@@ -398,15 +400,18 @@ fn prune_old_releases(
     current: &ArtifactVersion,
     previous: Option<&str>,
 ) -> Result<()> {
+    let mut removed = false;
     for release in release_entries(releases_dir)? {
         if release.file_name() == Some(current.as_str()) || release.file_name() == previous {
             continue;
         }
 
-        fs::remove_dir_all_if_exists(&release)?;
+        removed |= fs::remove_dir_all_if_exists(&release)?;
     }
 
-    fs::sync_directory(releases_dir)?;
+    if removed {
+        fs::sync_directory(releases_dir)?;
+    }
 
     Ok(())
 }

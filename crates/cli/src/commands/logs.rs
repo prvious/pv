@@ -20,12 +20,11 @@ pub(crate) fn run(args: LogsArgs, context: &mut CommandContext<'_>) -> ExecuteRe
     let line_count = line_count(args.lines)?;
     let paths = pv_paths(context.environment)?;
     let selection = select_sources(&args, &paths)?;
-    write_initial_tail(&selection, line_count, &mut context.out)?;
+    let logs = write_initial_tail(&selection, line_count, args.follow, &mut context.out)?;
 
     if args.follow {
-        let color_enabled = context.out.surface.color;
         let stdout = context.out.writer();
-        let mut follower = LogFollower::start(&selection.sources, color_enabled, stdout)?;
+        let mut follower = LogFollower::start(logs, stdout)?;
         while follower.write_next(stdout)? {}
     }
 
@@ -200,17 +199,32 @@ fn resolve_resource_track(
 fn write_initial_tail(
     selection: &LogSelection,
     line_count: usize,
+    follow: bool,
     output: &mut Output<'_>,
-) -> ExecuteResult<()> {
+) -> ExecuteResult<Vec<FollowedLog>> {
     // Read all sources before printing so a later error never leaves a partial report.
     let mut tails = Vec::new();
+    let mut logs = Vec::new();
     for source in &selection.sources {
-        let mut paths = rotated_log_paths(&source.active_path)?;
-        if source.active_path.exists() {
-            paths.push(source.active_path.clone());
+        let archives = rotated_log_paths(&source.active_path)?;
+        let prefix = log_prefix(
+            &source.label,
+            selection.sources.len() > 1,
+            output.surface.color,
+        );
+        if !follow && line_count == 0 {
+            if source.active_path.exists() || !archives.is_empty() {
+                tails.push((prefix, Vec::new()));
+            }
+            continue;
         }
-        if !paths.is_empty() {
-            tails.push((&source.label, tail_lines(paths, line_count)?));
+        let mut log = FollowedLog::new(source, prefix)?;
+        if log.file.is_some() || !archives.is_empty() {
+            tails.push((log.prefix.clone(), log.tail_lines(archives, line_count)?));
+        }
+        // Lines can arrive during the archive reads or output. Keep the open handle.
+        if follow {
+            logs.push(log);
         }
     }
     if tails.is_empty() {
@@ -224,35 +238,49 @@ fn write_initial_tail(
         {
             output.hint("start", "pv setup")?;
         }
-        return Ok(());
+        return Ok(logs);
     }
 
-    for (label, lines) in tails {
-        let prefix = log_prefix(label, selection.sources.len() > 1, output.surface.color);
+    let mut writer = io::BufWriter::new(output.writer());
+    for (prefix, lines) in tails {
         for line in lines {
-            writeln!(output.writer(), "{prefix}{line}")?;
+            writeln!(writer, "{prefix}{line}")?;
         }
     }
-
-    Ok(())
+    writer.flush()?;
+    Ok(logs)
 }
 
-fn tail_lines(paths: Vec<Utf8PathBuf>, count: usize) -> ExecuteResult<Vec<String>> {
-    let mut lines = Vec::new();
-    if count == 0 {
-        return Ok(lines);
+fn read_tail(
+    mut file: impl Read + Seek,
+    end: u64,
+    mut remaining: usize,
+) -> io::Result<(String, u64)> {
+    const BLOCK_SIZE: u64 = 32 * 1024;
+    let mut start = 0;
+    let mut offset = end;
+    let mut block = Vec::new();
+    // Count line boundaries before decoding. A block can start inside a UTF-8 character,
+    // and a final newline terminates the last line without starting another one.
+    'blocks: while offset > BLOCK_SIZE {
+        offset -= BLOCK_SIZE;
+        file.seek(SeekFrom::Start(offset))?;
+        block.clear();
+        (&mut file).take(BLOCK_SIZE).read_to_end(&mut block)?;
+        for (index, byte) in block.iter().enumerate().rev() {
+            if *byte == b'\n' && offset + index as u64 + 1 < end {
+                remaining -= 1;
+                if remaining == 0 {
+                    start = offset + index as u64 + 1;
+                    break 'blocks;
+                }
+            }
+        }
     }
-
-    // Read archives oldest first, retaining only the requested tail across files.
-    for path in paths {
-        let Some(text) = state::fs::read_optional_to_string(&path)? else {
-            continue;
-        };
-        let newest = text.lines().rev().take(count).collect::<Vec<_>>();
-        lines.drain(..(lines.len() + newest.len()).saturating_sub(count));
-        lines.extend(newest.into_iter().rev().map(str::to_owned));
-    }
-    Ok(lines)
+    file.seek(SeekFrom::Start(start))?;
+    let mut text = String::new();
+    let read = file.take(end - start).read_to_string(&mut text)?;
+    Ok((text, start + read as u64))
 }
 
 fn rotated_log_paths(active_path: &Utf8Path) -> ExecuteResult<Vec<Utf8PathBuf>> {
@@ -314,17 +342,14 @@ struct LogFollower {
 }
 
 impl LogFollower {
-    fn start(
-        sources: &[LogSource],
-        color_enabled: bool,
-        stdout: &mut dyn Write,
-    ) -> ExecuteResult<Self> {
+    fn start(mut logs: Vec<FollowedLog>, stdout: &mut dyn Write) -> ExecuteResult<Self> {
         let (sender, events) = mpsc::channel();
         let mut watcher = notify::recommended_watcher(sender)?;
-        let mut logs = Vec::new();
-        for source in sources {
-            let prefix = log_prefix(&source.label, sources.len() > 1, color_enabled);
-            logs.push(FollowedLog::new(source, prefix)?);
+        for log in &mut logs {
+            // File events name the canonical directory, even if the log doesn't exist yet.
+            if let (Some(directory), Some(name)) = (log.path.parent(), log.path.file_name()) {
+                log.path = state::fs::canonicalize(directory)?.join(name);
+            }
         }
         // Watching the directory follows a log that doesn't exist yet.
         let directories = logs
@@ -373,7 +398,7 @@ impl LogFollower {
     reason = "following rotation requires retaining the active log's open handle"
 )]
 struct FollowedLog {
-    /// The active log in its canonical directory, as file events name it.
+    /// The active log. The follower canonicalizes its directory before watching.
     path: Utf8PathBuf,
     prefix: String,
     file: Option<std::fs::File>,
@@ -385,16 +410,7 @@ struct FollowedLog {
 impl FollowedLog {
     /// Follows `source` from its current end.
     fn new(source: &LogSource, prefix: String) -> ExecuteResult<Self> {
-        let (Some(directory), Some(file_name)) =
-            (source.active_path.parent(), source.active_path.file_name())
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("log path {} has no file name", source.active_path),
-            )
-            .into());
-        };
-        let path = state::fs::canonicalize(directory)?.join(file_name);
+        let path = source.active_path.clone();
         let file = state::fs::open_read_file(&path)?;
         let offset = match &file {
             Some(file) => file.metadata()?.len(),
@@ -408,6 +424,38 @@ impl FollowedLog {
             offset,
             partial: Vec::new(),
         })
+    }
+
+    fn tail_lines(
+        &mut self,
+        archives: Vec<Utf8PathBuf>,
+        count: usize,
+    ) -> ExecuteResult<Vec<String>> {
+        let mut lines = Vec::new();
+        if count == 0 {
+            return Ok(lines);
+        }
+        if let Some(file) = &self.file {
+            let (text, end) = read_tail(file, self.offset, count)
+                .map_err(|source| pv_fs::Error::new(&self.path, source))?;
+            // In-place rotation can shorten the file between opening it and reading the tail.
+            self.offset = end;
+            lines.extend(text.lines().rev().take(count).map(str::to_owned));
+        }
+        for path in archives.into_iter().rev() {
+            let remaining = count - lines.len();
+            if remaining == 0 {
+                break;
+            }
+            if let Some(file) = state::fs::open_read_file(&path)? {
+                let end = file.metadata()?.len();
+                let (text, _) = read_tail(file, end, remaining)
+                    .map_err(|source| pv_fs::Error::new(&path, source))?;
+                lines.extend(text.lines().rev().take(remaining).map(str::to_owned));
+            }
+        }
+        lines.reverse();
+        Ok(lines)
     }
 
     fn write_new_lines(&mut self, stdout: &mut dyn Write) -> ExecuteResult<()> {
@@ -519,13 +567,17 @@ mod tests {
         let gateway_log = tempdir.path().join("gateway.log");
         fs_err::write(&daemon_log, "before follow\n")?;
         fs_err::write(&gateway_log, "")?;
-        let sources = vec![
+        let sources = [
             LogSource::new("daemon", daemon_log.clone()),
             LogSource::new("gateway", gateway_log.clone()),
         ];
         let mut stdout = Vec::new();
 
-        let mut follower = LogFollower::start(&sources, false, &mut stdout)?;
+        let logs = sources
+            .iter()
+            .map(|source| FollowedLog::new(source, log_prefix(&source.label, true, false)))
+            .collect::<ExecuteResult<Vec<_>>>()?;
+        let mut follower = LogFollower::start(logs, &mut stdout)?;
         append_test_file(&daemon_log, "daemon follow\n")?;
         append_test_file(&gateway_log, "gateway follow\n")?;
         while stdout.iter().filter(|byte| **byte == b'\n').count() < 2 {
@@ -546,9 +598,14 @@ mod tests {
     fn followed_log_resumes_after_a_rotation_truncates_the_log() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let gateway_log = tempdir.path().join("gateway.log");
-        fs_err::write(&gateway_log, "")?;
+        fs_err::write(&gateway_log, "old line before rotation\n")?;
         let source = LogSource::new("gateway", gateway_log.clone());
         let mut log = FollowedLog::new(&source, String::new())?;
+        truncate_test_file(&gateway_log)?;
+        append_test_file(&gateway_log, "new line\n")?;
+        assert_eq!(log.tail_lines(Vec::new(), 1)?, ["new line"]);
+        assert!(log.read_new_lines()?.is_empty());
+
         append_test_file(&gateway_log, "before rotation\n")?;
         let mut stdout = log.read_new_lines()?;
         // Consume the first line before rotation: filesystem events may coalesce, and a
@@ -569,6 +626,15 @@ mod tests {
         fs_err::write(&daemon_log, "before follow\n")?;
         let source = LogSource::new("daemon", daemon_log.clone());
         let mut log = FollowedLog::new(&source, String::new())?;
+        let archive = tempdir.path().join("daemon.log.1");
+        fs_err::write(&archive, "previous file\n")?;
+        append_test_file(&daemon_log, "during tail\n")?;
+        assert_eq!(
+            log.tail_lines(vec![archive], 2)?,
+            ["previous file", "before follow"]
+        );
+        assert_eq!(log.read_new_lines()?, b"during tail\n");
+
         append_test_file(&daemon_log, "last ")?;
         assert!(log.read_new_lines()?.is_empty());
 
@@ -596,7 +662,8 @@ mod tests {
         let tempdir = tempdir()?;
         let worker = LogSource::new("worker:8.4", tempdir.path().join("worker.log"));
         let mut stdout = Vec::new();
-        let mut follower = LogFollower::start(std::slice::from_ref(&worker), false, &mut stdout)?;
+        let mut follower =
+            LogFollower::start(vec![FollowedLog::new(&worker, String::new())?], &mut stdout)?;
         fs_err::write(&worker.active_path, b"first line\nsecond ")?;
         while stdout.is_empty() {
             assert!(follower.write_next(&mut stdout)?);

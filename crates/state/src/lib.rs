@@ -15,13 +15,14 @@ pub use database::{
     LinkProjectResult, LinkProjectStatus, ManagedResourceDesiredState,
     ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PendingCleanupRecord,
     PortAssignment, PortOwner, PortRequest, ProjectConfigWatch, ProjectEnvAllocationContext,
-    ProjectEnvObservedStateRecord, ProjectEnvObservedStatus, ProjectEnvResourceContext,
-    ProjectEnvStateContext, ProjectEnvWarning, ProjectMode, ProjectPhpRuntimeInput,
-    ProjectPhpRuntimeRecord, ProjectReconciliationStateInput, ProjectRecord, RUNTIME_PORTS,
-    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, RuntimeObservedStateRecord,
-    RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue,
-    WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
-    installed_release, php_runtime_input, php_runtime_key, validate_worktree_id,
+    ProjectEnvIssue, ProjectEnvObservedStateRecord, ProjectEnvObservedStatus,
+    ProjectEnvResourceContext, ProjectEnvStateContext, ProjectEnvWarning, ProjectMode,
+    ProjectPhpRuntimeInput, ProjectPhpRuntimeRecord, ProjectReconciliationStateInput,
+    ProjectRecord, RUNTIME_PORTS, ResourceAllocationRecord, ResourceAllocationStatus,
+    ResourceTrack, RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject,
+    UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, installed_release, php_runtime_input,
+    php_runtime_key, validate_worktree_id,
 };
 pub use error::{Result, StateError};
 pub use paths::PvPaths;
@@ -41,6 +42,7 @@ pub fn timestamp() -> std::result::Result<String, time::error::Format> {
 pub mod testing {
     use camino::Utf8Path;
     use camino_tempfile::{Utf8TempDir, tempdir};
+    pub use pv_fs::copy_file;
     use rusqlite::{Params, Transaction};
 
     pub use crate::migrations::{DEFAULT_MIGRATIONS, Migration};

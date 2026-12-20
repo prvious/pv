@@ -7,8 +7,8 @@ use anyhow::{Error, Result, bail};
 use camino::Utf8PathBuf;
 use camino_tempfile::tempdir;
 use daemon::{
-    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, MAX_RESPONSE_DETAIL_BYTES,
-    load_caddyfile, wait_until_ready,
+    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, CaddyLoad,
+    MAX_RESPONSE_DETAIL_BYTES, load_caddyfile, wait_until_ready,
 };
 use hyper::Request;
 use platform::clock::Limit;
@@ -21,7 +21,7 @@ const READINESS: Limit = Limit::new("admin readiness", Duration::from_secs(5));
 async fn load_response(response: Vec<u8>) -> Result<(), CaddyAdminError> {
     let (endpoint, server) = spawn_response_server(vec![response]).unwrap();
     let body = b"{\n    apps {}\n}\n";
-    let result = load_caddyfile(&endpoint, body).await;
+    let result = load_caddyfile(&endpoint, body, CaddyLoad::IfChanged).await;
     let requests = server.await.unwrap().unwrap();
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
@@ -104,7 +104,7 @@ async fn load_caddyfile_distinguishes_connection_failure() -> Result<()> {
     let temp_dir = tempdir()?;
     let endpoint = temp_dir.path().join("missing.sock");
 
-    let result = load_caddyfile(&endpoint, b"candidate\n").await;
+    let result = load_caddyfile(&endpoint, b"candidate\n", CaddyLoad::IfChanged).await;
 
     let Err(CaddyAdminError::RequestNotSent {
         endpoint: actual,
@@ -142,7 +142,9 @@ async fn load_caddyfile_has_a_bounded_request_timeout() -> Result<()> {
 
     let clock = platform::clock::install_fake_for_test();
     let (result, ()) = tokio::try_join!(
-        async { Ok::<_, Error>(load_caddyfile(&endpoint, b"candidate\n").await) },
+        async {
+            Ok::<_, Error>(load_caddyfile(&endpoint, b"candidate\n", CaddyLoad::IfChanged).await)
+        },
         async {
             request_seen.await?;
             clock

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use camino::Utf8Path;
 use platform::clock::{self, Limit};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
-use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::{Connection, MySqlConnection};
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
@@ -90,11 +90,34 @@ impl DatabaseAction {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct SqlEndpoint {
+    pub(super) port: u16,
+    postgres: Option<PgPool>,
+}
+
+impl ManagedResourceRuntimeContext {
+    pub(super) fn sql_endpoint(&self) -> Result<SqlEndpoint> {
+        Ok(SqlEndpoint {
+            port: self.required_port(&self.resource_name)?,
+            postgres: self.postgres_admin.clone(),
+        })
+    }
+}
+
+impl SqlEndpoint {
+    fn postgres(&self) -> PgPool {
+        self.postgres
+            .clone()
+            .unwrap_or_else(|| postgres_admin(self.port))
+    }
+}
+
 /// Administrative operations on the running server. Runtime setup and allocation
 /// bookkeeping stay in the adapter, including when a test records these operations.
 pub(super) trait SqlAdmin: Clone + Send + Sync + 'static {
     fn engine(&self) -> SqlEngine;
-    fn ping_admin(self, port: u16) -> impl Future<Output = Result<()>> + Send;
+    fn ping_admin(self, server: SqlEndpoint) -> impl Future<Output = Result<()>> + Send;
     fn ensure_time_zones(
         &self,
         port: u16,
@@ -102,7 +125,7 @@ pub(super) trait SqlAdmin: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send;
     fn execute(
         &self,
-        port: u16,
+        server: &SqlEndpoint,
         action: DatabaseAction,
         database: &str,
     ) -> impl Future<Output = Result<()>> + Send;
@@ -113,14 +136,14 @@ impl SqlAdmin for SqlEngine {
         *self
     }
 
-    async fn ping_admin(self, port: u16) -> Result<()> {
+    async fn ping_admin(self, server: SqlEndpoint) -> Result<()> {
         match self {
             SqlEngine::Mysql => {
-                let pool = MySqlPool::connect_with(mysql_options(port)).await?;
+                let pool = MySqlPool::connect_with(mysql_options(server.port)).await?;
                 sqlx::query("SELECT 1").execute(&pool).await?;
             }
             SqlEngine::Postgres => {
-                let pool = PgPool::connect_with(postgres_options(port)).await?;
+                let pool = server.postgres();
                 sqlx::query("SELECT 1").execute(&pool).await?;
             }
         }
@@ -140,16 +163,21 @@ impl SqlAdmin for SqlEngine {
         }
     }
 
-    async fn execute(&self, port: u16, action: DatabaseAction, name: &str) -> Result<()> {
+    async fn execute(
+        &self,
+        server: &SqlEndpoint,
+        action: DatabaseAction,
+        name: &str,
+    ) -> Result<()> {
         let statement = sqlx::AssertSqlSafe(action.statement(*self, name)?);
         match self {
             SqlEngine::Mysql => {
                 sqlx::query(statement)
-                    .execute(&mut mysql_ddl_connection(port).await?)
+                    .execute(&mut mysql_ddl_connection(server.port).await?)
                     .await?;
             }
             SqlEngine::Postgres => {
-                let pool = PgPool::connect_with(postgres_options(port)).await?;
+                let pool = server.postgres();
                 if matches!(action, DatabaseAction::Create)
                     && sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
                         .bind(name)
@@ -190,14 +218,13 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<()> {
-        let engine = self.engine();
-        let paths = paths.clone();
-        let context = context.clone();
-        tokio::task::spawn_blocking(move || match engine {
-            SqlEngine::Mysql => mysql::prepare_runtime(&context),
-            SqlEngine::Postgres => postgres::prepare_runtime(&paths, &context),
-        })
-        .await?
+        // Spawn on the same task as the other tracks' monitors, then await the slow work.
+        // Concurrent spawns on separate threads can leak a new output pipe into a monitor
+        // on macOS, leaving the initializer waiting for EOF until that monitor exits.
+        match self.engine() {
+            SqlEngine::Mysql => mysql::prepare_runtime(context).await,
+            SqlEngine::Postgres => postgres::prepare_runtime(paths, context).await,
+        }
     }
 
     fn build_process_spec(
@@ -213,13 +240,13 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
 
     fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
         let admin = self.clone();
-        let port = context.required_port(self.resource_name())?;
+        let server = context.sql_endpoint()?;
         let name = match admin.engine() {
             SqlEngine::Mysql => "mysql-admin",
             SqlEngine::Postgres => "sql:postgres:admin",
         };
         Ok(ReadinessCheck::admin(name, move || {
-            Box::pin(admin.clone().ping_admin(port))
+            Box::pin(admin.clone().ping_admin(server.clone()))
         }))
     }
 
@@ -238,10 +265,13 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
         context: &ManagedResourceRuntimeContext,
         allocations: &[ResourceAllocationRecord],
     ) -> Result<()> {
-        let port = context.required_port(self.resource_name())?;
+        let server = context.sql_endpoint()?;
         // Check MySQL's named zones here, including on existing data directories, so
         // health stays read-only and hosts without zone data still get their databases.
-        if let Err(error) = self.ensure_time_zones(port, &context.artifact_path).await {
+        if let Err(error) = self
+            .ensure_time_zones(server.port, &context.artifact_path)
+            .await
+        {
             structured_log::mysql_time_zones_not_loaded(paths, &context.track, &error.to_string());
         }
 
@@ -254,9 +284,9 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
                 &requested.allocation_name,
                 Some(&requested.track),
             )?;
-            self.execute(port, DatabaseAction::Create, &allocation.generated_name)
+            self.execute(&server, DatabaseAction::Create, &allocation.generated_name)
                 .await?;
-            let env = sql_env(self.engine(), port, Some(&allocation.generated_name));
+            let env = sql_env(self.engine(), server.port, Some(&allocation.generated_name));
             database.reconcile_allocation_env(&allocation, &env)?;
         }
         Ok(())
@@ -267,8 +297,8 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
         context: &ManagedResourceRuntimeContext,
         generated_name: &str,
     ) -> Result<()> {
-        let port = context.required_port(self.resource_name())?;
-        self.execute(port, DatabaseAction::Drop, generated_name)
+        let server = context.sql_endpoint()?;
+        self.execute(&server, DatabaseAction::Drop, generated_name)
             .await
     }
 }
@@ -279,6 +309,14 @@ fn mysql_options(port: u16) -> MySqlConnectOptions {
         .port(port)
         .username(MYSQL_USER)
         .password(PASSWORD)
+}
+
+pub(super) fn postgres_admin(port: u16) -> PgPool {
+    // SQLx checks the idle connection before each acquisition. The server may
+    // disconnect it while other tracks are still starting.
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(postgres_options(port))
 }
 
 pub(super) fn postgres_options(port: u16) -> PgConnectOptions {
@@ -294,7 +332,7 @@ pub(super) fn postgres_options(port: u16) -> PgConnectOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::{DatabaseAction, SqlAdmin, SqlEngine, postgres_options};
+    use super::{DatabaseAction, SqlAdmin, SqlEndpoint, SqlEngine, postgres_options};
     use crate::{DaemonError, test_host::run_test_with_env};
     use anyhow::Result;
     use sqlx::postgres::PgSslMode;
@@ -324,9 +362,13 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsafe_database_identifier_before_connecting() {
+        let server = SqlEndpoint {
+            port: 0,
+            postgres: None,
+        };
         for engine in [SqlEngine::Mysql, SqlEngine::Postgres] {
             for action in [DatabaseAction::Create, DatabaseAction::Drop] {
-                let result = engine.execute(0, action, "bad-name").await;
+                let result = engine.execute(&server, action, "bad-name").await;
                 assert!(
                     matches!(result, Err(DaemonError::InvalidSqlIdentifier { identifier }) if identifier == "bad-name")
                 );

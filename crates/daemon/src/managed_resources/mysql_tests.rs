@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST, RuntimeCatalog,
     mysql::{TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
-    sql::{DatabaseAction, SqlAdmin, SqlEngine, sql_env},
+    sql::{DatabaseAction, SqlAdmin, SqlEndpoint, SqlEngine, sql_env},
     tests::runtime_settings,
 };
 use crate::{
@@ -55,6 +55,7 @@ async fn mysql_refreshes_allocation_port_and_drops_only_the_named_database() -> 
         data_dir: paths.resource_data_dir("mysql", MYSQL_TRACK),
         ports: BTreeMap::from([("mysql".to_string(), port)]),
         env: BTreeMap::new(),
+        postgres_admin: None,
     };
     admin
         .reconcile_allocations(
@@ -185,8 +186,8 @@ impl SqlAdmin for Arc<RecordingMysqlAdmin> {
         SqlEngine::Mysql
     }
 
-    async fn ping_admin(self, port: u16) -> crate::Result<()> {
-        TcpStream::connect((RESOURCE_HOST, port)).await?;
+    async fn ping_admin(self, server: SqlEndpoint) -> crate::Result<()> {
+        TcpStream::connect((RESOURCE_HOST, server.port)).await?;
         Ok(())
     }
 
@@ -196,7 +197,7 @@ impl SqlAdmin for Arc<RecordingMysqlAdmin> {
 
     async fn execute(
         &self,
-        _port: u16,
+        _server: &SqlEndpoint,
         action: DatabaseAction,
         database: &str,
     ) -> crate::Result<()> {

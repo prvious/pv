@@ -1,12 +1,11 @@
 use std::io;
-use std::process::Command;
 
 use camino::Utf8Path;
 use sqlx::MySqlConnection;
 use state::PvPaths;
-use tokio::process::Command as AsyncCommand;
+use tokio::process::Command;
 
-use super::{ManagedResourceRuntimeContext, RESOURCE_HOST, sql};
+use super::{ManagedResourceRuntimeContext, RESOURCE_HOST, sql, write_runtime_config};
 use crate::{DaemonError, ProcessSpec, Result};
 
 pub(super) const ZONEINFO: &str = "/usr/share/zoneinfo";
@@ -20,7 +19,7 @@ pub(super) fn build_process_spec(
     let run_dir = paths.run().join("resources");
     let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
     let init_file_path = run_dir.join(format!("mysql-{}.init.sql", context.track));
-    state::fs::write_sensitive_file(
+    write_runtime_config(
         &init_file_path,
         &format!(
             "ALTER USER '{}'@'localhost' IDENTIFIED BY '{}';\n",
@@ -86,7 +85,7 @@ impl TimeZoneTables for MySqlConnection {
     }
 
     async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<()> {
-        let output = AsyncCommand::new(converter)
+        let output = Command::new(converter)
             .arg(ZONEINFO)
             .kill_on_drop(true)
             .output()
@@ -107,7 +106,7 @@ impl TimeZoneTables for MySqlConnection {
     }
 }
 
-pub(super) fn prepare_runtime(context: &ManagedResourceRuntimeContext) -> Result<()> {
+pub(super) async fn prepare_runtime(context: &ManagedResourceRuntimeContext) -> Result<()> {
     let executable = context.executable()?;
     let data_dir = &context.data_dir;
     if pv_fs::path_entry_exists(&data_dir.join("mysql")).map_err(|error| error.source)? {
@@ -115,10 +114,10 @@ pub(super) fn prepare_runtime(context: &ManagedResourceRuntimeContext) -> Result
     }
 
     pv_fs::create_dir_all(data_dir).map_err(|error| error.source)?;
-    run_initialize_insecure(&executable, data_dir, &context.artifact_path)
+    run_initialize_insecure(&executable, data_dir, &context.artifact_path).await
 }
 
-fn run_initialize_insecure(
+async fn run_initialize_insecure(
     executable: &Utf8Path,
     data_dir: &Utf8Path,
     artifact_path: &Utf8Path,
@@ -130,7 +129,8 @@ fn run_initialize_insecure(
         .arg(data_dir.as_str())
         .arg("--basedir")
         .arg(artifact_path.as_str())
-        .status()?;
+        .status()
+        .await?;
 
     if status.success() {
         return Ok(());

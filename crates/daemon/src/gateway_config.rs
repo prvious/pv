@@ -1,4 +1,4 @@
-use std::io;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -195,7 +195,14 @@ pub(super) async fn promote_validated_config_tree(
     let candidate = ConfigEntry::Root.guard(paths, &candidate_path);
     let previous_root_content = read_active_root(path)?;
     let result = async {
-        fs::write_sensitive_file(&candidate_path, candidate_content)?;
+        // The validator reads a temporary root that imports the candidate fragments.
+        // Only the replacement below can become active and needs a durable write.
+        fs::remove_file_if_exists(&candidate_path)?;
+        let mut file = fs::create_new_file(&candidate_path)?;
+        fs::secure_sensitive_file(&candidate_path)?;
+        file.write_all(candidate_content.as_bytes())
+            .map_err(|source| pv_fs::Error::new(&candidate_path, source))?;
+        drop(file);
         validate(&candidate_path).await?;
         fs::write_sensitive_file(&candidate_path, active_content)?;
         PromotedConfig::replace(ConfigEntry::Root, path, &candidate_path)

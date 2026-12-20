@@ -10,7 +10,7 @@ use resources::{
 };
 use state::{Database, PortOwner, PvPaths, app_release};
 
-use super::{ca, daemon as daemon_command, dns};
+use super::{ca, daemon as daemon_command, dns, env};
 use super::{pv_paths, with_resource_http_client};
 use crate::args::{SetupArgs, UninstallArgs};
 use crate::environment::Environment;
@@ -80,6 +80,13 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
 
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
     ensure_privileged_helper(&paths, helper_installation_required, context)?;
+    // Setup can have waited for an application switch while asking for confirmation.
+    if !args.no_path
+        && app_release::active_version(&paths)?
+            .is_none_or(|version| version == env!("CARGO_PKG_VERSION"))
+    {
+        env::install_files(&paths)?;
+    }
     let mut replay = Ok(());
     edit_shell_integration(Some(&args), &paths, context)?;
     run_required_step("DNS resolver setup", context, &mut replay, dns::configure)?;
@@ -769,11 +776,21 @@ fn shell_profile_path(home: &Utf8Path, shell: Shell) -> Utf8PathBuf {
 
 fn shell_profile_block(shell: Shell) -> String {
     let shell_name = shell.name();
+    // Bash 3.2 with errexit can exit on an unreadable file even inside "if ! .".
+    // "command" makes the failure catchable if an update removes the file mid-open.
+    let source = if shell == Shell::Bash {
+        "command ."
+    } else {
+        "."
+    };
     match shell {
         Shell::Bash | Shell::Zsh => format!(
             r#"{PV_ENV_START}
 if [ -x "$HOME/.pv/bin/pv" ]; then
-  eval "$("$HOME/.pv/bin/pv" env --shell {shell_name})"
+  if [ ! -f "$HOME/.pv/bin/env.sh" ] || [ -L "$HOME/.pv/bin/env.sh" ] ||
+     ! {source} "$HOME/.pv/bin/env.sh" 2>/dev/null; then
+    eval "$("$HOME/.pv/bin/pv" env --shell {shell_name})"
+  fi
 fi
 {PV_ENV_END}
 "#,
@@ -781,7 +798,10 @@ fi
         Shell::Fish => format!(
             r#"{PV_ENV_START}
 if test -x "$HOME/.pv/bin/pv"
-  eval ("$HOME/.pv/bin/pv" env --shell {shell_name} | string collect)
+  test -f "$HOME/.pv/bin/env.fish"
+  and not test -L "$HOME/.pv/bin/env.fish"
+  and source "$HOME/.pv/bin/env.fish" 2>/dev/null
+  or eval ("$HOME/.pv/bin/pv" env --shell {shell_name} | string collect)
 end
 {PV_ENV_END}
 "#,

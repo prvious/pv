@@ -7,7 +7,7 @@ use crate::daemon_fixture::{
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project, link_project,
-    poll_until, reconciliation_phase_events, timestamp_settings,
+    poll_until, reconciliation_phase_events, timestamp_settings, write_postgres_support_files,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -294,6 +294,52 @@ where
     }
     real::timeout(Duration::from_secs(5), shutdown).await??;
     Ok(())
+}
+
+#[tokio::test]
+async fn daemon_shutdown_drains_foreground_database_initialization() -> Result<()> {
+    let (tempdir, paths) = test_home()?;
+    seed_foundation_caddy(&paths)?;
+    with_gateway(&paths, async |gateway| {
+        gateway.daemon = Some(start_daemon(&paths).await?);
+        wait_for_scope(&paths, 1, "system", JobStatus::Succeeded).await?;
+
+        let release = paths.resources().join("postgres/18/releases/18.0-pv1");
+        let resume = paths.home().join("resume-initdb");
+        let initdb = pv_fake::install_with_settings(
+            &release.join("bin/initdb"),
+            Persona::Initdb,
+            FakeSettings {
+                start_hold_until: Some(resume.clone()),
+                ..FakeSettings::default()
+            },
+        )?;
+        pv_fake::install(&release.join("bin/postgres"), Persona::Postgres)?;
+        write_postgres_support_files(&release)?;
+        let mut database = Database::open(&paths)?;
+        database.record_managed_resource_track_installed("postgres", "18", "18.0-pv1", &release)?;
+        pv_fake::seed_resource_port(&mut database, "postgres", "18", "postgres")?;
+        let project = link_named_project(
+            &paths, tempdir.path(), "database",
+            "root: .\npostgres:\n  version: '18'\n  allocations:\n    app-db:\n      env:\n        DATABASE_URL: '${url}'\n",
+        )?;
+        daemon::submit_job(&paths, "reconcile", &format!("project:{}", project.id)).await?;
+        initdb.wait_for_hold(&resume).await?;
+
+        shutdown_waits_for_release(gateway.shutdown_daemon(), || {
+            let lock = JobsLock::acquire(&paths);
+            write_fixture(&resume, "release\n")?;
+            assert!(matches!(lock, Err(StateError::CoordinationLockHeld { .. })));
+            Ok(())
+        }).await?;
+        let _lock = JobsLock::acquire(&paths)?;
+        assert!(matches!(
+            initdb.events()?.last().map(|event| &event.kind),
+            Some(EventKind::Exit { code: 0 })
+        ));
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

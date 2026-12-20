@@ -2,7 +2,7 @@
 //! sources, through OS file events, so an idle daemon does no watcher work. DESIGN.md has the
 //! rules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
@@ -41,7 +41,7 @@ struct WatchedProject {
     /// directory, and the files they link to. Events name canonical paths.
     config_paths: BTreeSet<Utf8PathBuf>,
     config: ConfigModifiedTimes,
-    /// For a discovery source, its repository's `.git` directory and the worktree entries last
+    /// For a discovery source, its repository's `.git/worktrees` directory and the entries last
     /// read there.
     worktrees: Option<(Utf8PathBuf, WorktreeEntries)>,
 }
@@ -80,7 +80,7 @@ impl ProjectConfigWatcher {
         });
         watcher.watch(database.project_config_watches()?);
         // Startup reconciliation discovers the worktrees that exist now.
-        watcher.lock().collect_changes(None, &mut BTreeSet::new());
+        watcher.scopes([WatchMessage::Restarted]);
 
         Ok((watcher, receiver))
     }
@@ -164,17 +164,17 @@ impl ProjectConfigWatcher {
                     && let Some(git) = repository_git_dir(&self.paths, &directory)
                 {
                     // `.git` shows `worktrees/` appearing with the first worktree.
-                    watched.insert(git.clone(), RecursiveMode::NonRecursive);
                     let worktrees_directory = git.join("worktrees");
+                    watched.insert(git, RecursiveMode::NonRecursive);
                     if matches!(fs::path_is_directory(&worktrees_directory), Ok(true)) {
-                        watched.insert(worktrees_directory, RecursiveMode::Recursive);
+                        watched.insert(worktrees_directory.clone(), RecursiveMode::Recursive);
                     }
                     // A new source's worktrees are new to discovery too, even in a repository
                     // that another source already watches.
                     let entries = previous_worktrees
-                        .filter(|(previous_git, _entries)| *previous_git == git)
-                        .map_or_else(WorktreeEntries::new, |(_git, entries)| entries);
-                    worktrees = Some((git, entries));
+                        .filter(|(previous, _entries)| *previous == worktrees_directory)
+                        .map_or_else(WorktreeEntries::new, |(_directory, entries)| entries);
+                    worktrees = Some((worktrees_directory, entries));
                 }
             }
             watched_projects.insert(
@@ -224,20 +224,21 @@ impl ProjectConfigWatcher {
         &self,
         messages: impl IntoIterator<Item = WatchMessage>,
     ) -> BTreeSet<ReconciliationScope> {
-        let mut state = self.lock();
-        let mut scopes = BTreeSet::new();
+        // Git reports many paths under the same worktree in a single batch. Read each
+        // Project's config times and worktree entries at most once for the whole batch.
+        let mut paths = HashSet::new();
+        let mut rescan = false;
         for message in messages {
             match message {
                 WatchMessage::Event(Ok(event)) if !event.need_rescan() => {
                     // Reconciliation reads the config, and reading doesn't change it.
                     if !matches!(event.kind, EventKind::Access(_)) {
-                        for path in event
-                            .paths
-                            .iter()
-                            .filter_map(|path| Utf8Path::from_path(path))
-                        {
-                            state.collect_changes(Some(path), &mut scopes);
-                        }
+                        paths.extend(
+                            event
+                                .paths
+                                .into_iter()
+                                .filter_map(|path| Utf8PathBuf::try_from(path).ok()),
+                        );
                     }
                 }
                 message => {
@@ -249,31 +250,25 @@ impl ProjectConfigWatcher {
                         );
                     }
                     // A restart, overflow or error may have lost events. Recheck every project.
-                    state.collect_changes(None, &mut scopes);
+                    rescan = true;
                 }
             }
         }
-        scopes
-    }
-}
-
-impl WatchState {
-    fn collect_changes(
-        &mut self,
-        path: Option<&Utf8Path>,
-        scopes: &mut BTreeSet<ReconciliationScope>,
-    ) {
-        for (project_id, project) in &mut self.projects {
+        let mut scopes = BTreeSet::new();
+        if !rescan && paths.is_empty() {
+            return scopes;
+        }
+        for (project_id, project) in &mut self.lock().projects {
             // Every direct save counts, even one the timestamp can't distinguish. A directory
             // event can mean a move to the Trash or just a change to the directory's metadata.
-            let direct = path.is_some_and(|path| project.config_paths.contains(path));
-            if direct
-                || path.is_none_or(|path| {
-                    project
-                        .config_paths
-                        .iter()
-                        .any(|file| file.parent() == Some(path))
-                })
+            let direct = project.config_paths.iter().any(|path| paths.contains(path));
+            if rescan
+                || direct
+                || project
+                    .config_paths
+                    .iter()
+                    .filter_map(|file| file.parent())
+                    .any(|parent| paths.contains(parent))
             {
                 let config = config_modified_times(&project.path);
                 if direct || config != project.config {
@@ -281,23 +276,27 @@ impl WatchState {
                     scopes.extend(ReconciliationScope::project(project_id.clone()).ok());
                 }
             }
-            if let Some((git, entries)) = &mut project.worktrees
-                && path.is_none_or(|path| path.starts_with(git.join("worktrees")))
+            if let Some((directory, entries)) = &mut project.worktrees
+                && (rescan
+                    || paths
+                        .iter()
+                        .any(|path| path.starts_with(directory.as_path())))
             {
-                let current = worktree_entries(git);
+                let current = worktree_entries(directory);
                 if current != *entries {
                     *entries = current;
                     scopes.insert(ReconciliationScope::System);
                 }
             }
         }
+        scopes
     }
 }
 
 /// Reads [`WorktreeEntries`]. Git deletes `worktrees/` with its last worktree, and an unreadable
 /// directory reads as empty too; discovery reports why it can't read it.
-fn worktree_entries(git: &Utf8Path) -> WorktreeEntries {
-    let Ok(entries) = fs::read_dir_paths(&git.join("worktrees")) else {
+fn worktree_entries(directory: &Utf8Path) -> WorktreeEntries {
+    let Ok(entries) = fs::read_dir_paths(directory) else {
         return WorktreeEntries::new();
     };
 
@@ -716,8 +715,18 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
 
-        assert_eq!(changed, vec!["system".to_string(), scope]);
+        assert_eq!(changed, vec!["system".to_string(), scope.clone()]);
         assert_eq!(unchanged, Vec::<String>::new());
+
+        // A direct save in the same batch still counts when the timestamp hasn't changed.
+        let save =
+            Event::new(EventKind::Any).add_path(project_path.join("pv.yml").into_std_path_buf());
+        let saved = watcher
+            .scopes([rescan(), WatchMessage::Event(Ok(save))])
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(saved, vec![scope]);
 
         Ok(())
     }

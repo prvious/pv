@@ -23,6 +23,7 @@ use crate::{DaemonError, Result, structured_log};
 
 const ADMIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const FIRST_READINESS_RETRY: Duration = Duration::from_millis(5);
 /// The most one readiness probe may take before PV counts it as failed and probes again.
 pub const READINESS_PROBE_TIMEOUT: Limit = Limit::new("readiness probe", Duration::from_secs(1));
 /// How long past a stop's grace period to wait for its monitor: the SIGKILL wait and the final
@@ -239,7 +240,7 @@ async fn start_with_listeners(
     // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
     stop_subject(paths, &spec.metadata_path).await?;
     if let Some(track) = subject.strip_prefix("resources/postgres/") {
-        let _reservation = MonitorReservation::acquire(paths, &subject)?;
+        let reservation = MonitorReservation::acquire(paths, &subject)?;
         let data = paths.resource_data_dir("postgres", track);
         match read_postgres_lock(&data)? {
             Some(PostgresLock::EarlierBoot(path)) => {
@@ -252,6 +253,7 @@ async fn start_with_listeners(
             // Postgres handles stale locks and checks for surviving backends on startup.
             Some(PostgresLock::Stale) | None => {}
         }
+        reservation.finish_check()?;
     }
 
     let state = monitor::start_monitor(
@@ -332,7 +334,7 @@ pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<b
         source: Box::new(source),
     };
     let Some(instance) = monitor::recorded_monitor_instance(paths, &subject)? else {
-        let _reservation =
+        let reservation =
             MonitorReservation::acquire(paths, &subject).map_err(|error| blocked(error.into()))?;
         if let Some(instance) = monitor::recorded_monitor_instance(paths, &subject)? {
             return Err(blocked(DaemonError::MonitorUnresolved {
@@ -341,6 +343,9 @@ pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<b
             }));
         }
         require_no_unmonitored_runtime(paths, metadata_path, &subject)?;
+        reservation
+            .finish_check()
+            .map_err(|error| blocked(error.into()))?;
         return Ok(false);
     };
     stop_monitored_runtime(
@@ -558,17 +563,17 @@ impl ManagedProcess {
     }
 }
 
-pub(crate) async fn wait_for_started_runtime_readiness(
+pub(crate) async fn wait_for_started_runtime_readiness<T>(
     process: &ManagedProcess,
     runtime_name: &str,
-    readiness: impl Future<Output = Result<()>>,
+    readiness: impl Future<Output = Result<T>>,
     process_exit_poll_interval: Duration,
-) -> Result<()> {
+) -> Result<T> {
     tokio::pin!(readiness);
     loop {
         let failure = tokio::select! {
             result = &mut readiness => match result {
-                Ok(()) => return Ok(()),
+                Ok(value) => return Ok(value),
                 Err(error) => Some(error),
             },
             () = clock::poll(process_exit_poll_interval) => None,
@@ -629,24 +634,28 @@ impl OwnedRuntime {
 
 /// Probe at least once. Bounded probes keep the last completed error if the budget
 /// cuts off a retry. A probe allowed the whole budget reports its own timeout.
-pub(crate) async fn poll_readiness<E, F: Future<Output = std::result::Result<(), String>>>(
+pub(crate) async fn poll_readiness<T, E, F: Future<Output = std::result::Result<T, String>>>(
     budget: &Limit,
     probe_limit: Option<&Limit>,
     interval: Duration,
     mut before_probe: impl FnMut() -> std::result::Result<(), E>,
     mut probe: impl FnMut() -> F,
     timed_out: impl FnOnce(Option<String>) -> E,
-) -> std::result::Result<(), E> {
+) -> std::result::Result<T, E> {
     let deadline = Deadline::after(budget);
     let limit = probe_limit.unwrap_or(budget);
     let mut last_error = None;
+    // Many local listeners start just after the first probe. Back off to the
+    // usual interval while slower services initialize or recover.
+    let mut delay = FIRST_READINESS_RETRY.min(interval);
     loop {
         before_probe()?;
         match deadline.timeout(limit, probe()).await {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(value)) => return Ok(value),
             Ok(Err(error)) => {
                 last_error = Some(error);
-                clock::poll(interval).await;
+                clock::poll(delay).await;
+                delay = (delay * 2).min(interval);
             }
             Err(elapsed) if probe_limit.is_none() => {
                 return Err(timed_out(Some(elapsed.to_string())));
@@ -674,15 +683,17 @@ impl ReadinessCheck {
     }
 
     pub async fn wait(&self, budget: &Limit) -> Result<()> {
-        self.wait_while(budget, || Ok(()), Self::name).await
+        self.wait_while(budget, || Ok(()), Self::name, || self.probe_once())
+            .await
     }
 
-    pub(crate) async fn wait_while(
+    pub(crate) async fn wait_while<T, F: Future<Output = Result<T>>>(
         &self,
         budget: &Limit,
         before_probe: impl FnMut() -> Result<()>,
         describe: impl FnOnce(&Self) -> String,
-    ) -> Result<()> {
+        probe: impl Fn() -> F,
+    ) -> Result<T> {
         let (probe_limit, interval) = match self {
             Self::Admin(_) => (None, ADMIN_POLL_INTERVAL),
             _ => (Some(&READINESS_PROBE_TIMEOUT), READINESS_POLL_INTERVAL),
@@ -692,7 +703,7 @@ impl ReadinessCheck {
             probe_limit,
             interval,
             before_probe,
-            || async { self.probe_once().await.map_err(|error| error.to_string()) },
+            || async { probe().await.map_err(|error| error.to_string()) },
             |last_error| DaemonError::ReadinessTimedOut {
                 check: describe(self),
                 timeout_ms: budget.duration().as_millis(),

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use aws_sdk_s3::config::retry::{RetryConfig, RetryPartition};
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::create_bucket::CreateBucketError;
@@ -214,8 +216,23 @@ fn process_environment(resource_env: &EnvContextValues) -> Result<BTreeMap<Strin
     ]))
 }
 
-async fn ensure_bucket(client: &Client, bucket: &str) -> Result<()> {
-    if let Err(error) = client.create_bucket().bucket(bucket).send().await
+pub(super) async fn ensure_bucket(client: &Client, bucket: &str) -> Result<()> {
+    // Local RustFS can serve /health a few milliseconds before it accepts bucket creation.
+    // Keep about three seconds of total backoff, with the first retry within 25 ms.
+    // A fresh budget keeps previous starts from exhausting the SDK's shared retry quota.
+    let retry = RetryConfig::standard()
+        .with_initial_backoff(Duration::from_millis(25))
+        .with_max_attempts(8);
+    let config = Config::builder()
+        .retry_config(retry)
+        .retry_partition(RetryPartition::custom("rustfs-create-bucket").build());
+    if let Err(error) = client
+        .create_bucket()
+        .bucket(bucket)
+        .customize()
+        .config_override(config)
+        .send()
+        .await
         && !bucket_already_exists(&error)
     {
         return Err(rustfs_admin_error(

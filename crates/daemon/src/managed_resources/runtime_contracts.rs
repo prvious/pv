@@ -5,9 +5,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::retry::{RetryPartition, TokenBucket};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
-use pv_fake::{Lifeline, Persona};
+use pv_fake::{FakeSettings, Lifeline, Persona};
 use resources::testing::real_artifact_home;
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
@@ -57,7 +59,14 @@ async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
 async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = initialized_home()?;
     let artifact_path = paths.resources().join("rustfs/1/releases/fake");
-    pv_fake::install(&artifact_path.join("bin/rustfs"), Persona::Rustfs)?;
+    pv_fake::install_with_settings(
+        &artifact_path.join("bin/rustfs"),
+        Persona::Rustfs,
+        FakeSettings {
+            rustfs_reject_first_create: true,
+            ..FakeSettings::default()
+        },
+    )?;
 
     let adapter = super::rustfs::RustfsRuntimeAdapter::DEFAULT;
     run_contract(&paths, &adapter, &artifact_path, "1", async |context| {
@@ -215,9 +224,20 @@ async fn rustfs_deletes_allocations(
     let env = &context.env;
     let (deleted, kept) = ("acme-uploads", "acme-uploads-kept");
     let keys = ["a.txt", "nested/b.txt"];
-    let client = super::rustfs::s3_client(env)?;
+    // Earlier starts exhausted the shared retry quota. A fresh runtime can still return 503
+    // on the first bucket request after a successful /health probe.
+    let exhausted = RetryPartition::custom("exhausted")
+        .token_bucket(TokenBucket::new(0))
+        .build();
+    let client = Client::from_conf(
+        super::rustfs::s3_client(env)?
+            .config()
+            .to_builder()
+            .retry_partition(exhausted)
+            .build(),
+    );
     for bucket in [deleted, kept] {
-        client.create_bucket().bucket(bucket).send().await?;
+        super::rustfs::ensure_bucket(&client, bucket).await?;
         for key in keys {
             client
                 .put_object()
@@ -266,22 +286,33 @@ async fn postgres_contract(
 ) -> Result<()> {
     let adapter = SqlEngine::Postgres;
     run_contract(paths, &adapter, artifact_path, track, async |context| {
-        let port = context.required_port("postgres")?;
+        let server = context.sql_endpoint()?;
+        let port = server.port;
         let database = "pv_contract";
         SqlEngine::Postgres
-            .execute(port, DatabaseAction::Create, database)
+            .execute(&server, DatabaseAction::Create, database)
             .await?;
         // Keep an admin client connected through PV's monitored stop (#391).
         let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
         let kept = "pv_contract_kept";
         let attempts = match artifact {
             Artifact::Fake => {
+                // One failed statement must not block the next Project on this connection.
+                let blocked = context.data_dir.join("databases/pv_contract_blocked");
+                state::fs::ensure_user_dir(&blocked)?;
+                ensure!(
+                    adapter
+                        .delete_allocation(context, "pv_contract_blocked")
+                        .await
+                        .is_err()
+                );
+
                 // Reconciliation must find the existing database and leave its neighbor alone.
                 SqlEngine::Postgres
-                    .execute(port, DatabaseAction::Create, database)
+                    .execute(&server, DatabaseAction::Create, database)
                     .await?;
                 SqlEngine::Postgres
-                    .execute(port, DatabaseAction::Create, kept)
+                    .execute(&server, DatabaseAction::Create, kept)
                     .await?;
                 2
             }
@@ -319,10 +350,10 @@ async fn real_mysql_deletes_allocations(
 ) -> Result<()> {
     let adapter = SqlEngine::Mysql;
     run_contract(paths, &adapter, artifact_path, track, async |context| {
-        let port = context.required_port("mysql")?;
+        let server = context.sql_endpoint()?;
         let deleted = "pv_contract";
         SqlEngine::Mysql
-            .execute(port, DatabaseAction::Create, deleted)
+            .execute(&server, DatabaseAction::Create, deleted)
             .await?;
         let pool = MySqlPool::connect(&context.env["url"]).await?;
         let mut database = Database::open(paths)?;
@@ -343,7 +374,7 @@ async fn real_mysql_deletes_allocations(
             .execute(&mut *transaction)
             .await?;
         let (create, drop) = tokio::join!(
-            SqlEngine::Mysql.execute(port, DatabaseAction::Create, deleted),
+            SqlEngine::Mysql.execute(&server, DatabaseAction::Create, deleted),
             adapter.delete_allocation(context, deleted),
         );
         for (operation, held) in [("create", create), ("drop", drop)] {
@@ -393,21 +424,23 @@ async fn run_contract<Held>(
             .map(|&(name, _)| Ok((name.to_owned(), pv_fake::port()?)))
             .collect::<Result<_>>()?,
         env: BTreeMap::new(),
+        postgres_admin: None,
     };
+    context.prepare_admin()?;
     context.env = adapter.resource_env(&context)?;
     let spec = adapter.build_process_spec(paths, &context)?;
     let log_path = spec.log_path.clone();
     let metadata_path = spec.metadata_path.clone();
     let mut runtimes = RuntimeGuard::new(paths)?;
     let checked = async {
-        let ready = start_or_adopt_runtime(
+        let start = start_or_adopt_runtime(
             paths,
             spec,
             adapter.readiness(&context)?,
-            Some(adapter.prepare_runtime(paths, &context)),
+            adapter.prepare_runtime(paths, &context),
         )
         .await?;
-        ready.await?;
+        start.await?;
         check(&context).await
     }
     .await

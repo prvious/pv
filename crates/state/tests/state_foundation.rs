@@ -30,8 +30,8 @@ use state::testing::{
 };
 use state::{
     Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
-    ManagedResourceDesiredState, ManagedResourceTrackInstallInput, PortOwner, PortRequest,
-    ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
+    ManagedResourceDesiredState, ManagedResourceTrackInstallInput, MonitorReservation, PortOwner,
+    PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock, RuntimeSubject, StateError,
     UpdateLock, app_release, php_runtime_input,
@@ -363,6 +363,30 @@ fn layout_creates_expected_directories_with_user_only_modes() -> Result<()> {
 }
 
 #[test]
+fn only_matching_private_files_can_be_reused() -> Result<()> {
+    let (_tempdir, paths) = initialized_home()?;
+    let path = paths.config().join("generated");
+    let alias = paths.config().join("alias");
+    state::fs::write_sensitive_file(&path, "one")?;
+    assert!(state::fs::sensitive_file_matches(&path, "one"));
+    assert!(!state::fs::sensitive_file_matches(&path, "two"));
+
+    state::fs::symlink_file(&path, &alias)?;
+    assert!(!state::fs::sensitive_file_matches(&alias, "one"));
+    state::fs::remove_file(&alias)?;
+    fs_err::hard_link(&path, &alias)?;
+    assert!(!state::fs::sensitive_file_matches(&path, "one"));
+    state::fs::remove_file(&alias)?;
+
+    pv_fs::set_mode(&path, 0o644)?;
+    assert!(!state::fs::sensitive_file_matches(&path, "one"));
+    pv_fs::set_mode(&path, 0o600)?;
+    pv_fs::set_mode(paths.config(), 0o755)?;
+    assert!(!state::fs::sensitive_file_matches(&path, "one"));
+    Ok(())
+}
+
+#[test]
 fn app_release_layout_activates_binaries_and_prunes_only_obsolete_releases() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let releases = || -> Result<Vec<String>> {
@@ -448,6 +472,28 @@ fn update_and_jobs_locks_ignore_stale_files_and_exclude_only_their_own_holders()
     drop((update, jobs));
     let _update = UpdateLock::acquire(&paths)?;
     let _jobs = JobsLock::acquire(&paths)?;
+    Ok(())
+}
+
+#[test]
+fn a_concurrent_spawn_cannot_extend_a_monitor_check_but_can_hold_a_handoff() -> Result<()> {
+    let (_tempdir, paths) = test_home()?;
+    let subject = "resources/redis/8.8";
+    let check = MonitorReservation::acquire(&paths, subject)?;
+    // A concurrent spawn can hold a copy until exec closes its inherited descriptors.
+    let bystander = check.child_stdio()?;
+    check.finish_check()?;
+    let controller = MonitorReservation::acquire(&paths, subject)?;
+    drop(bystander);
+
+    let monitor = controller.child_stdio()?;
+    drop(controller);
+    assert!(matches!(
+        MonitorReservation::acquire(&paths, subject),
+        Err(StateError::CoordinationLockHeld { path }) if path == paths.monitor_lock(subject)
+    ));
+    drop(monitor);
+    let _replacement = MonitorReservation::acquire(&paths, subject)?;
     Ok(())
 }
 
@@ -1031,6 +1077,13 @@ fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
         database.project_managed_resources(&acme.id)?,
         database.managed_resource_tracks()?,
     );
+
+    // Reordering declarations during a save doesn't change demand or usage counts.
+    let changes = query_i64(&database, "SELECT total_changes()")?;
+    let removed =
+        database.replace_project_managed_resources(&acme.id, after_initial.0.iter().rev())?;
+    assert!(removed.is_empty());
+    assert_eq!(query_i64(&database, "SELECT total_changes()")?, changes);
 
     database.replace_project_managed_resources(&acme.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.unlink_project(&other.id)?;
@@ -1735,6 +1788,12 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
             database.project_by_slug(&project.slug)?.as_ref(),
             Some(&expected)
         );
+        let issue = database
+            .project_env_issues()?
+            .into_iter()
+            .find(|issue| issue.slug == project.slug)
+            .unwrap();
+        assert_eq!(issue.primary_hostname, expected.primary_hostname);
         if let Some(hostname) = &expected.primary_hostname {
             assert_eq!(
                 database.project_by_hostname(hostname)?.as_ref(),
@@ -1943,7 +2002,10 @@ fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
         database.link_project(project_input(path, hostname, None))?;
     }
     for (path, hostname) in [
+        (main.clone(), Some("acme.test")),
         (main.join("app/Models"), Some("acme.test")),
+        (main.join("apps/apiary"), Some("acme.test")),
+        (main.join("apps/./api/"), Some("api.acme.test")),
         (member.join("src"), Some("api.acme.test")),
         (worktree.join("apps/api/src"), None),
         (submodule.join("src"), None),
@@ -2195,6 +2257,29 @@ fn project_failures_follow_completion_order_and_can_recur() -> Result<()> {
     assert_eq!(unresolved.len(), 1);
     assert_eq!(unresolved[0].job.id, recurring.id);
     assert_eq!(unresolved[0].subject, project);
+    Ok(())
+}
+
+#[test]
+fn a_late_success_outside_recent_jobs_resolves_only_its_own_subject() -> Result<()> {
+    let (_tempdir, _, mut database) = test_database()?;
+    let slow = database.start_job("reconcile", "system")?;
+    let failure = database.start_job("reconcile", "system")?;
+    let project = Project("project_1".into());
+    database.finish_job(
+        &failure.id,
+        Err("failed"),
+        &[project.clone(), GatewayRuntime],
+    )?;
+    for _ in 0..99 {
+        database.start_job("reconcile", "system")?;
+    }
+    database.finish_job(&slow.id, Ok("ready"), &[GatewayRuntime])?;
+    assert!(!database.recent_jobs()?.iter().any(|job| job.id == slow.id));
+    let failures = database.unresolved_job_failures()?;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].subject, project);
+    assert_eq!(failures[0].job.id, failure.id);
     Ok(())
 }
 

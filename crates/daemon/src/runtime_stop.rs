@@ -242,7 +242,10 @@ pub async fn stop_recorded_gateway(paths: &PvPaths) -> Result<()> {
     loop {
         stop_proven |= supervisor::stop_monitored_for_shutdown(paths, &subject).await?;
         match MonitorReservation::acquire(paths, &subject) {
-            Ok(_reservation) => break,
+            Ok(reservation) => {
+                reservation.finish_check()?;
+                break;
+            }
             Err(StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
                 clock::poll(MONITOR_POLL_INTERVAL).await;
             }
@@ -262,7 +265,7 @@ fn remove_record_without_monitor(
     if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
         return Ok(());
     }
-    let _reservation =
+    let reservation =
         MonitorReservation::acquire(paths, subject).map_err(shutdown_reservation_error)?;
     if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
         return Ok(());
@@ -270,7 +273,8 @@ fn remove_record_without_monitor(
     if !stop_proven {
         supervisor::require_no_unmonitored_runtime(paths, metadata_path, subject)?;
     }
-    Ok(fs::remove_file_if_exists(metadata_path)?)
+    fs::remove_file_if_exists(metadata_path)?;
+    Ok(reservation.finish_check()?)
 }
 
 /// The path of every runtime's JSON record.

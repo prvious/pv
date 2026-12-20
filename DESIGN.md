@@ -128,17 +128,9 @@ Setup edits only the detected shell's profile file for PATH setup. macOS uses `~
 
 If the detected shell profile file does not exist, setup may create it with only the `PV ENV` block after confirmation. No backup is needed when creating a new file, but the action is reported.
 
-Setup uses `PV ENV` delimiters for shell profile edits. The PV-managed block loads `pv env` so PV shims and Composer work in new shells. It calls the PV binary by absolute path and passes an explicit `--shell <shell>` for the detected profile so shell startup works even before `~/.pv/bin` has been added to PATH and does not rely on runtime shell detection. For POSIX-style shells, the block is:
+Unless you pass `--no-path`, setup writes the global exports printed by `pv env` to private files under `~/.pv/bin` for Bash and zsh, and for fish. Once setup installs or repairs the managed block, new shells read the matching file directly. Older blocks keep calling `pv env` until repaired. If the file is missing, unreadable or a symlink, the managed block calls `~/.pv/bin/pv env` with the profile's explicit shell instead. This works before PV is on PATH.
 
-```sh
-# >>> PV ENV
-if [ -x "$HOME/.pv/bin/pv" ]; then
-  eval "$("$HOME/.pv/bin/pv" env --shell zsh)"
-fi
-# <<< PV ENV
-```
-
-Fish uses equivalent syntax with the same `PV ENV` delimiter labels.
+The `PV ENV` delimiters identify the managed block in the profile. App updates refresh the exports without editing the profile. An interrupted update or a rollback must leave new shells using the active release's settings.
 
 `pv setup` may repair a stale PV-managed `PV ENV` shell profile block, but only after confirmation because shell profiles are user-owned. `pv setup --yes` consents to this repair without prompting. `pv setup --non-interactive` fails instead of prompting for confirmation, shell profile repair, or privileged-helper lifecycle authentication. `pv setup --no-path` disables shell profile edits, including stale `PV ENV` block repair, but still prints manual shell integration instructions. When repairing the `PV ENV` block, PV replaces the block wholesale and does not preserve user edits inside it.
 
@@ -286,7 +278,7 @@ PV writes a small JSON runtime record under `~/.pv/run/` for each runtime with i
 
 PV writes runtime records atomically by writing temporary files and renaming them into place after the monitor confirms the runtime started. If PV cannot write the record, it stops the runtime.
 
-PV uses resource-specific readiness checks after starting child processes instead of treating a running PID as ready. The Gateway is ready once it answers its health route over HTTP and HTTPS, with a certificate from PV's CA. Each PHP worker's root config includes a PV-owned site, `http://pv-worker.localhost:<port>`, whose `/__pv/health` route Caddy answers with `pv-worker-health-v1:<port>`. Worker readiness, the no-op fast path, and the health tick all request that route, so readiness proves the worker serves its current config on its port. Caddy answers it without running PHP, so it doesn't detect PHP that stopped behind a running worker. Other examples include the internal DNS resolver answering a `.test` query, MySQL/Postgres accepting connections, Redis responding to ping, and Mailpit/RustFS responding on their HTTP ports.
+PV uses resource-specific readiness checks after starting child processes instead of treating a running PID as ready. The Gateway is ready once it answers its health route over HTTP and HTTPS, with a certificate from PV's CA. PV asks a newly started Gateway to retry only when Caddy reports that obtaining its health certificate failed and the next scheduled attempt would leave too little time to finish issuance and verify HTTPS. A slow start or a TLS error alone never triggers a reload. Each PHP worker's root config includes a PV-owned site, `http://pv-worker.localhost:<port>`, whose `/__pv/health` route Caddy answers with `pv-worker-health-v1:<port>`. Worker readiness, the no-op fast path, and the health tick all request that route, so readiness proves the worker serves its current config on its port. Caddy answers it without running PHP, so it doesn't detect PHP that stopped behind a running worker. Other examples include the internal DNS resolver answering a `.test` query, MySQL/Postgres accepting connections, Redis responding to ping, and Mailpit/RustFS responding on their HTTP ports.
 
 PV gives newly started Managed Resource tracks extra time for crash recovery. Checks of already running tracks use a shorter timeout. The Gateway and PHP workers get 60 seconds to become ready after they start, because a first launch of a newly installed binary can be slow while macOS scans it, and 5 seconds after a config reload, since `POST /load` returns only once Caddy runs the new config. `POST /load` keeps the admin client's own timeouts and is never shortened to fit a readiness budget; readiness polling, including `GET /config/`, stays within its budget. If readiness fails, PV marks that runtime failed or degraded and includes the readiness failure in observed state and logs.
 
@@ -432,13 +424,15 @@ Generated Gateway and worker files are disposable output. A valid Project's next
 
 When no matching PV-owned process exists, PV validates the candidate with the correct managed binary, promotes the active config, starts the process, and immediately records the promoted fingerprint as desired while marking the runtime replacement-required. The marker means the runtime's config is unproven: it proves neither application nor readiness. After admin readiness through `GET /config/`, PV verifies the existing Gateway or worker readiness check and atomically records the desired fingerprint as applied while clearing the marker. A process replacement is allowed when the process is absent or its recorded runtime identity/spec is obsolete; it is not a reload fallback.
 
+A certificate retry during first startup is part of that startup. If Caddy definitively rejects the retry, the request cannot be sent, or HTTPS still fails its readiness deadline, PV stops the newly started Gateway before rolling back the promoted files. If the load outcome, ownership or shutdown is uncertain, PV keeps the pending configuration for recovery.
+
 After verified readiness, deleting the previous root and fragment backups is post-commit housekeeping. PV attempts both deletions independently. A cleanup failure leaves the promoted config and committed runtime in place, emits one structured warning containing every failed backup path, and does not trigger rollback, a compensating load, or a process stop.
 
 When a matching PV-owned process exists, PV verifies ownership immediately before the admin request. Before sending `POST /load`, PV atomically records the desired fingerprint, marks that exact runtime metadata as replacement-required, and clears its applied fingerprint. The marker remains set through post-load readiness. Accepted application with verified readiness atomically records the desired fingerprint as applied and clears the marker. A rejected or unavailable `POST /load` relies on Caddy's atomic load contract to keep the previous in-memory config active. PV restores the previous generated root and fragments on disk and restores the previous applied fingerprint while clearing the marker, keeps the owned process and PID running, records the typed failure, and never signals or restarts that process as a fallback. Runtime metadata retains the newer desired fingerprint after rollback so the health tick can retry unapplied config without rebuilding a runtime plan. If no previous applied fingerprint exists, PV clears the marker without claiming application. Rollback or final metadata-write failure leaves the marker set and the applied fingerprint absent.
 
 When the client cannot determine whether a `POST /load` is still executing or was accepted, PV does not issue a competing compensating load because the final request ordering cannot be established. PV keeps the promoted desired root and fragments on disk, preserves the owned process, leaves its replacement-required marker set, and records the typed unknown-outcome failure without claiming which config is active. A later reconciliation never sends another load to that process: it stops the verified marked process, waits for its process group and pending handlers to exit, then starts a replacement from the latest desired config. The replacement establishes a new process epoch before reconciliation can report success, so an older unresolved load cannot overtake newer desired state.
 
-After a successful load, PV runs the existing runtime readiness checks. Complete adapter warnings are accepted as a bare array or a single `warnings` array field; an API error following warnings remains a failure. Caddy has already started the accepted config by then, so PV never sends the previous config back. If readiness fails, PV keeps the promoted desired files, leaves the replacement marker set and the applied fingerprint absent, and records the readiness failure. The next reconciliation stops that runtime and starts a replacement from the desired files, as it does after an unknown load outcome. If an ownership check immediately after a successful load or after readiness succeeds fails, PV keeps the promoted desired files without a compensating load. Every unproven outcome keeps the replacement marker set and the applied fingerprint absent.
+After a successful load on an existing runtime, PV runs the existing runtime readiness checks. Complete adapter warnings are accepted as a bare array or a single `warnings` array field; an API error following warnings remains a failure. Caddy has already started the accepted config by then, so PV never sends the previous config back. If readiness fails, PV keeps the promoted desired files, leaves the replacement marker set and the applied fingerprint absent, and records the readiness failure. The next reconciliation stops that runtime and starts a replacement from the desired files, as it does after an unknown load outcome. If an ownership check immediately after a successful load or after readiness succeeds fails, PV keeps the promoted desired files without a compensating load. Every unproven outcome keeps the replacement marker set and the applied fingerprint absent.
 
 When PHP runtime worker config changes, PV uses this admin API contract for the matching worker; it does not fall back to a signal or restart. A worker for a new PHP runtime identity is started as a new process, and an obsolete worker is replaced through normal lifecycle reconciliation.
 
@@ -798,7 +792,13 @@ While `update.lock` is held, mutating commands that perform the update preflight
 
 After a successful PV application self-update, PV keeps the current app release plus one previous app release under `~/.pv/bin/releases/`. Older app releases are pruned. Pruning never removes the active release or the previous rollback release. If pruning fails after a successful app update and healthy daemon restart, `pv update` exits zero and reports the cleanup failure as a warning on stderr.
 
-To roll back a reinstall while the previous release is still present, run `ln -sfn "releases/$version/pv" "$HOME/.pv/bin/pv"` with `version` set to the previous release, then run `~/.pv/bin/pv setup --no-path` to restore that release's helper and restart the daemon.
+To roll back a reinstall, set `version` to a previous release still present under `~/.pv/bin/releases/`. Clear the generated shell exports before switching releases so new shells ask the active executable for its settings. Then restore the previous helper and restart the daemon.
+
+```sh
+rm -f "$HOME/.pv/bin/env.sh" "$HOME/.pv/bin/env.fish" &&
+  ln -sfn "releases/$version/pv" "$HOME/.pv/bin/pv" &&
+  "$HOME/.pv/bin/pv" setup --no-path
+```
 
 `pv restart` asks the daemon to restart all currently running PV-managed runtime processes, including the Gateway, Project-serving workers, and running Managed Resource processes, then reconcile desired state. Desired-but-stopped runtime processes are started during that reconciliation. It streams progress and exits when restart/reconciliation completes or fails. `pv daemon:restart` is the lower-level command for restarting the daemon/LaunchAgent itself.
 
@@ -1739,7 +1739,7 @@ The serving gate is unchanged. A worktree's route appears once its first reconci
 
 `pv open [hostname]` opens a served Project hostname in the user's browser from desired state. It does not require observed state to confirm that the Project is currently reachable.
 
-Foreground CLI commands use the `webbrowser` crate for browser handoff on macOS and Linux. Errors returned by the handoff propagate to the command's error output.
+On macOS and Linux, foreground commands hand the URL to the user's default browser and report any handoff error on the command's error output.
 
 With a hostname argument, `pv open <hostname>` opens that Project directly. With no argument, it opens the current Project or falls back to the picker.
 

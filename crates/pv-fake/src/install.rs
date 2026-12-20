@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::{NamedUtf8TempFile, Utf8TempDir};
+use camino_tempfile::{NamedUtf8TempFile, Utf8TempDir, tempdir_in};
 use platform::GeneratedLocalCa;
 use platform::clock::{self, real};
 use state::PvPaths;
-use state::testing::test_home;
+use state::testing::{copy_file, test_home};
 
 use crate::events::{Event, EventKind, read_records};
 use crate::{
@@ -182,9 +182,10 @@ pub fn install_with(
     executable: &Utf8Path,
     scenario: &Scenario,
 ) -> Result<InstalledFake> {
-    if let Some(parent) = executable.parent() {
-        state::fs::ensure_user_dir(parent)?;
-    }
+    let parent = executable
+        .parent()
+        .context("fake executable needs a parent")?;
+    state::fs::ensure_user_dir(parent)?;
     if let Some(home) = executable
         .ancestors()
         .find(|ancestor| ancestor.file_name() == Some(".pv"))
@@ -192,11 +193,13 @@ pub fn install_with(
     {
         install_monitor(&PvPaths::for_home(home))?;
     }
-    // Artifact validation rejects symlinks. A copy is a regular file at the launch path, so it
-    // also passes the supervisor's executable identity check. Hard-linked fakes died with SIGKILL
-    // at launch on macOS in about half of parallel `pv-fake` suite runs, apparently during
-    // Gatekeeper scans of the shared inode. Each copy has its own inode.
-    state::fs::copy_file_atomically(binary, executable)?;
+    // A fresh path lets APFS clone the executable and gives each fake its own inode.
+    // Artifact validation rejects symlinks and hard-linked fakes died with SIGKILL on macOS.
+    // As with write_fixture, a rename is enough for a disposable test home.
+    let staging = tempdir_in(parent)?;
+    let staged = staging.path().join("pv-fake");
+    copy_file(binary, &staged)?;
+    state::fs::rename(&staged, executable)?;
     let scenario_file = ScenarioFile {
         build_id: BUILD_ID.to_owned(),
         scenario,

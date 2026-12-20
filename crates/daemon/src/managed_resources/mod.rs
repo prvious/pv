@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use camino::Utf8PathBuf;
-use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use camino::{Utf8Path, Utf8PathBuf};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use platform::clock::{self, Limit};
 use platform::loopback_tcp_port_available;
 use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
@@ -28,12 +28,14 @@ use resources::{
     ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceTrack,
     ManagedResourceUpdate, ManifestPolicy, ResolvedInstall, ResourceAdapter, TrackName,
 };
+use sqlx::postgres::PgPool;
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortAssignment, PortRequest, ProjectRecord,
     PvPaths, RUNTIME_PORTS, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
     RuntimeObservedStatus, RuntimeSubject,
 };
+use tokio::sync::RwLock;
 
 use crate::jobs::{DaemonDownloadProgress, ForegroundJobProgress, JobSuccess};
 use crate::project_env::{PlannedResource, planned_allocations, record_project_env_failure};
@@ -59,7 +61,7 @@ const RESERVED_RESOURCE_PORT_NAME: &str = "default";
 /// compiled default is a `.test` host, which a Mac with PV installed resolves to its own Gateway.
 pub(crate) const OFFLINE_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct ManagedResourceRuntimeContext {
     pub resource_name: String,
     pub track: String,
@@ -67,6 +69,7 @@ pub(crate) struct ManagedResourceRuntimeContext {
     pub data_dir: Utf8PathBuf,
     pub ports: BTreeMap<String, u16>,
     pub env: EnvContextValues,
+    postgres_admin: Option<PgPool>,
 }
 
 impl ManagedResourceRuntimeContext {
@@ -78,7 +81,17 @@ impl ManagedResourceRuntimeContext {
             track: record.track.clone(),
             ports: BTreeMap::new(),
             env: record.env.clone(),
+            postgres_admin: None,
         })
+    }
+
+    fn prepare_admin(&mut self) -> Result<()> {
+        // Only this attempt's readiness and allocations share a login. The pool
+        // connects on first use, after PV has started or adopted the listener.
+        if self.resource_name == "postgres" {
+            self.postgres_admin = Some(sql::postgres_admin(self.required_port("postgres")?));
+        }
+        Ok(())
     }
 
     fn required_port(&self, name: &str) -> Result<u16> {
@@ -110,7 +123,7 @@ impl ManagedResourceRuntimeContext {
         ]);
         config.extend(settings);
         let config_path = paths.resource_runtime_config(&self.resource_name, &self.track);
-        state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
+        write_runtime_config(&config_path, &serde_json::to_string_pretty(&config)?)?;
         self.process_spec(paths, config_path, arguments)
     }
 
@@ -133,6 +146,14 @@ impl ManagedResourceRuntimeContext {
             track: self.track.clone(),
         })
     }
+}
+
+// Every Project sharing a running track can prepare the same files in one reconciliation.
+fn write_runtime_config(path: &Utf8Path, content: &str) -> state::Result<()> {
+    if !state::fs::sensitive_file_matches(path, content) {
+        state::fs::write_sensitive_file(path, content)?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -185,6 +206,8 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
 
 pub struct RuntimeCatalog {
     adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>>,
+    // Initializers can run together, but the server must drain them before cancelling jobs.
+    pub(crate) initializers: RwLock<()>,
     manifest_url: String,
     pub(crate) target_platform: resources::TargetPlatform,
     http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
@@ -224,6 +247,7 @@ impl RuntimeCatalog {
     ) -> Result<Self> {
         Ok(Self {
             adapters: BTreeMap::new(),
+            initializers: RwLock::new(()),
             manifest_url: manifest_url.into(),
             target_platform: resources::TargetPlatform::current()?,
             http_client: Arc::new(client),
@@ -245,6 +269,16 @@ impl RuntimeCatalog {
 
     fn adapter(&self, resource_name: &str) -> Option<&dyn ManagedResourceRuntimeAdapter> {
         self.adapters.get(resource_name).map(Box::as_ref)
+    }
+
+    async fn prepare_runtime(
+        &self,
+        paths: &PvPaths,
+        adapter: &dyn ManagedResourceRuntimeAdapter,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<()> {
+        let _initializing = self.initializers.read().await;
+        adapter.prepare_runtime(paths, context).await
     }
 
     fn require_adapter(&self, resource_name: &str) -> Result<&dyn ManagedResourceRuntimeAdapter> {
@@ -458,7 +492,7 @@ pub(crate) async fn restart_running_resource(
     context.ports = assign_named_ports(&mut database, adapter, resource_name, track)?;
     let spec = adapter.build_process_spec(paths, &context)?;
     let readiness = adapter.readiness(&context)?;
-    adapter.prepare_runtime(paths, &context).await?;
+    catalog.prepare_runtime(paths, adapter, &context).await?;
     let mut warnings = Vec::new();
     if resource_name == "postgres" {
         warnings.extend(postgres::check_restart_config(paths, &context, &spec, &progress).await?);
@@ -479,7 +513,7 @@ pub(crate) async fn restart_running_resource(
             .await;
         async {
             // The restart prepared the config before stopping so Postgres could validate it.
-            let ready = start_or_adopt_runtime(paths, spec, readiness, None).await?;
+            let ready = start_or_adopt_runtime(paths, spec, readiness, async { Ok(()) }).await?;
             ready.await
         }
         .await
@@ -1078,13 +1112,13 @@ struct CompletedResourceRuntime {
     readiness: Result<()>,
 }
 
-async fn prepare_resource_track(
-    paths: &PvPaths,
+async fn prepare_resource_track<'a>(
+    paths: &'a PvPaths,
     database: &mut Database,
-    catalog: &RuntimeCatalog,
+    catalog: &'a RuntimeCatalog,
     resource: &ResourceTrack,
     allocations: Vec<ResourceAllocationRecord>,
-) -> Result<Option<impl Future<Output = CompletedResourceRuntime> + use<>>> {
+) -> Result<Option<impl Future<Output = CompletedResourceRuntime> + use<'a>>> {
     let ResourceTrack {
         resource_name,
         track,
@@ -1122,18 +1156,16 @@ async fn prepare_resource_track(
             cleanup_resource_runtime(paths, database, resource_name, track)?;
             continue;
         }
+        context.prepare_admin()?;
         context.env = adapter.resource_env(&context)?;
         database.record_managed_resource_track_env_context(resource_name, track, &context.env)?;
         let spec = adapter.build_process_spec(paths, &context)?;
         let readiness = adapter.readiness(&context)?;
-        let start = start_or_adopt_runtime(
-            paths,
-            spec,
-            readiness,
-            Some(adapter.prepare_runtime(paths, &context)),
-        )
-        .await;
-        match start {
+        let prepare = {
+            let context = context.clone();
+            async move { catalog.prepare_runtime(paths, adapter, &context).await }
+        };
+        match start_or_adopt_runtime(paths, spec, readiness, prepare).await {
             Ok(readiness) => {
                 return Ok(Some(async move {
                     CompletedResourceRuntime {
@@ -1292,15 +1324,16 @@ async fn ports_occupied_without_recorded_runtime(
         .any(|port| !loopback_tcp_port_available(*port)))
 }
 
-async fn start_or_adopt_runtime(
-    paths: &PvPaths,
+// Check ownership and port conflicts before returning so the caller can retry port
+// assignment. Initialization, launch and readiness then share one bounded slot.
+async fn start_or_adopt_runtime<'a>(
+    paths: &'a PvPaths,
     spec: ProcessSpec,
     readiness: ReadinessCheck,
-    prepare: Option<BoxFuture<'_, Result<()>>>,
-) -> Result<impl Future<Output = Result<()>> + use<>> {
-    let process = if supervisor::verify_ownership(paths, &spec)?.is_some() {
-        None
-    } else {
+    prepare: impl Future<Output = Result<()>> + 'a,
+) -> Result<impl Future<Output = Result<()>> + 'a> {
+    let adopted = supervisor::verify_ownership(paths, &spec)?.is_some();
+    if !adopted {
         // Whatever monitor the subject still has, including one a cancelled start left with no record.
         if supervisor::stop_subject(paths, &spec.metadata_path).await? {
             state::fs::remove_file_if_exists(&spec.metadata_path)?;
@@ -1310,18 +1343,15 @@ async fn start_or_adopt_runtime(
         {
             return Err(DaemonError::NonPvManagedResourceRuntimeListener { name: spec.name });
         }
+    }
 
-        if let Some(prepare) = prepare {
-            prepare.await?;
-        }
-        Some(supervisor::start(paths, &spec).await?)
-    };
-
-    // Only the name and cleanup paths need to outlive the launch.
-    Ok(async move {
-        let Some(process) = process else {
+    // Keep the launch and readiness state off the foreground job's stack.
+    Ok(Box::pin(async move {
+        if adopted {
             return readiness.wait(&RESOURCE_READINESS_TIMEOUT).await;
-        };
+        }
+        prepare.await?;
+        let process = supervisor::start(paths, &spec).await?;
         let error = match wait_for_started_runtime_readiness(
             &process,
             &spec.name,
@@ -1344,7 +1374,7 @@ async fn start_or_adopt_runtime(
         state::fs::remove_file_if_exists(&spec.metadata_path)?;
         state::fs::remove_file_if_exists(&spec.config_path)?;
         Err(error)
-    })
+    }))
 }
 
 async fn stop_undemanded_catalog_runtimes(

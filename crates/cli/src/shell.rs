@@ -60,10 +60,18 @@ pv_prepend_path "$HOME/.pv/composer/vendor/bin"
 pv_prepend_path "$HOME/.pv/bin"
 export PATH
 unset -f pv_prepend_path
+
 "#;
 
+// Fish's set preserves the previous status. A failed contains followed by
+// "or set" would make a successful first source look like an error.
 const FISH_ENV_SCRIPT: &str = r#"set -gx COMPOSER_HOME "$HOME/.pv/composer"
 set -gx COMPOSER_CACHE_DIR "$HOME/.pv/composer/cache"
-contains -- "$HOME/.pv/composer/vendor/bin" $PATH; or set -gx PATH "$HOME/.pv/composer/vendor/bin" $PATH
-contains -- "$HOME/.pv/bin" $PATH; or set -gx PATH "$HOME/.pv/bin" $PATH
+if not contains -- "$HOME/.pv/composer/vendor/bin" $PATH
+  set -gx PATH "$HOME/.pv/composer/vendor/bin" $PATH
+end
+if not contains -- "$HOME/.pv/bin" $PATH
+  set -gx PATH "$HOME/.pv/bin" $PATH
+end
+
 "#;

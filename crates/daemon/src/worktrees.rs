@@ -238,24 +238,35 @@ pub(crate) fn change_config(change: &WorktreeChange) -> Option<ConfigModifiedTim
     }
 }
 
-pub(crate) fn registered_worktree_path(
-    source: &Utf8Path,
-    path: &Utf8Path,
-    worktree_id: &str,
-) -> Result<Option<Utf8PathBuf>> {
-    // An unavailable source is not evidence of removal, and discovery leaves it alone too.
-    let Some(SourceWorktrees {
-        worktrees, issues, ..
-    }) = source_worktrees(source)?
-    else {
-        return Ok(Some(path.to_owned()));
-    };
-    let registered = worktrees
-        .into_iter()
-        .find(|worktree| worktree.matches(worktree_id, path))
-        .map(|worktree| worktree.path);
-    // A skipped entry may be this worktree's, and discovery doesn't remove it either.
-    Ok(registered.or_else(|| (!issues.is_empty()).then(|| path.to_owned())))
+/// One scan per source for a single pass over pending hooks.
+#[derive(Default)]
+pub(crate) struct Registrations {
+    sources: HashMap<Utf8PathBuf, Result<Option<SourceWorktrees>>>,
+}
+
+impl Registrations {
+    pub(crate) fn registered_path(
+        &mut self,
+        source: Utf8PathBuf,
+        path: &Utf8Path,
+        worktree_id: &str,
+    ) -> std::result::Result<Option<Utf8PathBuf>, &DaemonError> {
+        let scan = self
+            .sources
+            .entry(source)
+            .or_insert_with_key(|source| source_worktrees(source));
+        // An unavailable source is not evidence of removal, and discovery leaves it alone too.
+        let Some(scan) = scan.as_ref()? else {
+            return Ok(Some(path.to_owned()));
+        };
+        let registered = scan
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.matches(worktree_id, path))
+            .map(|worktree| worktree.path.clone());
+        // A skipped entry may be this worktree's, and discovery doesn't remove it either.
+        Ok(registered.or_else(|| (!scan.issues.is_empty()).then(|| path.to_owned())))
+    }
 }
 
 fn plan_source_changes(

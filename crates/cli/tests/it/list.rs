@@ -40,6 +40,35 @@ fn list_json_tracks_a_linked_project_when_its_directory_disappears() -> anyhow::
 }
 
 #[test]
+fn list_keeps_live_configs_and_errors_with_their_sorted_projects() -> anyhow::Result<()> {
+    let (tempdir, paths, environment) = cli_home()?;
+    let mut database = Database::open(&paths)?;
+    // An uneven split across readers, with a broken config between two valid rows.
+    for index in (0..37).rev() {
+        let name = format!("shop-{index:02}");
+        let project = tempdir.path().join(&name);
+        write_fixture(&project.join("pv.yml"), &format!("env_file: .env.{name}\n"))?;
+        database.link_project(project_input(&project, &format!("{name}.test"), None))?;
+    }
+    fs_err::write(tempdir.path().join("shop-09/pv.yml"), "unexpected: true\n")?;
+    fs_err::rename(tempdir.path().join("shop-20"), tempdir.path().join("moved"))?;
+
+    let list = parse_json_output(run_pv(&["list", "--json"], &environment)?)?;
+    let projects = list["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 37);
+    for (index, project) in projects.iter().enumerate() {
+        let name = format!("shop-{index:02}");
+        assert_eq!(project["hostname"], format!("{name}.test"));
+        match index {
+            9 => assert_eq!(project["status"], "config-invalid"),
+            20 => assert_eq!(project["status"], "missing"),
+            _ => assert_eq!(project["env_file"], format!(".env.{name}")),
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> {
     let (tempdir, paths, project) =
         acme_project("env_file: development.env\nenv:\n  APP_URL: \"${url}\"\n")?;

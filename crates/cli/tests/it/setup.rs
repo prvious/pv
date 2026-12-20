@@ -188,6 +188,7 @@ impl Fixture {
     fn snapshot(&self, assertion: impl FnOnce()) {
         let mut settings = tempdir_settings(self.tempdir.path());
         settings.add_filter(r"[a-f0-9]{64}", "<fingerprint>");
+        settings.add_filter(r"(?s)# >>> PV ENV.*?# <<< PV ENV", "<shell integration>");
         settings.add_filter(
             r"DNS resolver port: [0-9]+",
             "DNS resolver port: <dns-port>",
@@ -398,6 +399,8 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     let fixture = Fixture::new()?;
     seed_bundled_helper_metadata(&fixture)?;
     script_setup_manifest(&fixture);
+    // An unavailable shell cache must not prevent independent system setup.
+    fs_err::create_dir_all(fixture.paths.bin().join("env.sh"))?;
 
     let output = fixture.setup(&["setup", "--no-path"])?;
     assert_setup_tracks(&fixture.paths, &DEFAULT_TRACKS)?;
@@ -1032,6 +1035,42 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
     let second_setup = fixture.setup(&["setup", "--yes", "--non-interactive"])?;
     let profile_after_second_setup = state::fs::read_to_string(&profile_path)?;
 
+    assert_eq!(profile_after_second_setup, profile_after_setup);
+
+    // The executable records any fallback. The intact profile needs no subprocess,
+    // even when it is sourced twice. A missing file must use the profile's shell.
+    let paths = &fixture.paths;
+    let binary = paths.active_pv_binary();
+    fs_err::write(
+        &binary,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HOME/calls\"\n",
+    )?;
+    fs_err::set_permissions(&binary, Permissions::from_mode(0o700))?;
+    let open_shell = |command: &str| {
+        Command::new("/bin/zsh")
+            .env_clear()
+            .env("HOME", paths.home())
+            .env("PATH", "/bin")
+            .args(["-fc", command])
+            .output()
+    };
+    let terminal = open_shell(
+        r#"
+        source "$HOME/.zprofile"
+        source "$HOME/.zprofile"
+        [[ "$EXISTING" = 1 && "$COMPOSER_HOME" = "$HOME/.pv/composer" &&
+           "$COMPOSER_CACHE_DIR" = "$HOME/.pv/composer/cache" &&
+           "$PATH" = "$HOME/.pv/bin:$HOME/.pv/composer/vendor/bin:/bin" ]]
+    "#,
+    )?;
+    assert!(terminal.status.success(), "{terminal:?}");
+    let calls = paths.home().join("calls");
+    assert!(!calls.exists());
+    pv_fs::remove_file(&paths.bin().join("env.sh"))?;
+    assert!(open_shell(r#"source "$HOME/.zprofile""#)?.status.success());
+    assert_eq!(state::fs::read_to_string(&calls)?, "env\n--shell\nzsh\n");
+    pv_fs::remove_file(&binary)?;
+
     let uninstall = run_pv(&["uninstall"], &fixture)?;
     let profile_after_uninstall = state::fs::read_to_string(&profile_path)?;
     let backups = shell_profile_backups(&profile_path)?;
@@ -1045,9 +1084,7 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
     fixture.snapshot(|| {
         assert_debug_snapshot!((
             setup,
-            profile_after_setup,
             second_setup,
-            profile_after_second_setup,
             uninstall,
             profile_after_uninstall,
             fixture.operations(),

@@ -182,7 +182,38 @@ fn env_zsh_output_is_shell_startup_safe() -> Result<()> {
 #[test]
 fn env_fish_output_is_idempotent() -> Result<()> {
     let output = run_pv(&["env", "--shell", "fish"])?;
-    assert_debug_snapshot!(output);
+    assert_eq!(output.code, Some(0));
+    let detected = Command::cargo_bin("pv")?
+        .env_remove("NO_COLOR")
+        .env("SHELL", "/usr/bin/fish")
+        .arg("env")
+        .output()?;
+    assert_eq!(command_output(detected)?, output);
+
+    // When fish is installed, check both the PATH and the status the profile
+    // uses to decide whether it needs to fall back to running PV.
+    let home = tempdir()?;
+    write_fixture(&home.path().join("env.fish"), &output.stdout)?;
+    let terminal = StdCommand::new("fish")
+        .env("HOME", home.path())
+        .args([
+            "--no-config",
+            "-c",
+            r#"
+            set -gx PATH /bin
+            source "$HOME/env.fish"; or exit 1
+            source "$HOME/env.fish"; or exit 1
+            test "$PATH" = "$HOME/.pv/bin:$HOME/.pv/composer/vendor/bin:/bin"
+            "#,
+        ])
+        .output();
+    if let Err(error) = &terminal
+        && error.kind() == io::ErrorKind::NotFound
+    {
+        return Ok(());
+    }
+    let terminal = terminal?;
+    assert!(terminal.status.success(), "{terminal:?}");
     Ok(())
 }
 
@@ -199,6 +230,19 @@ fn env_rejects_missing_or_unsupported_shells() -> Result<()> {
         }
         let output = command_output(command.arg("env").output()?)?;
         assert_debug_snapshot!(name, output);
+    }
+    // Even a supported login shell must not hide an invalid explicit invocation.
+    for arguments in [
+        &["env", "--shell", "/bin/zsh"][..],
+        &["env", "--shell=sh"],
+        &["env", "--shell", "zsh", "extra"],
+    ] {
+        let output = Command::cargo_bin("pv")?
+            .env("SHELL", "/bin/zsh")
+            .args(arguments)
+            .output()?;
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
     }
     Ok(())
 }
