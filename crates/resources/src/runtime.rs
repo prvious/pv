@@ -5,7 +5,7 @@ use crate::{ResourceName, ResourcesError, Result, TargetPlatform, registry};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceAdapter {
     resource_name: ResourceName,
-    executable_relative_path: &'static str,
+    executable_relative_path: Utf8PathBuf,
     required_file_relative_paths: Vec<Utf8PathBuf>,
 }
 
@@ -14,12 +14,12 @@ impl ResourceAdapter {
         if name == "postgres" {
             postgres_adapter(target)
         } else {
-            runtime_adapter(name)
+            runtime_adapter(name, target)
         }
     }
 
     pub fn executable_path(&self, release: &Utf8Path) -> Utf8PathBuf {
-        release.join(self.executable_relative_path)
+        release.join(&self.executable_relative_path)
     }
 
     fn required_file(mut self, relative_path: impl Into<Utf8PathBuf>) -> Self {
@@ -54,31 +54,38 @@ impl ResourceAdapter {
 }
 
 pub fn php_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("php")
+    runtime_adapter("php", TargetPlatform::current()?)
 }
 
 pub fn frankenphp_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("frankenphp")
+    runtime_adapter("frankenphp", TargetPlatform::current()?)
 }
 
 pub fn caddy_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("caddy")
+    runtime_adapter("caddy", TargetPlatform::current()?)
 }
 
 pub fn composer_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("composer")
+    runtime_adapter("composer", TargetPlatform::current()?)
 }
 
 fn postgres_adapter(target_platform: TargetPlatform) -> Result<ResourceAdapter> {
-    let mut adapter = runtime_adapter("postgres")?
-        .required_file("bin/initdb")
+    let windows = target_platform == TargetPlatform::WindowsAmd64;
+    let openssl_dir = if windows { "bin" } else { "lib" };
+    let extensions_dir = if windows { "lib" } else { "lib/postgresql" };
+    let mut adapter = runtime_adapter("postgres", target_platform)?
+        .required_file(if windows {
+            "bin/initdb.exe"
+        } else {
+            "bin/initdb"
+        })
         .required_file("share/postgres.bki");
     for library in target_platform.openssl_library_names() {
-        adapter = adapter.required_file(format!("lib/{library}"));
+        adapter = adapter.required_file(format!("{openssl_dir}/{library}"));
     }
     for library in ["pg_trgm", "pgcrypto", "sslinfo"] {
         adapter = adapter.required_file(format!(
-            "lib/postgresql/{library}{}",
+            "{extensions_dir}/{library}{}",
             target_platform.shared_library_suffix()
         ));
     }
@@ -89,11 +96,15 @@ fn postgres_adapter(target_platform: TargetPlatform) -> Result<ResourceAdapter> 
         .required_file("share/extension/sslinfo.control"))
 }
 
-fn runtime_adapter(resource_name: &str) -> Result<ResourceAdapter> {
+fn runtime_adapter(resource_name: &str, target: TargetPlatform) -> Result<ResourceAdapter> {
     let descriptor = registry::resolve_canonical(resource_name)?;
+    let mut executable = Utf8PathBuf::from(descriptor.executable);
+    if target == TargetPlatform::WindowsAmd64 && resource_name != "composer" {
+        executable.set_extension("exe");
+    }
     Ok(ResourceAdapter {
         resource_name: ResourceName::new(descriptor.name)?,
-        executable_relative_path: descriptor.executable,
+        executable_relative_path: executable,
         required_file_relative_paths: Vec::new(),
     })
 }

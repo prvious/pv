@@ -60,6 +60,13 @@ pub fn postgres_support_files(target: TargetPlatform) -> impl Iterator<Item = &'
             "lib/postgresql/pgcrypto.dylib",
             "lib/postgresql/sslinfo.dylib",
         ],
+        TargetPlatform::WindowsAmd64 => [
+            "bin/libcrypto-3-x64.dll",
+            "bin/libssl-3-x64.dll",
+            "lib/pg_trgm.dll",
+            "lib/pgcrypto.dll",
+            "lib/sslinfo.dll",
+        ],
         TargetPlatform::LinuxAmd64 | TargetPlatform::LinuxArm64 => [
             "lib/libcrypto.so.3",
             "lib/libssl.so.3",

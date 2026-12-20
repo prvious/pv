@@ -76,9 +76,11 @@ impl ArtifactInstaller {
         if !release_existed_before {
             if exists {
                 fs::remove_dir_all_if_exists(&release_path)?;
+                #[cfg(unix)]
                 fs::sync_directory(&releases_dir)?;
                 if previous_release.as_ref() == Some(version) {
-                    fs::remove_file_if_exists(&track_dir.join("current"))?;
+                    remove_pointer(&track_dir.join("current"))?;
+                    #[cfg(unix)]
                     fs::sync_directory(&track_dir)?;
                 }
             }
@@ -189,6 +191,7 @@ impl ArtifactInstall {
         self.switch_to_previous_release()?;
         if !self.release_existed_before {
             fs::remove_dir_all_if_exists(&self.release_path)?;
+            #[cfg(unix)]
             fs::sync_directory(&self.track_dir.join("releases"))?;
         }
         Ok(())
@@ -198,7 +201,8 @@ impl ArtifactInstall {
         if let Some(previous) = &self.previous_release {
             update_current_pointer(&self.track_dir, previous)?;
         } else {
-            fs::remove_file_if_exists(&self.current_path())?;
+            remove_pointer(&self.current_path())?;
+            #[cfg(unix)]
             fs::sync_directory(&self.track_dir)?;
         }
         Ok(())
@@ -250,6 +254,7 @@ fn unpack_validate_and_promote(
     adapter.validate_installation(&root)?;
     fs::rename(&root, release_path)?;
 
+    #[cfg(unix)]
     if let Some(parent) = release_path.parent() {
         fs::sync_directory(parent)?;
     }
@@ -339,9 +344,19 @@ fn clean_archive_path(archive_path: &Utf8Path, path: &Path) -> Result<Utf8PathBu
 
     for component in path.components() {
         match component {
-            Component::Normal(value) => clean.push(value.to_str().ok_or_else(|| {
-                invalid_archive(archive_path, "archive entry path is not valid UTF-8")
-            })?),
+            Component::Normal(value) => {
+                let name = value.to_str().ok_or_else(|| {
+                    invalid_archive(archive_path, "archive entry path is not valid UTF-8")
+                })?;
+                #[cfg(windows)]
+                if name.contains(':') || name.ends_with([' ', '.']) {
+                    return Err(invalid_archive(
+                        archive_path,
+                        "ambiguous Windows archive path",
+                    ));
+                }
+                clean.push(name);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(invalid_archive(
@@ -364,7 +379,21 @@ fn staging_dir(track_dir: &Utf8Path, artifact_version: &ArtifactVersion) -> Utf8
     ))
 }
 
+fn remove_pointer(path: &Utf8Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::remove_file_if_exists(path)?;
+    #[cfg(windows)]
+    fs::windows::remove_release_pointer(path)?;
+    Ok(())
+}
+
 fn update_current_pointer(track_dir: &Utf8Path, artifact_version: &ArtifactVersion) -> Result<()> {
+    #[cfg(windows)]
+    fs::windows::activate_release(
+        &track_dir.join("current"),
+        Utf8Path::new(artifact_version.as_str()),
+    )?;
+    #[cfg(unix)]
     fs::replace_symlink(
         Utf8Path::new(&format!("releases/{}", artifact_version.as_str())),
         &track_dir.join("current"),
@@ -381,7 +410,10 @@ fn current_release_name(
         return Ok(None);
     }
 
+    #[cfg(unix)]
     let target = fs::read_link(&current_path)?.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let target = format!("releases/{}", fs::windows::release_target(&current_path)?);
     let invalid = || ResourcesError::InvalidArtifactLayout {
         resource: resource_name.to_string(),
         reason: format!("current pointer `{current_path}` targets invalid release `{target}`"),
@@ -400,15 +432,22 @@ fn prune_old_releases(
     current: &ArtifactVersion,
     previous: Option<&str>,
 ) -> Result<()> {
+    #[cfg(unix)]
     let mut removed = false;
     for release in release_entries(releases_dir)? {
         if release.file_name() == Some(current.as_str()) || release.file_name() == previous {
             continue;
         }
 
-        removed |= fs::remove_dir_all_if_exists(&release)?;
+        #[cfg(unix)]
+        {
+            removed |= fs::remove_dir_all_if_exists(&release)?;
+        }
+        #[cfg(windows)]
+        fs::remove_dir_all_if_exists(&release)?;
     }
 
+    #[cfg(unix)]
     if removed {
         fs::sync_directory(releases_dir)?;
     }

@@ -664,6 +664,7 @@ impl ManifestTrack {
             TargetPlatform::DarwinAmd64,
             TargetPlatform::LinuxAmd64,
             TargetPlatform::LinuxArm64,
+            TargetPlatform::WindowsAmd64,
         ] {
             let mut seen = BTreeSet::new();
             for artifact in self

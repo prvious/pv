@@ -13,6 +13,7 @@ pub enum TargetPlatform {
     DarwinAmd64,
     LinuxAmd64,
     LinuxArm64,
+    WindowsAmd64,
 }
 
 impl ArtifactPlatform {
@@ -46,6 +47,7 @@ impl TargetPlatform {
             "darwin-amd64" => Ok(Self::DarwinAmd64),
             "linux-amd64" => Ok(Self::LinuxAmd64),
             "linux-arm64" => Ok(Self::LinuxArm64),
+            "windows-amd64" => Ok(Self::WindowsAmd64),
             _ => Err(ResourcesError::UnsupportedPlatform {
                 platform: value.to_string(),
             }),
@@ -58,6 +60,7 @@ impl TargetPlatform {
             Self::DarwinAmd64 => "darwin-amd64",
             Self::LinuxAmd64 => "linux-amd64",
             Self::LinuxArm64 => "linux-arm64",
+            Self::WindowsAmd64 => "windows-amd64",
         }
     }
 
@@ -65,6 +68,7 @@ impl TargetPlatform {
         match self {
             Self::DarwinArm64 | Self::DarwinAmd64 => ".dylib",
             Self::LinuxAmd64 | Self::LinuxArm64 => ".so",
+            Self::WindowsAmd64 => ".dll",
         }
     }
 
@@ -72,6 +76,7 @@ impl TargetPlatform {
         match self {
             Self::DarwinArm64 | Self::DarwinAmd64 => ["libcrypto.3.dylib", "libssl.3.dylib"],
             Self::LinuxAmd64 | Self::LinuxArm64 => ["libcrypto.so.3", "libssl.so.3"],
+            Self::WindowsAmd64 => ["libcrypto-3-x64.dll", "libssl-3-x64.dll"],
         }
     }
 }
@@ -82,6 +87,7 @@ fn target_platform_for(operating_system: &str, architecture: &str) -> Result<Tar
         ("macos", "x86_64") => Ok(TargetPlatform::DarwinAmd64),
         ("linux", "x86_64") => Ok(TargetPlatform::LinuxAmd64),
         ("linux", "aarch64") => Ok(TargetPlatform::LinuxArm64),
+        ("windows", "x86_64") => Ok(TargetPlatform::WindowsAmd64),
         _ => Err(ResourcesError::UnsupportedPlatform {
             platform: format!("{operating_system}-{architecture}"),
         }),
@@ -106,7 +112,7 @@ mod tests {
     use crate::ResourcesError;
 
     #[test]
-    fn target_platform_for_selects_native_macos_and_linux_targets() {
+    fn target_platform_for_selects_native_targets() {
         let cases = [
             ("macos", "aarch64", Ok(TargetPlatform::DarwinArm64)),
             ("macos", "x86_64", Ok(TargetPlatform::DarwinAmd64)),
@@ -119,11 +125,12 @@ mod tests {
                     platform: "linux-riscv64".to_string(),
                 }),
             ),
+            ("windows", "x86_64", Ok(TargetPlatform::WindowsAmd64)),
             (
                 "windows",
-                "x86_64",
+                "aarch64",
                 Err(ResourcesError::UnsupportedPlatform {
-                    platform: "windows-x86_64".to_string(),
+                    platform: "windows-aarch64".to_string(),
                 }),
             ),
         ];

@@ -97,7 +97,7 @@ fn app_manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
     unknown["assets"]
         .as_array_mut()
         .unwrap()
-        .insert(0, json!({"platform":"windows-amd64"}));
+        .insert(0, json!({"platform":"windows-arm64"}));
     let mut extra = valid_manifest("darwin");
     extra["assets"][0]["helper"]["extra_metadata"] = json!(true);
     let mut warnings = Vec::new();

@@ -4,6 +4,6 @@ expression: warnings
 ---
 [
     "skipping unknown resource `future-resource` at `manifest.resources.0`",
-    "skipping unknown platform `windows-amd64` at `manifest.resources.0.tracks.0.artifacts.0`",
+    "skipping unknown platform `windows-arm64` at `manifest.resources.0.tracks.0.artifacts.0`",
     "ignoring unknown field `manifest.resources.0.tracks.0.artifacts.0.extra_metadata`",
 ]

@@ -3,6 +3,6 @@ source: crates/resources/tests/it/app_update_manifest.rs
 expression: warnings
 ---
 [
-    "skipping unknown platform `windows-amd64` at `manifest.assets.0`",
+    "skipping unknown platform `windows-arm64` at `manifest.assets.0`",
     "ignoring unknown field `manifest.assets.0.helper.extra_metadata`",
 ]
