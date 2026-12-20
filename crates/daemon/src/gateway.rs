@@ -2429,9 +2429,12 @@ impl RuntimeActivation<'_> {
         #[cfg(windows)]
         let budget = {
             let started = clock::now();
-            wait_until_ready(&self.readiness.admin_endpoint, &budget)
-                .await
-                .map_err(|error| PreservePending(error.into()))?;
+            if let Err(error) = wait_until_ready(&self.readiness.admin_endpoint, &budget).await {
+                if let Some(process) = starting {
+                    return Err(self.cleanup_failed_start(process, error.into()).await);
+                }
+                return Err(PreservePending(error.into()));
+            }
             Limit::new(
                 budget.name(),
                 budget.duration().saturating_sub(clock::elapsed(started)),

@@ -165,16 +165,15 @@ rustfs:
             ("8.4", "8.4.22", "other.test"),
         ] {
             let defaults = resources::php_track_defaults(&paths, track)?;
-            let setting = if track == "8.3" {
-                "openssl.cafile"
-            } else {
-                "curl.cainfo"
-            };
             let ca = paths.ca_certificate().as_str().replace('\\', "/");
-            fs::write_sensitive_file(
-                &defaults.conf_dir.join("team.ini"),
-                &format!("{setting}=\"{ca}\"\n"),
-            )?;
+            // Windows PowerShell writes UTF-8 with a BOM. Make the two
+            // settings disagree so a missed OpenSSL directive is observable.
+            let settings = if track == "8.3" {
+                format!("\u{feff}openssl.cafile=\"{ca}\"\ncurl.cainfo=\"other.pem\"\n")
+            } else {
+                format!("openssl.cafile=\"\" ; unset\ncurl.cainfo=\"{ca}\"\n")
+            };
+            fs::write_sensitive_file(&defaults.conf_dir.join("team.ini"), &settings)?;
             let other = paths.home().join(hostname);
             fs::write_sensitive_file(
                 &other.join("pv.yml"),
