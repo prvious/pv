@@ -116,6 +116,9 @@ pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>>
     super::block_on(async {
         match clock::timeout(&DAEMON_CONNECT_FOR_STOP_TIMEOUT, crate::ipc::connect(paths)).await {
             Ok(Ok(stream)) => {
+                #[cfg(windows)]
+                let peer_pid = platform::windows::pipe::server_pid(&stream)?;
+                #[cfg(unix)]
                 let peer_pid = stream
                     .peer_cred()?
                     .pid()

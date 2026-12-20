@@ -137,9 +137,12 @@ impl RunningDaemon {
     ) -> Result<Self> {
         runtime_stop::require_previous_daemon_exited(&paths)?;
         let mut database = Database::open(&paths)?;
-        ipc::prepare_endpoint(&paths).await?;
-        let listener = ipc::bind(&paths)?;
+        let listener = ipc::bind(&paths).await?;
         let gateway_listeners = Arc::new(GatewayListenerHolder::new(host.gateway_listeners));
+        // The last pipe handle releases a Windows endpoint, including on startup errors.
+        #[cfg(windows)]
+        let cleanup = std::convert::identity::<DaemonError>;
+        #[cfg(unix)]
         let cleanup = |error| startup_error_after_cleanup(error, ipc::remove_endpoint(&paths));
         database
             .fail_running_jobs("daemon was interrupted before job completed")
@@ -206,6 +209,7 @@ fn startup_failure_kind(error: &DaemonError) -> &'static str {
     }
 }
 
+#[cfg(any(unix, test))]
 fn startup_error_after_cleanup(
     startup_error: DaemonError,
     cleanup_result: Result<()>,
@@ -276,6 +280,7 @@ async fn wait_for_shutdown(
 async fn finish_shutdown(paths: &PvPaths, first: Result<()>, remaining: DaemonTask) -> Result<()> {
     // Attempt both cleanups even on failure. Cleanup errors take precedence.
     let cleanup = remaining.shutdown().await;
+    #[cfg(unix)]
     ipc::remove_endpoint(paths)?;
     cleanup?;
     first?;
@@ -283,6 +288,20 @@ async fn finish_shutdown(paths: &PvPaths, first: Result<()>, remaining: DaemonTa
     Ok(())
 }
 
+#[cfg(windows)]
+async fn termination_signal() -> io::Result<()> {
+    let mut close = tokio::signal::windows::ctrl_close()?;
+    let mut logoff = tokio::signal::windows::ctrl_logoff()?;
+    let mut shutdown = tokio::signal::windows::ctrl_shutdown()?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = close.recv() => Ok(()),
+        _ = logoff.recv() => Ok(()),
+        _ = shutdown.recv() => Ok(()),
+    }
+}
+
+#[cfg(unix)]
 async fn termination_signal() -> io::Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
