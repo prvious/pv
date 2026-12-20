@@ -28,6 +28,7 @@ use resources::{
     ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceTrack,
     ManagedResourceUpdate, ManifestPolicy, ResolvedInstall, ResourceAdapter, TrackName,
 };
+use sqlx::postgres::PgPool;
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortAssignment, PortRequest, ProjectRecord,
@@ -59,7 +60,7 @@ const RESERVED_RESOURCE_PORT_NAME: &str = "default";
 /// compiled default is a `.test` host, which a Mac with PV installed resolves to its own Gateway.
 pub(crate) const OFFLINE_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct ManagedResourceRuntimeContext {
     pub resource_name: String,
     pub track: String,
@@ -67,6 +68,7 @@ pub(crate) struct ManagedResourceRuntimeContext {
     pub data_dir: Utf8PathBuf,
     pub ports: BTreeMap<String, u16>,
     pub env: EnvContextValues,
+    postgres_admin: Option<PgPool>,
 }
 
 impl ManagedResourceRuntimeContext {
@@ -78,7 +80,17 @@ impl ManagedResourceRuntimeContext {
             track: record.track.clone(),
             ports: BTreeMap::new(),
             env: record.env.clone(),
+            postgres_admin: None,
         })
+    }
+
+    fn prepare_admin(&mut self) -> Result<()> {
+        // Only this attempt's readiness and allocations share a login. The pool
+        // connects on first use, after PV has started or adopted the listener.
+        if self.resource_name == "postgres" {
+            self.postgres_admin = Some(sql::postgres_admin(self.required_port("postgres")?));
+        }
+        Ok(())
     }
 
     fn required_port(&self, name: &str) -> Result<u16> {
@@ -1130,6 +1142,7 @@ async fn prepare_resource_track<'a>(
             cleanup_resource_runtime(paths, database, resource_name, track)?;
             continue;
         }
+        context.prepare_admin()?;
         context.env = adapter.resource_env(&context)?;
         database.record_managed_resource_track_env_context(resource_name, track, &context.env)?;
         let spec = adapter.build_process_spec(paths, &context)?;
