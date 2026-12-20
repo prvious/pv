@@ -10,7 +10,7 @@ use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
-use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 
 use crate::clock;
 
@@ -64,6 +64,15 @@ impl Listener {
         connected?;
         Ok(server)
     }
+}
+
+pub fn client_pid(server: &NamedPipeServer) -> io::Result<u32> {
+    let mut pid = 0;
+    // SAFETY: The server owns a connected pipe and pid is a writable DWORD.
+    if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle(), &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pid)
 }
 
 pub fn server_pid(client: &NamedPipeClient) -> io::Result<u32> {

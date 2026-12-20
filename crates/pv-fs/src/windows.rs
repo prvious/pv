@@ -34,7 +34,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetDriveTypeW, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, ReOpenFile, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
@@ -116,6 +116,25 @@ pub fn make_private(path: &Utf8Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// An append-only log handle cannot be truncated. Reopen the same object for
+/// the monitor so its offset reads never change the child writer's file pointer.
+pub fn rotation_handle(log: &File) -> io::Result<File> {
+    // SAFETY: The open file is a regular log and its handle outlives ReOpenFile.
+    let handle = unsafe {
+        ReOpenFile(
+            log.as_raw_handle(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile returned an independently owned synchronous file.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 pub fn open_private_append(path: &Utf8Path) -> Result<File> {

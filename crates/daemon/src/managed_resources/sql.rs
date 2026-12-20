@@ -18,6 +18,27 @@ use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, structured_log};
 
 const MYSQL_CONNECT_TIMEOUT: Limit = Limit::new("MySQL admin connection", Duration::from_secs(30));
 
+#[cfg(windows)]
+pub(crate) async fn shutdown_mysql(port: u16, data: &Utf8Path) -> io::Result<()> {
+    // Check and shut down on one connection. The launcher and server can
+    // have different PIDs, and a stale port alone never identifies a server.
+    let mut connection = MySqlConnection::connect_with(&mysql_options(port))
+        .await
+        .map_err(io::Error::other)?;
+    let actual: String = sqlx::query_scalar("SELECT @@datadir")
+        .fetch_one(&mut connection)
+        .await
+        .map_err(io::Error::other)?;
+    if data.canonicalize()? != Utf8Path::new(&actual).canonicalize()? {
+        return Err(io::Error::other("MySQL is serving another data directory"));
+    }
+    sqlx::query("SHUTDOWN")
+        .execute(&mut connection)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
 pub(super) const MYSQL_USER: &str = "root";
 pub(super) const POSTGRES_USER: &str = "postgres";
 pub(super) const PASSWORD: &str = "password";

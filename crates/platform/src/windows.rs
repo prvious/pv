@@ -14,12 +14,29 @@ use process_wrap::tokio::{
     ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop, resume_process,
 };
 use tokio::process::{ChildStderr, ChildStdout, Command};
+use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
 
 use crate::clock::{self, Limit};
 
 const CLEANUP_TIMEOUT: Limit = Limit::new("job cleanup", Duration::from_secs(5));
+
+pub const INDEPENDENT_PROCESS_GROUP: u32 = CREATE_NEW_PROCESS_GROUP;
+
+pub fn send_break(group: u32) -> io::Result<()> {
+    if group == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to signal the entire console",
+        ));
+    }
+    // SAFETY: The process group is the nonzero PID of our job leader.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub struct Job(Box<dyn ChildWrapper>);
 
@@ -67,6 +84,10 @@ impl Job {
     /// Observe the leader separately so a background descendant cannot keep a hook alive.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         self.0.inner_mut().wait().await
+    }
+
+    pub async fn wait_empty(&mut self) -> io::Result<ExitStatus> {
+        self.0.wait().await
     }
 
     /// Terminate descendants as well, then wait for the kernel's active count to reach zero.
