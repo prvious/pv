@@ -23,6 +23,15 @@ use tokio::net::{TcpStream, UdpSocket};
 const DEADLINE: Limit = Limit::new("Windows integration", Duration::from_secs(15));
 
 #[tokio::test]
+async fn a_wildcard_listener_prevents_claiming_the_dns_port() -> Result<()> {
+    let udp = UdpSocket::bind("0.0.0.0:0").await?;
+    assert!(!daemon::dns_port_available(udp.local_addr()?.port()));
+    let tcp = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    assert!(!daemon::dns_port_available(tcp.local_addr()?.port()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn daemon_serves_private_requests_and_dns_on_both_transports() -> Result<()> {
     let (_directory, paths) = initialized_home()?;
     let daemon = RunningDaemon::start_with_catalog(

@@ -19,8 +19,10 @@ use state::fs;
 #[cfg(unix)]
 use state::{Database, PortOwner, PortRequest};
 #[cfg(windows)]
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(windows)]
+use tokio::net::TcpSocket;
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream, UdpSocket as TokioUdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -228,6 +230,7 @@ async fn bind_assigned_dns_sockets(
     } else {
         0
     };
+    check_wildcard_binds(port)?;
     let mut last_error = None;
     for ip in helper::resolver_addresses() {
         let bind = async {
@@ -280,11 +283,21 @@ pub(crate) async fn keep_system_resolver(paths: &PvPaths) {
 }
 
 #[cfg(windows)]
+fn check_wildcard_binds(port: u16) -> io::Result<()> {
+    // Same-account Winsock binds can shadow a wildcard listener on a
+    // specific address. Probe the wildcard separately without listening.
+    let address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+    drop(UdpSocket::bind(address)?);
+    TcpSocket::new_v4()?.bind(address.into())
+}
+
+#[cfg(windows)]
 pub fn dns_port_available(port: u16) -> bool {
-    helper::resolver_addresses().any(|ip| {
-        let address = SocketAddrV4::new(ip, port);
-        UdpSocket::bind(address).is_ok() && TcpListener::bind(address).is_ok()
-    })
+    check_wildcard_binds(port).is_ok()
+        && helper::resolver_addresses().any(|ip| {
+            let address = SocketAddrV4::new(ip, port);
+            UdpSocket::bind(address).is_ok() && TcpListener::bind(address).is_ok()
+        })
 }
 
 fn response_bytes(request: &[u8]) -> Result<Vec<u8>> {
@@ -348,6 +361,12 @@ async fn run_dns_resolver(
                 return Ok(());
             }
             received = udp_socket.recv_from(&mut udp_buffer) => {
+                // ICMP port unreachable for a previous reply can surface on
+                // the next Windows receive after that client closed its socket.
+                #[cfg(windows)]
+                if matches!(&received, Err(error) if error.kind() == io::ErrorKind::ConnectionReset) {
+                    continue;
+                }
                 let (length, address) = received?;
                 handle_udp_datagram(&udp_socket, &udp_buffer[..length], address).await;
             }
