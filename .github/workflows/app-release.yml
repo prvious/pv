@@ -574,7 +574,7 @@ jobs:
           find "$handoff_dir" -type f -path "*/pv/records/*/pv-*.json" | while IFS= read -r record; do
             cp "$record" "$candidate_record_dir/$(basename "$record")"
           done
-          if ! find "$candidate_record_dir" -type f -name '*.json' -print -quit | grep -q .; then
+          if [ -z "$(find "$candidate_record_dir" -type f -name '*.json' -print -quit)" ]; then
             printf '%s\n' "source run did not contain app release records" >&2
             exit 1
           fi
