@@ -16,11 +16,10 @@ This is separate from Managed Resource artifact releases.
 - Inspect the exact ref's `.github/workflows/app-release.yml` and its inputs.
 - Establish whether the request authorizes publication or only build preparation.
   Do not publish when only analysis, version preparation or a build was requested.
-- Select the tested ref, `minimum_pv_version`, `app_platforms`, `helper_only`
+- Select the tested ref, `minimum_pv_version`, `helper_only`
   and `publish` explicitly. Use authorized user preferences; ask only when a
   material choice or authorization is unresolved. Report the choices.
-- The current preview target is `darwin-arm64`; public v1 intends both macOS
-  architectures. Do not represent preview validation as full public readiness.
+- Check every native target in `release/targets.json` before publishing.
 - Never set `minimum_pv_version` below `0.2.6`: it is the required runtime-monitor
   migration. Re-read the checked-in default before choosing inputs.
 - Check `git status --short --branch`; preserve unrelated work.
@@ -73,7 +72,6 @@ inputs explicit:
 ```sh
 gh workflow run app-release.yml --ref <tested-ref> \
   -f minimum_pv_version=<minimum-pv-version> \
-  -f app_platforms=<platforms> \
   -f helper_only=<true-or-false> \
   -f publish=<true-or-false>
 gh run list --workflow app-release.yml --event workflow_dispatch \

@@ -9,9 +9,28 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
-const NATIVE_PLATFORMS: &[&str] = &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"];
-
 const PHP_DEPLOYMENT_TARGET: &str = "13.0";
+
+#[derive(Deserialize)]
+struct ReleaseTarget {
+    platform: String,
+}
+
+fn native_platforms() -> crate::Result<Vec<ArtifactPlatform>> {
+    let path = Utf8Path::new("release/targets.json");
+    let targets: Vec<ReleaseTarget> =
+        serde_json::from_str(include_str!("../../../release/targets.json"))
+            .map_err(|error| invalid(path, error))?;
+    if targets.is_empty() {
+        return Err(invalid(path, "expected at least one native target"));
+    }
+    parse_names(
+        path,
+        "platform",
+        targets.into_iter().map(|target| target.platform),
+        |name| TargetPlatform::new(&name).map(ArtifactPlatform::Native),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackingRecipeKind {
@@ -157,7 +176,6 @@ struct RawBackingRecipe {
 struct RawRecipeHeader {
     resources: Vec<String>,
     default_track: String,
-    platforms: Vec<String>,
     minimum_pv_version: String,
     pv_build_revision: String,
     license_files: Vec<String>,
@@ -252,7 +270,7 @@ impl BackingRecipe {
             kind.label,
             LegalFilePolicy::StandardPlusAdditional,
             &[kind.resource],
-            NATIVE_PLATFORMS,
+            native_platforms()?,
         )?;
 
         if raw.artifact.payload_paths.is_empty() {
@@ -302,9 +320,7 @@ impl BackingTrack {
                     if !platforms.contains(&platform) {
                         return Err(invalid(
                             path,
-                            format!(
-                                "sources.platform `{platform}` is not listed in recipe.platforms"
-                            ),
+                            format!("sources.platform `{platform}` is not a native release target"),
                         ));
                     }
                     if sources.insert(platform, source).is_some() {
@@ -369,7 +385,7 @@ impl PhpRecipe {
             "PHP recipe",
             LegalFilePolicy::ExactStandard,
             &["frankenphp", "php"],
-            NATIVE_PLATFORMS,
+            native_platforms()?,
         )?;
 
         let php = PhpSettings::from_raw(path, raw.php)?;
@@ -419,7 +435,7 @@ impl RecipeHeader {
         kind: &'static str,
         legal_file_policy: LegalFilePolicy,
         expected_resources: &[&str],
-        expected_platforms: &[&str],
+        platforms: Vec<ArtifactPlatform>,
     ) -> crate::Result<Self> {
         if raw.resources.is_empty() {
             return Err(invalid(path, "recipe.resources must not be empty"));
@@ -427,12 +443,6 @@ impl RecipeHeader {
         let resources = parse_names(path, "resource", raw.resources, ResourceName::new)?;
         let default_track = TrackName::new(raw.default_track)
             .map_err(|error| invalid_identity(path, "default_track", error))?;
-        if raw.platforms.is_empty() {
-            return Err(invalid(path, "recipe.platforms must not be empty"));
-        }
-        let platforms = parse_names(path, "platform", raw.platforms, |value| {
-            ArtifactPlatform::new(&value)
-        })?;
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)
             .map_err(|error| invalid_identity(path, "minimum_pv_version", error))?;
         let pv_build_revision = non_empty("pv_build_revision", raw.pv_build_revision)
@@ -459,20 +469,19 @@ impl RecipeHeader {
             }
         }
 
-        validate_exact_names(
-            path,
-            kind,
-            "resources",
-            resources.iter().map(ResourceName::as_str),
-            expected_resources,
-        )?;
-        validate_exact_names(
-            path,
-            kind,
-            "platforms",
-            platforms.iter().map(|platform| platform.as_str()),
-            expected_platforms,
-        )?;
+        if resources.len() != expected_resources.len()
+            || resources
+                .iter()
+                .any(|name| !expected_resources.contains(&name.as_str()))
+        {
+            return Err(invalid(
+                path,
+                format!(
+                    "{kind} resources must be exactly {}",
+                    format_expected_values(expected_resources.iter().copied())
+                ),
+            ));
+        }
         Ok(Self {
             path: path.to_path_buf(),
             kind,
@@ -547,7 +556,7 @@ impl ComposerRecipe {
             "Composer recipe",
             LegalFilePolicy::ExactStandard,
             &["composer"],
-            &["any"],
+            vec![ArtifactPlatform::Any],
         )?;
 
         let [raw_track] = raw
@@ -885,27 +894,6 @@ fn parse_names<T: Clone + Ord + Display>(
         names.push(name);
     }
     Ok(names)
-}
-
-fn validate_exact_names<'a>(
-    path: &Utf8Path,
-    recipe_kind: &str,
-    field: &str,
-    mut actual: impl ExactSizeIterator<Item = &'a str>,
-    expected: &[&str],
-) -> crate::Result<()> {
-    // parse_names has already rejected duplicates.
-    if actual.len() == expected.len() && actual.all(|name| expected.contains(&name)) {
-        Ok(())
-    } else {
-        Err(invalid(
-            path,
-            format!(
-                "{recipe_kind} {field} must be exactly {}",
-                format_expected_values(expected.iter().copied())
-            ),
-        ))
-    }
 }
 
 fn validate_php_track_version(

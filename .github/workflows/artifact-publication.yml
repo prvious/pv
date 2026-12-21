@@ -203,7 +203,7 @@ jobs:
             done
           )
 
-          if ! find "$candidate_records" -type f -name '*.json' -print -quit | grep -q .; then
+          if [ -z "$(find "$candidate_records" -type f -name '*.json' -print -quit)" ]; then
             printf '%s\n' "source run did not contain release records" >&2
             exit 1
           fi

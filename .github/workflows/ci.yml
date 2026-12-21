@@ -43,8 +43,11 @@ jobs:
         with:
           tool: cargo-shear
 
-      - name: Install shellcheck
-        run: brew install shellcheck
+      - name: Install workflow and shell linters
+        run: brew install actionlint shellcheck
+
+      - name: Check GitHub Actions workflows
+        run: actionlint
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -68,8 +71,11 @@ jobs:
             *) exit 1 ;;
           esac
 
-      - name: Check artifact recipe scripts
-        run: shellcheck scripts/test.sh scripts/linux/*.sh release/artifacts/recipes/common.sh release/artifacts/recipes/php/*.sh release/artifacts/recipes/php/darwin/nm release/artifacts/recipes/composer/*.sh release/artifacts/recipes/redis/*.sh release/artifacts/recipes/mysql/*.sh release/artifacts/recipes/postgres/*.sh release/artifacts/recipes/mailpit/*.sh release/artifacts/recipes/rustfs/*.sh
+      - name: Check shell scripts
+        run: |
+          shellcheck scripts/test.sh scripts/ci/*.sh scripts/linux/*.sh scripts/release/*.sh \
+            release/artifacts/recipes/common.sh release/artifacts/recipes/*/*.sh \
+            release/artifacts/recipes/php/darwin/nm
 
   rust:
     name: Rust (${{ matrix.lane.name }})

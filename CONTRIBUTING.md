@@ -216,14 +216,16 @@ cargo fmt --all
 
 ## Linting
 
-Linting requires [shellcheck](https://github.com/koalaman/shellcheck) and
+Linting requires [actionlint](https://github.com/rhysd/actionlint),
+[shellcheck](https://github.com/koalaman/shellcheck) and
 [cargo-shear](https://github.com/Boshen/cargo-shear) to be installed separately.
 
 ```shell
 # Rust
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-# Shell scripts
+# GitHub Actions and shell scripts
+actionlint
 shellcheck <script>
 
 # Unused Rust dependencies

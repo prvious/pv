@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       acceptance_run_id:
-        description: "Skip builds and run Linux acceptance against this earlier all-linux run's outputs"
+        description: "Run Linux acceptance only, using an earlier full or all-linux build"
         required: false
         type: string
       resource:
@@ -23,12 +23,12 @@ on:
           - rustfs
           - caddy
       track:
-        description: "Track to build: all; PHP 8.3/8.4/8.5; MySQL 8.0/8.4/9.7; Postgres 17/18; Redis 8.8; Composer 2; Mailpit 1; RustFS 1; Caddy 2"
+        description: "One recipe track, or all"
         required: true
         default: "all"
         type: string
       platform:
-        description: "Artifact platform: all uses darwin-arm64 for native recipes, adds darwin-amd64 for PHP, Postgres and Caddy, and uses any for Composer; choose a platform explicitly, or all-linux for both Linux CPUs"
+        description: "All supported targets, one target, or both Linux CPUs and Composer"
         required: true
         default: "all"
         type: choice
@@ -46,12 +46,11 @@ permissions:
 
 jobs:
   linux-acceptance:
-    needs: [build-linux, build-composer]
-    # An all-linux run of every resource and track tests what it just built.
+    needs: build
     if: >-
-      ${{ !cancelled() && (inputs.acceptance_run_id != '' || (inputs.platform == 'all-linux'
-      && inputs.resource == 'all' && inputs.track == 'all'
-      && needs.build-linux.result == 'success' && needs.build-composer.result == 'success')) }}
+      ${{ !cancelled() && (inputs.acceptance_run_id != '' || (needs.build.result == 'success'
+      && (inputs.platform == 'all-linux' || inputs.platform == 'all')
+      && inputs.resource == 'all' && inputs.track == 'all')) }}
     permissions:
       actions: read
       contents: read
@@ -62,76 +61,29 @@ jobs:
   validate:
     name: validate
     if: ${{ inputs.acceptance_run_id == '' }}
-    runs-on: ${{ (inputs.platform == 'all-linux' || startsWith(inputs.platform, 'linux-')) && 'ubuntu-24.04' || 'macos-15' }}
+    runs-on: ubuntu-24.04
     outputs:
-      linux_matrix: ${{ steps.linux-matrix.outputs.matrix }}
-
+      matrix: ${{ steps.recipes.outputs.matrix }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Validate selected inputs
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Select recipe builds
+        id: recipes
         env:
-          PV_RECIPE_RESOURCE: ${{ inputs.resource }}
-          PV_RECIPE_TRACK: ${{ inputs.track }}
-          PV_RECIPE_PLATFORM: ${{ inputs.platform }}
+          RESOURCE: ${{ inputs.resource }}
+          TRACK: ${{ inputs.track }}
+          PLATFORM: ${{ inputs.platform }}
         run: |
-          set -eu
-
-          case "$PV_RECIPE_PLATFORM" in
-            all | any | darwin-arm64 | darwin-amd64 | all-linux | linux-amd64 | linux-arm64) ;;
-            *) printf '%s\n' "unsupported platform: $PV_RECIPE_PLATFORM" >&2; exit 1 ;;
-          esac
-
-          case "$PV_RECIPE_RESOURCE:$PV_RECIPE_TRACK" in
-            all:all) ;;
-            php:all | php:8.3 | php:8.4 | php:8.5) ;;
-            composer:all | composer:2) ;;
-            redis:all | redis:8.8) ;;
-            mysql:all | mysql:8.0 | mysql:8.4 | mysql:9.7) ;;
-            postgres:all | postgres:17 | postgres:18) ;;
-            mailpit:all | mailpit:1) ;;
-            rustfs:all | rustfs:1) ;;
-            caddy:all | caddy:2) ;;
-            *)
-              printf '%s\n' "unsupported resource/track combination: $PV_RECIPE_RESOURCE/$PV_RECIPE_TRACK" >&2
-              exit 1
-              ;;
-          esac
-
-      - name: Select native Linux builds
-        id: linux-matrix
-        env:
-          PV_RECIPE_RESOURCE: ${{ inputs.resource }}
-          PV_RECIPE_TRACK: ${{ inputs.track }}
-          PV_RECIPE_PLATFORM: ${{ inputs.platform }}
-        run: |
-          python3 - <<'PYTHON'
-          import json, os
-          tracks = {"php": ["8.3", "8.4", "8.5"], "redis": ["8.8"],
-                    "mysql": ["8.0", "8.4", "9.7"], "postgres": ["17", "18"],
-                    "mailpit": ["1"], "rustfs": ["1"], "caddy": ["2"]}
-          platform = os.environ["PV_RECIPE_PLATFORM"]
-          platforms = ["linux-amd64", "linux-arm64"] if platform == "all-linux" else [platform]
-          builds = [{"resource": resource, "track": track, "platform": cpu,
-                     "runner": "ubuntu-24.04-arm" if cpu == "linux-arm64" else "ubuntu-24.04"}
-                    for resource, versions in tracks.items() for track in versions for cpu in platforms
-                    if cpu.startswith("linux-")
-                    and os.environ["PV_RECIPE_RESOURCE"] in ("all", resource)
-                    and os.environ["PV_RECIPE_TRACK"] in ("all", track)]
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write("matrix=" + json.dumps({"include": builds}) + "\n")
-          PYTHON
+          matrix=$(python3 scripts/release/recipe_matrix.py "$RESOURCE" "$TRACK" "$PLATFORM")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       - name: Validate recipe metadata
         run: |
           set -eu
           fixtures_dir=/tmp/pv-recipe-fixtures
           rm -rf "$fixtures_dir"
-          cargo run -p pv-release -- generate-recipe-fixtures \
+          cargo run --locked -p pv-release -- generate-recipe-fixtures \
             --php release/artifacts/recipes/php/tracks.toml \
             --composer release/artifacts/recipes/composer/composer.toml \
             --redis release/artifacts/recipes/redis/recipe.toml \
@@ -144,759 +96,20 @@ jobs:
             --records "$fixtures_dir/records" \
             --pv-commit "$(git rev-parse HEAD)" \
             --build-run-id "${{ github.run_id }}"
-          cargo run -p pv-release -- generate-manifest \
+          cargo run --locked -p pv-release -- generate-manifest \
             --records "$fixtures_dir/records" \
             --revocations release/artifacts/revocations \
             --defaults release/artifacts/default-tracks.toml \
             --output "$fixtures_dir/manifest.json" \
             --base-url https://artifacts.example.test
 
-  build-php:
-    name: "php & frankenphp ${{ matrix.track }} ${{ matrix.platform }}"
-    needs: validate
-    if: ${{ (inputs.platform == 'all' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'php') }}
-    runs-on: ${{ matrix.platform == 'darwin-amd64' && 'macos-15-intel' || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        track: ${{ fromJSON(inputs.track == 'all' && '["8.3","8.4","8.5"]' || format('["{0}"]', inputs.track)) }}
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64","darwin-amd64"]' || format('["{0}"]', inputs.platform)) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Install PHP runtime dependency
-        if: matrix.platform == 'darwin-arm64'
-        run: |
-          set -eu
-          brew update
-          brew install php pkgconf
-
-      - name: Isolate Intel runner OpenSSL headers
-        if: matrix.platform == 'darwin-amd64'
-        run: |
-          # curl otherwise compiles against the runner's headers and links StaticPHP's OpenSSL.
-          if [ -e /usr/local/include/openssl ] || [ -L /usr/local/include/openssl ]; then
-            sudo -n mv /usr/local/include/openssl "$RUNNER_TEMP/pv-host-openssl-headers"
-          fi
-
-      - name: Build PHP and FrankenPHP artifacts
-        env:
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-          mkdir -p "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-
-          release/artifacts/recipes/php/build.sh
-
-          # StaticPHP's Go module cache can leave read-only files under work/.
-          # Restore user write permission before pruning non-uploaded build scratch.
-          if [ -d "$PV_ARTIFACT_OUT_DIR/work" ]; then
-            chmod -R u+w "$PV_ARTIFACT_OUT_DIR/work"
-          fi
-          rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
-
-      - name: Upload StaticPHP failure logs
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: pv-artifact-recipes-staticphp-logs-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/work/**/staticphp/log/*.log
-            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
-          if-no-files-found: ignore
-
-      - name: Generate manifest from records
-        env:
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_MANIFEST_DEFAULTS: ${{ runner.temp }}/pv-default-tracks.toml
-        run: |
-          set -eu
-
-          cat >"$PV_MANIFEST_DEFAULTS" <<DEFAULT_TRACKS
-          [[resource]]
-          name = "php"
-          default_track = "$PV_RECIPE_TRACK"
-
-          [[resource]]
-          name = "frankenphp"
-          default_track = "$PV_RECIPE_TRACK"
-
-          DEFAULT_TRACKS
-
-          cargo run -p pv-release -- generate-manifest \
-            --records "$PV_ARTIFACT_RECORD_DIR" \
-            --revocations release/artifacts/revocations \
-            --defaults "$PV_MANIFEST_DEFAULTS" \
-            --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-            --base-url https://artifacts.example.test
-
-      - name: Upload artifact archives and records
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-artifact-recipes-php-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/*.tar.gz
-            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
-            ${{ runner.temp }}/pv-artifacts/manifest.json
-            ${{ runner.temp }}/pv-records/**/*.json
-          if-no-files-found: error
-
-  build-caddy:
-    name: "caddy ${{ matrix.track }} ${{ matrix.platform }}"
-    needs: validate
-    if: ${{ (inputs.platform == 'all' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'caddy') }}
-    runs-on: ${{ matrix.platform == 'darwin-amd64' && 'macos-15-intel' || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        track: ${{ fromJSON(inputs.track == 'all' && '["2"]' || format('["{0}"]', inputs.track)) }}
-        # Caddy is a native downloaded binary, so its all-platform source run
-        # includes both native identities for one publication gate.
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64","darwin-amd64"]' || format('["{0}"]', inputs.platform)) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Build Caddy artifact
-        env:
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -eu
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-          mkdir -p "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-
-          release/artifacts/recipes/caddy/build.sh
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
-
-      - name: Generate manifest from records
-        env:
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_MANIFEST_DEFAULTS: ${{ runner.temp }}/pv-default-tracks.toml
-        run: |
-          set -eu
-
-          cat >"$PV_MANIFEST_DEFAULTS" <<DEFAULT_TRACKS
-          [[resource]]
-          name = "caddy"
-          default_track = "${{ matrix.track }}"
-
-          DEFAULT_TRACKS
-
-          cargo run -p pv-release -- generate-manifest \
-            --records "$PV_ARTIFACT_RECORD_DIR" \
-            --revocations release/artifacts/revocations \
-            --defaults "$PV_MANIFEST_DEFAULTS" \
-            --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-            --base-url https://artifacts.example.test
-
-      - name: Upload artifact archives and records
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-artifact-recipes-caddy-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/*.tar.gz
-            ${{ runner.temp }}/pv-artifacts/manifest.json
-            ${{ runner.temp }}/pv-records/**/*.json
-          if-no-files-found: error
-
-  build-composer:
-    name: "composer ${{ matrix.track }} ${{ matrix.platform }}"
-    needs: validate
-    if: ${{ (inputs.platform == 'all' || inputs.platform == 'any' || inputs.platform == 'all-linux' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'composer') }}
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        track: ${{ fromJSON(inputs.track == 'all' && '["2"]' || format('["{0}"]', inputs.track)) }}
-        platform: [any]
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Install PHP runtime dependency
-        run: |
-          set -eu
-          brew update
-          brew install php
-
-      - name: Build Composer artifact
-        env:
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -eu
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-          mkdir -p "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-
-          PV_COMPOSER_SMOKE_PHP="$(command -v php)" \
-            release/artifacts/recipes/composer/build.sh
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
-
-      - name: Generate manifest from records
-        env:
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_MANIFEST_DEFAULTS: ${{ runner.temp }}/pv-default-tracks.toml
-        run: |
-          set -eu
-
-          cat >"$PV_MANIFEST_DEFAULTS" <<DEFAULT_TRACKS
-          [[resource]]
-          name = "composer"
-          default_track = "${{ matrix.track }}"
-
-          DEFAULT_TRACKS
-
-          cargo run -p pv-release -- generate-manifest \
-            --records "$PV_ARTIFACT_RECORD_DIR" \
-            --revocations release/artifacts/revocations \
-            --defaults "$PV_MANIFEST_DEFAULTS" \
-            --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-            --base-url https://artifacts.example.test
-
-      - name: Upload artifact archives and records
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-artifact-recipes-composer-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/*.tar.gz
-            ${{ runner.temp }}/pv-artifacts/manifest.json
-            ${{ runner.temp }}/pv-records/**/*.json
-          if-no-files-found: error
-
-  build-redis:
-    name: "redis ${{ matrix.track }} ${{ matrix.platform }}"
-    needs: validate
-    if: ${{ (inputs.platform == 'all' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'redis') }}
-    runs-on: ${{ matrix.platform == 'darwin-amd64' && 'macos-15-intel' || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        track: ${{ fromJSON(inputs.track == 'all' && '["8.8"]' || format('["{0}"]', inputs.track)) }}
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64"]' || format('["{0}"]', inputs.platform)) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Build Redis artifact
-        env:
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -eu
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-          mkdir -p "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-
-          release/artifacts/recipes/redis/build.sh
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
-
-      - name: Generate manifest from records
-        env:
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_MANIFEST_DEFAULTS: ${{ runner.temp }}/pv-default-tracks.toml
-        run: |
-          set -eu
-
-          cat >"$PV_MANIFEST_DEFAULTS" <<DEFAULT_TRACKS
-          [[resource]]
-          name = "redis"
-          default_track = "${{ matrix.track }}"
-
-          DEFAULT_TRACKS
-
-          cargo run -p pv-release -- generate-manifest \
-            --records "$PV_ARTIFACT_RECORD_DIR" \
-            --revocations release/artifacts/revocations \
-            --defaults "$PV_MANIFEST_DEFAULTS" \
-            --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-            --base-url https://artifacts.example.test
-
-      - name: Upload artifact archives and records
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-artifact-recipes-redis-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/*.tar.gz
-            ${{ runner.temp }}/pv-artifacts/manifest.json
-            ${{ runner.temp }}/pv-records/**/*.json
-          if-no-files-found: error
-
-  build-mysql:
-    name: "mysql ${{ matrix.track }} ${{ matrix.platform }}"
-    needs: validate
-    if: ${{ (inputs.platform == 'all' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'mysql') }}
-    runs-on: ${{ matrix.platform == 'darwin-amd64' && 'macos-15-intel' || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        track: ${{ fromJSON(inputs.track == 'all' && '["8.0","8.4","9.7"]' || format('["{0}"]', inputs.track)) }}
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64"]' || format('["{0}"]', inputs.platform)) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Build MySQL artifact
-        env:
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -eu
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-          mkdir -p "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-
-          release/artifacts/recipes/mysql/build.sh
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
-
-      - name: Generate manifest from records
-        env:
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_MANIFEST_DEFAULTS: ${{ runner.temp }}/pv-default-tracks.toml
-        run: |
-          set -eu
-
-          cat >"$PV_MANIFEST_DEFAULTS" <<DEFAULT_TRACKS
-          [[resource]]
-          name = "mysql"
-          default_track = "${{ matrix.track }}"
-
-          DEFAULT_TRACKS
-
-          cargo run -p pv-release -- generate-manifest \
-            --records "$PV_ARTIFACT_RECORD_DIR" \
-            --revocations release/artifacts/revocations \
-            --defaults "$PV_MANIFEST_DEFAULTS" \
-            --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-            --base-url https://artifacts.example.test
-
-      - name: Upload artifact archives and records
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-artifact-recipes-mysql-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/*.tar.gz
-            ${{ runner.temp }}/pv-artifacts/manifest.json
-            ${{ runner.temp }}/pv-records/**/*.json
-          if-no-files-found: error
-
-  build-postgres-dependencies:
-    name: "postgres dependencies ${{ matrix.platform }}"
-    needs: validate
-    if: ${{ (inputs.platform == 'all' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'postgres') }}
-    runs-on: ${{ matrix.platform == 'darwin-amd64' && 'macos-15-intel' || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64","darwin-amd64"]' || format('["{0}"]', inputs.platform)) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Resolve reusable dependency inputs
-        id: dependency-inputs
-        env:
-          PV_BUILD_JOBS: 2
-          PV_POSTGRES_DEPENDENCY_WORK_DIR: ${{ runner.temp }}/pv-postgres-dependencies
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -eu
-
-          release/artifacts/recipes/postgres/dependencies.sh describe >>"${GITHUB_OUTPUT:?}"
-
-      - name: Restore reusable OpenSSL bundle
-        id: dependency-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/pv-postgres-dependencies/openssl.tar.gz
-          key: ${{ steps.dependency-inputs.outputs.cache_key }}
-
-      - name: Restore checksum-keyed OpenSSL source
-        if: steps.dependency-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/pv-postgres-source-cache/${{ steps.dependency-inputs.outputs.source_archive_name }}
-          key: postgres-source-${{ steps.dependency-inputs.outputs.source_sha256 }}
-
-      - name: Build and validate reusable OpenSSL bundle
-        env:
-          PV_BUILD_JOBS: 2
-          PV_POSTGRES_DEPENDENCY_BUNDLE: ${{ runner.temp }}/pv-postgres-dependencies/openssl.tar.gz
-          PV_POSTGRES_DEPENDENCY_CACHE_HIT: ${{ steps.dependency-cache.outputs.cache-hit }}
-          PV_POSTGRES_DEPENDENCY_PREFIX: ${{ runner.temp }}/pv-postgres-dependency-prefix/openssl
-          PV_POSTGRES_DEPENDENCY_WORK_DIR: ${{ runner.temp }}/pv-postgres-dependency-work
-          PV_POSTGRES_SOURCE_CACHE_DIR: ${{ runner.temp }}/pv-postgres-source-cache
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -eu
-
-          started_at=$(date +%s)
-          cache_hit=${PV_POSTGRES_DEPENDENCY_CACHE_HIT:-false}
-          if [ "$cache_hit" != true ]; then
-            release/artifacts/recipes/postgres/dependencies.sh build \
-              "$PV_POSTGRES_DEPENDENCY_BUNDLE" \
-              "$PV_POSTGRES_DEPENDENCY_PREFIX"
-          fi
-          release/artifacts/recipes/postgres/dependencies.sh use \
-            "$PV_POSTGRES_DEPENDENCY_BUNDLE" \
-            "$PV_POSTGRES_DEPENDENCY_PREFIX"
-          finished_at=$(date +%s)
-          duration_seconds=$((finished_at - started_at))
-          archive_size_bytes=$(stat -f '%z' "$PV_POSTGRES_DEPENDENCY_BUNDLE")
-          {
-            printf '### PostgreSQL reusable dependency (%s)\n\n' "$PV_RECIPE_PLATFORM"
-            printf '%s\n' "- Cache hit: $cache_hit"
-            printf '%s\n' "- Archive size: $archive_size_bytes bytes"
-            printf '%s\n' "- Wall-clock duration: $duration_seconds seconds"
-          } >>"${GITHUB_STEP_SUMMARY:?}"
-
-      - name: Hand off validated OpenSSL bundle
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-postgres-openssl-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-postgres-dependencies/openssl.tar.gz
-            ${{ runner.temp }}/pv-postgres-dependencies/openssl-contract.txt
-          if-no-files-found: error
-          overwrite: true
-
-  build-postgres:
-    name: "postgres ${{ matrix.track }} ${{ matrix.platform }}"
-    needs: [validate, build-postgres-dependencies]
-    if: ${{ (inputs.platform == 'all' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'postgres') }}
-    runs-on: ${{ matrix.platform == 'darwin-amd64' && 'macos-15-intel' || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        track: ${{ fromJSON(inputs.track == 'all' && '["17","18"]' || format('["{0}"]', inputs.track)) }}
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64","darwin-amd64"]' || format('["{0}"]', inputs.platform)) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Download validated OpenSSL bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: pv-postgres-openssl-${{ matrix.platform }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/pv-postgres-dependencies
-
-      - name: Resolve PostgreSQL source input
-        id: postgres-source
-        env:
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-        run: |
-          set -eu
-
-          env_file="${RUNNER_TEMP:?}/postgres-source.env"
-          cargo run -p pv-release -- print-recipe-env \
-            --postgres release/artifacts/recipes/postgres/recipe.toml \
-            --resource postgres \
-            --track "$PV_RECIPE_TRACK" \
-            --platform "$PV_RECIPE_PLATFORM" >"$env_file"
-          # shellcheck source=/dev/null
-          . "$env_file"
-          {
-            printf '%s\n' "source_archive_name=postgresql-$PV_UPSTREAM_VERSION.tar.gz"
-            printf '%s\n' "source_sha256=$PV_SOURCE_SHA256"
-          } >>"${GITHUB_OUTPUT:?}"
-
-      - name: Restore checksum-keyed PostgreSQL source
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/pv-postgres-source-cache/${{ steps.postgres-source.outputs.source_archive_name }}
-          key: postgres-source-${{ steps.postgres-source.outputs.source_sha256 }}
-
-      - name: Build Postgres artifact
-        env:
-          PV_BUILD_JOBS: 2
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-          PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE: ${{ runner.temp }}/pv-postgres-dependencies/openssl.tar.gz
-          PV_POSTGRES_OPENSSL_CONTRACT_FILE: ${{ runner.temp }}/pv-postgres-dependencies/openssl-contract.txt
-          PV_POSTGRES_SOURCE_CACHE_DIR: ${{ runner.temp }}/pv-postgres-source-cache
-        run: |
-          set -eu
-
-          started_at=$(date +%s)
-          rm -rf "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-          mkdir -p "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-
-          release/artifacts/recipes/postgres/build.sh
-
-          archive_count=0
-          archive=
-          for candidate in "$PV_ARTIFACT_OUT_DIR"/postgres-*.tar.gz; do
-            [ -f "$candidate" ] || continue
-            archive_count=$((archive_count + 1))
-            archive=$candidate
-          done
-          [ "$archive_count" -eq 1 ] || {
-            printf '%s\n' "expected exactly one PostgreSQL archive, found $archive_count" >&2
-            exit 1
-          }
-          finished_at=$(date +%s)
-          duration_seconds=$((finished_at - started_at))
-          archive_size_bytes=$(stat -f '%z' "$archive")
-          {
-            printf '### PostgreSQL %s %s\n\n' "$PV_RECIPE_TRACK" "$PV_RECIPE_PLATFORM"
-            printf '%s\n' "- Archive size: $archive_size_bytes bytes"
-            printf '%s\n' "- Wall-clock duration: $duration_seconds seconds"
-          } >>"${GITHUB_STEP_SUMMARY:?}"
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
-
-      - name: Generate manifest from records
-        env:
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_MANIFEST_DEFAULTS: ${{ runner.temp }}/pv-default-tracks.toml
-        run: |
-          set -eu
-
-          cat >"$PV_MANIFEST_DEFAULTS" <<DEFAULT_TRACKS
-          [[resource]]
-          name = "postgres"
-          default_track = "${{ matrix.track }}"
-
-          DEFAULT_TRACKS
-
-          cargo run -p pv-release -- generate-manifest \
-            --records "$PV_ARTIFACT_RECORD_DIR" \
-            --revocations release/artifacts/revocations \
-            --defaults "$PV_MANIFEST_DEFAULTS" \
-            --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-            --base-url https://artifacts.example.test
-
-      - name: Upload artifact archives and records
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-artifact-recipes-postgres-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/*.tar.gz
-            ${{ runner.temp }}/pv-artifacts/manifest.json
-            ${{ runner.temp }}/pv-records/**/*.json
-          if-no-files-found: error
-
-  build-mailpit:
-    name: "mailpit ${{ matrix.track }} ${{ matrix.platform }}"
-    needs: validate
-    if: ${{ (inputs.platform == 'all' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'mailpit') }}
-    runs-on: ${{ matrix.platform == 'darwin-amd64' && 'macos-15-intel' || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        track: ${{ fromJSON(inputs.track == 'all' && '["1"]' || format('["{0}"]', inputs.track)) }}
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64"]' || format('["{0}"]', inputs.platform)) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Build Mailpit artifact
-        env:
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -eu
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-          mkdir -p "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-
-          release/artifacts/recipes/mailpit/build.sh
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
-
-      - name: Generate manifest from records
-        env:
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_MANIFEST_DEFAULTS: ${{ runner.temp }}/pv-default-tracks.toml
-        run: |
-          set -eu
-
-          cat >"$PV_MANIFEST_DEFAULTS" <<DEFAULT_TRACKS
-          [[resource]]
-          name = "mailpit"
-          default_track = "${{ matrix.track }}"
-
-          DEFAULT_TRACKS
-
-          cargo run -p pv-release -- generate-manifest \
-            --records "$PV_ARTIFACT_RECORD_DIR" \
-            --revocations release/artifacts/revocations \
-            --defaults "$PV_MANIFEST_DEFAULTS" \
-            --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-            --base-url https://artifacts.example.test
-
-      - name: Upload artifact archives and records
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-artifact-recipes-mailpit-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/*.tar.gz
-            ${{ runner.temp }}/pv-artifacts/manifest.json
-            ${{ runner.temp }}/pv-records/**/*.json
-          if-no-files-found: error
-
-  build-rustfs:
-    name: "rustfs ${{ matrix.track }} ${{ matrix.platform }}"
-    needs: validate
-    if: ${{ (inputs.platform == 'all' || startsWith(inputs.platform, 'darwin-')) && (inputs.resource == 'all' || inputs.resource == 'rustfs') }}
-    runs-on: ${{ matrix.platform == 'darwin-amd64' && 'macos-15-intel' || 'macos-15' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        track: ${{ fromJSON(inputs.track == 'all' && '["1"]' || format('["{0}"]', inputs.track)) }}
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64"]' || format('["{0}"]', inputs.platform)) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust
-        run: rustc --version
-
-      - name: Build RustFS artifact
-        env:
-          PV_RECIPE_TRACK: ${{ matrix.track }}
-          PV_RECIPE_PLATFORM: ${{ matrix.platform }}
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_COMMIT: ${{ github.sha }}
-          PV_BUILD_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -eu
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-          mkdir -p "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-
-          release/artifacts/recipes/rustfs/build.sh
-
-          rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
-
-      - name: Generate manifest from records
-        env:
-          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
-          PV_MANIFEST_DEFAULTS: ${{ runner.temp }}/pv-default-tracks.toml
-        run: |
-          set -eu
-
-          cat >"$PV_MANIFEST_DEFAULTS" <<DEFAULT_TRACKS
-          [[resource]]
-          name = "rustfs"
-          default_track = "${{ matrix.track }}"
-
-          DEFAULT_TRACKS
-
-          cargo run -p pv-release -- generate-manifest \
-            --records "$PV_ARTIFACT_RECORD_DIR" \
-            --revocations release/artifacts/revocations \
-            --defaults "$PV_MANIFEST_DEFAULTS" \
-            --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-            --base-url https://artifacts.example.test
-
-      - name: Upload artifact archives and records
-        uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: pv-artifact-recipes-rustfs-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/pv-artifacts/*.tar.gz
-            ${{ runner.temp }}/pv-artifacts/manifest.json
-            ${{ runner.temp }}/pv-records/**/*.json
-          if-no-files-found: error
-
-  build-linux:
+  build:
     name: "${{ matrix.resource }} ${{ matrix.track }} ${{ matrix.platform }}"
     needs: validate
-    if: ${{ startsWith(inputs.platform, 'linux-') || inputs.platform == 'all-linux' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.validate.outputs.linux_matrix) }}
+      matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -912,10 +125,51 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
+      - name: Install PHP runtime dependency
+        if: matrix.resource == 'composer' || (matrix.resource == 'php' && matrix.platform == 'darwin-arm64')
+        run: brew install php pkgconf
+
+      - name: Isolate Intel runner OpenSSL headers
+        if: matrix.resource == 'php' && matrix.platform == 'darwin-amd64'
+        run: |
+          # curl otherwise compiles against the runner's headers and links StaticPHP's OpenSSL.
+          if [ -e /usr/local/include/openssl ] || [ -L /usr/local/include/openssl ]; then
+            sudo -n mv /usr/local/include/openssl "$RUNNER_TEMP/pv-host-openssl-headers"
+          fi
+
+      - name: Identify PostgreSQL's shared OpenSSL build
+        if: runner.os == 'macOS' && matrix.resource == 'postgres'
+        id: openssl
+        run: release/artifacts/recipes/postgres/dependencies.sh describe >> "$GITHUB_OUTPUT"
+
+      - name: Restore OpenSSL for both PostgreSQL tracks
+        if: steps.openssl.outputs.cache_key != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/openssl.tar.gz
+          key: ${{ steps.openssl.outputs.cache_key }}
+
+      - name: Build and smoke native macOS or portable archive
+        if: runner.os == 'macOS'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
+          PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
+        run: |
+          if [ "$PV_RECIPE_RESOURCE" = postgres ]; then
+            export PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE="$RUNNER_TEMP/openssl.tar.gz"
+            if [ ! -f "$PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE" ]; then
+              release/artifacts/recipes/postgres/dependencies.sh build "$PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE" "$RUNNER_TEMP/openssl"
+            fi
+          fi
+          sh scripts/release/build-artifact.sh
+
       - name: Build Ubuntu 22.04 builder locally
+        if: runner.os == 'Linux'
         run: |
           docker build -f scripts/linux/builder.Dockerfile --build-arg BUILDER_UID="$(id -u)" -t pv-linux-builder .
       - name: Build and smoke native Linux archive
+        if: runner.os == 'Linux'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -928,12 +182,12 @@ jobs:
             --env PV_BUILD_JOBS --env PV_RECIPE_RESOURCE --env PV_RECIPE_TRACK --env PV_RECIPE_PLATFORM \
             --env PV_COMMIT --env PV_BUILD_RUN_ID --env GITHUB_TOKEN \
             --env PV_ARTIFACT_OUT_DIR=/work/pv-artifacts --env PV_ARTIFACT_RECORD_DIR=/work/pv-records \
-            pv-linux-builder sh scripts/linux/build-artifact.sh
-      - name: Upload Linux build failure logs
+            pv-linux-builder sh scripts/release/build-artifact.sh
+      - name: Upload build failure logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7
         with:
-          name: pv-artifact-recipes-linux-logs-${{ matrix.resource }}-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
+          name: pv-artifact-recipes-logs-${{ matrix.resource }}-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/work/**/*.log
             ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
@@ -946,6 +200,5 @@ jobs:
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
             ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
-            ${{ runner.temp }}/pv-artifacts/manifest.json
             ${{ runner.temp }}/pv-records/**/*.json
           if-no-files-found: error

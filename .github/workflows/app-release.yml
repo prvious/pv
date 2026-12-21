@@ -8,11 +8,6 @@ on:
         required: true
         default: "0.2.6"
         type: string
-      app_platforms:
-        description: "Comma-separated app platforms to release; default is the Apple Silicon preview lane"
-        required: true
-        default: "darwin-arm64"
-        type: string
       publish:
         description: "Publish this build to the configured installer/update endpoints after building; false only builds artifacts"
         required: true
@@ -39,6 +34,7 @@ jobs:
       published_at: ${{ steps.metadata.outputs.published_at }}
       source_url: ${{ steps.metadata.outputs.source_url }}
       source_sha256: ${{ steps.metadata.outputs.source_sha256 }}
+      app_matrix: ${{ steps.metadata.outputs.app_matrix }}
       app_platforms: ${{ steps.metadata.outputs.app_platforms }}
       helper_version: ${{ steps.metadata.outputs.helper_version }}
       helper_protocol_version: ${{ steps.metadata.outputs.helper_protocol_version }}
@@ -55,8 +51,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           MINIMUM_PV_VERSION: ${{ inputs.minimum_pv_version }}
-          APP_PLATFORMS: ${{ inputs.app_platforms }}
-          PUBLISH: ${{ inputs.publish }}
           HELPER_ONLY: ${{ inputs.helper_only }}
           R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
         run: |
@@ -79,32 +73,6 @@ jobs:
               exit 1
               ;;
           esac
-          app_platforms=$(printf '%s' "$APP_PLATFORMS" | tr -d '[:space:]')
-          if [ -z "$app_platforms" ]; then
-            printf '%s\n' "app_platforms is required" >&2
-            exit 1
-          fi
-          IFS=',' read -r -a requested_platforms <<< "$app_platforms"
-          normalized_platforms=
-          for platform in "${requested_platforms[@]}"; do
-            case "$platform" in
-              darwin-arm64|darwin-amd64|linux-amd64|linux-arm64) ;;
-              "")
-                printf '%s\n' "app_platforms entries must be non-empty" >&2
-                exit 1
-                ;;
-              *)
-                printf '%s\n' "unsupported app platform: $platform" >&2
-                exit 1
-                ;;
-            esac
-            case ",$normalized_platforms," in
-              *",$platform,"*) ;;
-              *) normalized_platforms="${normalized_platforms:+$normalized_platforms,}$platform" ;;
-            esac
-          done
-          app_platforms="$normalized_platforms"
-
           if [ -z "$R2_PUBLIC_BASE_URL" ]; then
             printf '%s\n' "R2_PUBLIC_BASE_URL repository variable is required" >&2
             exit 1
@@ -165,7 +133,8 @@ jobs:
             printf 'published_at=%s\n' "$published_at"
             printf 'source_url=%s\n' "$source_url"
             printf 'source_sha256=%s\n' "$source_sha256"
-            printf 'app_platforms=%s\n' "$app_platforms"
+            printf 'app_matrix=%s\n' "$(jq -c '{include: .}' release/targets.json)"
+            printf 'app_platforms=%s\n' "$(jq -r 'map(.platform) | join(",")' release/targets.json)"
             printf 'helper_version=%s\n' "$helper_version"
             printf 'helper_protocol_version=%s\n' "$helper_protocol_version"
             printf 'helper_only=%s\n' "$HELPER_ONLY"
@@ -180,42 +149,25 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     strategy:
       fail-fast: false
-      matrix:
-        platform: [darwin-arm64, darwin-amd64, linux-amd64, linux-arm64]
-        include:
-          - platform: darwin-arm64
-            runner: macos-15
-            rust_target: aarch64-apple-darwin
-          - platform: darwin-amd64
-            runner: macos-15-intel
-            rust_target: x86_64-apple-darwin
-          - platform: linux-amd64
-            runner: ubuntu-24.04
-            rust_target: x86_64-unknown-linux-gnu
-          - platform: linux-arm64
-            runner: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.prepare-release.outputs.app_matrix) }}
 
     steps:
       - name: Checkout
-        if: ${{ contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           persist-credentials: false
 
       - name: Install Rust
-        if: ${{ contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
         run: |
           rustc --version
           rustup target add "${{ matrix.rust_target }}"
 
       - name: Build Ubuntu 22.04 builder locally
-        if: ${{ startsWith(matrix.platform, 'linux-') && contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
+        if: startsWith(matrix.platform, 'linux-')
         run: |
           docker build -f scripts/linux/builder.Dockerfile --build-arg BUILDER_UID="$(id -u)" -t pv-linux-builder .
 
       - name: Build app and privileged helper binaries
-        if: ${{ contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
         env:
           PV_DEFAULT_APP_UPDATE_MANIFEST_URL: ${{ vars.R2_PUBLIC_BASE_URL }}/pv-app-manifest.json
           PV_DEFAULT_ARTIFACT_MANIFEST_URL: ${{ vars.R2_PUBLIC_BASE_URL }}/manifest.json
@@ -376,7 +328,6 @@ jobs:
           fi
 
       - name: Write app release record
-        if: ${{ contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
         env:
           PV_APP_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-${{ matrix.platform }}
           PV_HELPER_BINARY: ${{ runner.temp }}/pv-app-stage/pv/${{ needs.prepare-release.outputs.version }}/pv-helper-${{ needs.prepare-release.outputs.helper_version }}-${{ matrix.platform }}
@@ -420,7 +371,6 @@ jobs:
             --build-run-id "$PV_BUILD_RUN_ID"
 
       - name: Upload app binary and record
-        if: ${{ contains(format(',{0},', needs.prepare-release.outputs.app_platforms), format(',{0},', matrix.platform)) }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: pv-app-release-build-${{ matrix.platform }}-${{ github.run_id }}
@@ -600,7 +550,7 @@ jobs:
             exit 1
           fi
 
-          for platform in darwin-arm64; do
+          for platform in $(jq -r '.[].platform' release/targets.json); do
             binary_name="pv-$platform"
             binary_source=$(find "$handoff_dir" -type f -path "*/pv/*/$binary_name" -print -quit)
             helper_source=$(find "$handoff_dir" -type f -path "*/pv/*/pv-helper-*-$platform" -print -quit)
@@ -624,7 +574,7 @@ jobs:
           find "$handoff_dir" -type f -path "*/pv/records/*/pv-*.json" | while IFS= read -r record; do
             cp "$record" "$candidate_record_dir/$(basename "$record")"
           done
-          if ! find "$candidate_record_dir" -type f -name '*.json' -print -quit | grep -q .; then
+          if [ -z "$(find "$candidate_record_dir" -type f -name '*.json' -print -quit)" ]; then
             printf '%s\n' "source run did not contain app release records" >&2
             exit 1
           fi
