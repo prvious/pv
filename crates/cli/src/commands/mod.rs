@@ -31,6 +31,7 @@ mod jobs;
 mod linux_distribution;
 mod logs;
 mod php;
+mod profile;
 mod project;
 mod project_hooks;
 mod service;
@@ -67,10 +68,20 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
         }
         Command::MonitorGate => run_monitor_gate(&MonitorHooks::default()).map_err(Into::into),
         Command::ShimPhp(args) => {
-            return php::shim(args.args, false, environment, runtime_lifecycle_lock);
+            return php::shim(
+                args.args,
+                php::Invocation::Php,
+                environment,
+                runtime_lifecycle_lock,
+            );
         }
         Command::ShimComposer(args) => {
-            return php::shim(args.args, true, environment, runtime_lifecycle_lock);
+            return php::shim(
+                args.args,
+                php::Invocation::Composer,
+                environment,
+                runtime_lifecycle_lock,
+            );
         }
         Command::DnsStatus => dns::status(context),
         Command::CaStatus => ca::status(context),
@@ -84,6 +95,9 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
         Command::ProjectEnv(args) => project::env(args, context),
         Command::Status(args) => status::run(args, context),
         Command::Logs(args) => logs::run(args, context),
+        Command::Profile(args) => return profile::start(args, context, runtime_lifecycle_lock),
+        Command::ProfileShow(args) => profile::show(args, context),
+        Command::ProfileStop(args) => profile::stop(args, context),
         Command::Doctor(args) => doctor::run(args, context),
         Command::Jobs(args) => jobs::run(args, context),
         Command::Update(args) => return update::run(args, context),
@@ -130,12 +144,15 @@ fn admit_command(
         | Command::Completions(_)
         | Command::Init(_)
         | Command::Logs(_)
+        | Command::ProfileShow(_)
         | Command::Status(_)
         | Command::Doctor(_)
         | Command::Jobs(_)
         | Command::DnsStatus
         | Command::CaStatus => return Ok(None),
         Command::ShimPhp(_)
+        | Command::Profile(_)
+        | Command::ProfileStop(_)
         | Command::ShimComposer(_)
         | Command::Open(_)
         | Command::ProjectEnv(_)

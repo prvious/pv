@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use platform::clock;
 use state::{Database, JobRecord, JobsLock, PvPaths, ResourceTrack};
 use thiserror::Error;
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
 use crate::hooks::DaemonHooks;
 use crate::structured_log;
@@ -130,6 +130,7 @@ pub(crate) struct QueuedReconciliation {
 }
 
 pub(crate) struct RunningReconciliation {
+    _routes: OwnedRwLockWriteGuard<()>,
     reservation: QueuedReconciliation,
     started_at: Instant,
 }
@@ -164,6 +165,7 @@ pub enum ReconciliationScopeParseError {
 pub(crate) struct ReconciliationQueue {
     pub(crate) paths: PvPaths,
     state: Mutex<QueueState>,
+    routes: Arc<RwLock<()>>,
     notify: Notify,
     project_config_watcher: Option<Arc<ProjectConfigWatcher>>,
     hooks: Option<Arc<DaemonHooks>>,
@@ -185,9 +187,21 @@ impl ReconciliationQueue {
         Arc::new(Self {
             paths,
             state: Mutex::new(QueueState::default()),
+            routes: Arc::default(),
             notify: Notify::new(),
             project_config_watcher,
             hooks,
+        })
+    }
+
+    /// Hold the applied routing stable until a worker acknowledges admission.
+    /// Reconciliation can still enqueue and will run as soon as the POST ends.
+    pub(crate) fn read_routes(&self) -> DaemonResult<RwLockReadGuard<'_, ()>> {
+        self.routes.try_read().map_err(|_| {
+            DaemonError::Profile(
+                "PV is reconciling the environment. Retry profiling when the current job finishes"
+                    .into(),
+            )
         })
     }
 
@@ -264,7 +278,9 @@ impl QueuedReconciliation {
             }
             notified.await;
         };
+        let routes = self.queue.routes.clone().write_owned().await;
         RunningReconciliation {
+            _routes: routes,
             reservation: self,
             started_at,
         }
@@ -503,6 +519,7 @@ pub(crate) mod tests {
         let queue = ReconciliationQueue::new(paths.clone(), None);
         let system = || queue.enqueue(QueueRequest::Reconcile(ReconciliationScope::System));
         let active = queued(system()?)?.wait_for_turn().await;
+        assert!(queue.read_routes().is_err());
         let trailing = queued(system()?)?;
         assert_ne!(active.job_id(), trailing.job_id());
         assert!(matches!(system()?, EnqueueResult::Coalesced(id) if id == trailing.job_id()));
@@ -543,6 +560,7 @@ pub(crate) mod tests {
         let running = real::timeout(Duration::from_secs(1), project.wait_for_turn()).await?;
         assert_eq!(running.scope(), &scope);
         running.finish();
+        drop(queue.read_routes()?);
         drop(JobsLock::acquire(&paths)?);
         Ok(())
     }

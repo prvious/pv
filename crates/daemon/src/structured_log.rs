@@ -323,6 +323,13 @@ event!(daemon_started(), "info", "daemon", "daemon started");
 event!(daemon_stopped(), "info", "daemon", "daemon stopped");
 
 event!(
+    profile_tracking_failed(recording_id, error),
+    "warn",
+    "profile",
+    "failed to track recording"
+);
+
+event!(
     job_started(job_id, kind, scope),
     "info",
     "reconciliation",

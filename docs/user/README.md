@@ -241,6 +241,68 @@ In Laravel's `config/database.php`, use the `sqlsrv` driver and set `host` and `
 
 On Linux, PV warns that these extensions are unavailable when a Project requests them.
 
+## Profile a PHP Project
+
+Run these commands inside a linked Project with the PV daemon running. Profiling requires a PHP and FrankenPHP pair that includes the profiler. If your installed build predates profiling, run `pv php:update` once the new artifacts are published.
+
+### Record web requests
+
+```shell
+pv profile --next 2 --route 'POST /checkout'
+```
+
+Use your application normally. PV shows each matching request as it finishes. A recording accepts requests for five minutes, until the requested number has started, or until you press Ctrl-C. You can also run `pv profile:stop` in another terminal. Requests already underway can finish.
+
+Omit `--route` to include every PHP endpoint and `--next` to use the whole five minutes. The method and escaped path must match exactly. Use `/checkout` for both `/checkout?cart=1` and `/checkout?cart=2`. Any client can consume a slot, including background requests. Static files served directly and requests for other Projects do not count. A capture that fails to save uses its slot and appears as a failure.
+
+Each Project can have one active web recording. Different Projects can record independently, even on the same worker. Starting and stopping require no changes in PHP, your application or your browser and no runtime restarts. If PV is applying a configuration change, wait for that job to finish before starting a recording.
+
+### Profile a command
+
+```shell
+pv profile -- php artisan route:list --json
+pv profile --metrics all -- php script.php
+```
+
+Everything after `-- php` goes to the Project's PHP. PV preserves the command's input, output, signals and exit status. The first example prints Artisan's JSON. PV saves the profile separately in Project history. The recording covers the original PHP process. Work in forked children or separate queue workers needs its own capture. Ordinary PHP commands run as usual during a web recording.
+
+### Inspect a recording
+
+Run `pv profile:show` to pick a recording or `pv profile:show <id>` to open one directly. In the interactive viewer, enter a command and press Return.
+
+| Command | Action |
+| --- | --- |
+| `2`, `3`, `4` | Functions, timeline, flame paths |
+| `5`, `6`, `7` | Metrics, events, metadata |
+| `/checkout`, `/` | Filter function names, clear the filter |
+| `#12`, `@12` | Inspect a function’s callers and callees or a specific call |
+| `s`, `zm`, `wt` | Toggle self and inclusive sorting, select memory or wall time |
+| `n`, `p`, `g42` | Next page, previous page, jump to a page |
+| `?`, `q` | Help, leave the report |
+
+After closing a web report, choose **Record again** to reuse its settings. If the recording is still active, you can stop it instead.
+
+### Use a script or agent
+
+With `--json`, PV returns immediately after the worker is ready. This example uses `jq` to save the ID. Send two requests from a browser or another terminal while the second command waits for results.
+
+```shell
+id=$(pv profile --next 2 --route 'POST /checkout' --json | jq -r .id)
+pv profile:show "$id" --wait --json
+```
+
+`pv profile:show --json` lists recording summaries. If a recording's status is unreadable, its ID and a diagnostic appear under `unavailable`. Supplying an ID adds per-report metrics, function costs, call counts and caller relationships. Check `interrupted`, `failed` and each report for errors before interpreting the data. To end admission early, run `pv profile:stop "$id" --json`.
+
+### Read the measurements
+
+The default trace records wall time and Zend memory. The memory beside each request is the amount in use at shutdown. Add `--metrics all` to record built-ins and up to 22 counters. Linux adds anonymous resident memory and logical I/O counters. Resident memory covers the whole worker. Full tracing changes execution time, especially with many small calls. Use the profile to find expensive work, then measure your change again with profiling off.
+
+PV stores raw reports in `~/.pv/profiles`. The raw files can include full command lines, query strings, local paths and custom metadata. PV hides those details in summaries and JSON. Paths and function names can still contain sensitive data. Use `r` only if you are comfortable revealing private metadata in terminal history. When completed recordings exceed 256 MiB, PV removes the oldest first. The most recently completed result, active recordings and open reports can temporarily take storage over that limit.
+
+Above one million calls or 12 million individual metric readings, the terminal keeps aggregate analysis and omits per-call views. The reader limits each expanded event stream to 256 MiB. If a report exceeds that limit, try a narrower recording or use the default metrics.
+
+SPX stops collecting if its call stack exceeds 2,048 frames. PV marks that capture as failed and lets PHP continue. Tracing itself uses stack space, so very deep recursion can still reach PHP’s own stack limit sooner.
+
 ## Managed Resources
 
 PV manages runtime artifacts as desired state. Install, update, list, and uninstall commands are available per resource:

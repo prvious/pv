@@ -18,6 +18,12 @@ use crate::reconciliation::ReconciliationScopeParseError;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
+    #[error("{0}")]
+    Profile(String),
+
+    #[error("the PHP worker no longer has this recording")]
+    ProfileMissing,
+
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
 

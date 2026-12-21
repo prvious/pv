@@ -468,7 +468,7 @@ The default loaded PHP extension set is Laravel-first and shared across supporte
 
 The initial bundled optional extension catalog is `redis`, `xdebug`, `apcu`, `pcov`, `imagick`, `mongodb`, `yaml`, and `rar`, plus `sqlsrv` and `pdo_sqlsrv` on macOS. Future optional extensions should be added only when users ask for them and PV can build, smoke-test, license, and support them across the intended PHP track and platform matrix.
 
-For a given PHP runtime identity, standalone PHP and FrankenPHP must expose the same loaded PHP extension set so CLI and browser execution do not drift.
+For a given PHP runtime identity, standalone PHP and FrankenPHP must expose the same application extensions. PV's own SPX instrumentation is the exception. It is loaded when a capable FrankenPHP worker starts and only on explicitly profiled CLI invocations.
 
 For a given PHP track, standalone PHP and FrankenPHP must use the exact same PHP patch version. Installs, updates, and update checks select the newest patch available for both. For example, if the `8.4` track resolves to PHP `8.4.8`, both the standalone PHP artifact and the FrankenPHP artifact for that track use PHP `8.4.8`.
 
@@ -507,6 +507,20 @@ Setup records the machine's global PHP track once a matching PHP and FrankenPHP 
 Both Project and global `php:use` install the missing standalone PHP and FrankenPHP artifacts before recording the selection. If installation fails, the selection is not changed. `pv php:install [track]` installs the standalone PHP and FrankenPHP pair without changing any Project or global selection.
 
 The `php` shim does not auto-download missing tracks. If the resolved Project or global track is not installed, it exits non-zero with a repair command such as `pv php:install <track>`.
+
+## PHP profiling
+
+From a linked Project, `pv profile` starts a five-minute web recording. The terminal shows completed requests as they arrive. Ctrl-C or `pv profile:stop` ends admission and lets admitted requests finish. A non-interactive start, including `--json`, returns a recording ID as soon as the worker accepts the rule. A second start on the same Project fails while the first rule is accepting requests.
+
+`--route 'POST /checkout'` matches the original method and escaped path exactly, ignoring the query string. `--next N` counts matching PHP requests from any client, including background requests. Each request reserves one slot before execution. Static responses, other Projects on the same worker and ordinary CLI commands consume none. Concurrent requests cannot exceed the limit. A failed capture consumes its slot and PV reports the failure. A report write failure must leave the application's response intact.
+
+PV controls the Project's FrankenPHP worker through its private admin socket. The worker keeps admission rules in memory. Starting or stopping a recording requires no worker restart, Gateway changes, application code, additional filesystem check or daemon call per request. Client-supplied headers, cookies and URL parameters cannot activate profiling or open SPX's web UI on a Project.
+
+`pv profile -- php …` profiles a single invocation of the Project's managed PHP. PV preserves the command's input, output, signals and exit status. Profiling leaves the Project's PHP configuration unchanged.
+
+`pv profile:show` lists the current Project's web and CLI recordings. `pv profile:show <id> --wait --json` waits for completion and returns structured report summaries and function costs. The terminal viewer exposes functions and their callers, individual calls, flame paths, metric values, raw events and metadata. Large recordings can fall back to aggregate analysis with a visible explanation. Wall time and Zend memory are the default metrics. `--metrics all` adds available counters and built-in calls. Profiled times are estimates and should be checked against an unprofiled run.
+
+PV keeps reports in private user storage separate from application files. Managed PHP sites must not expose profile storage as static content. Summaries and JSON redact query strings, command arguments and private metadata. Raw traces can contain sensitive data. When retention runs, PV evicts the oldest completed recordings as a unit, preserving the latest result and recordings being written or inspected.
 
 ## Desired State and Daemon Availability
 

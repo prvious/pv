@@ -1,0 +1,14 @@
+---
+source: crates/cli/tests/it/php/profile.rs
+assertion_line: 30
+expression: "run_pv(&[\"profile\", \"--\", \"php\", \"artisan\"], &environment)?"
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            1,
+        ),
+    ),
+    stdout: "",
+    stderr: "error: this PHP build does not include the PV profiler. Run `pv php:update` to install a profiling-capable PHP pair\n",
+}

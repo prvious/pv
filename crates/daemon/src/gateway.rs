@@ -40,7 +40,7 @@ use crate::gateway_config::{
     GatewayUpstream, HEALTH_PATH, PromotedConfigTree, WORKER_HEALTH_HOSTNAME,
     gateway_project_sites_match, promote_validated_config_tree, read_active_fragment,
     read_active_root, render_gateway_config, render_gateway_project_config,
-    render_php_worker_config, render_php_worker_project_config, worker_health_response,
+    render_php_worker_config, render_worker_site, worker_health_response,
     worker_project_sites_match,
 };
 use crate::jobs::{ForegroundJobProgress, JobSuccess};
@@ -781,8 +781,14 @@ async fn reconcile_planned_worker(
             (spec, ProjectFragments::new())
         }
     };
-    let desired = desired_worker_config(paths, worker, preserved_fragments, moved_fragments)
-        .map_err(record_error)?;
+    let desired = desired_worker_config(
+        paths,
+        worker,
+        preserved_fragments,
+        moved_fragments,
+        spec.private_environment.contains_key("PV_SPX_EXTENSION"),
+    )
+    .map_err(record_error)?;
     resources::ensure_php_track_defaults(paths, &worker.php_track)
         .map_err(|error| record_error(error.into()))?;
     reconcile_runtime(
@@ -1757,6 +1763,67 @@ fn append_persisted_runtime_project(
     )
 }
 
+/// During a track change, two workers may temporarily contain the same
+/// site. Only arm a rule after the Gateway and the sole worker agree.
+pub(crate) fn profile_worker(
+    paths: &PvPaths,
+    database: &Database,
+    project: &ProjectRecord,
+    worker: &str,
+    release: &Utf8Path,
+) -> Result<u32> {
+    let unavailable = || {
+        DaemonError::Profile("the PHP route is not ready for profiling. Check `pv status` and retry when the Project is served".into())
+    };
+    // A promoted tree can outlive a failed reload. The files alone cannot
+    // prove which Project a running worker has actually stopped serving.
+    let applied = |metadata: &Utf8Path, root: &Utf8Path, directory: &Utf8Path| -> Result<_> {
+        let runtime = supervisor::adopt_recorded(paths, metadata)?
+            .filter(|runtime| runtime.has_applied_desired_config())
+            .ok_or_else(unavailable)?;
+        let fingerprint = runtime
+            .applied_config_fingerprint()
+            .ok_or_else(unavailable)?;
+        let config = verified_runtime_config_snapshot(root, directory, fingerprint)?
+            .ok_or_else(unavailable)?;
+        Ok((runtime, config.fragments))
+    };
+    let filename = project_config_file_name(&project.id);
+    let (_, sites) = applied(
+        &paths.gateway_runtime_metadata(),
+        &paths.gateway_root_config(),
+        &paths.gateway_projects_config_dir(),
+    )?;
+    let fragment = sites.get(&filename).ok_or_else(unavailable)?;
+    let upstream = saved_project_upstream(paths, database, project, &filename, fragment)?;
+    if !matches!(upstream, Some(GatewayUpstream::Php(key)) if key == worker) {
+        return Err(unavailable());
+    }
+
+    let mut pid = None;
+    for key in runtime_worker_tracks(paths)? {
+        let metadata = paths.worker_runtime_metadata(&key);
+        if key != worker && !supervisor::subject_runtime_is_live(paths, &metadata)? {
+            // A monitor can exit before the worker it supervised.
+            let subject = supervisor::monitor_subject(paths, &metadata)?;
+            supervisor::require_no_unmonitored_runtime(paths, &metadata, &subject)?;
+            continue;
+        }
+        let (runtime, projects) = applied(
+            &metadata,
+            &paths.worker_root_config(&key),
+            &paths.worker_projects_config_dir(&key),
+        )?;
+        if projects.contains_key(&filename) {
+            if key != worker || !runtime.uses_current_artifact(release) {
+                return Err(unavailable());
+            }
+            pid = Some(runtime.pid());
+        }
+    }
+    pid.ok_or_else(unavailable)
+}
+
 fn saved_project_upstream(
     paths: &PvPaths,
     database: &Database,
@@ -1909,6 +1976,7 @@ fn desired_worker_config(
     worker: &PhpWorkerRuntimePlan,
     preserved_fragments: Option<&ProjectFragments>,
     moved_fragments: ProjectFragments,
+    profiling: bool,
 ) -> Result<DesiredRuntimeConfigTree> {
     let active_dir = paths.worker_projects_config_dir(&worker.runtime_key);
     let mut fragments = ProjectFragments::new();
@@ -1916,10 +1984,12 @@ fn desired_worker_config(
     for project in &worker.projects {
         let file_name = project_config_file_name(&project.id);
         let content = if project.render_config {
-            Some(render_php_worker_project_config(
+            Some(render_worker_site(
                 &project.primary_hostname,
                 &project.root,
                 worker.port,
+                profiling.then_some(&project.id),
+                Some(paths),
             )?)
         } else {
             preserved_fragment(&active_dir, &file_name, preserved_fragments, "PHP worker")?
@@ -2927,6 +2997,34 @@ fn frankenphp_worker_environment(
         &modules,
     )?);
 
+    let extension = artifact_root.join(resources::php_extensions::SPX_EXTENSION_PATH);
+    if fs::path_is_file(&extension)? {
+        // This overlay must never reach the ordinary php/composer shims.
+        // Environment expansion keeps paths out of the ini grammar.
+        let directory = paths.config().join("php-runtimes/spx/conf.d");
+        let ini = directory.join("90-pv-profile.ini");
+        let contents = "extension=\"${PV_SPX_EXTENSION}\"\nspx.data_dir=\"${PV_SPX_DIRECTORY}\"\n";
+        if !fs::sensitive_file_matches(&ini, contents) {
+            fs::write_sensitive_file(&ini, contents)?;
+        }
+        let scan = environment
+            .get_mut("PHP_INI_SCAN_DIR")
+            .expect("PHP always has a scan directory");
+        scan.push(':');
+        scan.push_str(directory.as_str());
+        environment.insert("PV_SPX_EXTENSION".into(), extension.into_string());
+        environment.insert("PV_SPX_DIRECTORY".into(), paths.profiles().into_string());
+        // Never inherit activation variables from the login environment.
+        for key in [
+            "PV_SPX_ID",
+            "PV_SPX_INDEX",
+            "PV_SPX_METRICS",
+            "PV_SPX_BUILTINS",
+        ] {
+            environment.insert(key.into(), String::new());
+        }
+    }
+
     Ok(environment)
 }
 
@@ -3059,6 +3157,7 @@ mod tests {
                 desired.to_owned(),
             )])),
             BTreeMap::from([("moved.Caddyfile".to_owned(), previous.to_owned())]),
+            false,
         )?
         .fragments;
         assert_debug_snapshot!([

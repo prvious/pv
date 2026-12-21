@@ -75,6 +75,10 @@ pub(crate) async fn serve(
         runtime_catalog,
     };
     let paths = &jobs.queue.paths;
+    // A restarted daemon can reattach to a recording in a surviving worker.
+    if let Err(error) = crate::profile::resume(paths, &mut connections) {
+        structured_log::profile_tracking_failed(paths, "startup", &error.to_string());
+    }
     let (background_shutdown, startup_shutdown_receiver) = watch::channel(false);
     let mut startup_task = Some(tokio::spawn(
         jobs.clone()
@@ -414,6 +418,33 @@ impl ServerJobs {
 
         let response = match request.command {
             DaemonCommand::Health => DaemonResponse::ok("daemon healthy"),
+            DaemonCommand::Profile { project_id, action } => {
+                let mut observer = None;
+                let paths = &self.queue.paths;
+                let result =
+                    crate::profile::handle(&self.queue, &project_id, action, &mut observer).await;
+                let admission_failed = result.is_err();
+                let response = match result {
+                    Ok(status) => {
+                        let mut response = DaemonResponse::ok("recording status");
+                        response.profile = Some(status);
+                        response
+                    }
+                    Err(error) => DaemonResponse::error(error.to_string()),
+                };
+                let sent = write_line(&mut transport, &response).await;
+                drop(transport);
+                if let Some(recording) = observer {
+                    crate::profile::observe(
+                        paths.clone(),
+                        recording,
+                        admission_failed || sent.is_err(),
+                    )
+                    .await?;
+                }
+                sent?;
+                return Ok(());
+            }
             DaemonCommand::RunJob { kind, scope } => {
                 return run_job(
                     &self.gateway_listeners,

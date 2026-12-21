@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use std::num::NonZeroU32;
 
 use crate::shell::Shell;
 
@@ -125,6 +126,21 @@ pub(crate) enum Command {
     #[command(name = "logs", about = "Show PV logs")]
     Logs(LogsArgs),
 
+    #[command(about = "Record PHP requests or profile one command with -- php …")]
+    Profile(ProfileArgs),
+
+    #[command(
+        name = "profile:stop",
+        about = "Stop a web recording in the current Project"
+    )]
+    ProfileStop(ProfileStopArgs),
+
+    #[command(
+        name = "profile:show",
+        about = "Browse profiling history or inspect a recording"
+    )]
+    ProfileShow(ProfileShowArgs),
+
     #[command(name = "doctor", about = "Run read-only PV diagnostics")]
     Doctor(DoctorArgs),
 
@@ -186,6 +202,46 @@ pub(crate) enum Command {
     Postgres(Postgres),
     #[command(flatten)]
     Pg(Pg),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct ProfileArgs {
+    #[arg(long, value_name = "N", help = "Stop after N matching PHP requests")]
+    pub next: Option<NonZeroU32>,
+    #[arg(
+        long,
+        value_name = "METHOD /path",
+        help = "Match the original method and path, ignoring the query"
+    )]
+    pub route: Option<String>,
+    #[arg(long, value_parser = ["default", "all"], default_value = "default", help = "Collect wall time and memory, or every supported metric")]
+    pub metrics: String,
+    #[arg(long, help = "Return the recording ID as JSON when ready")]
+    pub json: bool,
+    #[arg(last = true, num_args = 1.., value_name = "php …", conflicts_with_all = ["next", "route", "json"], help = "Profile one PHP command, preserving its output and exit status")]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct ProfileStopArgs {
+    #[arg(help = "Recording ID (defaults to the active web recording)")]
+    pub id: Option<String>,
+    #[arg(long, help = "Print the recording status as JSON")]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct ProfileShowArgs {
+    #[arg(help = "Recording ID (defaults to the Project history)")]
+    pub id: Option<String>,
+    #[arg(
+        long,
+        requires = "id",
+        help = "Wait until the recording and its pending requests finish"
+    )]
+    pub wait: bool,
+    #[arg(long, help = "Print history or function analysis as JSON")]
+    pub json: bool,
 }
 
 #[derive(Debug, clap::Args)]

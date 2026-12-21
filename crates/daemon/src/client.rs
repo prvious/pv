@@ -9,7 +9,7 @@ use tokio::io::AsyncRead;
 use crate::{DaemonError, Result, ipc};
 use protocol::{
     DaemonCommand, DaemonRequest, DaemonResponse, ManagedResourceUpdateCheck, PROTOCOL_VERSION,
-    ResponseStatus, write_line,
+    ProfileAction, ProfileStatus, ResponseStatus, write_line,
 };
 
 const DAEMON_CONNECT_TIMEOUT: Limit = Limit::new("daemon connect", Duration::from_secs(3));
@@ -113,6 +113,21 @@ pub async fn health(paths: &PvPaths) -> Result<()> {
     request(paths, DaemonCommand::Health, ProtocolCheck::Current)
         .await
         .map(drop)
+}
+
+pub(crate) async fn profile(
+    paths: &PvPaths,
+    project_id: &str,
+    action: ProfileAction,
+) -> Result<ProfileStatus> {
+    let command = DaemonCommand::Profile {
+        project_id: project_id.to_string(),
+        action,
+    };
+    let (response, _) = request(paths, command, ProtocolCheck::Current).await?;
+    response
+        .profile
+        .ok_or_else(|| DaemonError::unexpected("missing recording status"))
 }
 
 async fn request(

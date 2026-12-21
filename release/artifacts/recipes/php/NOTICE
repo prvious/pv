@@ -13,6 +13,16 @@ This product includes PHP software, freely available from
 FrankenPHP is built from the php/frankenphp project:
 https://github.com/php/frankenphp
 
+Both artifacts include the separately loaded PHP-SPX extension
+Copyright (C) 2017-2025 Sylvain Lassaut. Licensed under the GNU General
+Public License version 3 or later. On 2026-12-21 PV modified shared linking,
+HTTP activation, thread isolation, timing, memory accounting and report output.
+The license, upstream archive and PV patch are in share/pv/php-spx/. Extract
+the archive and run patch -p1 in its top-level directory with spx.patch on
+standard input.
+The build recipe and local Caddy module are in release/artifacts/recipes/php/
+at the PV revision recorded below.
+
 The optional RAR extension is built from the static-php/php-rar project:
 https://github.com/static-php/php-rar
 RAR extension credits: Antony Dovgal and Gustavo Lopes.

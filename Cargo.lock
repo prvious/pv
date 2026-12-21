@@ -972,6 +972,7 @@ dependencies = [
  "config",
  "console",
  "daemon",
+ "flate2",
  "fs-err",
  "home",
  "indicatif",
@@ -988,6 +989,7 @@ dependencies = [
  "state",
  "textwrap",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-util",
 ]

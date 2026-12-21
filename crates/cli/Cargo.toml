@@ -18,6 +18,7 @@ comfy-table = { workspace = true }
 console = { workspace = true }
 config = { path = "../config" }
 daemon = { path = "../daemon" }
+flate2 = { workspace = true }
 home = { workspace = true }
 indicatif = { workspace = true }
 notify = { workspace = true }
@@ -31,6 +32,7 @@ sha2 = { workspace = true }
 state = { path = "../state" }
 textwrap = { workspace = true }
 thiserror = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 

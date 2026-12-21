@@ -1,10 +1,11 @@
 ---
 source: crates/pv-release/tests/it/smoke.rs
-expression: "run.curl_log.replace(&run.out_dir, \"<out>\")"
+expression: "run.fixture.build_log(\"CURL\")?"
 ---
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-macos-aarch64.tar.gz][-o][<out>/work/php-pair-8.4-darwin-arm64/spc-macos-aarch64.tar.gz]
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php.tar.gz][-o][<out>/sources/php-8.4.20-source.tar.gz]
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/frankenphp.tar.gz][-o][<out>/sources/frankenphp-8.4.20-frankenphp1.12.3-pv1-source.tar.gz]
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php-spx.tar.gz][-o][<out>/sources/php-spx-0.0.0-source.tar.gz]
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php-rar.tar.gz][-o][<out>/sources/php-rar-0123456789abcdef0123456789abcdef01234567-source.tar.gz]
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://github.com/caddyserver/xcaddy/releases/download/v0.0.0/xcaddy_0.0.0_mac_arm64.tar.gz][-o][<out>/work/php-pair-8.4-darwin-arm64/xcaddy_0.0.0_mac_arm64.tar.gz]
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/tiff-4.7.2.tar.xz][-o][<out>/work/php-pair-8.4-darwin-arm64/tiff-4.7.2.tar.xz]

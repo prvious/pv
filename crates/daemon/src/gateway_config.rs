@@ -162,10 +162,67 @@ pub fn render_php_worker_project_config(
     root: &Utf8Path,
     port: u16,
 ) -> Result<String> {
+    render_worker_site(primary_hostname, root, port, None, None)
+}
+
+pub(super) fn render_worker_site(
+    primary_hostname: &str,
+    root: &Utf8Path,
+    port: u16,
+    profile_project: Option<&str>,
+    paths: Option<&PvPaths>,
+) -> Result<String> {
     let sites = worker_sites(primary_hostname, port)?;
+    let mut matchers = String::new();
+    let mut handlers = String::new();
+    // An ancestor of ~/.pv (even the home directory) is a valid document
+    // root. Match the cleaned URL case-insensitively, before PHP or static
+    // routing. Caddy's file_server hide checks case-sensitive disk paths.
+    let root = if let Some(paths) = paths {
+        // Use the same path for the check and for Caddy. Cleaning '..'
+        // before following a symlink can select a different directory.
+        let root = fs::canonicalize(root)?;
+        // The profile directory may not exist until the first recording.
+        let directory = fs::canonicalize(paths.root())?.join("profiles");
+        if root.starts_with(&directory) {
+            return Ok(format!(
+                "{sites} {{\n    bind 127.0.0.1\n    respond 404\n}}\n"
+            ));
+        }
+        if let Ok(relative) = directory.strip_prefix(&root) {
+            let exact = quoted_caddyfile_token(&format!("/{relative}"))?;
+            let children = quoted_caddyfile_token(&format!("/{relative}/*"))?;
+            matchers.push_str(&format!("    @profile_storage path {exact} {children}\n"));
+            handlers.push_str("        respond @profile_storage 404\n");
+        }
+        root
+    } else {
+        root.to_owned()
+    };
+
+    // Keep FrankenPHP's own PHP/static-file routing. The matcher reserves
+    // a slot only when the PHP handler actually expands its placeholders.
+    if let Some(project) = profile_project {
+        let project = quoted_caddyfile_token(project)?;
+        matchers.push_str(&format!("    @capture pv_profile {project}\n"));
+        handlers.push_str(
+            r#"        php_server @capture {
+            env PV_SPX_ID {pv.profile.id}
+            env PV_SPX_INDEX {pv.profile.index}
+            env PV_SPX_METRICS {pv.profile.metrics}
+            env PV_SPX_BUILTINS {pv.profile.builtins}
+        }
+"#,
+        );
+    }
+    let handlers = if handlers.is_empty() {
+        "    php_server".to_owned()
+    } else {
+        format!("{matchers}    route {{\n{handlers}        php_server\n    }}")
+    };
     let root = quoted_caddyfile_token(root.as_str())?;
     Ok(format!(
-        "{sites} {{\n    bind 127.0.0.1\n    root * {root}\n    php_server\n    file_server\n}}\n"
+        "{sites} {{\n    bind 127.0.0.1\n    root * {root}\n{handlers}\n    file_server\n}}\n"
     ))
 }
 

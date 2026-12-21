@@ -1,0 +1,1216 @@
+diff --git a/config.m4 b/config.m4
+index adbc548..e3c467c 100644
+--- a/config.m4
++++ b/config.m4
+@@ -59,5 +59,9 @@ if test "$PHP_SPX" = "yes"; then
+     if test "$PHP_ZLIB_DIR" != "no" && test "$PHP_ZLIB_DIR" != "yes"; then
+         AC_MSG_RESULT([$PHP_ZLIB_DIR])
++        dnl StaticPHP exports SPX_SHARED_LIBADD with -lphp, embedding a second
++        dnl PHP runtime and exhausting static TLS on Linux. Use the host SAPI.
++        SPX_SHARED_LIBADD="-lm"
+         PHP_ADD_LIBRARY_WITH_PATH(z, $PHP_ZLIB_DIR/$PHP_LIBDIR, SPX_SHARED_LIBADD)
++        PHP_SUBST([SPX_SHARED_LIBADD])
+         PHP_ADD_INCLUDE($PHP_ZLIB_INCDIR)
+     else
+diff --git a/src/php_spx.c b/src/php_spx.c
+index 2031afd..c714718 100644
+--- a/src/php_spx.c
++++ b/src/php_spx.c
+@@ -18,8 +18,9 @@
+
+ #include <stdio.h>
++#include <pthread.h>
+
+-#if ! defined(ZTS) && ! defined(_WIN32)
+-#   define USE_SIGNAL
+-#endif
++/* Preserve PHP's signal disposition. SPX's CLI handler converts SIGTERM
++ * and SIGINT to normal exits, which changes what the parent observes. */
++#undef USE_SIGNAL
+
+ #ifdef USE_SIGNAL
+@@ -71,4 +72,5 @@ static SPX_THREAD_TLS struct {
+ #endif
+
++        const char * failure;
+         char full_report_key[512];
+         spx_profiler_reporter_t * reporter;
+@@ -173,6 +175,4 @@ static PHP_FUNCTION(spx_profiler_stop);
+ static PHP_FUNCTION(spx_profiler_full_report_set_custom_metadata_str);
+
+-static int check_access(void);
+-
+ static void profiling_handler_init(void);
+ static void profiling_handler_shutdown(void);
+@@ -250,6 +250,17 @@ ZEND_GET_MODULE(spx)
+ #endif
+
++static void profiling_after_fork(void)
++{
++    if (context.execution_handler == &profiling_handler &&
++        context.config.report == SPX_CONFIG_REPORT_FULL && context.profiling_handler.reporter) {
++        spx_reporter_full_detach_child(context.profiling_handler.reporter);
++        context.profiling_handler.failure = "SPX recording interrupted";
++        spx_php_global_hooks_disable();
++    }
++}
++
+ static PHP_MINIT_FUNCTION(spx)
+ {
++    pthread_atfork(NULL, NULL, profiling_after_fork);
+ #ifdef ZTS
+     spx_php_global_hooks_set();
+@@ -283,31 +294,6 @@ static PHP_RINIT_FUNCTION(spx)
+     if (context.cli_sapi) {
+         spx_config_get(&context.config, context.cli_sapi, SPX_CONFIG_SOURCE_ENV, -1);
+-    } else {
+-        spx_config_get(
+-            &context.config,
+-            context.cli_sapi,
+-            SPX_CONFIG_SOURCE_HTTP_COOKIE,
+-            SPX_CONFIG_SOURCE_HTTP_HEADER,
+-            SPX_CONFIG_SOURCE_HTTP_QUERY_STRING,
+-            -1
+-        );
+-
+-        /*
+-            The access (multi-factor authentication check) is required as long as the client request the
+-            access to the web UI or to profile the current script.
+-        */
+-        const int access_required = context.config.ui_uri || context.config.enabled;
+-
+-        if (!access_required || !check_access()) {
+-            /*
+-                If the access is not required or not granted, we have to read the config again, from the INI source only.
+-            */
+-            spx_config_get(
+-                &context.config,
+-                context.cli_sapi,
+-                SPX_CONFIG_SOURCE_INI,
+-                -1
+-            );
+-        }
++    } else if (!spx_config_get_worker(&context.config)) {
++        return SUCCESS;
+     }
+
+@@ -471,5 +457,7 @@ static PHP_FUNCTION(spx_profiler_full_report_set_custom_metadata_str)
+ #endif
+
+-    if (context.config.report != SPX_CONFIG_REPORT_FULL) {
++    if (context.execution_handler != &profiling_handler ||
++        !context.profiling_handler.reporter ||
++        context.config.report != SPX_CONFIG_REPORT_FULL) {
+         spx_php_log_notice(
+             "spx_profiler_full_report_set_custom_metadata_str(): `full` report required"
+@@ -493,116 +481,4 @@ static PHP_FUNCTION(spx_profiler_full_report_set_custom_metadata_str)
+ }
+
+-static int check_access(void)
+-{
+-    TSRMLS_FETCH();
+-
+-    if (context.cli_sapi) {
+-        /* CLI SAPI -> granted */
+-        return 1;
+-    }
+-
+-    if (!SPX_G(http_enabled)) {
+-        /* HTTP profiling explicitly turned off -> not granted */
+-
+-        return 0;
+-    }
+-
+-    if (!SPX_G(http_ip_var) || SPX_G(http_ip_var)[0] == 0) {
+-        /* empty client ip server var name -> not granted */
+-        spx_php_log_notice("access not granted: http_ip_var is empty");
+-
+-        return 0;
+-    }
+-
+-    if (0 != strcmp(SPX_G(http_ip_var), "REMOTE_ADDR")) {
+-        if (!SPX_G(http_trusted_proxies) || SPX_G(http_trusted_proxies)[0] == 0) {
+-            /* empty client ip server var name -> not granted */
+-            spx_php_log_notice("access not granted: http_trusted_proxies is empty");
+-
+-            return 0;
+-        }
+-
+-        const char * proxy_ip_str = spx_php_global_array_get("_SERVER", "REMOTE_ADDR");
+-        int found = 0;
+-
+-        SPX_UTILS_TOKENIZE_STRING(SPX_G(http_trusted_proxies), ',', trusted_proxy_ip_str, 64, {
+-            if (spx_utils_ip_match(proxy_ip_str, trusted_proxy_ip_str)) {
+-                found = 1;
+-            }
+-        });
+-
+-        if (!found) {
+-            /* empty client ip server var name -> not granted */
+-            spx_php_log_notice("access not granted: '%s' is not a trusted proxy", proxy_ip_str);
+-
+-            return 0;
+-        }
+-    }
+-
+-    const char * ip_str = spx_php_global_array_get("_SERVER", SPX_G(http_ip_var));
+-    if (!ip_str || ip_str[0] == 0) {
+-        /* empty client ip -> not granted */
+-        spx_php_log_notice(
+-            "access not granted: $_SERVER[\"%s\"] is empty",
+-            SPX_G(http_ip_var)
+-        );
+-
+-        return 0;
+-    }
+-
+-    const char * authorized_ips_str = SPX_G(http_ip_whitelist);
+-
+-    if (!authorized_ips_str || authorized_ips_str[0] == 0) {
+-        /* empty ip white list -> not granted */
+-        spx_php_log_notice("access not granted: IP white list is empty");
+-
+-        return 0;
+-    }
+-
+-    int ip_authorized = 0;
+-    SPX_UTILS_TOKENIZE_STRING(authorized_ips_str, ',', authorized_ip_str, 64, {
+-        if (spx_utils_ip_match(ip_str, authorized_ip_str)) {
+-            ip_authorized = 1;
+-        }
+-    });
+-
+-    if (! ip_authorized) {
+-        /* ip not in whitelist -> not granted */
+-        spx_php_log_notice(
+-            "access not granted: \"%s\" IP is not in white list",
+-            ip_str
+-        );
+-
+-        return 0;
+-    }
+-
+-    if (!SPX_G(http_key) || SPX_G(http_key)[0] == 0) {
+-        /* empty spx.http_key (server config) -> not granted */
+-        spx_php_log_notice("access not granted: http_key is empty");
+-
+-        return 0;
+-    }
+-
+-    if (!context.config.key || context.config.key[0] == 0) {
+-        /* empty SPX_KEY (client config) -> not granted */
+-        spx_php_log_notice("access not granted: client key is empty");
+-
+-        return 0;
+-    }
+-
+-    if (0 != strcmp(SPX_G(http_key), context.config.key)) {
+-        /* server / client key mismatch -> not granted */
+-        spx_php_log_notice(
+-            "access not granted: server & client (\"%s\") key mismatch",
+-            context.config.key
+-        );
+-
+-        return 0;
+-    }
+-
+-    /* no matching ip in white list -> not granted */
+-    return 1;
+-}
+-
+ static void profiling_handler_init(void)
+ {
+@@ -615,6 +491,5 @@ static void profiling_handler_init(void)
+ #endif
+
+-    profiling_handler_ex_set_context();
+-
++    context.profiling_handler.failure = NULL;
+     context.profiling_handler.full_report_key[0] = 0;
+     context.profiling_handler.reporter = NULL;
+@@ -622,4 +497,5 @@ static void profiling_handler_init(void)
+     context.profiling_handler.depth = 0;
+     context.profiling_handler.span_depth = 0;
++    profiling_handler_ex_set_context();
+
+     if (context.config.auto_start) {
+@@ -639,14 +515,19 @@ static void profiling_handler_start(void)
+     TSRMLS_FETCH();
+
+-    if (context.profiling_handler.profiler) {
++    if (context.profiling_handler.profiler || context.profiling_handler.failure) {
+         return;
+     }
+
+     context.profiling_handler.full_report_key[0] = 0;
++    /* A later CLI -d spx.data_dir must not redirect PV's report. */
++    const char * directory = context.cli_sapi ? getenv("PV_SPX_DIRECTORY") : NULL;
+
+     switch (context.config.report) {
+         default:
+         case SPX_CONFIG_REPORT_FULL:
+-            context.profiling_handler.reporter = spx_reporter_full_create(SPX_G(data_dir));
++            context.profiling_handler.reporter = spx_reporter_full_create(
++                directory && *directory ? directory : SPX_G(data_dir),
++                context.config.pv_id, context.config.pv_index
++            );
+             if (context.profiling_handler.reporter) {
+                 snprintf(
+@@ -711,4 +592,6 @@ static void profiling_handler_start(void)
+
+ error:
++    context.profiling_handler.failure = "SPX recording interrupted";
++    spx_php_global_hooks_disable();
+     profiling_handler_stop();
+ }
+@@ -718,6 +601,14 @@ static void profiling_handler_stop(void)
+     spx_php_execution_finalize();
+
+-    if (context.profiling_handler.profiler) {
++    if (context.profiling_handler.failure) {
++        context.profiling_handler.full_report_key[0] = 0;
++        if (context.profiling_handler.reporter && context.config.report == SPX_CONFIG_REPORT_FULL) {
++            spx_reporter_full_error(context.profiling_handler.reporter, context.profiling_handler.failure);
++        }
++    } else if (context.profiling_handler.profiler) {
+         context.profiling_handler.profiler->finalize(context.profiling_handler.profiler);
++    }
++
++    if (context.profiling_handler.profiler) {
+         context.profiling_handler.profiler->destroy(context.profiling_handler.profiler);
+         context.profiling_handler.profiler = NULL;
+@@ -736,5 +627,8 @@ static void profiling_handler_ex_set_context(void)
+ #endif
+
+-    spx_php_execution_init();
++    spx_php_execution_init(
++        context.config.enabled_metrics[SPX_METRIC_ZE_MEMORY_ALLOC_BYTES] ||
++        context.config.enabled_metrics[SPX_METRIC_ZE_MEMORY_FREE_BYTES]
++    );
+
+     spx_php_execution_hook(
+@@ -789,6 +683,10 @@ static void profiling_handler_ex_hook_before(void)
+     */
+
+-    if (context.profiling_handler.depth == STACK_CAPACITY) {
+-        spx_utils_die("STACK_CAPACITY exceeded");
++    /* Stop only this capture. Existing Zend frames can still run after hooks
++     * while unwinding, so leave the recorder alive until request shutdown. */
++    if (context.profiling_handler.depth >= STACK_CAPACITY) {
++        context.profiling_handler.failure = "SPX call depth exceeded";
++        spx_php_global_hooks_disable();
++        return;
+     }
+
+@@ -820,4 +718,7 @@ static void profiling_handler_ex_hook_before(void)
+ static void profiling_handler_ex_hook_after(void)
+ {
++    if (context.profiling_handler.failure || !context.profiling_handler.depth) {
++        return;
++    }
+     context.profiling_handler.depth--;
+
+@@ -901,5 +802,5 @@ static void http_ui_handler_init(void)
+ #endif
+
+-    spx_php_execution_init();
++    spx_php_execution_init(0);
+     spx_php_execution_disable();
+ }
+diff --git a/src/spx_config.c b/src/spx_config.c
+index ddf596a..e897068 100644
+--- a/src/spx_config.c
++++ b/src/spx_config.c
+@@ -25,4 +25,5 @@
+ #include "spx_config.h"
+ #include "spx_php.h"
++#include "main/SAPI.h"
+ #include "spx_utils.h"
+
+@@ -119,6 +120,39 @@ void spx_config_get(spx_config_t * config, int cli, ...)
+ }
+
++/* FrankenPHP prepares Caddy's env before RINIT, independently of PHP's
++ * variables_order. No HTTP_* headers, cookies, query string or spx.http_*. */
++int spx_config_get_worker(spx_config_t * config)
++{
++    if (strcmp(sapi_module.name, "frankenphp") != 0 || !sapi_module.getenv) {
++        return 0;
++    }
++    const char * id = sapi_module.getenv(ZEND_STRL("PV_SPX_ID"));
++    if (!id || strlen(id) != 32 || strspn(id, "0123456789abcdef") != 32) {
++        return 0;
++    }
++
++    const char * index = sapi_module.getenv(ZEND_STRL("PV_SPX_INDEX"));
++    if (!index || !*index || *index == '0' || strlen(index) > 20 ||
++        index[strspn(index, "0123456789")] != 0) {
++        return 0;
++    }
++
++    init_config(config, 0);
++    config->pv_id = id;
++    config->pv_index = index;
++    config->enabled = 1;
++    const char * builtins = sapi_module.getenv(ZEND_STRL("PV_SPX_BUILTINS"));
++    config->builtins = builtins && strcmp(builtins, "1") == 0;
++    source_data_t data = {0};
++    data.metrics_str = sapi_module.getenv(ZEND_STRL("PV_SPX_METRICS"));
++    source_data_to_config(&data, config);
++    fix_config(config, 0);
++    return 1;
++}
++
+ static void init_config(spx_config_t * config, int cli)
+ {
++    config->pv_id = NULL;
++    config->pv_index = NULL;
+     config->enabled = 0;
+     config->key = NULL;
+diff --git a/src/spx_config.h b/src/spx_config.h
+index 721a323..642d9db 100644
+--- a/src/spx_config.h
++++ b/src/spx_config.h
+@@ -30,4 +30,6 @@ typedef enum {
+
+ typedef struct {
++    const char * pv_id;
++    const char * pv_index;
+     int enabled;
+     const char * key;
+@@ -63,4 +65,5 @@ typedef enum {
+ } spx_config_source_t;
+
++int spx_config_get_worker(spx_config_t * config);
+ void spx_config_get(spx_config_t * config, int cli, ...);
+
+diff --git a/src/spx_metric.c b/src/spx_metric.c
+index 692091c..349b26b 100644
+--- a/src/spx_metric.c
++++ b/src/spx_metric.c
+@@ -271,25 +271,8 @@ void spx_metric_collector_collect(spx_metric_collector_t * collector, double * v
+ {
+     double current_values[SPX_METRIC_COUNT];
++    double wall_diff = 0;
+
+     collect_raw_values(collector->enabled_metrics, current_values);
+
+-    /*
+-     *  This branch is required to fix cpu / wall time inconsistency (cpu > wall time within a single thread).
+-     */
+-    if (
+-        collector->enabled_metrics[SPX_METRIC_WALL_TIME] &&
+-        collector->enabled_metrics[SPX_METRIC_CPU_TIME]
+-    ) {
+-        const double ct_surplus =
+-            (current_values[SPX_METRIC_CPU_TIME] - collector->last_values[SPX_METRIC_CPU_TIME])
+-            - (current_values[SPX_METRIC_WALL_TIME] - collector->last_values[SPX_METRIC_WALL_TIME])
+-        ;
+-
+-        if (ct_surplus > 0) {
+-            collector->ref_values[SPX_METRIC_CPU_TIME] += ct_surplus;
+-            collector->ref_values[SPX_METRIC_IDLE_TIME] -= ct_surplus;
+-        }
+-    }
+-
+     SPX_METRIC_FOREACH(i, {
+         if (!collector->enabled_metrics[i]) {
+@@ -304,4 +287,17 @@ void spx_metric_collector_collect(spx_metric_collector_t * collector, double * v
+         }
+
++        /* Enum order visits wall before CPU. Subtract overhead from both
++         * increments before capping CPU at wall, or CPU can go backwards. */
++        if (i == SPX_METRIC_CPU_TIME && collector->enabled_metrics[SPX_METRIC_WALL_TIME]) {
++            const double cpu = current_values[i] - collector->last_values[i] - collector->current_fixed_noise[i];
++            const double extra = cpu - wall_diff;
++            if (extra > 0) {
++                collector->current_fixed_noise[i] += extra;
++            }
++        }
++        if (i == SPX_METRIC_WALL_TIME) {
++            wall_diff = current_values[i] - collector->last_values[i] - collector->current_fixed_noise[i];
++        }
++
+         collector->ref_values[i] += collector->current_fixed_noise[i];
+         collector->current_fixed_noise[i] = 0;
+@@ -310,4 +306,11 @@ void spx_metric_collector_collect(spx_metric_collector_t * collector, double * v
+         values[i] = collector->last_values[i] - collector->ref_values[i];
+     });
++
++    /* Compute the reported idle total from the corrected totals. */
++    if (collector->enabled_metrics[SPX_METRIC_IDLE_TIME] &&
++        collector->enabled_metrics[SPX_METRIC_WALL_TIME] &&
++        collector->enabled_metrics[SPX_METRIC_CPU_TIME]) {
++        values[SPX_METRIC_IDLE_TIME] = values[SPX_METRIC_WALL_TIME] - values[SPX_METRIC_CPU_TIME];
++    }
+ }
+
+diff --git a/src/spx_output_stream.c b/src/spx_output_stream.c
+index c184b28..d2882ec 100644
+--- a/src/spx_output_stream.c
++++ b/src/spx_output_stream.c
+@@ -23,4 +23,5 @@
+
+ #include <stdio.h>
++#include <unistd.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -34,5 +35,5 @@ typedef struct {
+     void * (*open)     (const char * file_name);
+     void * (*dopen)    (int fileno);
+-    void   (*close)    (void * file);
++    int    (*close)    (void * file);
+     void   (*flush)    (void * file);
+     int    (*print)    (void * file, const char * str);
+@@ -44,9 +45,10 @@ struct spx_output_stream_t {
+     void * file;
+     int owned;
++    int failed;
+ };
+
+ static void * stdio_file_handler_open(const char * file_name);
+ static void * stdio_file_handler_dopen(int fileno);
+-static void stdio_file_handler_close(void * file);
++static int stdio_file_handler_close(void * file);
+ static void stdio_file_handler_flush(void * file);
+ static int stdio_file_handler_print(void * file, const char * str);
+@@ -55,5 +57,5 @@ static int stdio_file_handler_vprintf(void * file, const char * fmt, va_list ap)
+ static void * gz_file_handler_open(const char * file_name);
+ static void * gz_file_handler_dopen(int fileno);
+-static void gz_file_handler_close(void * file);
++static int gz_file_handler_close(void * file);
+ static void gz_file_handler_flush(void * file);
+ static int gz_file_handler_print(void * file, const char * str);
+@@ -96,4 +98,5 @@ static spx_output_stream_t * create_output_stream(const file_handler_t * file_ha
+     output->file = file;
+     output->owned = owned;
++    output->failed = 0;
+
+     return output;
+@@ -107,4 +110,17 @@ spx_output_stream_t * spx_output_stream_open(const char * file_name, int compres
+ }
+
++spx_output_stream_t * spx_output_stream_open_report(int fd)
++{
++    if (fd < 0) {
++        return NULL;
++    }
++    gzFile file = gzdopen(fd, "w1");
++    if (!file) {
++        close(fd);
++        return NULL;
++    }
++    return create_output_stream(&gz_file_handler, file, 1);
++}
++
+ spx_output_stream_t * spx_output_stream_dopen(int fileno, int compressed)
+ {
+@@ -114,18 +130,25 @@ spx_output_stream_t * spx_output_stream_dopen(int fileno, int compressed)
+ }
+
+-void spx_output_stream_close(spx_output_stream_t * output)
++int spx_output_stream_close(spx_output_stream_t * output)
+ {
++    int status = 0;
+     if (output->owned) {
+-        output->file_handler->close(output->file);
++        status = output->file_handler->close(output->file);
+     } else {
+         output->file_handler->flush(output->file);
+     }
+
++    if (output->failed) {
++        status = -1;
++    }
+     free(output);
++    return status;
+ }
+
+ void spx_output_stream_print(spx_output_stream_t * output, const char * str)
+ {
+-    output->file_handler->print(output->file, str);
++    if (output->file_handler->print(output->file, str) < 0) {
++        output->failed = 1;
++    }
+ }
+
+@@ -134,5 +157,7 @@ void spx_output_stream_printf(spx_output_stream_t * output, const char * format,
+     va_list argp;
+     va_start(argp, format);
+-    output->file_handler->vprintf(output->file, format, argp);
++    if (output->file_handler->vprintf(output->file, format, argp) < 0) {
++        output->failed = 1;
++    }
+     va_end(argp);
+ }
+@@ -153,7 +178,7 @@ static void * stdio_file_handler_dopen(int fileno)
+ }
+
+-static void stdio_file_handler_close(void * file)
++static int stdio_file_handler_close(void * file)
+ {
+-    fclose(file);
++    return fclose(file);
+ }
+
+@@ -183,7 +208,7 @@ static void * gz_file_handler_dopen(int fileno)
+ }
+
+-static void gz_file_handler_close(void * file)
++static int gz_file_handler_close(void * file)
+ {
+-    gzclose(file);
++    return gzclose(file);
+ }
+
+diff --git a/src/spx_output_stream.h b/src/spx_output_stream.h
+index 4636337..9001b60 100644
+--- a/src/spx_output_stream.h
++++ b/src/spx_output_stream.h
+@@ -23,7 +23,8 @@ typedef struct spx_output_stream_t spx_output_stream_t;
+
+ spx_output_stream_t * spx_output_stream_open(const char * file_name, int compressed);
++spx_output_stream_t * spx_output_stream_open_report(int fd);
+ spx_output_stream_t * spx_output_stream_dopen(int fileno, int compressed);
+
+-void spx_output_stream_close(spx_output_stream_t * output);
++int spx_output_stream_close(spx_output_stream_t * output);
+
+ void spx_output_stream_print(spx_output_stream_t * output, const char * str);
+diff --git a/src/spx_php.c b/src/spx_php.c
+index 442e34d..8900ff8 100644
+--- a/src/spx_php.c
++++ b/src/spx_php.c
+@@ -672,5 +672,5 @@ void spx_php_execution_finalize(void)
+ }
+
+-void spx_php_execution_init(void)
++void spx_php_execution_init(int collect_memory_bytes)
+ {
+     reset_context();
+@@ -679,8 +679,5 @@ void spx_php_execution_init(void)
+     zend_mm_heap * ze_mm_heap = zend_mm_get_heap();
+
+-    /*
+-     * FIXME document why we need ze_mm_custom_block_size instead of ze_mm_block_size
+-     * when there is no previous MM custom handler.
+-     */
++    /* Never pass a custom allocator's pointers to Zend's block inspector. */
+     ze_tls_hooked_func.block_size = ze_mm_custom_block_size;
+
+@@ -700,5 +697,7 @@ void spx_php_execution_init(void)
+         ze_tls_hooked_func.free = ze_mm_free;
+         ze_tls_hooked_func.realloc = ze_mm_realloc;
+-        ze_tls_hooked_func.block_size = ze_mm_block_size;
++        if (collect_memory_bytes) {
++            ze_tls_hooked_func.block_size = ze_mm_block_size;
++        }
+     }
+
+@@ -736,18 +735,5 @@ void spx_php_execution_shutdown(void)
+             );
+         } else {
+-            /*
+-             *  This ugly hack, breaking strict aliasing rule and zend_mm_heap ADT
+-             *  encapsulation, is the only way to restore internal state of heap
+-             *  (prior to spx_php_execution_init()).
+-             *  It supposes "use_custom_heap" is an int and the first field of
+-             *  zend_mm_heap type.
+-             *  Setting back original allocator handlers (wrapped in this TU by
+-             *  ze_(*alloc|free) functions) does not work as it causes SIGSEV
+-             *  at module shutdown (in a child of zend_unregister_functions()).
+-             */
+-            *((int *) ze_mm_heap) = 0;
+-            if (!is_zend_mm()) {
+-                spx_utils_die("Zend MM heap corrupted");
+-            }
++            zend_mm_set_custom_handlers(ze_mm_heap, NULL, NULL, NULL);
+         }
+
+@@ -1008,5 +994,12 @@ static void reset_context(void)
+ static size_t ze_mm_block_size(void * ptr)
+ {
+-    return zend_mm_block_size(zend_mm_get_heap(), ptr);
++    /* Only reached for the default Zend heap. PHP 8.3+ returns zero for
++     * custom handlers, including SPX's own hooks. Temporarily restore the
++     * thread's default handlers for the non-allocating block-size query. */
++    zend_mm_heap * heap = zend_mm_get_heap();
++    zend_mm_set_custom_handlers(heap, NULL, NULL, NULL);
++    size_t bytes = zend_mm_block_size(heap, ptr);
++    zend_mm_set_custom_handlers(heap, tls_hook_malloc, tls_hook_free, tls_hook_realloc);
++    return bytes;
+ }
+
+@@ -1065,7 +1058,8 @@ static void * tls_hook_realloc(void * ptr, size_t size)
+             context.alloc_count++;
+             context.alloc_bytes += new_size;
++        } else if (new_size > old_size) {
++            context.alloc_bytes += new_size - old_size;
+         } else {
+-            const int diff = new_size - old_size;
+-            context.alloc_bytes += diff > 0 ? diff : 0;
++            context.free_bytes += old_size - new_size;
+         }
+     } else if (new) {
+diff --git a/src/spx_php.h b/src/spx_php.h
+index 13422ca..343cdd2 100644
+--- a/src/spx_php.h
++++ b/src/spx_php.h
+@@ -75,5 +75,5 @@ void spx_php_global_hooks_unset(void);
+ void spx_php_global_hooks_disable(void);
+
+-void spx_php_execution_init(void);
++void spx_php_execution_init(int collect_memory_bytes);
+ void spx_php_execution_shutdown(void);
+
+diff --git a/src/spx_profiler_tracer.c b/src/spx_profiler_tracer.c
+index 1e67f8b..b6f2138 100644
+--- a/src/spx_profiler_tracer.c
++++ b/src/spx_profiler_tracer.c
+@@ -248,5 +248,7 @@ static void tracing_profiler_call_start(spx_profiler_t * base_profiler, const sp
+
+     if (!frame->func_table_entry) {
+-        goto end;
++        /* A full table or failed allocation would leave an incomplete trace. */
++        profiler->finalized = 1;
++        return;
+     }
+
+@@ -288,5 +290,6 @@ static void tracing_profiler_call_end(spx_profiler_t * base_profiler)
+
+     if (profiler->stack.depth == 0) {
+-        spx_utils_die("Cannot rewind below 0 depth");
++        profiler->finalized = 1;
++        return;
+     }
+
+@@ -379,4 +382,8 @@ static void tracing_profiler_finalize(spx_profiler_t * base_profiler)
+     tracing_profiler_t * profiler = (tracing_profiler_t *) base_profiler;
+
++    if (profiler->finalized || !profiler->called) {
++        return;
++    }
++
+     /*
+      *  Explicit remaining stack frames unwinding
+@@ -402,7 +409,6 @@ static void tracing_profiler_destroy(spx_profiler_t * base_profiler)
+     }
+
+-    func_table_reset(&profiler->func_table);
+-
+     if (profiler->func_table.hmap) {
++        func_table_reset(&profiler->func_table);
+         spx_hmap_destroy(profiler->func_table.hmap);
+     }
+@@ -507,5 +513,5 @@ static spx_profiler_func_table_entry_t * func_table_get_entry(
+
+     if (!hmap_entry) {
+-        spx_utils_die("Function table hash index failure\n");
++        return NULL;
+     }
+
+@@ -515,7 +521,4 @@ static spx_profiler_func_table_entry_t * func_table_get_entry(
+
+     func_table->size++;
+-    if (func_table->size == FUNC_TABLE_CAPACITY) {
+-        fprintf(stderr, "SPX: FUNC_TABLE_CAPACITY (%d) reached\n", FUNC_TABLE_CAPACITY);
+-    }
+
+     const size_t idx = func_table->size - 1;
+@@ -535,5 +538,5 @@ static spx_profiler_func_table_entry_t * func_table_get_entry(
+         || !entry->function.class_name
+     ) {
+-        spx_utils_die("Cannot dup function / class name\n");
++        return NULL;
+     }
+
+diff --git a/src/spx_reporter_full.c b/src/spx_reporter_full.c
+index 3c7ee42..f601fbb 100644
+--- a/src/spx_reporter_full.c
++++ b/src/spx_reporter_full.c
+@@ -23,4 +23,6 @@
+
+ #include <unistd.h>
++#include <fcntl.h>
++#include <sys/file.h>
+ #include <dirent.h>
+ #include <sys/stat.h>
+@@ -32,4 +34,6 @@
+ #include "spx_reporter_full.h"
+ #include "spx_php.h"
++#include "ext/json/php_json.h"
++#include "main/SAPI.h"
+ #include "spx_output_stream.h"
+ #include "spx_str_builder.h"
+@@ -68,4 +72,6 @@ typedef struct {
+     spx_profiler_reporter_t base;
+
++    int trace_fd;
++    int gzip_fd;
+     char metadata_file_name[PATH_MAX];
+     metadata_t * metadata;
+@@ -87,5 +93,5 @@ static void flush_buffer(full_reporter_t * reporter, const int * enabled_metrics
+ static void finalize(full_reporter_t * reporter, const spx_profiler_event_t * event);
+
+-static metadata_t * metadata_create(void);
++static metadata_t * metadata_create(const char * pv_index);
+ static void metadata_destroy(metadata_t * metadata);
+ static int metadata_save(const metadata_t * metadata, const char * file_name);
+@@ -155,5 +161,7 @@ char * spx_reporter_full_build_file_name(
+ }
+
+-spx_profiler_reporter_t * spx_reporter_full_create(const char * data_dir)
++spx_profiler_reporter_t * spx_reporter_full_create(
++    const char * data_dir, const char * pv_id, const char * pv_index
++)
+ {
+     full_reporter_t * reporter = malloc(sizeof(*reporter));
+@@ -165,9 +173,11 @@ spx_profiler_reporter_t * spx_reporter_full_create(const char * data_dir)
+     reporter->base.destroy = full_destroy;
+
++    reporter->trace_fd = -1;
++    reporter->metadata_file_name[0] = 0;
+     reporter->metadata = NULL;
+     reporter->output = NULL;
+     reporter->str_builder = NULL;
+
+-    reporter->metadata = metadata_create();
++    reporter->metadata = metadata_create(pv_index);
+     if (!reporter->metadata) {
+         goto error;
+@@ -175,22 +185,26 @@ spx_profiler_reporter_t * spx_reporter_full_create(const char * data_dir)
+
+     char file_name[PATH_MAX];
+-    snprintf(
+-        file_name,
+-        sizeof(file_name),
+-        "%s/%s.txt.gz",
+-        data_dir,
+-        reporter->metadata->key
+-    );
+-
+-    snprintf(
+-        reporter->metadata_file_name,
+-        sizeof(reporter->metadata_file_name),
+-        "%s/%s.json",
+-        data_dir,
+-        reporter->metadata->key
++    int length = snprintf(
++        file_name, sizeof(file_name), "%s/%s%s%s", data_dir,
++        pv_id ? pv_id : "", pv_id ? "/" : "", reporter->metadata->key
+     );
++    if (length < 0 || (size_t) length + sizeof(".json.tmp") > sizeof(file_name)) {
++        goto error;
++    }
++    memcpy(reporter->metadata_file_name, file_name, length);
++    strcpy(reporter->metadata_file_name + length, ".json");
++    strcpy(file_name + length, ".txt.gz");
+
+-    (void) mkdir(data_dir, 0777);
+-    reporter->output = spx_output_stream_open(file_name, 1);
++    if (!pv_id) {
++        (void) mkdir(data_dir, 0700);
++    }
++    /* Keep the lock until after metadata publication, even if PHP finished
++     * sending the HTTP response early. The gzip stream owns a duplicate. */
++    reporter->trace_fd = open(file_name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
++    if (reporter->trace_fd < 0 || flock(reporter->trace_fd, LOCK_EX | LOCK_NB) != 0) {
++        goto error;
++    }
++    reporter->gzip_fd = fcntl(reporter->trace_fd, F_DUPFD_CLOEXEC, 0);
++    reporter->output = spx_output_stream_open_report(reporter->gzip_fd);
+     if (!reporter->output) {
+         goto error;
+@@ -209,4 +223,5 @@ spx_profiler_reporter_t * spx_reporter_full_create(const char * data_dir)
+
+ error:
++    spx_reporter_full_error(&reporter->base, "SPX trace write failed");
+     spx_profiler_reporter_destroy((spx_profiler_reporter_t *)reporter);
+
+@@ -214,4 +229,51 @@ error:
+ }
+
++/* A fork copies the gzip buffer and both references to the advisory lock.
++ * Detach in the child with async-signal-safe operations only. Redirect the
++ * gzip descriptor so gzclose can free its state later without writing here. */
++void spx_reporter_full_detach_child(spx_profiler_reporter_t * base)
++{
++    full_reporter_t * reporter = (full_reporter_t *) base;
++    if (reporter->trace_fd < 0) {
++        return;
++    }
++    close(reporter->trace_fd);
++    reporter->trace_fd = -1;
++    if (reporter->output) {
++        int sink = open("/dev/null", O_WRONLY | O_CLOEXEC);
++        if (sink >= 0 && dup2(sink, reporter->gzip_fd) >= 0) {
++            fcntl(reporter->gzip_fd, F_SETFD, FD_CLOEXEC);
++        } else {
++            close(reporter->gzip_fd);
++            reporter->output = NULL;
++        }
++        if (sink >= 0) {
++            close(sink);
++        }
++    }
++}
++
++/* PV reads only these fixed reasons. Never print to the application or
++ * replace an earlier diagnostic, even when the disk cannot accept a write. */
++void spx_reporter_full_error(const spx_profiler_reporter_t * base, const char * reason)
++{
++    const full_reporter_t * reporter = (const full_reporter_t *) base;
++    const char * metadata = reporter->metadata_file_name;
++    if (!*metadata || reporter->metadata->process_pid != getpid()) {
++        return;
++    }
++
++    /* The checked ".json.tmp" suffix leaves room for ".error". */
++    char path[PATH_MAX];
++    size_t length = strlen(metadata) - strlen(".json");
++    memcpy(path, metadata, length);
++    strcpy(path + length, ".error");
++    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
++    if (fd >= 0) {
++        dprintf(fd, "%s\n", reason);
++        close(fd);
++    }
++}
++
+ void spx_reporter_full_set_custom_metadata_str(
+     const spx_profiler_reporter_t * base_reporter,
+@@ -220,4 +282,5 @@ void spx_reporter_full_set_custom_metadata_str(
+     const full_reporter_t * reporter = (const full_reporter_t *) base_reporter;
+
++    free(reporter->metadata->custom_metadata_str);
+     reporter->metadata->custom_metadata_str = strdup(custom_metadata_str);
+ }
+@@ -258,4 +321,9 @@ static spx_profiler_reporter_cost_t full_notify(
+     }
+
++    /* Check ownership at a batch boundary, not on each function call. */
++    if (reporter->metadata->process_pid != getpid()) {
++        reporter->buffer_size = 0;
++        return SPX_PROFILER_REPORTER_COST_LIGHT;
++    }
+     flush_buffer(reporter, event->enabled_metrics);
+
+@@ -271,10 +339,17 @@ static void full_destroy(spx_profiler_reporter_t * base_reporter)
+     full_reporter_t * reporter = (full_reporter_t *) base_reporter;
+
++    if (reporter->metadata && reporter->metadata->process_pid != getpid()) {
++        spx_reporter_full_detach_child(base_reporter);
++    }
++    if (reporter->output) {
++        spx_output_stream_close(reporter->output);
++        spx_reporter_full_error(base_reporter, "SPX recording interrupted");
++    }
+     if (reporter->metadata) {
+         metadata_destroy(reporter->metadata);
+     }
+
+-    if (reporter->output) {
+-        spx_output_stream_close(reporter->output);
++    if (reporter->trace_fd >= 0) {
++        close(reporter->trace_fd);
+     }
+
+@@ -302,10 +377,14 @@ static void flush_buffer(full_reporter_t * reporter, const int * enabled_metrics
+
+             spx_str_builder_append_char(reporter->str_builder, ' ');
+-            spx_str_builder_append_double(reporter->str_builder, current->metric_values.values[i], 4);
++            /* All counters and calibration deltas are integral. SPX's
++             * decimal formatter would write -3976 bytes as -3975.9999. */
++            spx_str_builder_append_long(reporter->str_builder, (long) current->metric_values.values[i]);
+         });
+
+         spx_str_builder_append_str(reporter->str_builder, "\n");
+
+-        if (spx_str_builder_remaining(reporter->str_builder) < 128) {
++        /* The next event must fit in full. Allow a signed 64-bit decimal
++         * plus separators for every metric, the function index and flag. */
++        if (spx_str_builder_remaining(reporter->str_builder) < (SPX_METRIC_COUNT + 2) * 24) {
+             spx_output_stream_print(reporter->output, spx_str_builder_str(reporter->str_builder));
+             spx_str_builder_reset(reporter->str_builder);
+@@ -345,8 +424,22 @@ static void finalize(full_reporter_t * reporter, const spx_profiler_event_t * ev
+     });
+
+-    metadata_save(reporter->metadata, reporter->metadata_file_name);
++    /* PV treats the JSON rename as completion. Close the gzip trailer first. */
++    int status = spx_output_stream_close(reporter->output);
++    reporter->output = NULL;
++    if (status != 0) {
++        spx_reporter_full_error(&reporter->base, "SPX trace write failed");
++    } else if (metadata_save(reporter->metadata, reporter->metadata_file_name) != 0) {
++        spx_reporter_full_error(&reporter->base, "SPX metadata publication failed");
++    }
++}
++
++static char * server_value(zval * server, const char * name)
++{
++    zval * value = Z_TYPE_P(server) == IS_ARRAY
++        ? zend_hash_str_find(Z_ARRVAL_P(server), name, strlen(name)) : NULL;
++    return strdup(value && Z_TYPE_P(value) == IS_STRING ? Z_STRVAL_P(value) : "n/a");
+ }
+
+-static metadata_t * metadata_create(void)
++static metadata_t * metadata_create(const char * pv_index)
+ {
+     metadata_t * metadata = malloc(sizeof(*metadata));
+@@ -386,25 +479,14 @@ static metadata_t * metadata_create(void)
+ #endif
+
+-    time_t timer;
+-    time(&timer);
+-
+-    char date[32];
+-    strftime(
+-        date,
+-        sizeof(date),
+-        "%Y%m%d_%H%M%S",
+-        localtime(&timer)
+-    );
+-
+     char key[512];
+-    snprintf(
+-        key,
+-        sizeof(key),
+-        "spx-full-%s-%s-%d-%d",
+-        date,
+-        metadata->hostname,
+-        metadata->process_pid,
+-        rand()
+-    );
++    if (pv_index) {
++        snprintf(key, sizeof(key), "spx-full-%s", pv_index);
++    } else {
++        time_t timer = time(NULL);
++        char date[32];
++        strftime(date, sizeof(date), "%Y%m%d_%H%M%S", localtime(&timer));
++        snprintf(key, sizeof(key), "spx-full-%s-%s-%d-%d",
++            date, metadata->hostname, metadata->process_pid, rand());
++    }
+
+     metadata->key = strdup(key);
+@@ -429,19 +511,20 @@ static metadata_t * metadata_create(void)
+     }
+
+-    const char * http_request_uri = spx_php_global_array_get("_SERVER", "REQUEST_URI");
+-    metadata->http_request_uri = strdup(http_request_uri ? http_request_uri : "n/a");
+-    if (!metadata->http_request_uri) {
+-        goto error;
++    /* Avoid exposing $_SERVER to an application that disabled it. Only
++     * collected HTTP requests need a private copy in this case. */
++    zval private_server;
++    zval * server = &PG(http_globals)[TRACK_VARS_SERVER];
++    if (!metadata->cli && !strpbrk(PG(variables_order), "Ss")) {
++        server = &private_server;
++        array_init(server);
++        sapi_module.register_server_variables(server);
+     }
+-
+-    const char * http_method = spx_php_global_array_get("_SERVER", "REQUEST_METHOD");
+-    metadata->http_method = strdup(http_method ? http_method : "n/a");
+-    if (!metadata->http_method) {
+-        goto error;
++    metadata->http_request_uri = server_value(server, "REQUEST_URI");
++    metadata->http_method = server_value(server, "REQUEST_METHOD");
++    metadata->http_host = server_value(server, "HTTP_HOST");
++    if (server == &private_server) {
++        zval_ptr_dtor(server);
+     }
+-
+-    const char * http_host = spx_php_global_array_get("_SERVER", "HTTP_HOST");
+-    metadata->http_host = strdup(http_host ? http_host : "n/a");
+-    if (!metadata->http_host) {
++    if (!metadata->http_request_uri || !metadata->http_method || !metadata->http_host) {
+         goto error;
+     }
+@@ -473,21 +556,38 @@ static void metadata_destroy(metadata_t * metadata)
+ }
+
++/* A request URI may exceed the fixed 8 KiB SPX escape buffer, which exits
++ * the PHP thread on overflow. PHP handles arbitrary bytes in argv too. */
++static void metadata_string(FILE * fp, const char * key, const char * value)
++{
++    zend_string * encoded = value
++        ? php_json_encode_string(value, strlen(value), PHP_JSON_INVALID_UTF8_SUBSTITUTE)
++        : NULL;
++    fprintf(fp, "  \"%s\": %s,\n", key, encoded ? ZSTR_VAL(encoded) : "null");
++    if (encoded) {
++        zend_string_release(encoded);
++    }
++}
++
+ static int metadata_save(const metadata_t * metadata, const char * file_name)
+ {
+-    FILE * fp = fopen(file_name, "w");
++    char temporary[PATH_MAX];
++    int length = snprintf(temporary, sizeof(temporary), "%s.tmp", file_name);
++    if (length < 0 || (size_t) length >= sizeof(temporary)) {
++        return -1;
++    }
++    int fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
++    if (fd < 0) {
++        return -1;
++    }
++    FILE * fp = fdopen(fd, "w");
+     if (!fp) {
++        close(fd);
++        unlink(temporary);
+         return -1;
+     }
+
+-    char buf[8 * 1024];
+-
+     fprintf(fp, "{\n");
+
+-    fprintf(
+-        fp,
+-        "  \"%s\": \"%s\",\n",
+-        "key",
+-        spx_utils_json_escape(buf, metadata->key, sizeof(buf))
+-    );
++    metadata_string(fp, "key", metadata->key);
+
+     fprintf(
+@@ -498,10 +598,5 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
+     );
+
+-    fprintf(
+-        fp,
+-        "  \"%s\": \"%s\",\n",
+-        "host_name",
+-        spx_utils_json_escape(buf, metadata->hostname, sizeof(buf))
+-    );
++    metadata_string(fp, "host_name", metadata->hostname);
+
+     fprintf(
+@@ -519,10 +614,5 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
+     );
+
+-    fprintf(
+-        fp,
+-        "  \"%s\": \"%s\",\n",
+-        "process_pwd",
+-        spx_utils_json_escape(buf, metadata->process_pwd, sizeof(buf))
+-    );
++    metadata_string(fp, "process_pwd", metadata->process_pwd);
+
+     fprintf(
+@@ -533,46 +623,13 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
+     );
+
+-    fprintf(
+-        fp,
+-        "  \"%s\": \"%s\",\n",
+-        "cli_command_line",
+-        spx_utils_json_escape(buf, metadata->cli_command_line, sizeof(buf))
+-    );
++    metadata_string(fp, "cli_command_line", metadata->cli_command_line);
+
+-    fprintf(
+-        fp,
+-        "  \"%s\": \"%s\",\n",
+-        "http_request_uri",
+-        spx_utils_json_escape(buf, metadata->http_request_uri, sizeof(buf))
+-    );
++    metadata_string(fp, "http_request_uri", metadata->http_request_uri);
+
+-    fprintf(
+-        fp,
+-        "  \"%s\": \"%s\",\n",
+-        "http_method",
+-        spx_utils_json_escape(buf, metadata->http_method, sizeof(buf))
+-    );
++    metadata_string(fp, "http_method", metadata->http_method);
+
+-    fprintf(
+-        fp,
+-        "  \"%s\": \"%s\",\n",
+-        "http_host",
+-        spx_utils_json_escape(buf, metadata->http_host, sizeof(buf))
+-    );
++    metadata_string(fp, "http_host", metadata->http_host);
+
+-    if (metadata->custom_metadata_str) {
+-        fprintf(
+-            fp,
+-            "  \"%s\": \"%s\",\n",
+-            "custom_metadata_str",
+-            spx_utils_json_escape(buf, metadata->custom_metadata_str, sizeof(buf))
+-        );
+-    } else {
+-        fprintf(
+-            fp,
+-            "  \"%s\": null,\n",
+-            "custom_metadata_str"
+-        );
+-    }
++    metadata_string(fp, "custom_metadata_str", metadata->custom_metadata_str);
+
+     fprintf(
+@@ -638,3 +695,7 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
+-    fclose(fp);
++    int failed = ferror(fp);
++    if (fclose(fp) != 0 || failed || rename(temporary, file_name) != 0) {
++        unlink(temporary);
++        return -1;
++    }
+
+     return 0;
+diff --git a/src/spx_reporter_full.h b/src/spx_reporter_full.h
+index ab79415..dc0964d 100644
+--- a/src/spx_reporter_full.h
++++ b/src/spx_reporter_full.h
+@@ -41,5 +41,10 @@ char * spx_reporter_full_build_file_name(
+ );
+
+-spx_profiler_reporter_t * spx_reporter_full_create(const char * data_dir);
++spx_profiler_reporter_t * spx_reporter_full_create(
++    const char * data_dir, const char * pv_id, const char * pv_index
++);
++
++void spx_reporter_full_detach_child(spx_profiler_reporter_t * reporter);
++void spx_reporter_full_error(const spx_profiler_reporter_t * reporter, const char * reason);
+
+ void spx_reporter_full_set_custom_metadata_str(
+diff --git a/src/spx_resource_stats-linux.c b/src/spx_resource_stats-linux.c
+index eedeb26..56ab2f1 100644
+--- a/src/spx_resource_stats-linux.c
++++ b/src/spx_resource_stats-linux.c
+@@ -94,9 +94,5 @@ size_t spx_resource_stats_cpu_time(void)
+     struct timespec ts;
+
+-    /*
+-     *  Linux implementation of CLOCK_PROCESS_CPUTIME_ID does not require to stick
+-     *  the current thread to the same CPU.
+-     */
+-    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+
+     return TIMESPEC_TO_NS(ts);
+diff --git a/src/spx_resource_stats-macos.c b/src/spx_resource_stats-macos.c
+index 5e74e63..c9333db 100644
+--- a/src/spx_resource_stats-macos.c
++++ b/src/spx_resource_stats-macos.c
+@@ -57,5 +57,5 @@ size_t spx_resource_stats_cpu_time(void)
+ #else
+     struct timespec ts;
+-    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+     return TIMESPEC_TO_NS(ts);
+ #endif
+diff --git a/src/spx_thread.h b/src/spx_thread.h
+index 5a05a03..6b60c14 100644
+--- a/src/spx_thread.h
++++ b/src/spx_thread.h
+@@ -20,4 +20,8 @@
+ #define SPX_THREAD_H_DEFINED
+
++/* Some collectors include this before any PHP header. A ZTS build must
++ * isolate their memoized metrics and /proc descriptors too. */
++#include "main/php.h"
++
+ #ifdef ZTS
+ #   if !defined(__CYGWIN__) && defined(WIN32)
