@@ -15,7 +15,7 @@ use resources::download::download_and_hash;
 use resources::{PvVersion, TargetPlatform};
 use serde::Serialize;
 use state::fs::remove_file_if_exists;
-use state::{PvPaths, app_release};
+use state::{PvPaths, ReleaseChannel, app_release};
 
 use super::{acquire_jobs_lock, coordination_lock_error, env, pv_paths, with_resource_http_client};
 use crate::args::UpdateArgs;
@@ -32,7 +32,7 @@ const UPDATE_TITLE: &str = "PV update";
 pub(crate) fn run(args: UpdateArgs, context: &mut CommandContext<'_>) -> ExecuteResult<ExitCode> {
     let paths = pv_paths(context.environment)?;
     if !args.check {
-        return match run_app_update_phase(&paths, context)? {
+        return match run_app_update_phase(&paths, args.channel, context)? {
             UpdateContinuation::InProcess => run_managed_resource_update_phase(&paths, context),
             UpdateContinuation::Reexec => {
                 reexec_managed_resource_update(&paths.active_pv_binary(), context)
@@ -41,7 +41,11 @@ pub(crate) fn run(args: UpdateArgs, context: &mut CommandContext<'_>) -> Execute
     }
 
     block_on(daemon::health(&paths)).map_err(update_check_daemon_error)?;
-    let app = app_update_status(context.environment, &mut context.err)?;
+    let app = app_update_status(
+        context.environment,
+        ReleaseChannel::load(&paths)?,
+        &mut context.err,
+    )?;
     let managed_resources = block_on(daemon::managed_resource_update_check(&paths))
         .map_err(update_check_daemon_error)?
         .managed_resources;
@@ -191,12 +195,13 @@ fn app_platform(environment: &dyn Environment) -> Result<TargetPlatform, AppUpda
 
 fn fetch_app_update_manifest(
     environment: &dyn Environment,
+    channel: ReleaseChannel,
     stderr: &mut Output<'_>,
 ) -> ExecuteResult<AppUpdateManifest> {
-    let url = app_update::default_app_update_manifest_url();
+    let url = resources::endpoint::app_manifest_url(channel);
     let json = with_resource_http_client(environment, |client| client.get_text(url))?;
 
-    let manifest = AppUpdateManifest::parse(&json)?;
+    let manifest = AppUpdateManifest::parse_for_channel(&json, channel)?;
     for warning in manifest.warnings() {
         let _ = stderr.warning(warning);
     }
@@ -281,6 +286,7 @@ enum UpdateContinuation {
 
 fn run_app_update_phase(
     paths: &PvPaths,
+    requested_channel: Option<ReleaseChannel>,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<UpdateContinuation> {
     let environment = context.environment;
@@ -296,8 +302,13 @@ fn run_app_update_phase(
     let previous_version = current_version.as_str();
     let (daemon_registration_path, _) = normalize_daemon_registration(environment, paths)?;
 
-    let manifest = fetch_app_update_manifest(environment, stderr)?;
+    let channel = requested_channel.map_or_else(|| ReleaseChannel::load(paths), Ok)?;
+    let manifest = fetch_app_update_manifest(environment, channel, stderr)?;
     let asset = manifest.select_platform(app_platform(environment)?)?;
+    if requested_channel.is_some() {
+        channel.save(paths)?;
+        output.flow_step(Mark::Done, format!("Release channel: {}", channel.as_str()))?;
+    }
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(paths)?;
     let installed_helper = installed_helper_state(environment)?;
     let latest = manifest.version();
@@ -540,8 +551,21 @@ fn helper_update_plan(
                 return Ok(UpdateStatus::Current);
             }
         }
-        InstalledHelperState::Ready(_) if target_app < current_app => {
-            return Ok(UpdateStatus::Current);
+        InstalledHelperState::Ready(status) => {
+            if target_app < current_app {
+                return Ok(UpdateStatus::Current);
+            }
+            if app_update::parse_version(&status.version)
+                .is_ok_and(|version| version > *target.version())
+            {
+                return Err(platform::PlatformError::PrivilegedHelperInstallation(
+                    format!(
+                        "refusing to downgrade privileged helper {} to {}",
+                        status.version,
+                        target.version()
+                    ),
+                ));
+            }
         }
         _ if target_app < current_app => return Ok(UpdateStatus::Unavailable),
         _ => {}
@@ -1062,9 +1086,10 @@ impl PrivilegedHelperUpdateStatus {
 
 fn app_update_status(
     environment: &dyn Environment,
+    channel: ReleaseChannel,
     stderr: &mut Output<'_>,
 ) -> ExecuteResult<AppUpdateStatus> {
-    let manifest = fetch_app_update_manifest(environment, stderr)?;
+    let manifest = fetch_app_update_manifest(environment, channel, stderr)?;
     let current_version = app_update::current_version()?;
     let unavailable = |platform, error: AppUpdateManifestError| AppUpdateStatus {
         status: UpdateStatus::Unavailable,

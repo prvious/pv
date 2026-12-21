@@ -35,7 +35,7 @@ use resources::{
 use sha2::{Digest, Sha256};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, MonitorReservation, PvPaths,
-    StateError, app_release,
+    ReleaseChannel, StateError, app_release,
 };
 
 use crate::support::runtime::{RuntimeFixture, gateway_spec, write_foreign_gateway_record};
@@ -391,6 +391,25 @@ impl Environment for Fixture {
     fn target_platform(&self) -> resources::Result<TargetPlatform> {
         Ok(TargetPlatform::DarwinArm64)
     }
+}
+
+#[test]
+fn setup_records_beta_before_reconciliation() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    seed_bundled_helper_metadata(&fixture)?;
+    let mut manifest: serde_json::Value = serde_json::from_str(&setup_manifest_json())?;
+    manifest["channel"] = "beta".into();
+    fixture.client.queue_text(Ok(manifest.to_string()));
+
+    let output = fixture.setup(&["setup", "--no-path", "--channel", "beta"])?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    assert_eq!(ReleaseChannel::load(&fixture.paths)?, ReleaseChannel::Beta);
+    assert_eq!(
+        fixture.client.text_requests(),
+        ["https://blob.pv.prvious.dev/channels/beta/resources.json"]
+    );
+    assert_setup_tracks(&fixture.paths, &DEFAULT_TRACKS)?;
+    Ok(())
 }
 
 #[test]

@@ -106,7 +106,7 @@ The stable installer URL serves a generated installer script based on PV app rel
 
 The generated installer script installs the current stable PV release only in v1. Installing a specific historical PV version through the installer is out of v1 scope.
 
-PV v1 has one stable installer/update channel for both the generated installer and `pv update`. Installer channel query parameters such as `?channel=preview`, nightly channels, and multi-channel update selection are out of v1 scope.
+PV defaults to `stable`. `pv setup --channel beta` and `pv update --channel beta` opt the machine into beta. `pv update --channel stable` switches it back. The CLI and daemon read the same saved setting, even when changing channels leaves the running app in place. `pv update --check` never changes channels.
 
 PV app workspace packages share the root `[workspace.package].version`; the privileged helper keeps its independent identity. App release preparation changes that shared version and the corresponding lockfile entries. The manually dispatched PV App Release workflow builds every release target and optionally publishes the same run's validated handoff when `publish=true`. Build-only is the default. Publication uses the workflow job dependencies and exact handoff artifact instead of an operator-supplied source run ID. It serializes stable entrypoint writes, preserves immutable-object and current-stable validation, then verifies the public app manifest and installer against the staged bytes. This metadata readback does not replace native RC acceptance. The configured publication destination and compiled manifest endpoints remain separate staging/public concerns; this does not introduce runtime channels or cross-environment promotion.
 
@@ -674,7 +674,7 @@ Resource-specific update commands do not support `--check` in v1. Update preview
 
 PV application self-update metadata comes from a PV app update manifest that is separate from the Managed Resource artifact manifest. The app update manifest includes PV application version metadata, platform-specific download URLs, SHA-256 checksums, and compatibility fields needed by the self-updater.
 
-The v1 PV app update manifest is a single stable-channel release document. It does not contain multiple channels, preview metadata, nightly metadata, or Managed Resource artifact data. The minimal v1 JSON shape is:
+Each channel names a single PV app release, including the matching privileged helper for every platform. Beta and stable use the same numeric versions. A rejected version is never reused.
 
 ```json
 {
@@ -714,15 +714,15 @@ The v1 PV app update manifest is a single stable-channel release document. It do
 }
 ```
 
-`schema_version` must be `2`; other schema versions fail as unsupported rather than being partially interpreted. `channel` must be exactly `stable`; runtime/user-facing channel selection is not part of v1. `version`, `minimum_pv_version`, and helper `version` use PV's simple version identity, `major.minor.patch` with no leading zero components. `minimum_pv_version` is the minimum currently installed PV application version that may apply this release; if the running PV binary is older than that value, self-update manifest parsing fails clearly and tells the user that a newer PV parser is required.
+`schema_version` must be `2`; other schema versions fail as unsupported rather than being partially interpreted. `channel` must match the selected channel, `stable` or `beta`. `version`, `minimum_pv_version`, and helper `version` use PV's simple version identity, `major.minor.patch` with no leading zero components. `minimum_pv_version` is the minimum currently installed PV application version that may apply this release; if the running PV binary is older than that value, self-update manifest parsing fails clearly and tells the user that a newer PV parser is required.
 
 `published_at` must be an RFC 3339 timestamp for the PV application release. Each entry in `assets` describes a native PV application binary and separate native helper binary for one exact target platform. App update metadata recognizes `darwin-arm64`, `darwin-amd64`, `linux-amd64`, and `linux-arm64`; `any` is not valid. Helper `protocol_version` is a positive integer versioned independently from the app and helper release versions. Each `url` must be HTTPS, include a host, and include a non-empty final path segment that is not `.` or `..` and does not contain backslashes. Each `sha256` must be a 64-character hexadecimal digest, normalized case-insensitively by the parser. Each `size` must be a positive byte count.
 
 The manifest must contain at least one asset and must not contain duplicate assets for the same platform. Selecting the current platform returns the matching asset for the current target platform. If the current target platform is missing, selection fails clearly instead of falling back to another platform.
 
-The PV app update manifest is published at a stable PV-owned URL used by the Rust self-updater. Initially, that stable URL may be backed by GitHub Releases, such as a versioned `pv-app-manifest.json` release asset plus a stable latest manifest URL. The human-facing installer URL is separate and serves a generated installer script based on the same PV app release metadata.
+PV reads `https://blob.pv.prvious.dev/channels/<channel>/app.json` and `resources.json` from the same channel. Each file identifies its channel. A channel change never installs an older app or Managed Resource. When the selected channel is behind, keep the installed release until a newer one is available. Update checks only offer replacements that PV can apply without downgrading either member of a PHP pair. Selecting PHP or installing Composer can reuse a working installed pair ahead of the channel.
 
-PV v1 relies on HTTPS/GitHub trust for the PV app update manifest itself. The app update manifest format should allow signatures to be added later without breaking compatibility.
+Owner installations rely on HTTPS for the PV app update manifest. The app update manifest format should allow signatures to be added later without breaking compatibility.
 
 For `pv update`, the CLI fetches the PV app update manifest and performs PV binary self-update before handing Managed Resource update work to the daemon. The daemon owns Managed Resource manifest refresh, install, update, and runtime reconciliation through a mutating `RunJob` request with `kind = "update"` and `scope = "system"`.
 
@@ -965,13 +965,7 @@ PV discovers available Managed Resource artifacts through a PV-owned remote arti
 
 The Managed Resource artifact manifest points only to PV-owned packaged artifacts, not raw upstream archives or local build recipes. PV never builds Managed Resource binaries on the user's machine during setup, install, update, or reconciliation.
 
-The Managed Resource artifact manifest endpoint is a property of the built PV binary in v1. Production/default builds use PV's stable/default artifact manifest endpoint. Maintainer staging builds may override that compiled default by setting `PV_DEFAULT_ARTIFACT_MANIFEST_URL` at build time, for example:
-
-```sh
-PV_DEFAULT_ARTIFACT_MANIFEST_URL=https://artifacts-staging.pv.prvious.dev/manifest.json cargo build --release
-```
-
-PV v1 does not expose runtime/user-facing artifact manifest selection through CLI flags such as `--channel` or `--manifest-url`, config files, shell environment variables, LaunchAgent environment variables, shell profile edits, installer channel parameters, or database state. Runtime/user-facing manifest selection could redirect PV to an unintended artifact manifest and could cause the CLI and daemon to disagree about which manifest owns Managed Resource artifacts. Tests may still inject manifest URLs through test-only seams.
+The CLI and daemon use a separate cached artifact manifest for each channel. An offline switch never falls back to another channel's manifest. PV compares the installed artifact's publication time with the selected build, even when the selected manifest omits the installed version. This also prevents a fallback to an older build after a withdrawal.
 
 The PV artifact release pipeline may either wrap suitable upstream binaries or build missing binaries from source, but it always produces a normalized PV artifact archive before publishing. For example, if Redis does not publish the macOS binary shape PV needs, the release pipeline builds Redis ahead of time and publishes the resulting PV-owned Redis artifact. The release pipeline is expected to run in hosted automation such as GitHub Actions, not on user machines.
 
@@ -1117,7 +1111,7 @@ PV retains artifact archives referenced by any still-supported artifact manifest
 
 The artifact manifest supports emergency artifact revocation with a reason. Fresh installs refuse revoked artifacts. Already-installed revoked artifacts may continue running so existing local development is not abruptly broken, but `pv status` and `pv update --check` warn clearly. `pv update` moves installed revoked artifacts to a non-revoked replacement when one is available.
 
-If the newest artifact in a requested track is revoked, install and update commands may fall back to the newest non-revoked artifact in the same track when the manifest explicitly lists that artifact as installable. PV warns that the newest artifact was revoked and identifies the installed fallback artifact. PV never falls back across tracks automatically.
+If the newest artifact in a requested track is revoked, fresh install commands may fall back to the newest non-revoked artifact in the same track when the manifest explicitly lists that artifact as installable. PV warns that the newest artifact was revoked and identifies the installed fallback artifact. PV never falls back across tracks automatically.
 
 MySQL, PostgreSQL, Redis, Mailpit, and RustFS run as shared machine-level Managed Resource instances per resource/track. Multiple tracks of the same Managed Resource can run simultaneously. PV v1 does not create isolated per-Project service instances.
 

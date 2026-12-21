@@ -4,15 +4,13 @@ use crate::manifest::{download_url, read_json, read_platform};
 use crate::{PublishedAt, PvVersion, Sha256Digest, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use state::ReleaseChannel;
 use thiserror::Error;
 
 const SUPPORTED_SCHEMA_VERSION: u64 = 2;
-const STABLE_CHANNEL: &str = "stable";
-
-const STABLE_APP_UPDATE_MANIFEST_URL: &str = "https://updates.prvious.test/pv-app-manifest.json";
 
 pub fn default_app_update_manifest_url() -> &'static str {
-    option_env!("PV_DEFAULT_APP_UPDATE_MANIFEST_URL").unwrap_or(STABLE_APP_UPDATE_MANIFEST_URL)
+    crate::endpoint::app_manifest_url(ReleaseChannel::Stable)
 }
 
 #[derive(Debug)]
@@ -156,6 +154,10 @@ impl From<serde_json::Error> for AppUpdateManifestError {
 
 impl AppUpdateManifest {
     pub fn parse(json: &str) -> Result<Self> {
+        Self::parse_for_channel(json, ReleaseChannel::Stable)
+    }
+
+    pub fn parse_for_channel(json: &str, channel: ReleaseChannel) -> Result<Self> {
         let mut warnings = Vec::new();
         let raw: RawManifest<&RawValue> = read_json(json, "manifest", &mut warnings)?;
         if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
@@ -165,7 +167,7 @@ impl AppUpdateManifest {
             });
         }
 
-        if raw.channel != STABLE_CHANNEL {
+        if raw.channel != channel.as_str() {
             return Err(AppUpdateManifestError::UnsupportedChannel {
                 channel: raw.channel,
             });
@@ -194,7 +196,11 @@ impl AppUpdateManifest {
 
     /// Validates a manifest for publication, including unfamiliar entries and fields.
     pub fn parse_strict(json: &str) -> Result<Self> {
-        let manifest = Self::parse(json)?;
+        Self::parse_strict_for_channel(json, ReleaseChannel::Stable)
+    }
+
+    pub fn parse_strict_for_channel(json: &str, channel: ReleaseChannel) -> Result<Self> {
+        let manifest = Self::parse_for_channel(json, channel)?;
         if let Some(warning) = manifest.warnings.first() {
             return Err(AppUpdateManifestError::InvalidManifest {
                 reason: warning.clone(),

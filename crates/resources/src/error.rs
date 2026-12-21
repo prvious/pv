@@ -117,6 +117,14 @@ pub enum ResourcesError {
     #[error("invalid artifact archive {path:?}: {reason}")]
     InvalidArtifactArchive { path: String, reason: String },
 
+    #[error("refusing to downgrade {resource} {track} from {installed} to {candidate}")]
+    Downgrade {
+        resource: String,
+        track: String,
+        installed: String,
+        candidate: String,
+    },
+
     #[error("no prefetched download is available for {resource} artifact {artifact_version}")]
     MissingArtifactDownload {
         resource: String,

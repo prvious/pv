@@ -30,7 +30,7 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
 
     if args.global {
         let installed = with_resource_http_client(environment, |client| {
-            commands.install_php_pair(selector, client, &progress)
+            commands.use_php_pair(selector, client, &progress)
         })?;
         drop(progress);
         let output = &mut context.out;
@@ -59,7 +59,7 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
     }
     let previous_tracks = database.managed_resource_tracks()?;
     let installed = with_resource_http_client(environment, |client| {
-        commands.install_php_pair(selector, client, &progress)
+        commands.use_php_pair(selector, client, &progress)
     })?;
     let artifacts_changed = [&installed.php, &installed.frankenphp]
         .into_iter()
@@ -341,10 +341,7 @@ fn effective_global_php_default_track(
     if let Some(track) = database.global_php_default_track()? {
         return Ok(Some(track));
     }
-    if !ArtifactManifestCache::new(paths.downloads())
-        .path()
-        .exists()
-    {
+    if !ArtifactManifestCache::for_machine(paths)?.path().exists() {
         return Ok(None);
     }
     super::cached_default_track(paths, "php").map(Some)
