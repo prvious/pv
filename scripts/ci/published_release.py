@@ -50,14 +50,17 @@ def verify_beta(inputs, manifest):
     return report["managed_resources"]
 
 
-def smoke_resources(inputs, beta):
+def resource_catalog(inputs):
     catalog = json.loads((inputs / "resources.json").read_text())
-    defaults = {entry["name"]: entry["default_track"] for entry in catalog["resources"]}
+    return {entry["name"]: entry for entry in catalog["resources"]}
+
+
+def smoke_resources(inputs, beta):
+    resources = resource_catalog(inputs)
     app_version = version(beta["version"])
     tracks = {}
     # Ask PV to choose the actual build, including the matching PHP pair.
-    for resource in catalog["resources"]:
-        name = resource["name"]
+    for name, resource in resources.items():
         for track in resource["tracks"]:
             versions = {
                 asset["artifact_version"]: asset["upstream_version"]
@@ -68,12 +71,12 @@ def smoke_resources(inputs, beta):
             if not versions:
                 continue
             tracks[name, track["name"]] = versions
-            if track["name"] != defaults[name] and name != "frankenphp":
+            if track["name"] != resource["default_track"] and name != "frankenphp":
                 run(PV, f"{name}:install", track["name"])
 
     installed = {(item["resource"], item["track"]): item for item in verify_beta(inputs, beta)}
     assert installed.keys() == tracks.keys(), f"unexpected tracks: {installed.keys() ^ tracks.keys()}"
-    php = Path(installed["php", defaults["php"]]["current_artifact_path"]) / "bin/php"
+    php = Path(installed["php", resources["php"]["default_track"]]["current_artifact_path"]) / "bin/php"
     extensions = (inputs / "php-extensions").read_text().strip()
     for (name, track), item in installed.items():
         hook = "php" if name == "frankenphp" else name
@@ -111,7 +114,12 @@ def wait_for(label, check, seconds=120):
     raise RuntimeError(f"{label} timed out after {seconds}s")
 
 
-def https_ready():
+def wait_for_services(label, inputs):
+    php_track = resource_catalog(inputs)["php"]["default_track"]
+    wait_for(label, lambda: https_ready(php_track))
+
+
+def https_ready(php_track):
     result = subprocess.run(["curl", "--noproxy", "*", "--fail", "--silent", "--show-error",
                              "--max-time", "5", "https://pv-acceptance.test/"],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -121,7 +129,7 @@ def https_ready():
         body = json.loads(result.stdout)
     except json.JSONDecodeError:
         return False
-    assert body["php"].startswith("8.5.")
+    assert body["php"].startswith(f"{php_track}."), f"expected PHP {php_track}, got {body['php']}"
     assert {"pdo_mysql", "pdo_pgsql", "redis"} <= set(body["extensions"])
     if not (body["redis"] and body["mailpit"] and body["rustfs"]):
         return False
@@ -129,13 +137,13 @@ def https_ready():
     return True
 
 
-def test_services():
+def test_services(inputs):
     project = Path.home() / "pv-acceptance"
     (project / "public").mkdir(parents=True)
     shutil.copyfile(ROOT / "scripts/ci/release-project.yml", project / "pv.yml")
     shutil.copyfile(ROOT / "scripts/ci/release-project.php", project / "public/index.php")
     run(PV, "link", project, "--hostname", "pv-acceptance.test")
-    wait_for("system-trusted HTTPS and resources", https_ready)
+    wait_for_services("system-trusted HTTPS and resources", inputs)
     wildcard = subprocess.check_output([
         "curl", "--noproxy", "*", "-fsS", "--max-time", "10", "https://tenant.pv-acceptance.test/",
     ])
@@ -179,7 +187,7 @@ def main(inputs):
     verify_install(beta)
     run(PV, "update")
     smoke_resources(inputs, beta)
-    test_services()
+    test_services(inputs)
 
 
 if __name__ == "__main__":

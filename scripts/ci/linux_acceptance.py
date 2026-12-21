@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from published_release import https_ready, wait_for
+from published_release import wait_for, wait_for_services
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -101,7 +101,7 @@ def system_acceptance():
         run("jobs-before-restart", str(PV), "jobs", "--json"))["jobs"]}
     run("daemon-restart", str(PV), "daemon:restart")
     wait_for("restart reconciliation", lambda: reconciliation_ready(previous_jobs))
-    wait_for("HTTPS after daemon restart", https_ready)
+    wait_for_services("HTTPS after daemon restart", INPUTS)
     assert runtime_pids() == before, "daemon restart replaced a managed runtime"
     # The daemon's health tick, every 30 s, puts PV's DNS routing back.
     run("dns-unit-stop", "sudo", "-n", "systemctl", "stop", "pv-dns.service")
@@ -110,13 +110,13 @@ def system_acceptance():
     wait_for("DNS repaired by the daemon", dns_repaired, 40)
     run("daemon-disable", str(PV), "daemon:disable", timeout=60)
     run("enable-after-stop", str(PV), "daemon:enable", timeout=300)
-    wait_for("resources after stop", https_ready)
+    wait_for_services("resources after stop", INPUTS)
     previous = runtime_pids()
     manager = f"user@{os.getuid()}.service"
     run("logout", "sudo", "-n", "systemctl", "stop", manager)
     wait_for("all PV processes stopped at logout", lambda: not pv_processes(), 30)
     run("login", "sudo", "-n", "systemctl", "start", manager)
-    wait_for("resources after login", https_ready)
+    wait_for_services("resources after login", INPUTS)
     assert runtime_pids() != previous, "login did not recreate stopped runtimes"
     public_ca = "".join((PV_HOME / "certificates/ca.pem").read_text().splitlines()[1:-1])
     run("uninstall", str(PV), "uninstall", "--prune", "--force", timeout=180)
