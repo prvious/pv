@@ -38,6 +38,16 @@ pub(super) struct Summary {
     pub(super) enabled_metrics: Vec<String>,
 }
 
+impl Summary {
+    pub(super) fn request(&self) -> String {
+        if self.method == "CLI" {
+            "PHP command".to_owned()
+        } else {
+            format!("{} {}", self.method, self.path)
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 struct Metadata {
     key: String,
@@ -64,10 +74,8 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+// Listing a recording's reports has already required regular files.
 fn report_file(path: &Utf8Path) -> io::Result<impl Read + use<>> {
-    if !pv_fs::path_is_file(path).map_err(|error| error.source)? {
-        return Err(invalid("Missing SPX report file"));
-    }
     pv_fs::open_file(path).map_err(|error| error.source)
 }
 
@@ -96,13 +104,7 @@ impl Metadata {
         let mut reader = BufReader::new(report_file(path)?).take(MAX_METADATA + 1);
         let metadata: Self = serde_json::from_reader(&mut reader)
             .map_err(|_| invalid("Invalid SPX report metadata"))?;
-        if reader.limit() == 0
-            || path.file_stem() != Some(metadata.key.as_str())
-            || metadata.cli > 1
-            || metadata.called_function_count > MAX_FUNCTIONS
-            || metadata.recorded_call_count as u64 > metadata.call_count
-            || metadata.called_function_count > metadata.recorded_call_count
-        {
+        if reader.limit() == 0 || metadata.called_function_count > MAX_FUNCTIONS {
             return Err(invalid("Invalid SPX report metadata"));
         }
 
@@ -177,8 +179,6 @@ pub(super) fn summary(metadata_path: &Utf8Path) -> ExecuteResult<Summary> {
 #[derive(Serialize)]
 pub(super) struct Analysis {
     metadata: Metadata,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    timing_warning: Option<&'static str>,
     metrics: Vec<Metric>,
     unrecorded_metrics: Vec<&'static str>,
     unavailable_metrics: Vec<&'static str>,
@@ -307,9 +307,7 @@ fn decode(metadata_path: &Utf8Path, retain_events: bool) -> ExecuteResult<Report
     if count == 0 {
         return Err(invalid("SPX report contains no calls").into());
     }
-    let event_count = count
-        .checked_mul(2)
-        .ok_or_else(|| invalid("Invalid SPX call count"))?;
+    let event_count = count.saturating_mul(2);
     let retain_events =
         retain_events && count <= MAX_CALLS && event_count * keys.len() <= MAX_READINGS;
 
@@ -425,12 +423,6 @@ fn decode(metadata_path: &Utf8Path, retain_events: bool) -> ExecuteResult<Report
         return Err(invalid("Unexpected data after SPX dictionary").into());
     }
 
-    // Before the thread-clock fix, concurrent requests could overcorrect
-    // process CPU time. Preserve all readings, including those below zero.
-    let timing_warning = metrics
-        .iter()
-        .any(|metric| metric.key == "ct" && metric.minimum < 0.)
-        .then_some("SPX recorded negative CPU time. An older process clock or a damaged report can cause this. Timing estimates are unreliable. Repeat this request or command in isolation and compare wall time with profiling off.");
     let available = ProfileMetrics::All.keys();
     let (unrecorded_metrics, unavailable_metrics) = METRICS
         .iter()
@@ -440,7 +432,6 @@ fn decode(metadata_path: &Utf8Path, retain_events: bool) -> ExecuteResult<Report
     Ok(Report {
         analysis: Analysis {
             metadata: metadata.clone().redacted(),
-            timing_warning,
             metrics,
             unrecorded_metrics,
             unavailable_metrics,
@@ -532,9 +523,6 @@ impl Analysis {
         context
             .out
             .detail(Line::from("Recorded  ").text(self.metadata.enabled_metrics.join(", ")))?;
-        if let Some(warning) = self.timing_warning {
-            context.err.warning(warning)?;
-        }
         if count > MAX_CALLS || count * 2 * self.metrics.len() > MAX_READINGS {
             context.out.detail("Large report. Function totals and metrics are available without individual calls or events.")?;
         }

@@ -127,8 +127,7 @@ impl Detail {
                 }
             }
         } else {
-            frame.buffer_mut().set_style(detail, Style::new().bg(PANEL));
-            let text = inset(detail, 1);
+            let text = inset_panel(frame, detail);
             let label = format!("{calls}   ·   {mean} mean");
             pair(
                 frame,

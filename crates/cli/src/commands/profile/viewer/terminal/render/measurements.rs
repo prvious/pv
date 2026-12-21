@@ -94,37 +94,20 @@ impl Detail {
             widths,
             self.metric - visible.start,
         );
-        frame
-            .buffer_mut()
-            .set_style(summary, Style::new().bg(PANEL));
-        let card = inset(summary, 1);
+        let card = inset_panel(frame, summary);
         let metric = self.metric();
         let title = format!("{}   {}", metric.key, metric.name);
         rule(frame, row(card, 0), &title, metric.unit);
         let [left, right] = Layout::horizontal([Fill(1), Fill(1)])
             .spacing(3)
             .areas(card);
-        pair(
-            frame,
-            row(left, 1),
-            "Min",
-            &metric.minimum.to_string(),
-            BLUE,
-        );
-        pair(
-            frame,
-            row(left, 2),
-            "Max",
-            &metric.maximum.to_string(),
-            MINT,
-        );
-        pair(
-            frame,
-            row(left, 3),
-            "Last",
-            &metric.last.to_string(),
-            BRIGHT,
-        );
+        for (y, (label, value, color)) in (1..).zip([
+            ("Min", metric.minimum, BLUE),
+            ("Max", metric.maximum, MINT),
+            ("Last", metric.last, BRIGHT),
+        ]) {
+            pair(frame, row(left, y), label, &value.to_string(), color);
+        }
         if let Some(call) = call {
             let value = |id: usize| self.report.events[id].readings[self.metric].to_string();
             pair(frame, row(right, 1), "Entry", &value(call.start), TEXT);

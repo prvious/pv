@@ -1,6 +1,5 @@
-use time::{OffsetDateTime, macros::format_description};
-
 use super::*;
+use crate::commands::profile::date;
 
 impl Browser<'_> {
     pub(super) fn reports(&mut self, frame: &mut Frame<'_>, body: Rect) {
@@ -77,14 +76,7 @@ impl Browser<'_> {
             let session = &self.recordings[session];
             let summary = report.map(|r| &session.results.reports[r].summary);
             let date = summary
-                .and_then(|s| i64::try_from(s.timestamp).ok())
-                .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok())
-                .and_then(|ts| {
-                    ts.format(format_description!(
-                        "[year]-[month]-[day] [hour]:[minute]:[second]"
-                    ))
-                    .ok()
-                })
+                .and_then(|s| date(s.timestamp))
                 .unwrap_or_else(|| session.date());
             let date = if wide {
                 date.as_str()
@@ -149,7 +141,7 @@ impl Browser<'_> {
         let inner = inset_panel(frame, summary);
         let name = self
             .report()
-            .map_or_else(|| clean(session.scope()), |r| request(&r.summary));
+            .map_or_else(|| clean(session.scope()), |r| r.summary.request());
         let caption = format!(
             "{} of {}   ·   {}",
             self.position + 1,
