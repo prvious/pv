@@ -104,7 +104,7 @@ Linux app and helper binaries are built on native runners inside the same digest
 
 The installer at `https://blob.pv.prvious.dev/install` defaults to stable. Use `--channel beta` to install the beta and pass that choice to setup. With `--no-setup`, the installer only stages the selected binaries and activates the app. Save the choice later with `pv setup --channel beta`. An unpublished channel fails before any download. Installing an older app over a newer active release is refused.
 
-Pushing a plain `v<workspace-version>` tag builds one release for every configured target. All app and helper changes go through a new app version. An unchanged helper retains its original bytes on the same platform. The publisher saves each beta manifest under the SHA-256 of its exact bytes and embeds both available channels’ verified download information in the installer. It never advances stable.
+Pushing a plain `v<workspace-version>` tag builds one release for every configured target. Removing a previously published target requires explicit approval in the checked-in release settings. All app and helper changes go through a new app version. An unchanged helper retains its original bytes on the same platform. The publisher saves each beta manifest under the SHA-256 of its exact bytes and embeds both available channels’ verified download information in the installer. It never advances stable.
 
 PV defaults to `stable`. `pv setup --channel beta` and `pv update --channel beta` opt the machine into beta. `pv update --channel stable` switches it back. The CLI and daemon read the same saved setting, even when changing channels leaves the running app in place. `pv update --check` never changes channels.
 

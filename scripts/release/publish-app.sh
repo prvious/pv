@@ -53,6 +53,8 @@ done < <(jq -r '.[].platform' release/targets.json)
 
 set --
 if [ -f "$beta" ]; then set -- --current-app-manifest "$beta"; fi
+drops=$(jq -r '.drop_platforms | join(",")' release/app.json)
+if [ -n "$drops" ]; then set -- "$@" --drop-platform "$drops"; fi
 target/debug/pv-release stage-app-publication \
   --source-binaries "$root" --candidate-records "$root/records" --stage "$stage" \
   --run-id "$GITHUB_RUN_ID" --base-url "$R2_PUBLIC_BASE_URL" --targets "$targets" "$@"

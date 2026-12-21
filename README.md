@@ -10,7 +10,7 @@ PV manages local development environments for PHP projects.
 - [DESIGN.md](DESIGN.md) — design notes
 - [docs/user/README.md](docs/user/README.md) — user install, setup, Project, Managed Resource, update, diagnostics, and uninstall guide
 - [release/artifacts/README.md](release/artifacts/README.md) — Managed Resource release artifact docs
-- [docs/release/README.md](docs/release/README.md) — app release preparation, publication and recovery
+- [RELEASING.md](RELEASING.md) — app and resource releases
 - [docs/release/rc-checklist.md](docs/release/rc-checklist.md) — release candidate validation checklist
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contributing guide
 

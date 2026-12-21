@@ -21,6 +21,8 @@ pub struct AppPublicationRequest {
     pub current_app_manifest: Option<Utf8PathBuf>,
     #[arg(long, value_parser = app_update::parse_platform, value_delimiter = ',', required = true)]
     pub targets: Vec<TargetPlatform>,
+    #[arg(long = "drop-platform", value_parser = app_update::parse_platform, value_delimiter = ',')]
+    pub drop_platforms: Vec<TargetPlatform>,
 }
 
 pub fn stage_app_publication(request: &AppPublicationRequest) -> crate::Result<()> {
@@ -40,7 +42,7 @@ pub fn stage_app_publication(request: &AppPublicationRequest) -> crate::Result<(
     validate_app_targets(&candidate, &request.targets)?;
     if let Some(path) = &request.current_app_manifest {
         let current = read_app_manifest(path, ReleaseChannel::Beta)?;
-        validate_next_beta(&current, &candidate, path)?;
+        validate_next_beta(&current, &candidate, path, &request.drop_platforms)?;
     }
 
     let mut files = Vec::new();
@@ -80,6 +82,7 @@ fn validate_next_beta(
     current: &AppUpdateManifest,
     candidate: &AppUpdateManifest,
     path: &Utf8Path,
+    drop_platforms: &[TargetPlatform],
 ) -> crate::Result<()> {
     if candidate.version() < current.version() {
         return Err(invalid_publication(
@@ -100,9 +103,18 @@ fn validate_next_beta(
             "app or helper changes require a new app version",
         ));
     }
-    for asset in candidate.assets() {
-        let Some(previous) = current.asset(asset.platform()) else {
-            continue;
+    for previous in current.assets() {
+        let platform = previous.platform();
+        let Some(asset) = candidate.asset(platform) else {
+            if drop_platforms.contains(&platform) {
+                continue;
+            }
+            return Err(invalid_publication(
+                path,
+                format!(
+                    "previously published target {platform} is missing from the release. Declare intentional removals in release/app.json"
+                ),
+            ));
         };
         let old = previous.helper();
         let new = asset.helper();

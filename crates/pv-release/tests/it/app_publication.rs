@@ -183,6 +183,23 @@ fn app_release_requires_all_targets_and_a_new_version_for_helper_changes() -> Re
         single.rejection(Some(&older))?,
         changed.rejection(Some(&current))?,
     ));
+    // The build and its expected targets both come from the same checked-in matrix.
+    let omitted = single.run_with_targets(Some(&older), &["--targets", "darwin-arm64"])?;
+    assert!(!omitted.status.success());
+    assert!(!single.stage.join("publication-plan.json").exists());
+    let approved = single.run_with_targets(
+        Some(&older),
+        &[
+            "--targets",
+            "darwin-arm64",
+            "--drop-platform",
+            "darwin-amd64",
+        ],
+    )?;
+    assert_command_success(
+        &approved,
+        "explicitly retire one previously published platform",
+    )?;
     let output = changed.run(Some(&older))?;
     assert_command_success(&output, "ship changed helper in the next app release")?;
     Ok(())
@@ -264,6 +281,10 @@ impl AppPublicationFixture {
     }
 
     fn run(&self, manifest: Option<&str>) -> Result<Output> {
+        self.run_with_targets(manifest, &["--targets", "darwin-arm64,darwin-amd64"])
+    }
+
+    fn run_with_targets(&self, manifest: Option<&str>, targets: &[&str]) -> Result<Output> {
         let mut args = vec![
             "stage-app-publication",
             "--source-binaries",
@@ -274,11 +295,10 @@ impl AppPublicationFixture {
             self.stage.as_str(),
             "--run-id",
             "987654321",
-            "--targets",
-            "darwin-arm64,darwin-amd64",
             "--base-url",
             APP_PUBLICATION_BASE_URL,
         ];
+        args.extend_from_slice(targets);
         let current = self.tempdir.path().join("current-pv-app-manifest.json");
         if let Some(contents) = manifest {
             write_file(&current, contents)?;
