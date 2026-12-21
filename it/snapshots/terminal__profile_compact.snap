@@ -1,0 +1,28 @@
+---
+source: it/terminal.rs
+expression: session.screen()
+---
+ pv  spx │   acme.test       POST /checkout                           complete
+ 1 Reports  2 Profile  3 Timeline  4 Flame  5 Metrics 6 Events 7 Meta 8 Capture
+
+ Wall time       Zend Δ         Calls           Functions      Metrics
+ 100.00 us       +128 B         81              2              2
+
+ Flat profile   /   Wall time ───────────────────────────────── wt  ·  1–2 of 2
+   Function                             Calls    Inclusive       Self ↓ Self wt
+ ▍ Cart::checkout                          80     80.00 us     80.00 us   80.0%
+   [path]/index.php                         1    100.00 us     20.00 us   20.0%
+
+
+
+
+
+
+
+
+  Cart::checkout                                   80 calls   ·   1.00 us mean
+  #1   ·   80.00 us inclusive   ·   80.00 us self
+  [path]/index.php  →  @1   ·   1 / 80
+
+  █ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄ ▄
+ ↑↓ Move  Enter Inspect  / Find  s Sort  m Metric  t Timeline   ? Keys   q Quit

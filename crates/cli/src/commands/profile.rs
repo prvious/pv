@@ -4,15 +4,16 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::Read;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use console::truncate_str;
 use daemon::profile::{self, Progress, RECORDING_SECONDS, Recording};
 use daemon::{DaemonError, block_on};
 use platform::clock::{self, Limit};
 use protocol::{ProfileAction, ProfileMetrics, ProfileStatus, WebProfile};
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 use state::{ProjectRecord, PvPaths, RuntimeLifecycleLock};
 use time::{OffsetDateTime, macros::format_description};
 
@@ -20,7 +21,6 @@ use super::{open_database_for_reading, php, pv_paths};
 use crate::args::{ProfileArgs, ProfileShowArgs, ProfileStopArgs};
 use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{CommandContext, Line, Output};
-use crate::prompt::{self, Choice};
 
 const REFRESH: Limit = Limit::new("refresh profile view", Duration::from_millis(250));
 
@@ -33,6 +33,12 @@ fn current(context: &CommandContext<'_>) -> ExecuteResult<(PvPaths, ProjectRecor
     let database = open_database_for_reading(&paths)?;
     let project = php::resolve_current_project(&database, context.environment)?;
     Ok((paths, project))
+}
+
+enum CaptureOutput {
+    Json,
+    Receipt,
+    Foreground(Signals),
 }
 
 pub(super) fn start(
@@ -65,7 +71,16 @@ pub(super) fn start(
         metrics,
     };
     settings.filter().map_err(invalid)?;
-    arm(&paths, &project.id, settings, admission, args.json, context)?;
+    let output = if args.json {
+        CaptureOutput::Json
+    } else if context.interactive && context.out.surface.decorated {
+        // Listen before admission. On interruption we still need the reply
+        // to stop the exact rule the worker accepted.
+        CaptureOutput::Foreground(Signals::new([SIGINT, SIGTERM, SIGHUP])?)
+    } else {
+        CaptureOutput::Receipt
+    };
+    arm(&paths, &project.id, settings, admission, output, context)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -74,7 +89,7 @@ fn arm(
     project: &str,
     settings: WebProfile,
     admission: Option<RuntimeLifecycleLock>,
-    json: bool,
+    output: CaptureOutput,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<()> {
     let status = block_on(profile::control(
@@ -85,7 +100,7 @@ fn arm(
     drop(admission);
     let result = profile::find(paths, project, &status.id)
         .map_err(ExecuteError::from)
-        .and_then(|recording| present(paths, &recording, json, context));
+        .and_then(|recording| present(paths, &recording, output, context));
     // Once admission succeeds, even a failure to open the manifest must
     // attempt to cancel the rule using the ID we received from the daemon.
     if let Err(failure) = &result
@@ -102,14 +117,14 @@ fn arm(
 fn present(
     paths: &PvPaths,
     recording: &Recording,
-    json: bool,
+    output: CaptureOutput,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<()> {
     let _inspection = recording.inspect(paths)?;
     let settings = recording
         .web()
         .expect("only web recordings have a ready receipt");
-    if json {
+    if matches!(output, CaptureOutput::Json) {
         context.out.json(&snapshot(paths, recording, false)?)?;
         return Ok(());
     }
@@ -140,11 +155,11 @@ fn present(
     context
         .out
         .hint("inspect", &format!("pv profile:show {}", recording.id))?;
-    if context.interactive && context.out.surface.decorated {
+    if let CaptureOutput::Foreground(signals) = output {
         context
             .out
             .detail("Waiting for requests. Ctrl-C stops recording.")?;
-        block_on(wait(paths, recording, Some(context)))?;
+        block_on(wait(paths, recording, Some((context, signals))))?;
         let result = snapshot(paths, recording, false)?;
         let saved = result.results.reports.len();
         if saved > 0 {
@@ -205,17 +220,31 @@ pub(super) fn stop(args: ProfileStopArgs, context: &mut CommandContext<'_>) -> E
     Ok(())
 }
 
+fn check_tracking(paths: &PvPaths, recording: &Recording, started: Instant) -> ExecuteResult<()> {
+    // Allow the observer to acquire its lock after the daemon acknowledges
+    // admission. A normal completion can also release it between reads.
+    if clock::elapsed(started) >= Duration::from_secs(2)
+        && !recording.tracking(paths)?
+        && !recording.progress(paths)?.complete()
+    {
+        return Err(invalid(
+            "PV stopped tracking this recording. Check free disk space and run `pv daemon:restart` to resume",
+        ));
+    }
+    Ok(())
+}
+
 async fn wait(
     paths: &PvPaths,
     recording: &Recording,
-    mut live: Option<&mut CommandContext<'_>>,
+    mut live: Option<(&mut CommandContext<'_>, Signals)>,
 ) -> ExecuteResult<()> {
     let mut displayed = HashSet::new();
     let started = clock::now();
     let mut stopped = false;
     loop {
         let progress = recording.progress(paths)?;
-        if let Some(context) = live.as_deref_mut()
+        if let Some((context, _)) = &mut live
             && (progress.complete() || displayed.len() < progress.status.admitted as usize)
         {
             for (index, path) in recording.reports(paths)? {
@@ -231,29 +260,23 @@ async fn wait(
         if progress.complete() {
             return Ok(());
         }
-        if clock::elapsed(started) >= Duration::from_secs(2)
-            && !recording.tracking(paths)?
-            && !recording.progress(paths)?.complete()
+        check_tracking(paths, recording, started)?;
+        if let Some((context, signals)) = &mut live
+            && let Some(signal) = signals.pending().next()
         {
-            return Err(invalid(
-                "PV stopped tracking this recording. Check free disk space and run `pv daemon:restart` to resume",
-            ));
-        }
-        tokio::select! {
-            () = clock::sleep(&REFRESH) => {}
-            interrupted = tokio::signal::ctrl_c(), if live.is_some() => {
-                interrupted?;
-                if stopped {
-                    return Err(CliError::PromptCancelled.into());
-                }
-                let action = ProfileAction::Stop { id: recording.id.clone() };
-                profile::control(paths, &recording.project_id, action).await?;
-                stopped = true;
-                if let Some(context) = live.as_deref_mut() {
-                    context.err.detail("Finishing in-flight profiles. Ctrl-C again to leave.")?;
-                }
+            if signal != SIGINT || stopped {
+                return Err(CliError::PromptCancelled.into());
             }
+            let action = ProfileAction::Stop {
+                id: recording.id.clone(),
+            };
+            profile::control(paths, &recording.project_id, action).await?;
+            stopped = true;
+            context
+                .err
+                .detail("Finishing in-flight profiles. Ctrl-C again to leave.")?;
         }
+        clock::sleep(&REFRESH).await;
     }
 }
 
@@ -262,6 +285,8 @@ struct Snapshot {
     #[serde(flatten)]
     progress: Progress,
     complete: bool,
+    #[serde(skip)]
+    refresh_error: Option<String>,
     project: String,
     kind: &'static str,
     started_at_ms: u64,
@@ -394,6 +419,7 @@ fn snapshot(paths: &PvPaths, recording: &Recording, analyze: bool) -> ExecuteRes
     let web = recording.web();
     Ok(Snapshot {
         complete: progress.complete(),
+        refresh_error: None,
         progress,
         kind: if web.is_some() { "web" } else { "cli" },
         project: recording.host.clone(),
@@ -413,7 +439,7 @@ fn snapshot(paths: &PvPaths, recording: &Recording, analyze: bool) -> ExecuteRes
 
 impl Report {
     fn render(&self, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
-        match viewer::read(&self.path) {
+        match viewer::analysis(&self.path) {
             Ok(report) => report.render(context),
             Err(error) => Ok(context
                 .err
@@ -437,7 +463,9 @@ fn report_label(summary: &viewer::Summary) -> String {
 
 impl Snapshot {
     fn state(&self) -> &'static str {
-        if self.progress.interrupted {
+        if self.refresh_error.is_some() {
+            "unavailable"
+        } else if self.progress.interrupted {
             "interrupted"
         } else if self.progress.status.active {
             "recording"
@@ -497,20 +525,6 @@ impl Snapshot {
         output.detail(Line::field("ID     ", &self.progress.status.id))?;
         Ok(())
     }
-
-    fn choice(&self, width: usize) -> String {
-        let label = match &self.results.reports[..] {
-            [report] if self.state() == "complete" => report_label(&report.summary),
-            reports => format!(
-                "{}  ·  {} saved  ·  {}",
-                self.state(),
-                reports.len(),
-                self.scope()
-            ),
-        };
-        let line = format!("{}  ·  {label}", self.date());
-        truncate_str(&line, width, "…").into_owned()
-    }
 }
 
 #[derive(Serialize, Default)]
@@ -530,7 +544,31 @@ pub(super) fn show(args: ProfileShowArgs, context: &mut CommandContext<'_>) -> E
     let (paths, project) = current(context)?;
     if let Some(id) = &args.id {
         let recording = profile::find(&paths, &project.id, id)?;
-        return inspect(&paths, &recording, &args, context);
+        let _guard = recording.inspect(&paths)?;
+        if args.wait {
+            block_on(wait(&paths, &recording, None))?;
+        }
+        let row = snapshot(&paths, &recording, args.json)?;
+        if args.json {
+            context.out.json(&row)?;
+        } else if context.interactive && context.out.surface.decorated {
+            browse(&paths, &project.id, vec![row], true, context)?;
+        } else {
+            row.heading(&mut context.out)?;
+            row.diagnose(&mut context.err)?;
+            context
+                .out
+                .detail("Profiled time is an estimate. Memory is measured at shutdown.")?;
+            for report in &row.results.reports {
+                context.out.detail(format!(
+                    "#{}  {}",
+                    report.index,
+                    report_label(&report.summary)
+                ))?;
+                report.render(context)?;
+            }
+        }
+        return Ok(());
     }
     let mut history = History::default();
     for session in profile::history(&paths, &project.id)? {
@@ -563,122 +601,45 @@ pub(super) fn show(args: ProfileShowArgs, context: &mut CommandContext<'_>) -> E
         }
         return Ok(());
     }
+    if context.interactive && context.out.surface.decorated {
+        return browse(&paths, &project.id, rows, false, context);
+    }
     context
         .out
         .report_heading("profile:show", Some("Profile history"))?;
-    if context.interactive && context.out.surface.decorated {
-        let width = context.out.surface.width.saturating_sub(8);
-        let labels = rows.iter().map(|row| row.choice(width)).collect::<Vec<_>>();
-        let mut choices = labels
-            .iter()
-            .map(|label| Choice::new(label, ""))
-            .collect::<Vec<_>>();
-        choices.push(Choice::new("Done", ""));
-        let index = prompt::select(context, "Open recording (UTC)", &choices)?;
-        if let Some(row) = rows.get(index) {
-            let recording = profile::find(&paths, &project.id, &row.progress.status.id)?;
-            return inspect(&paths, &recording, &args, context);
+    for row in &rows {
+        row.heading(&mut context.out)?;
+        for report in &row.results.reports {
+            context.out.detail(report_label(&report.summary))?;
         }
-    } else {
-        for row in &rows {
-            row.heading(&mut context.out)?;
-            for report in &row.results.reports {
-                context.out.detail(report_label(&report.summary))?;
-            }
-            row.diagnose(&mut context.err)?;
-        }
+        row.diagnose(&mut context.err)?;
     }
     Ok(())
 }
 
-fn inspect(
+fn browse(
     paths: &PvPaths,
-    recording: &Recording,
-    args: &ProfileShowArgs,
+    project: &str,
+    recordings: Vec<Snapshot>,
+    direct: bool,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<()> {
-    let _guard = recording.inspect(paths)?;
-    if args.wait {
-        block_on(wait(paths, recording, None))?;
-    }
-    let row = snapshot(paths, recording, args.json)?;
-    if args.json {
-        context.out.json(&row)?;
-        return Ok(());
-    }
-    row.heading(&mut context.out)?;
-    row.diagnose(&mut context.err)?;
-    context
-        .out
-        .detail("Profiled time is an estimate. Memory is measured at shutdown.")?;
-    let interactive = context.interactive && context.out.surface.decorated;
-    let multiple = row.results.reports.len() > 1;
-    let mut labels = Vec::new();
-    for report in &row.results.reports {
-        let label = report_label(&report.summary);
-        let label = format!("#{}  {label}", report.index);
-        if !interactive || !multiple {
-            context.out.detail(label)?;
-            report.render(context)?;
-        } else {
-            let width = context.out.surface.width.saturating_sub(8);
-            labels.push(truncate_str(&label, width, "…").into_owned());
-        }
-    }
-    if !interactive || (!multiple && recording.web().is_none()) {
-        return Ok(());
-    }
-
-    // A single report opens directly. Once the user leaves a report,
-    // accepting the default should finish, never reopen it or arm another run.
-    let mut viewed = !multiple;
-    loop {
-        let mut choices = Vec::new();
-        if viewed {
-            choices.push(Choice::new("Done", ""));
-        }
-        if multiple {
-            choices.extend(labels.iter().map(|label| Choice::new(label, "")));
-        }
-        let active = recording.progress(paths)?.status.active;
-        if recording.web().is_some() {
-            choices.push(if active {
-                Choice::new("Stop recording", "Keep in-flight requests")
-            } else {
-                Choice::new("Record again", "Reuse this route, limit and metrics")
-            });
-        }
-        if !viewed {
-            choices.push(Choice::new("Done", ""));
-        }
-        let choice = prompt::select(context, "Recording", &choices)?;
-        let Some(index) = choice.checked_sub(usize::from(viewed)) else {
-            break;
-        };
-        if multiple && let Some(report) = row.results.reports.get(index) {
-            report.render(context)?;
-            viewed = true;
-            continue;
-        }
-        if let Some(settings) = recording.web()
-            && (!multiple || index == row.results.reports.len())
-        {
-            if active {
-                stop_recording(paths, &recording.project_id, &recording.id)?;
-                context.out.success("Stopped recording")?;
-            } else {
-                let admission = RuntimeLifecycleLock::acquire_shared(paths)?;
-                arm(
-                    paths,
-                    &recording.project_id,
-                    settings.clone(),
-                    Some(admission),
-                    false,
-                    context,
-                )?;
-            }
-        }
-        break;
+    // Keep the same signal subscription through the return to scrollback,
+    // the admission RPC and the foreground recording.
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    if let Some(settings) =
+        viewer::browse(paths, project, recordings, direct, context, &mut signals)?
+    {
+        // Back on the ordinary terminal before starting another foreground capture.
+        let admission = RuntimeLifecycleLock::acquire_shared(paths)?;
+        arm(
+            paths,
+            project,
+            settings,
+            Some(admission),
+            CaptureOutput::Foreground(signals),
+            context,
+        )?;
     }
     Ok(())
 }

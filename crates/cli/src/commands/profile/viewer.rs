@@ -10,6 +10,9 @@ use protocol::ProfileMetrics;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ExecuteResult;
+use crate::output::{CommandContext, Line, Table};
+
+pub(super) use terminal::browse;
 
 mod terminal;
 
@@ -487,6 +490,83 @@ fn line<'a>(reader: &mut impl BufRead, buffer: &'a mut String) -> io::Result<&'a
     buffer
         .strip_suffix('\n')
         .ok_or_else(|| invalid("Truncated or oversized SPX row"))
+}
+
+impl Report {
+    fn inclusive(&self, call: usize, column: usize) -> f64 {
+        let call = &self.calls[call];
+        self.events[call.end].readings[column] - self.events[call.start].readings[column]
+    }
+}
+
+impl Metric {
+    fn display(&self, value: f64) -> String {
+        match self.unit {
+            "ns" if value.abs() >= 1_000_000. => format!("{:.2} ms", value / 1_000_000.),
+            "ns" if value.abs() >= 1_000. => format!("{:.2} us", value / 1_000.),
+            "ns" => format!("{value:.0} ns"),
+            "bytes" if value.abs() >= 1_048_576. => format!("{:+.2} MiB", value / 1_048_576.),
+            "bytes" if value.abs() >= 1024. => format!("{:+.2} KiB", value / 1024.),
+            "bytes" => format!("{value:+} B"),
+            _ => format!("{value:+}"),
+        }
+    }
+}
+
+impl Analysis {
+    /// Redirected reports only need the aggregates. Never retain the whole call trace here.
+    pub(super) fn render(&self, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+        const LIMIT: usize = 10;
+        let wall = self
+            .metrics
+            .iter()
+            .position(|metric| metric.key == "wt")
+            .expect("validated wall time");
+        let metric = &self.metrics[wall];
+        let count = self.metadata.recorded_call_count;
+        context.out.section(&format!(
+            "Profile   {}   {count} calls   {} functions",
+            metric.display(metric.last),
+            self.functions.len()
+        ))?;
+        context
+            .out
+            .detail(Line::from("Recorded  ").text(self.metadata.enabled_metrics.join(", ")))?;
+        if let Some(warning) = self.timing_warning {
+            context.err.warning(warning)?;
+        }
+        if count > MAX_CALLS || count * 2 * self.metrics.len() > MAX_READINGS {
+            context.out.detail("Large report. Function totals and metrics are available without individual calls or events.")?;
+        }
+        context.out.section(&format!(
+            "Functions by self cost   wt (ns)   page 1/{}",
+            self.functions.len().div_ceil(LIMIT)
+        ))?;
+        let mut functions = self.functions.iter().collect::<Vec<_>>();
+        functions.sort_by(|a, b| b.costs[wall].self_cost.total_cmp(&a.costs[wall].self_cost));
+        let mut table = Table::new(&["#", "Function", "Calls", "Inclusive", "Self", "Self wt"]);
+        for function in functions.into_iter().take(LIMIT) {
+            let cost = &function.costs[wall];
+            table.row(vec![
+                function.id.to_string().into(),
+                function.name.clone().into(),
+                function.calls.to_string().into(),
+                metric.display(cost.inclusive).into(),
+                Line::default().value(metric.display(cost.self_cost)),
+                format!("{:.1}%", function.self_wall_percent).into(),
+            ]);
+            if function.max_recursion > 0 {
+                table.detail(Line::field("Max recursion  ", function.max_recursion));
+            }
+        }
+        context.out.table(table)?;
+        if self.functions.len() > LIMIT {
+            context
+                .out
+                .detail("Use --json for the full function list.")?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -243,7 +243,9 @@ On Linux, PV warns that these extensions are unavailable when a Project requests
 
 ## Profile a PHP Project
 
-Run these commands inside a linked Project with the PV daemon running. Profiling requires a PHP and FrankenPHP pair that includes the profiler. If your installed build predates profiling, run `pv php:update` once the new artifacts are published.
+Run these commands inside a linked Project with the PV daemon running. Profiling requires a PHP and FrankenPHP pair that includes the profiler. If your installed build predates profiling, run `pv php:update` once the new artifacts are published. This updates all installed PHP tracks and their matching FrankenPHP builds. A daemon restart alone cannot install the profiler.
+
+Because the tracks share a private profile directory, PV checks every worker serving PHP sites before recording, including for CLI captures. If an older worker cannot keep those files private, PV names the worker and asks you to update. Once profiles exist, an older worker needs the update before it can serve a site. Unused installed tracks do not block profiling.
 
 ### Record web requests
 
@@ -268,19 +270,22 @@ Everything after `-- php` goes to the Project's PHP. PV preserves the command's 
 
 ### Inspect a recording
 
-Run `pv profile:show` to pick a recording or `pv profile:show <id>` to open one directly. In the interactive viewer, enter a command and press Return.
+Run `pv profile:show` to browse requests and PHP commands from the current Project. Use `pv profile:show <id>` to focus on one recording. If that recording has exactly one saved report, PV opens its profile directly. With a terminal attached to all three streams, the viewer fills the screen and responds to individual keys. Redirect a stream to get a text report or use `--json` for scripts.
 
-| Command | Action |
+To investigate a slow database query, start `pv profile --metrics all --next 1` so the trace includes built-in PHP functions. Make the request, run `pv profile:show`, open the request with **Enter**, type `/PDOStatement` and press **Enter**. Select the function and press **3** for its most expensive individual call by self cost. Press **z** to zoom to it. Use **[** and **]** to compare invocations. Press **6** to see the underlying measurements and **Space** to jump between entry and exit.
+
+| View | What you can do |
 | --- | --- |
-| `2`, `3`, `4` | Functions, timeline, flame paths |
-| `5`, `6`, `7` | Metrics, events, metadata |
-| `/checkout`, `/` | Filter function names, clear the filter |
-| `#12`, `@12` | Inspect a function’s callers and callees or a specific call |
-| `s`, `zm`, `wt` | Toggle self and inclusive sorting, select memory or wall time |
-| `n`, `p`, `g42` | Next page, previous page, jump to a page |
-| `?`, `q` | Help, leave the report |
+| **1** Reports | Pick a request or PHP command. Active recordings show new reports as they finish. |
+| **2** Profile | Press `/` to filter functions, `s` to sort by self cost, inclusive cost or call count, and **Enter** to see callers and callees. **Enter** again follows the selected relationship. Costs are sorted by magnitude, so a large memory decrease can come first. The bars compare each value against the highest magnitude in the list. |
+| **3** Timeline | See calls in execution order. Use **← →** to move across a depth and **↑ ↓** to follow the stack. |
+| **4** Flame | See repeated calls merged by stack path. Width represents inclusive wall time. **Enter** opens an individual call on the timeline. |
+| **5** Metrics | Pick a metric for the function table and events. Compare its observed minimum, maximum and final value with the selected call. |
+| **6** Events | Inspect exact call boundaries. Use **← →** to change the metric. |
+| **7** Metadata | Inspect the recorded fields. Press `r`, then `y` to reveal sensitive fields. Press `r` again or leave the tab to hide them. |
+| **8** Capture | Review the recording's scope, limit, metrics and failures. Press **Enter**, then `y` to stop a live web recording or record again with the same settings. |
 
-After closing a web report, choose **Record again** to reuse its settings. If the recording is still active, you can stop it instead.
+Use **Tab** to cycle views, **↑ ↓** to move, and **Page Up** or **Page Down** to scroll. In a graph, `+` and `-` zoom around the selection, `z` fits it and `0` restores the full run. Enter a function ID like `#12` or a call ID like `@12` and press **Enter** to jump. Press `?` for shortcuts, **Esc** to go back or clear a filter, and `q` to exit. Closing the viewer leaves any recording running.
 
 ### Use a script or agent
 
@@ -297,7 +302,7 @@ pv profile:show "$id" --wait --json
 
 The default trace records wall time and Zend memory. The memory beside each request is the amount in use at shutdown. Add `--metrics all` to record built-ins and up to 22 counters. Linux adds anonymous resident memory and logical I/O counters. Resident memory covers the whole worker. Full tracing changes execution time, especially with many small calls. Use the profile to find expensive work, then measure your change again with profiling off.
 
-PV stores raw reports in `~/.pv/profiles`. The raw files can include full command lines, query strings, local paths and custom metadata. PV hides those details in summaries and JSON. Paths and function names can still contain sensitive data. Use `r` only if you are comfortable revealing private metadata in terminal history. When completed recordings exceed 256 MiB, PV removes the oldest first. The most recently completed result, active recordings and open reports can temporarily take storage over that limit.
+PV stores raw reports in `~/.pv/profiles`. The raw files can include full command lines, query strings, local paths and custom metadata. PV hides those details in summaries and JSON. Paths and function names can still contain sensitive data. Revealing private metadata can expose it to screen sharing or terminal recordings. When completed recordings exceed 256 MiB, PV removes the oldest first. The most recently completed result, active recordings and open reports can temporarily take storage over that limit.
 
 Above one million calls or 12 million individual metric readings, the terminal keeps aggregate analysis and omits per-call views. The reader limits each expanded event stream to 256 MiB. If a report exceeds that limit, try a narrower recording or use the default metrics.
 

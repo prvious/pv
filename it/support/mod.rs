@@ -1,11 +1,15 @@
 //! Fixtures shared by the root integration test targets.
 
+use std::io::{self, BufRead, BufReader};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Output;
 use std::time::Duration;
 
 use anyhow::Result;
 use assert_cmd::Command;
 use camino::Utf8Path;
+use platform::clock::{self, real};
+use protocol::{DaemonCommand, DaemonRequest, PROTOCOL_VERSION};
 use state::{Database, PvPaths};
 
 pub(crate) const PREPARE_HOOK: &str = "serve: false\nhooks:\n  prepare:\n    - touch prepared\n";
@@ -44,4 +48,27 @@ pub(crate) fn run_pv_in(args: &[&str], current_dir: &Utf8Path, home: &Utf8Path) 
     command.timeout(Duration::from_secs(20));
 
     Ok(command.args(args).output()?)
+}
+
+/// Read one command from a real CLI process with a bounded wait.
+pub(crate) fn daemon_request(listener: &UnixListener) -> Result<(UnixStream, DaemonCommand)> {
+    listener.set_nonblocking(true)?;
+    let deadline = real::now() + Duration::from_secs(20);
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && real::now() < deadline => {
+                clock::poll_blocking(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = String::new();
+    BufReader::new(&socket).read_line(&mut line)?;
+    let request: DaemonRequest = serde_json::from_str(&line)?;
+    assert_eq!(request.protocol_version, PROTOCOL_VERSION);
+    Ok((socket, request.command))
 }

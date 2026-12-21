@@ -16,19 +16,24 @@ clap_complete = { workspace = true }
 cliclack = { workspace = true }
 comfy-table = { workspace = true }
 console = { workspace = true }
+crossterm = { workspace = true }
 config = { path = "../config" }
 daemon = { path = "../daemon" }
 flate2 = { workspace = true }
 home = { workspace = true }
 indicatif = { workspace = true }
+libc = { workspace = true }
 notify = { workspace = true }
 platform = { path = "../platform" }
 protocol = { path = "../protocol" }
 pv-fs = { path = "../pv-fs" }
+ratatui = { workspace = true }
 resources = { path = "../resources" }
+rustix = { workspace = true, features = ["event", "termios"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+signal-hook = { workspace = true }
 state = { path = "../state" }
 textwrap = { workspace = true }
 thiserror = { workspace = true }

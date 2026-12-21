@@ -42,6 +42,8 @@ cliclack = "0.5.6"
 comfy-table = { version = "8.0.0", default-features = false, features = ["custom_styling"] }
 command-fds = "0.3.3"
 console = "0.16.4"
+# The poll backend returns on terminal hangup even when PV handles SIGHUP.
+crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty", "events", "bracketed-paste"] }
 data-encoding = "2.11.0"
 fastrand = "2"
 futures-util = { version = "0", features = ["sink"] }
@@ -61,6 +63,7 @@ nix = { version = "0.31.3", features = ["socket", "user"] }
 notify = "8.2.0"
 portable-pty = "0.9.0"
 pgwire = { version = "0.41.1", default-features = false, features = ["server-api-ring"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 rcgen = { version = "0.14.8", features = ["x509-parser"] }
 redis = { version = "1.2.2", default-features = false, features = ["tokio-comp"] }
 redis-protocol = "6.0.0"
@@ -77,6 +80,7 @@ serde_ignored = "0.1.14"
 serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.10"
+signal-hook = "0.3.18"
 socket2 = { version = "0.6.3", features = ["all"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["mysql", "postgres", "runtime-tokio", "tls-rustls"] }
 tar = "0.4.45"
@@ -118,6 +122,7 @@ camino = { workspace = true }
 camino-tempfile = { workspace = true }
 config = { path = "crates/config" }
 daemon = { path = "crates/daemon" }
+flate2 = { workspace = true }
 fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "crates/platform", features = ["test-support"] }

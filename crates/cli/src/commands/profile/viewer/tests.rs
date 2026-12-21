@@ -1,22 +1,16 @@
-use std::cell::RefCell;
 use std::io::Write;
-use std::path::PathBuf;
 
 use camino::Utf8PathBuf;
 use camino_tempfile::tempdir;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use insta::assert_snapshot;
 use serde_json::json;
 
 use super::*;
-use crate::environment::Environment;
-use crate::output::{CommandContext, Presentation, Surface};
-use crate::prompt::{Answer, Prompt, PromptKind};
 
 // Two calls to lookup, one calling back into the script. Deliberately put
 // wall time second. The released writer can emit fractional negative bytes.
-const TRACE: &str = "[events]
+pub(super) const TRACE: &str = "[events]
 0 1 0 0
 1 1 8 1000
 0 1 12 2000
@@ -30,7 +24,7 @@ const TRACE: &str = "[events]
 lookup\x1b[2J
 ";
 
-fn fixture(directory: &Utf8Path, trace: &str) -> anyhow::Result<Utf8PathBuf> {
+pub(super) fn fixture(directory: &Utf8Path, trace: &str) -> anyhow::Result<Utf8PathBuf> {
     let key = "spx-full-20261221_121100-192.168.1.72-22-1";
     let path = directory.join(format!("{key}.json"));
     let metadata = json!({
@@ -144,131 +138,5 @@ fn rejects_incomplete_or_inconsistent_full_reports() -> anyhow::Result<()> {
     let bytes = fs_err::read(&stream)?;
     fs_err::write(stream, &bytes[..bytes.len() - 1])?;
     assert!(analysis(&path).is_err());
-    Ok(())
-}
-
-struct Keyboard(RefCell<std::vec::IntoIter<&'static str>>);
-
-impl Environment for Keyboard {
-    fn home_dir(&self) -> Option<PathBuf> {
-        None
-    }
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        unreachable!()
-    }
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        unreachable!()
-    }
-
-    fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
-        let input = self.0.borrow_mut().next().expect("unexpected prompt");
-        Ok(match &prompt.kind {
-            PromptKind::Confirm { default } => Answer::Confirmed(if input.is_empty() {
-                *default
-            } else {
-                input == "y"
-            }),
-            PromptKind::Text { .. } => Answer::Text(input.to_owned()),
-            _ => unreachable!(),
-        })
-    }
-}
-
-#[test]
-fn private_metadata_requires_explicit_confirmation_before_it_enters_scrollback()
--> anyhow::Result<()> {
-    let directory = tempdir()?;
-    let report = read(&fixture(directory.path(), TRACE)?)?;
-    let terminal = Surface::terminal(false, 80);
-    for (answer, visible) in [("", false), ("y", true)] {
-        let keyboard = Keyboard(RefCell::new(vec!["7", "r", answer, "q"].into_iter()));
-        let mut output = Vec::new();
-        report.render(&mut CommandContext::new(
-            &keyboard,
-            &mut output,
-            &mut Vec::new(),
-            Presentation {
-                stdout: terminal,
-                stderr: terminal,
-                interactive: true,
-            },
-        ))?;
-        let text = String::from_utf8(output)?;
-        for private in [
-            "192.168.1.72",
-            "/orders?secret=1",
-            "/private/secret",
-            "artisan secret",
-        ] {
-            assert_eq!(text.contains(private), visible, "{private}");
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn follow_function_to_call_and_merged_path_in_scrollback() -> anyhow::Result<()> {
-    let directory = tempdir()?;
-    let report = read(&fixture(directory.path(), TRACE)?)?;
-    let keyboard = Keyboard(RefCell::new(vec!["#1", "3", "@1", "4", "q"].into_iter()));
-    let mut output = Vec::new();
-    let mut prompts = Vec::new();
-    let surface = Surface::terminal(false, 80);
-    let mut presentation = Presentation {
-        stdout: surface,
-        stderr: surface,
-        interactive: true,
-    };
-    report.render(&mut CommandContext::new(
-        &keyboard,
-        &mut output,
-        &mut prompts,
-        presentation,
-    ))?;
-    assert_snapshot!(String::from_utf8(output)?.trim(), @"
-    PROFILE   8.00 US   4 CALLS   2 FUNCTIONS
-       Recorded  zm, wt
-
-    FUNCTIONS BY SELF COST   WT (NS)   PAGE 1/1
-    #  FUNCTION          CALLS  INCLUSIVE  SELF     SELF WT
-    0  [path]/index.php  2      8.00 us    5.00 us  62.5%
-       Max recursion  1
-    1  lookup�[2J        2      5.00 us    3.00 us  37.5%
-
-    CALLERS AND CALLEES   WT (NS)   PAGE 1/1
-       Filter  #1 lookup�[2J   / clears
-    #  FUNCTION          CALLS IN  CALLS OUT
-    0  [path]/index.php  2         1
-       Calls in come from a caller. Calls out go to a callee.
-
-    TIMELINE   WT (NS)   PAGE 1/1
-       Filter  #1 lookup�[2J   / clears
-    @  FUNCTION    DEPTH  START    END      INCL.    SELF
-    1  lookup�[2J  1      1.00 us  5.00 us  4.00 us  2.00 us
-    3  lookup�[2J  1      6.00 us  7.00 us  1.00 us  1.00 us
-
-    CALL @1   DEPTH 1   EVENTS 1 TO 4
-       @0   #0  [path]/index.php
-       @1   #1  lookup�[2J
-    METRIC  UNIT   ENTER  EXIT  INCLUSIVE  SELF
-    zm      bytes  8      -2    -10        -8
-    wt      ns     1000   5000  +4000      +2000
-
-    FLAME PATHS BY WALL TIME   WT (NS)   PAGE 1/1
-       Filter  #1 lookup�[2J   / clears
-    @  PARENT  FUNCTION    CALLS  INCLUSIVE  WALL SPAN
-    1  @0      lookup�[2J  2      5.00 us    ████████████
-       Each row merges one stack path. @ opens an example call.
-    ");
-    // A pipe on stdout suppresses prompts even with an interactive stdin and stderr.
-    presentation.stdout = Surface::plain();
-    prompts.clear();
-    report.render(&mut CommandContext::new(
-        &keyboard,
-        &mut Vec::new(),
-        &mut prompts,
-        presentation,
-    ))?;
-    assert!(prompts.is_empty());
     Ok(())
 }
