@@ -106,6 +106,8 @@ fn frankenphp_smoke_checks_cli_modules_and_http_configuration() -> Result<()> {
         ("missing-module", 43),
         ("missing-spx", 43),
         ("unsafe-config-path", 46),
+        ("public-report", 50),
+        ("changed-php-response", 50),
     ] {
         let (output, log) = run_frankenphp_smoke(response)?;
         assert_eq!(
@@ -186,7 +188,27 @@ esac
         "curl",
         r#"#!/bin/sh
 set -eu
-grep -F 'run 127.0.0.1:' "$PV_TEST_FRANKENPHP_LOG" >/dev/null || exit 28
+grep -Fx "run $PV_SMOKE_ADDRESS" "$PV_TEST_FRANKENPHP_LOG" >/dev/null || exit 28
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output) body=$2; shift ;;
+    */asset.txt) printf public >"$body"; printf 200; exit ;;
+    */report.txt)
+      if [ "$PV_TEST_FRANKENPHP_RESPONSE" = public-report ]; then
+        printf private >"$body"
+        printf 200
+      else
+        : >"$body"
+        printf 404
+      fi
+      exit ;;
+    *'?SPX_ENABLED=0'*)
+      if [ "$PV_TEST_FRANKENPHP_RESPONSE" = changed-php-response ]; then
+        printf '%s\n' server-loaded=1
+      fi ;;
+  esac
+  shift
+done
 if [ "$PV_TEST_FRANKENPHP_RESPONSE" != missing-spx ] && [ -f "$PHP_INI_SCAN_DIR/99-spx.ini" ]; then
   printf '%s\n' spx
 fi

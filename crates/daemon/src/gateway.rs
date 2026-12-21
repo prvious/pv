@@ -52,7 +52,7 @@ use crate::structured_log::{
 };
 use crate::supervisor::ConfigUpdate::{self, Applied, Pending, Restored};
 use crate::supervisor::{
-    ManagedProcess, READINESS_PROBE_TIMEOUT, RUNTIME_READINESS_CONCURRENCY_LIMIT,
+    ManagedProcess, OwnedRuntime, READINESS_PROBE_TIMEOUT, RUNTIME_READINESS_CONCURRENCY_LIMIT,
     RecordedConfigFingerprint, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
 };
@@ -744,6 +744,7 @@ async fn restart_php_worker(
             "could not read the active config for PHP worker {runtime_key}"
         ))
     })?;
+    check_worker_storage(paths, runtime_key, &config.fragments)?;
     // Restart from the existing worker config, keeping the routes already pointed at it.
     let fingerprint = runtime_config_fingerprint(&config.root, &config.fragments);
     RuntimeActivation {
@@ -789,6 +790,7 @@ async fn reconcile_planned_worker(
         spec.private_environment.contains_key("PV_SPX_EXTENSION"),
     )
     .map_err(record_error)?;
+    check_worker_storage(paths, &worker.runtime_key, &desired.fragments).map_err(record_error)?;
     resources::ensure_php_track_defaults(paths, &worker.php_track)
         .map_err(|error| record_error(error.into()))?;
     reconcile_runtime(
@@ -1763,6 +1765,81 @@ fn append_persisted_runtime_project(
     )
 }
 
+// The profile store is shared across PHP tracks. Check both directions
+// under the route lock: admitting a recording and activating a worker.
+fn require_protected_sites(key: &str, sites: &ProjectFragments) -> Result<()> {
+    for site in sites.values() {
+        // Only PV-generated fragments are imported. This includes preserved
+        // routes which can predate the installed worker's file server.
+        if !site
+            .lines()
+            .any(|line| matches!(line.trim(), "fs pv_public" | "respond 404"))
+        {
+            return Err(DaemonError::Profile(format!(
+                "PHP worker {key} cannot protect saved profiles. Run `pv php:update` and check `pv status`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_worker_storage(paths: &PvPaths, key: &str, sites: &ProjectFragments) -> Result<()> {
+    if let Err(error) = require_protected_sites(key, sites)
+        && !fs::read_dir_paths(&paths.profiles())?.is_empty()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn route_unavailable() -> DaemonError {
+    DaemonError::Profile("the PHP route is not ready for profiling. Check `pv status` and retry when the Project is served".into())
+}
+
+// A promoted tree can outlive a failed reload. The files alone cannot
+// prove which Project a running worker has actually stopped serving.
+fn applied_routes(
+    paths: &PvPaths,
+    metadata: &Utf8Path,
+    root: &Utf8Path,
+    directory: &Utf8Path,
+) -> Result<(OwnedRuntime, ProjectFragments)> {
+    let runtime = supervisor::adopt_recorded(paths, metadata)?
+        .filter(|runtime| runtime.has_applied_desired_config())
+        .ok_or_else(route_unavailable)?;
+    let fingerprint = runtime
+        .applied_config_fingerprint()
+        .ok_or_else(route_unavailable)?;
+    let config = verified_runtime_config_snapshot(root, directory, fingerprint)?
+        .ok_or_else(route_unavailable)?;
+    Ok((runtime, config.fragments))
+}
+
+/// Check every live worker before writing a CLI or web recording.
+pub(crate) fn profile_workers(
+    paths: &PvPaths,
+) -> Result<Vec<(String, OwnedRuntime, ProjectFragments)>> {
+    let mut workers = Vec::new();
+    for key in runtime_worker_tracks(paths)? {
+        let metadata = paths.worker_runtime_metadata(&key);
+        if !supervisor::subject_runtime_is_live(paths, &metadata)? {
+            // A monitor can exit before the worker it supervised.
+            let subject = supervisor::monitor_subject(paths, &metadata)?;
+            supervisor::require_no_unmonitored_runtime(paths, &metadata, &subject)?;
+            continue;
+        }
+        let (runtime, sites) = applied_routes(
+            paths,
+            &metadata,
+            &paths.worker_root_config(&key),
+            &paths.worker_projects_config_dir(&key),
+        )?;
+        require_protected_sites(&key, &sites)?;
+        workers.push((key, runtime, sites));
+    }
+    Ok(workers)
+}
+
 /// During a track change, two workers may temporarily contain the same
 /// site. Only arm a rule after the Gateway and the sole worker agree.
 pub(crate) fn profile_worker(
@@ -1772,56 +1849,29 @@ pub(crate) fn profile_worker(
     worker: &str,
     release: &Utf8Path,
 ) -> Result<u32> {
-    let unavailable = || {
-        DaemonError::Profile("the PHP route is not ready for profiling. Check `pv status` and retry when the Project is served".into())
-    };
-    // A promoted tree can outlive a failed reload. The files alone cannot
-    // prove which Project a running worker has actually stopped serving.
-    let applied = |metadata: &Utf8Path, root: &Utf8Path, directory: &Utf8Path| -> Result<_> {
-        let runtime = supervisor::adopt_recorded(paths, metadata)?
-            .filter(|runtime| runtime.has_applied_desired_config())
-            .ok_or_else(unavailable)?;
-        let fingerprint = runtime
-            .applied_config_fingerprint()
-            .ok_or_else(unavailable)?;
-        let config = verified_runtime_config_snapshot(root, directory, fingerprint)?
-            .ok_or_else(unavailable)?;
-        Ok((runtime, config.fragments))
-    };
     let filename = project_config_file_name(&project.id);
-    let (_, sites) = applied(
+    let (_, sites) = applied_routes(
+        paths,
         &paths.gateway_runtime_metadata(),
         &paths.gateway_root_config(),
         &paths.gateway_projects_config_dir(),
     )?;
-    let fragment = sites.get(&filename).ok_or_else(unavailable)?;
+    let fragment = sites.get(&filename).ok_or_else(route_unavailable)?;
     let upstream = saved_project_upstream(paths, database, project, &filename, fragment)?;
     if !matches!(upstream, Some(GatewayUpstream::Php(key)) if key == worker) {
-        return Err(unavailable());
+        return Err(route_unavailable());
     }
 
     let mut pid = None;
-    for key in runtime_worker_tracks(paths)? {
-        let metadata = paths.worker_runtime_metadata(&key);
-        if key != worker && !supervisor::subject_runtime_is_live(paths, &metadata)? {
-            // A monitor can exit before the worker it supervised.
-            let subject = supervisor::monitor_subject(paths, &metadata)?;
-            supervisor::require_no_unmonitored_runtime(paths, &metadata, &subject)?;
-            continue;
-        }
-        let (runtime, projects) = applied(
-            &metadata,
-            &paths.worker_root_config(&key),
-            &paths.worker_projects_config_dir(&key),
-        )?;
+    for (key, runtime, projects) in profile_workers(paths)? {
         if projects.contains_key(&filename) {
             if key != worker || !runtime.uses_current_artifact(release) {
-                return Err(unavailable());
+                return Err(route_unavailable());
             }
             pid = Some(runtime.pid());
         }
     }
-    pid.ok_or_else(unavailable)
+    pid.ok_or_else(route_unavailable)
 }
 
 fn saved_project_upstream(

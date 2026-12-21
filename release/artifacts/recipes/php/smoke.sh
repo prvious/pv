@@ -153,7 +153,8 @@ exit($metadata["key"] === $key && $metadata["cli"] === $cli &&
     $metadata["enabled_metrics"] === ["wt", "ct", "it", "zm", "zmab", "zmfb"] &&
     $allocated >= 53248 && $freed >= 53248 &&
     ($cli || ($key === "spx-full-1" && $metadata["http_method"] === "GET" &&
-        str_starts_with($metadata["http_request_uri"], "/?SPX_ENABLED=0"))) &&
+        $metadata["http_host"] === getenv("PV_SMOKE_ADDRESS") &&
+        $metadata["http_request_uri"] === "/?SPX_ENABLED=0&SPX_UI_URI=/data/reports")) &&
     str_contains($functions, "pv_profile_smoke") && str_contains($functions, "usleep") ? 0 : 1);
 ' || {
     printf '%s\n' "missing or incomplete SPX report" >&2
@@ -189,38 +190,46 @@ need tr
 
 expected_version=${upstream_version%%-frankenphp*}
 smoke_dir=$(mktemp -d)
-pid=
-trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$smoke_dir"' 0
+trap 'rm -rf "$smoke_dir"' 0
 spx="$artifact_root/lib/php/extensions/spx.so"
 reports_dir="$smoke_dir/reports"
 mkdir "$reports_dir"
 
-if [ -x "$artifact_root/bin/frankenphp" ]; then
-  frankenphp_binary="$artifact_root/bin/frankenphp"
-  "$frankenphp_binary" php-cli -r 'printf("PHP %s\n", PHP_VERSION);' | grep -F "PHP $expected_version" >/dev/null
-  check_extensions "$expected_extensions" "$frankenphp_binary" php-cli -r "foreach (get_loaded_extensions() as \$extension) { echo \$extension, PHP_EOL; }"
-  check_mbregex "$frankenphp_binary" php-cli
-  check_default_capabilities "$frankenphp_binary" php-cli
-  check_optional_extensions "$frankenphp_binary" php-cli
+check_static_file() {
+  code=$(curl --silent --show-error --max-time 5 --write-out '%{http_code}' \
+    --output "$smoke_dir/static-body" "http://$PV_SMOKE_ADDRESS/$1")
+  if [ "$code" != "$2" ] || [ "$(cat "$smoke_dir/static-body")" != "$3" ]; then
+    printf '%s\n' "unexpected response for /$1 (HTTP $code, expected $2)" >&2
+    exit 50
+  fi
+}
 
-  need python3
-  need find
-  site_dir="$smoke_dir/site"
+check_worker() (
+  worker_reports="$reports_dir/$1"
+  site_dir="$smoke_dir/site-$1"
   capture_id=0123456789abcdef0123456789abcdef
-  mkdir -p "$site_dir" "$reports_dir/$capture_id" "$smoke_dir/conf.d"
+  mkdir -p "$site_dir" "$worker_reports/$capture_id" "$smoke_dir/conf.d"
   export PHP_INI_SCAN_DIR="$smoke_dir/conf.d"
   cat >"$PHP_INI_SCAN_DIR/99-spx.ini" <<EOF
 extension="$spx"
-spx.data_dir="$reports_dir"
+spx.data_dir="$worker_reports"
 spx.http_enabled=1
 spx.http_key=smoke
 spx.http_ip_whitelist=127.0.0.1
-variables_order=GPC
+variables_order=$1
+auto_globals_jit=On
+register_argc_argv=Off
 EOF
   cat >"$site_dir/index.php" <<'PHP'
 <?php
-if (!empty($_SERVER)) exit(1);
 header("Content-Type: text/plain");
+// Check lazy globals before compiling a file that references $_SERVER.
+echo "server-loaded=", (int) array_key_exists("_SERVER", $GLOBALS), PHP_EOL;
+require __DIR__ . "/smoke.php";
+PHP
+  cat >"$site_dir/smoke.php" <<'PHP'
+<?php
+if ((ini_get("variables_order") === "GPC") !== empty($_SERVER)) exit(1);
 function pv_profile_smoke() { usleep(1); str_repeat("x", 53248); echo "pv-frankenphp-ok\n"; }
 pv_profile_smoke();
 echo implode(PHP_EOL, get_loaded_extensions()), PHP_EOL;
@@ -246,14 +255,23 @@ http://{\$PV_SMOKE_ADDRESS} {
       env PV_SPX_INDEX {pv.profile.index}
       env PV_SPX_METRICS {pv.profile.metrics}
       env PV_SPX_BUILTINS {pv.profile.builtins}
+      file_server {
+        fs pv_public
+      }
     }
-    php_server
+    php_server {
+      file_server {
+        fs pv_public
+      }
+    }
   }
 }
 EOF
-  PV_SMOKE_ADDRESS="127.0.0.1:$port" XDG_CONFIG_HOME="$smoke_dir/config" XDG_DATA_HOME="$smoke_dir/data" \
+  export PV_SMOKE_ADDRESS="127.0.0.1:$port"
+  PV_SPX_DIRECTORY="$worker_reports" XDG_CONFIG_HOME="$smoke_dir/config" XDG_DATA_HOME="$smoke_dir/data" \
     "$frankenphp_binary" run --config "$smoke_dir/Caddyfile" &
   pid=$!
+  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' 0
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     # Browser inputs must neither arm SPX nor divert the request to its web UI.
     response=$(curl --fail --silent --max-time 5 \
@@ -262,7 +280,7 @@ EOF
       --cookie 'SPX_ENABLED=1; SPX_KEY=smoke; SPX_UI_URI=/data/reports' \
       "http://127.0.0.1:$port/?SPX_ENABLED=1&SPX_KEY=smoke&SPX_UI_URI=/data/reports" || true)
     if printf '%s' "$response" | grep -F pv-frankenphp-ok >/dev/null; then
-      if [ -n "$(find "$reports_dir" -type f -print -quit)" ]; then
+      if [ -n "$(find "$worker_reports" -type f -print -quit)" ]; then
         printf '%s\n' "browser input started an unarmed SPX capture" >&2
         exit 50
       fi
@@ -271,19 +289,46 @@ EOF
         exit 46
       fi
       check_extensions "$expected_extensions,$optional_extensions,spx" printf '%s\n' "$response"
+      printf 'public' >"$site_dir/asset.txt"
+      printf 'private' >"$worker_reports/$capture_id/raw.txt"
+      ln -s "$worker_reports/$capture_id/raw.txt" "$site_dir/report.txt"
+      check_static_file asset.txt 200 public
+      check_static_file report.txt 404 ''
       curl --unix-socket "$smoke_dir/admin.sock" --fail --silent --show-error --max-time 5 \
         -H 'Content-Type: application/json' \
         --data "{\"id\":\"$capture_id\",\"project\":\"smoke\",\"limit\":1,\"seconds\":10,\"metrics\":\"wt,ct,it,zm,zmab,zmfb\",\"builtins\":true}" \
         http://localhost/pv/profile >/dev/null
-      curl --fail --silent --show-error --max-time 5 \
-        "http://127.0.0.1:$port/?SPX_ENABLED=0&SPX_UI_URI=/data/reports" >/dev/null
-      check_profile "$reports_dir/$capture_id" 0 "$frankenphp_binary" php-cli
+      # Neither static request may consume the one slot checked by check_profile.
+      check_static_file asset.txt 200 public
+      check_static_file report.txt 404 ''
+      profiled=$(curl --fail --silent --show-error --max-time 5 \
+        "http://127.0.0.1:$port/?SPX_ENABLED=0&SPX_UI_URI=/data/reports")
+      if [ "$response" != "$profiled" ]; then
+        printf '%s\n' "SPX changed the PHP response" >&2
+        exit 50
+      fi
+      check_profile "$worker_reports/$capture_id" 0 "$frankenphp_binary" php-cli
       exit 0
     fi
     sleep 1
   done
   printf '%s\n' "FrankenPHP loopback smoke failed" >&2
   exit 44
+)
+
+if [ -x "$artifact_root/bin/frankenphp" ]; then
+  frankenphp_binary="$artifact_root/bin/frankenphp"
+  "$frankenphp_binary" php-cli -r 'printf("PHP %s\n", PHP_VERSION);' | grep -F "PHP $expected_version" >/dev/null
+  check_extensions "$expected_extensions" "$frankenphp_binary" php-cli -r "foreach (get_loaded_extensions() as \$extension) { echo \$extension, PHP_EOL; }"
+  check_mbregex "$frankenphp_binary" php-cli
+  check_default_capabilities "$frankenphp_binary" php-cli
+  check_optional_extensions "$frankenphp_binary" php-cli
+  need python3
+  need find
+  need ln
+  check_worker GPCS
+  check_worker GPC
+  exit 0
 fi
 
 if [ -x "$artifact_root/bin/php" ]; then

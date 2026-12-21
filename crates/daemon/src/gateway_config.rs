@@ -200,29 +200,37 @@ pub(super) fn render_worker_site(
         root.to_owned()
     };
 
-    // Keep FrankenPHP's own PHP/static-file routing. The matcher reserves
-    // a slot only when the PHP handler actually expands its placeholders.
-    if let Some(project) = profile_project {
+    // Each php_server includes its own file_server. Protect both routes even
+    // when idle, without changing the filesystem used for PHP's try_files.
+    let handlers = if let Some(project) = profile_project {
         let project = quoted_caddyfile_token(project)?;
-        matchers.push_str(&format!("    @capture pv_profile {project}\n"));
-        handlers.push_str(
-            r#"        php_server @capture {
-            env PV_SPX_ID {pv.profile.id}
-            env PV_SPX_INDEX {pv.profile.index}
-            env PV_SPX_METRICS {pv.profile.metrics}
-            env PV_SPX_BUILTINS {pv.profile.builtins}
-        }
-"#,
-        );
-    }
-    let handlers = if handlers.is_empty() {
-        "    php_server".to_owned()
+        format!(
+            r#"{matchers}    @capture pv_profile {project}
+    route {{
+{handlers}        php_server @capture {{
+            env PV_SPX_ID {{pv.profile.id}}
+            env PV_SPX_INDEX {{pv.profile.index}}
+            env PV_SPX_METRICS {{pv.profile.metrics}}
+            env PV_SPX_BUILTINS {{pv.profile.builtins}}
+            file_server {{
+                fs pv_public
+            }}
+        }}
+        php_server {{
+            file_server {{
+                fs pv_public
+            }}
+        }}
+    }}"#
+        )
+    } else if handlers.is_empty() {
+        "    php_server\n    file_server".to_owned()
     } else {
-        format!("{matchers}    route {{\n{handlers}        php_server\n    }}")
+        format!("{matchers}    route {{\n{handlers}        php_server\n    }}\n    file_server")
     };
     let root = quoted_caddyfile_token(root.as_str())?;
     Ok(format!(
-        "{sites} {{\n    bind 127.0.0.1\n    root * {root}\n{handlers}\n    file_server\n}}\n"
+        "{sites} {{\n    bind 127.0.0.1\n    root * {root}\n{handlers}\n}}\n"
     ))
 }
 

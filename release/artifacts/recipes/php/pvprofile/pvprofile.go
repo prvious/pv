@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"sync"
@@ -81,14 +82,18 @@ var (
 	captures = make(map[string]*capture)
 )
 
-func (m *matcher) Provision(caddy.Context) error {
+func (m *matcher) Provision(ctx caddy.Context) error {
 	mu.Lock()
-	defer mu.Unlock()
 	if sites[m.Project] == nil {
 		sites[m.Project] = new(site)
 	}
 	m.site = sites[m.Project]
 	m.site.references++
+	mu.Unlock()
+
+	if directory := os.Getenv("PV_SPX_DIRECTORY"); directory != "" {
+		return registerFiles(ctx, directory)
+	}
 	return nil
 }
 

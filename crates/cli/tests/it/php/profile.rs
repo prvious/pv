@@ -6,7 +6,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use daemon::profile::{self, PROFILE_OBSERVATION};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use insta::assert_debug_snapshot;
+use insta::{allow_duplicates, assert_debug_snapshot};
 use platform::clock;
 use protocol::{ProfileAction, ProfileMetrics, WebProfile};
 use pv_fake::{Persona, gateway_requests, write_fixture, write_gateway_control};
@@ -17,7 +17,7 @@ use state::{Database, JobStatus, PortRequest, ProjectRecord, PvPaths, fs};
 use super::{
     finish_php_daemon_test, linked_project, select_project_php_track, wait_for_php_reconciliation,
 };
-use crate::support::php_cli::php84;
+use crate::support::php_cli::{php83, php84};
 use crate::support::{
     TestEnvironment, register_project, run_pv, start_offline_daemon, tempdir_settings,
 };
@@ -47,11 +47,12 @@ fn command_json(environment: &TestEnvironment, arguments: &[&str]) -> Result<Val
 }
 
 async fn with_worker(
+    blog_track: &str,
     check: impl AsyncFnOnce(PvPaths, ProjectRecord, Utf8PathBuf, Utf8PathBuf) -> Result<()>,
 ) -> Result<()> {
     let (directory, paths, project) = linked_project("php: 8.4\n")?;
     let other = directory.path().join("blog");
-    write_fixture(&other.join("pv.yml"), "php: 8.4\n")?;
+    write_fixture(&other.join("pv.yml"), &format!("php: {blog_track}\n"))?;
     let other = register_project(paths.home(), &other, Some("blog.test"))?.path;
     let (cli, worker) = php84().record(paths.home())?;
     for release in [&cli, &worker] {
@@ -64,6 +65,11 @@ async fn with_worker(
     let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed("caddy", "2", "test-pv1", &caddy)?;
     database.assign_port(PortRequest::php_worker("8.4", pv_fake::port()?), |_| true)?;
+    if blog_track == "8.3" {
+        let (_, older) = php83().record(paths.home())?;
+        pv_fake::install(&older.join("bin/frankenphp"), Persona::FrankenPhp)?;
+        database.assign_port(PortRequest::php_worker("8.3", pv_fake::port()?), |_| true)?;
+    }
     let daemon = start_offline_daemon(&paths).await?;
     let outcome = async {
         let startup = wait_for_php_reconciliation(&paths, "job_000001").await?;
@@ -79,8 +85,29 @@ async fn with_worker(
 }
 
 #[tokio::test]
+async fn an_older_serving_track_requires_an_update_before_any_project_can_record() -> Result<()> {
+    with_worker("8.3", async |paths, project, _, _| {
+        for action in [
+            ProfileAction::Start(WebProfile::default()),
+            ProfileAction::Command {
+                pid: std::process::id(),
+                metrics: ProfileMetrics::Default,
+            },
+        ] {
+            let error = profile::control(&paths, &project.id, action).await.unwrap_err();
+            allow_duplicates! {
+                assert_debug_snapshot!(error.to_string(), @r#""PHP worker 8.3 cannot protect saved profiles. Run `pv php:update` and check `pv status`""#);
+            }
+        }
+        assert!(!fs::path_entry_exists(&paths.profiles())?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_temporary_admin_outage_cannot_finish_a_live_rule_or_suppress_stop() -> Result<()> {
-    with_worker(async |paths, project, _, _| {
+    with_worker("8.4", async |paths, project, _, _| {
         let clock = clock::install_fake_for_test();
         let settings = WebProfile::default();
         let status = profile::control(&paths, &project.id, ProfileAction::Start(settings)).await?;
@@ -111,7 +138,7 @@ async fn a_temporary_admin_outage_cannot_finish_a_live_rule_or_suppress_stop() -
 
 #[tokio::test]
 async fn lost_admission_reply_stops_the_rule_and_recovers_an_unpublished_trace() -> Result<()> {
-    with_worker(async |paths, project, _, _| {
+    with_worker("8.4", async |paths, project, _, _| {
         let clock = clock::install_fake_for_test();
         let config = paths.worker_root_config("8.4");
         // A worker may have armed the rule before returning an invalid reply.
@@ -151,7 +178,7 @@ async fn lost_admission_reply_stops_the_rule_and_recovers_an_unpublished_trace()
 #[tokio::test]
 async fn captures_stay_with_their_project_and_command_profiling_keeps_php_arguments() -> Result<()>
 {
-    with_worker(async |paths, project, other, cli| {
+    with_worker("8.4", async |paths, project, other, cli| {
         tokio::task::spawn_blocking(move || exercise_capture(&paths, &project, &other, &cli))
             .await?
     })

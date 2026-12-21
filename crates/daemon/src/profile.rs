@@ -89,7 +89,10 @@ fn prepare(paths: &PvPaths, project_id: &str, action: ProfileAction) -> Result<R
         .ok_or_else(|| error("Project is no longer linked"))?;
     let (source, pid) = match action {
         ProfileAction::Start(settings) => worker_source(paths, &database, &project, settings)?,
-        ProfileAction::Command { pid, metrics } => (Source::Command { metrics }, pid),
+        ProfileAction::Command { pid, metrics } => {
+            gateway::profile_workers(paths)?;
+            (Source::Command { metrics }, pid)
+        }
         ProfileAction::Stop { id } => return find(paths, project_id, &id),
     };
     Recording::new(project, source, pid)
@@ -102,10 +105,8 @@ pub(crate) async fn handle(
     observer: &mut Option<Recording>,
 ) -> Result<ProfileStatus> {
     let paths = &queue.paths;
-    let _routes = matches!(action, ProfileAction::Start(_))
-        .then(|| queue.read_routes())
-        .transpose()?;
     let stop = matches!(action, ProfileAction::Stop { .. });
+    let _routes = (!stop).then(|| queue.read_routes()).transpose()?;
     let recording = prepare(paths, project, action)?;
     if stop {
         if recording.web().is_none() {

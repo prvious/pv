@@ -725,7 +725,7 @@ index 1e67f8b..b6f2138 100644
      }
 
 diff --git a/src/spx_reporter_full.c b/src/spx_reporter_full.c
-index 3c7ee42..f601fbb 100644
+index 3c7ee42..54bd6ea 100644
 --- a/src/spx_reporter_full.c
 +++ b/src/spx_reporter_full.c
 @@ -23,4 +23,6 @@
@@ -992,18 +992,26 @@ index 3c7ee42..f601fbb 100644
 +    }
 
      metadata->key = strdup(key);
-@@ -429,19 +511,20 @@ static metadata_t * metadata_create(void)
+@@ -420,5 +502,5 @@ static metadata_t * metadata_create(void)
+
+     metadata->cli = spx_php_is_cli_sapi();
+-    metadata->cli_command_line = spx_php_build_command_line();
++    metadata->cli_command_line = metadata->cli ? spx_php_build_command_line() : NULL;
+     if (!metadata->cli_command_line) {
+         metadata->cli_command_line = strdup("n/a");
+@@ -429,19 +511,21 @@ static metadata_t * metadata_create(void)
      }
 
 -    const char * http_request_uri = spx_php_global_array_get("_SERVER", "REQUEST_URI");
 -    metadata->http_request_uri = strdup(http_request_uri ? http_request_uri : "n/a");
 -    if (!metadata->http_request_uri) {
 -        goto error;
-+    /* Avoid exposing $_SERVER to an application that disabled it. Only
-+     * collected HTTP requests need a private copy in this case. */
++    /* At RINIT, $_SERVER may still be lazy or disabled altogether.
++     * Read the SAPI privately without changing the application's globals. */
 +    zval private_server;
 +    zval * server = &PG(http_globals)[TRACK_VARS_SERVER];
-+    if (!metadata->cli && !strpbrk(PG(variables_order), "Ss")) {
++    if (!metadata->cli &&
++        (Z_TYPE_P(server) != IS_ARRAY || !zend_hash_num_elements(Z_ARRVAL_P(server)))) {
 +        server = &private_server;
 +        array_init(server);
 +        sapi_module.register_server_variables(server);
@@ -1026,7 +1034,7 @@ index 3c7ee42..f601fbb 100644
 +    if (!metadata->http_request_uri || !metadata->http_method || !metadata->http_host) {
          goto error;
      }
-@@ -473,21 +556,38 @@ static void metadata_destroy(metadata_t * metadata)
+@@ -473,21 +557,38 @@ static void metadata_destroy(metadata_t * metadata)
  }
 
 +/* A request URI may exceed the fixed 8 KiB SPX escape buffer, which exits
@@ -1074,7 +1082,7 @@ index 3c7ee42..f601fbb 100644
 +    metadata_string(fp, "key", metadata->key);
 
      fprintf(
-@@ -498,10 +598,5 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
+@@ -498,10 +599,5 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
      );
 
 -    fprintf(
@@ -1086,7 +1094,7 @@ index 3c7ee42..f601fbb 100644
 +    metadata_string(fp, "host_name", metadata->hostname);
 
      fprintf(
-@@ -519,10 +614,5 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
+@@ -519,10 +615,5 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
      );
 
 -    fprintf(
@@ -1098,7 +1106,7 @@ index 3c7ee42..f601fbb 100644
 +    metadata_string(fp, "process_pwd", metadata->process_pwd);
 
      fprintf(
-@@ -533,46 +623,13 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
+@@ -533,46 +624,13 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
      );
 
 -    fprintf(
@@ -1150,7 +1158,7 @@ index 3c7ee42..f601fbb 100644
 +    metadata_string(fp, "custom_metadata_str", metadata->custom_metadata_str);
 
      fprintf(
-@@ -638,3 +695,7 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
+@@ -638,3 +696,7 @@ static int metadata_save(const metadata_t * metadata, const char * file_name)
 -    fclose(fp);
 +    int failed = ferror(fp);
 +    if (fclose(fp) != 0 || failed || rename(temporary, file_name) != 0) {
