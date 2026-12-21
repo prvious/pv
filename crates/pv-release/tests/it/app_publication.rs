@@ -5,7 +5,6 @@ use anyhow::Result;
 use camino::Utf8PathBuf;
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::{assert_debug_snapshot, assert_snapshot};
-use resources::app_update::AppUpdateManifest;
 use serde_json::json;
 use std::process::Output;
 
@@ -25,21 +24,16 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
         b"wrong duplicate arm64",
     )?;
 
-    let output = fixture.run(None, &[])?;
+    let output = fixture.run(None)?;
     assert_command_success(&output, "stage-app-publication")?;
     let stage = &fixture.stage;
     for platform in ["darwin-arm64", "darwin-amd64"] {
         let file = format!("pv-{platform}.json");
         assert_eq!(
-            fs_err::read(stage.join("pv/records/0.2.0/1.0.0").join(&file))?,
+            fs_err::read(stage.join("pv/records/0.2.0").join(&file))?,
             fs_err::read(fixture.candidate_records.join(file))?,
         );
     }
-    assert!(
-        stage
-            .join("pv/manifests/runs/987654321/install.sh")
-            .is_file()
-    );
     for (managed_resource_key, expected_content) in managed_resource_sentinels() {
         assert_eq!(
             fs_err::read_to_string(stage.join(managed_resource_key))?,
@@ -49,14 +43,20 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
 
     let plan = fs_err::read_to_string(stage.join("publication-plan.json"))?;
     assert_snapshot!(plan.strip_suffix('\n').unwrap());
-    assert_eq!(
-        fs_err::read_to_string(stage.join("pv-app-manifest.json"))?,
-        app_manifest_json("0.2.0")
-    );
-    assert_eq!(
-        fs_err::read_to_string(stage.join("pv/manifests/runs/987654321/pv-app-manifest.json"))?,
-        app_manifest_json("0.2.0")
-    );
+    let manifest = app_manifest_json("0.2.0");
+    let beta = stage.join(format!(
+        "candidates/app/{}.json",
+        sha256(manifest.as_bytes())
+    ));
+    assert_eq!(fs_err::read_to_string(&beta)?, manifest);
+    let output = run_pv_release([
+        "generate-channel-installer",
+        "--beta",
+        beta.as_str(),
+        "--output",
+        stage.join("install").as_str(),
+    ])?;
+    assert_command_success(&output, "generate-channel-installer")?;
     assert_staged_installer(stage, APP_PUBLICATION_BASE_URL, "1.0.0")
 }
 
@@ -92,7 +92,7 @@ fn stage_app_publication_rejects_bad_app_object_keys_before_write() -> Result<()
             b"pv arm64"
         };
         fixture.write_app_record(platform, object_key, binary, DEFAULT_HELPER)?;
-        failures.push((case, fixture.rejection(None, &[])?));
+        failures.push((case, fixture.rejection(None)?));
     }
     assert_debug_snapshot!(failures);
 
@@ -107,7 +107,7 @@ fn stage_app_publication_rejects_record_from_different_source_run() -> Result<()
     record["provenance"]["build_run_id"] = json!("123456789");
     write_file(&path, record.to_string())?;
 
-    assert_debug_snapshot!(fixture.rejection(None, &[])?);
+    assert_debug_snapshot!(fixture.rejection(None)?);
     Ok(())
 }
 
@@ -121,7 +121,7 @@ fn stage_app_publication_rejects_corrupt_source_files_before_write() -> Result<(
     ] {
         let fixture = AppPublicationFixture::valid()?;
         write_file(&fixture.source_binaries.join(corrupted), b"corrupt")?;
-        failures.push((corrupted, fixture.rejection(None, &[])?));
+        failures.push((corrupted, fixture.rejection(None)?));
     }
 
     assert_debug_snapshot!(failures);
@@ -157,122 +157,51 @@ fn stage_app_publication_rejects_manifest_regressions() -> Result<()> {
             current.replace(APP_PUBLICATION_BASE_URL, "https://old.prvious.test"),
         ),
     ] {
-        failures.push((case, fixture.rejection(Some(&manifest), &[])?));
+        failures.push((case, fixture.rejection(Some(&manifest))?));
     }
     assert_debug_snapshot!(failures);
     Ok(())
 }
 
 #[test]
-fn stage_app_publication_rejects_candidate_older_than_current_stable_installer() -> Result<()> {
+fn stage_app_publication_allows_same_version_beta_for_retry() -> Result<()> {
     let fixture = AppPublicationFixture::valid()?;
-    let current_installer = fixture.tempdir.path().join("current-install.sh");
-    write_file(
-        &current_installer,
-        "#!/usr/bin/env bash\nPV_VERSION='0.3.0'\n",
-    )?;
-    assert_debug_snapshot!(fixture.rejection(
-        None,
-        &["--current-app-installer", current_installer.as_str()]
-    )?);
+    let output = fixture.run(Some(&app_manifest_json("0.2.0")))?;
+    assert_command_success(&output, "same-version beta rerun")?;
     Ok(())
 }
 
 #[test]
-fn stage_app_publication_allows_same_version_current_stable_for_retry() -> Result<()> {
-    let fixture = AppPublicationFixture::valid()?;
-    let output = fixture.run(Some(&app_manifest_json("0.2.0")), &[])?;
-    assert_command_success(&output, "same-version stable rerun")?;
-    assert!(fixture.stage.join("publication-plan.json").exists());
-
-    Ok(())
-}
-
-#[test]
-fn stage_app_publication_publishes_new_helper_for_current_app() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_pair(("1.1.0", 1, b"pv helper 1.1.0"))?;
-    let output = fixture.run(Some(&app_manifest_json("0.2.0")), &[])?;
-    assert_command_success(&output, "helper-only release")?;
-    let manifest = fs_err::read_to_string(fixture.stage.join("pv-app-manifest.json"))?;
-    let plan = fs_err::read_to_string(fixture.stage.join("publication-plan.json"))?;
-    assert_snapshot!(format!("manifest:\n{manifest}plan:\n{plan}"));
-    assert_staged_installer(&fixture.stage, APP_PUBLICATION_BASE_URL, "1.1.0")
-}
-
-#[test]
-fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
+fn app_release_requires_all_targets_and_a_new_version_for_helper_changes() -> Result<()> {
     let current = app_manifest_json("0.2.0");
     let older = app_manifest_json("0.1.0");
-    let pair = AppPublicationFixture::valid()?;
-    let arm_only = AppPublicationFixture::arm_only()?;
-    let drop_arm = &["--drop-platform", "darwin-arm64"];
-    let mut failures = vec![
-        (
-            "drop flag for a platform absent from both manifests",
-            arm_only.rejection(
-                Some(&older),
-                &[
-                    "--drop-platform",
-                    "darwin-amd64",
-                    "--drop-platform",
-                    "linux-amd64",
-                ],
-            )?,
-        ),
-        (
-            "drop flag for a platform still published",
-            pair.rejection(Some(&older), drop_arm)?,
-        ),
-        (
-            "drop flag for the first publication",
-            AppPublicationFixture::arm_only()?.rejection(None, drop_arm)?,
-        ),
-    ];
-    for (case, manifest) in [
-        ("platform removed at the same version", &current),
-        ("platform removed at a newer version", &older),
-    ] {
-        let fixture = AppPublicationFixture::arm_only()?;
-        failures.push((case, fixture.rejection(Some(manifest), &[])?));
-        let output = fixture.run(Some(manifest), &["--drop-platform", "darwin-amd64"])?;
-        assert_command_success(&output, case)?;
-        let published = AppUpdateManifest::parse(&fs_err::read_to_string(
-            fixture.stage.join("pv-app-manifest.json"),
-        )?)?;
-        let [asset] = published.assets() else {
-            anyhow::bail!("expected just the retained platform in {case}")
-        };
-        assert_eq!(asset.platform().as_str(), "darwin-arm64");
-    }
-
-    pair.write_app_record(
-        "darwin-arm64",
-        "pv/0.2.0/pv-darwin-arm64",
-        b"changed pv arm64",
-        DEFAULT_HELPER,
-    )?;
-    failures.push(("app binary changed", pair.rejection(Some(&current), &[])?));
-
-    let changed_helper = AppPublicationFixture::new()?;
-    for architecture in ["arm64", "amd64"] {
-        let helper = format!("pv helper 1.1.0 {architecture}");
-        changed_helper.write_platform(architecture, ("1.1.0", 2, helper.as_bytes()))?;
-    }
-    failures.push((
-        "helper protocol changed",
-        changed_helper.rejection(Some(&current), &[])?,
+    let single = AppPublicationFixture::arm_only()?;
+    let changed = AppPublicationFixture::new()?;
+    changed.write_pair(("1.1.0", 2, b"new helper"))?;
+    assert_debug_snapshot!((
+        single.rejection(None)?,
+        single.rejection(Some(&older))?,
+        changed.rejection(Some(&current))?,
     ));
-
-    assert_debug_snapshot!(failures);
-
-    Ok(())
-}
-
-#[test]
-fn stage_app_publication_rejects_empty_candidates_when_current_stable_is_provided() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    assert_debug_snapshot!(fixture.rejection(Some(&app_manifest_json("0.2.0")), &[])?);
+    // The build and its expected targets both come from the same checked-in matrix.
+    let omitted = single.run_with_targets(Some(&older), &["--targets", "darwin-arm64"])?;
+    assert!(!omitted.status.success());
+    assert!(!single.stage.join("publication-plan.json").exists());
+    let approved = single.run_with_targets(
+        Some(&older),
+        &[
+            "--targets",
+            "darwin-arm64",
+            "--drop-platform",
+            "darwin-amd64",
+        ],
+    )?;
+    assert_command_success(
+        &approved,
+        "explicitly retire one previously published platform",
+    )?;
+    let output = changed.run(Some(&older))?;
+    assert_command_success(&output, "ship changed helper in the next app release")?;
     Ok(())
 }
 
@@ -351,7 +280,11 @@ impl AppPublicationFixture {
         )
     }
 
-    fn run(&self, manifest: Option<&str>, extra_args: &[&str]) -> Result<Output> {
+    fn run(&self, manifest: Option<&str>) -> Result<Output> {
+        self.run_with_targets(manifest, &["--targets", "darwin-arm64,darwin-amd64"])
+    }
+
+    fn run_with_targets(&self, manifest: Option<&str>, targets: &[&str]) -> Result<Output> {
         let mut args = vec![
             "stage-app-publication",
             "--source-binaries",
@@ -360,22 +293,22 @@ impl AppPublicationFixture {
             self.candidate_records.as_str(),
             "--stage",
             self.stage.as_str(),
-            "--source-run-id",
+            "--run-id",
             "987654321",
             "--base-url",
             APP_PUBLICATION_BASE_URL,
         ];
+        args.extend_from_slice(targets);
         let current = self.tempdir.path().join("current-pv-app-manifest.json");
         if let Some(contents) = manifest {
             write_file(&current, contents)?;
             args.extend(["--current-app-manifest", current.as_str()]);
         }
-        args.extend_from_slice(extra_args);
         run_pv_release(args)
     }
 
-    fn rejection(&self, manifest: Option<&str>, extra_args: &[&str]) -> Result<String> {
-        let output = self.run(manifest, extra_args)?;
+    fn rejection(&self, manifest: Option<&str>) -> Result<String> {
+        let output = self.run(manifest)?;
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         assert!(
@@ -390,7 +323,7 @@ fn app_manifest_json(version: &str) -> String {
     format!(
         r#"{{
   "schema_version": 2,
-  "channel": "stable",
+  "channel": "beta",
   "version": "{version}",
   "minimum_pv_version": "0.1.0",
   "published_at": "2026-06-13T15:00:00Z",
@@ -430,9 +363,12 @@ fn app_manifest_json(version: &str) -> String {
     )
 }
 
-fn managed_resource_sentinels() -> [(&'static str, &'static str); 4] {
+fn managed_resource_sentinels() -> [(&'static str, &'static str); 3] {
     [
-        ("manifest.json", "managed resource manifest\n"),
+        (
+            "channels/beta/resources.json",
+            "managed resource manifest\n",
+        ),
         (
             "resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.tar.gz",
             "managed resource archive\n",
@@ -440,10 +376,6 @@ fn managed_resource_sentinels() -> [(&'static str, &'static str); 4] {
         (
             "records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json",
             "managed resource record\n",
-        ),
-        (
-            "revocations/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json",
-            "managed resource revocation\n",
         ),
     ]
 }

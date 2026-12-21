@@ -181,9 +181,9 @@ fn installer_delegates_setup_flags_and_shell_profiles_to_pv_setup() -> Result<()
     }
 
     assert_snapshot!(setup_calls.join("\n"), @"
-    --yes: setup --yes
-    --yes --no-path: setup --yes --no-path
-    --non-interactive: setup --yes --non-interactive
+    --yes: setup --yes --channel stable
+    --yes --no-path: setup --yes --channel stable --no-path
+    --non-interactive: setup --yes --channel stable --non-interactive
     ");
 
     Ok(())
@@ -210,6 +210,72 @@ fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Re
         ));
     }
     assert_snapshot!(reports.join("\n\n"));
+    Ok(())
+}
+
+#[test]
+fn installer_uses_the_selected_channel_and_leaves_newer_copies_alone() -> Result<()> {
+    let mut fixture = InstallerFixture::new()?;
+    let root = fixture.tempdir.path();
+    let stable = root.join("stable.json");
+    let beta = root.join("beta.json");
+    let manifest = run_pv_release([
+        "generate-app-manifest",
+        "--records",
+        root.join("records").as_str(),
+        "--output",
+        stable.as_str(),
+        "--base-url",
+        STAGING_BASE_URL,
+    ])?;
+    assert_command_success(&manifest, "stable manifest")?;
+    let mut next: serde_json::Value = serde_json::from_str(&fs_err::read_to_string(&stable)?)?;
+    next["channel"] = json!("beta");
+    next["version"] = json!("0.10.0");
+    for asset in next["assets"].as_array_mut().unwrap() {
+        for field in ["/url", "/helper/url"] {
+            let url = asset.pointer_mut(field).unwrap();
+            *url = json!(url.as_str().unwrap().replace("0.9.0", "0.10.0"));
+        }
+    }
+    write_file(&beta, next.to_string())?;
+    let installer = run_pv_release([
+        "generate-channel-installer",
+        "--beta",
+        beta.as_str(),
+        "--stable",
+        stable.as_str(),
+        "--output",
+        root.join("install.sh").as_str(),
+    ])?;
+    assert_command_success(&installer, "combined installer")?;
+    let mut stable_install = Command::new("/bin/bash");
+    stable_install
+        .arg(root.join("install.sh"))
+        .arg("--yes")
+        .env_clear();
+    for (key, value) in fixture.command.get_envs() {
+        stable_install.env(key, value.unwrap());
+    }
+    let installed = fixture
+        .command
+        .args(["--channel", "beta", "--yes"])
+        .output()?;
+    assert_command_success(&installed, "install beta")?;
+    assert_eq!(
+        fs_err::read_to_string(&fixture.pv_log)?.trim(),
+        "setup --yes --channel beta"
+    );
+    let before = fs_err::read_to_string(&fixture.curl_log)?;
+    assert!(before.contains("/pv/0.10.0/"));
+    let stable = stable_install.output()?;
+    assert!(!stable.status.success());
+    assert_snapshot!(String::from_utf8(stable.stderr)?, @"pv installer: PV 0.10.0 is newer than stable (0.9.0). Use pv update --channel stable to switch without downgrading.");
+    assert_eq!(fs_err::read_to_string(&fixture.curl_log)?, before);
+    assert_eq!(
+        fs_err::read_link(fixture.home.join(".pv/bin/pv"))?,
+        std::path::Path::new("releases/0.10.0/pv")
+    );
     Ok(())
 }
 
@@ -398,16 +464,20 @@ pub(super) fn assert_staged_installer(
         let curl_log = home.join("curl.log");
         let app_key = format!("pv/0.2.0/pv-{platform}");
         let helper_key = format!("pv/0.2.0/pv-helper-{helper}-{platform}");
-        let output = Command::new("/bin/bash")
-            .arg(stage.join("install.sh"))
+        let mut install = Command::new("/bin/bash");
+        install
+            .arg(stage.join("install"))
             .arg("--no-setup")
             .env_clear()
             .env("HOME", &home)
             .env("PATH", format!("{tools}:/usr/bin:/bin"))
             .env("PV_TEST_UNAME_MACHINE", machine)
             .env("PV_TEST_CURL_LOG", &curl_log)
-            .env("PV_TEST_ASSETS", stage.join("pv/0.2.0"))
-            .output()?;
+            .env("PV_TEST_ASSETS", stage.join("pv/0.2.0"));
+        // Before the first promotion a default install must never pick up beta.
+        assert!(!install.output()?.status.success());
+        assert!(!curl_log.exists());
+        let output = install.args(["--channel", "beta"]).output()?;
         assert_command_success(&output, platform)?;
         let downloads = fs_err::read_to_string(curl_log)?;
         let urls: Vec<_> = downloads

@@ -36,21 +36,6 @@ struct PublicationPlan<'a> {
     versioned_manifest: &'a str,
 }
 
-#[derive(Serialize)]
-pub(crate) struct PublicationPlanObject<'a> {
-    local_path: &'a str,
-    object_key: &'a str,
-}
-
-impl<'a> PublicationPlanObject<'a> {
-    pub(crate) fn at(key: &'a str) -> Self {
-        Self {
-            local_path: key,
-            object_key: key,
-        }
-    }
-}
-
 pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
     let candidate_records = load_release_record_files(&request.candidate_records)?;
     let published_records = load_release_record_files(&request.published_records)?;
@@ -123,13 +108,13 @@ pub(crate) fn stage_publication(
         immutable_uploads.push(object.as_str());
     }
     write(&path, manifest)?;
-    write_publication_plan(
-        stage,
-        &PublicationPlan {
-            immutable_uploads,
-            versioned_manifest: &key,
-        },
-    )
+    let plan = PublicationPlan {
+        immutable_uploads,
+        versioned_manifest: &key,
+    };
+    let json = serde_json::to_string_pretty(&plan)
+        .map_err(|error| invalid_publication(stage, error.to_string()))?;
+    write(&stage.join("publication-plan.json"), &format!("{json}\n"))
 }
 
 pub(crate) fn invalid_publication(
@@ -140,15 +125,6 @@ pub(crate) fn invalid_publication(
         path: path.to_string(),
         reason: reason.into(),
     }
-}
-
-pub(crate) fn write_publication_plan(stage: &Utf8Path, plan: &impl Serialize) -> crate::Result<()> {
-    let plan_json = serde_json::to_string_pretty(plan)
-        .map_err(|error| invalid_publication(stage, error.to_string()))?;
-    write(
-        &stage.join("publication-plan.json"),
-        &format!("{plan_json}\n"),
-    )
 }
 
 /// Check the defaults saved in the candidate, even if main now picks different tracks.
