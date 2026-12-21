@@ -54,7 +54,9 @@ rebuilding the same upstream version. Existing archives and records are immutabl
 ## Test and promote
 
 1. Run **Test published beta** from `main`. It captures the installer and
-   both manifests once. Every [supported system](DESIGN.md#platform-scope)
+   manifests once. Before any system runs the installer, the job checks that
+   it matches the script generated from the checked-out code and the captured
+   app manifests. Every [supported system](DESIGN.md#platform-scope)
    tests a clean install, optional tracks, resource connectivity, trusted
    HTTPS, restart and uninstall. Where stable exists, it also checks that a
    linked PHP project still serves after `pv update --channel beta`.
@@ -75,12 +77,16 @@ rebuilding the same upstream version. Existing archives and records are immutabl
 
 - Retry a failed publishing job with its original artifacts. Different bytes
   at an existing key require a new version or resource revision.
-- To stop offering a bad release, rerun the command from an earlier successful
-  beta test for that kind. Review the digest and approve the promotion.
-  Already updated machines keep newer binaries and need a forward fix.
+- To roll back **stable**, rerun the promotion command from an earlier
+  successful beta test for the affected kind. Review the digest and approve
+  the promotion. This leaves beta unchanged.
+- To replace a bad **beta**, publish the next app patch or a new resource
+  revision. You can also withdraw a bad resource build. Machines that already
+  installed a bad release on either channel need a newer fix.
 - To withdraw a resource, add its identity and reason to
   [withdrawn.toml](release/artifacts/withdrawn.toml), merge, and run **Artifact
-  Recipes** with `refresh`. Remove the entry to restore it. Test and promote
-  the new catalog. If the last usable default was withdrawn, publish a
-  replacement before promoting. A saved candidate offering a withdrawn build
-  cannot be promoted.
+  Recipes** with `refresh`. To restore the build, merge the removal of that
+  entry and run `refresh` again. In both cases, test beta and promote the new
+  catalog. If the last usable default was withdrawn, publish a replacement
+  before promoting. A saved candidate offering a withdrawn build cannot be
+  promoted.

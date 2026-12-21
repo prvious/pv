@@ -43,6 +43,14 @@ jobs:
             404) rm previous.json; echo 'First release. No stable upgrade baseline.' >> "$GITHUB_STEP_SUMMARY" ;;
             *) echo "Failed to check stable (HTTP $code)" >&2; exit 1 ;;
           esac
+      - name: Verify the public installer before any system runs it
+        run: |
+          inputs="$RUNNER_TEMP/beta"
+          set --
+          if [ -f "$inputs/previous.json" ]; then set -- --stable "$inputs/previous.json"; fi
+          cargo run --locked -p pv-release -- generate-channel-installer \
+            --beta "$inputs/app.json" "$@" --output "$RUNNER_TEMP/expected-install"
+          cmp "$RUNNER_TEMP/expected-install" "$inputs/install"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: published-beta

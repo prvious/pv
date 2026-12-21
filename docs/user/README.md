@@ -11,20 +11,28 @@ binary for your CPU works across the [tested distributions](../../DESIGN.md#plat
 Alpine, WSL and running PV inside a container are unsupported.
 The owner is testing these releases before wider distribution.
 
-Use the first command for stable once available. Use the second to opt into beta.
+Run one of the following commands in Bash or Zsh. From fish, start `bash` first.
+The installer runs only after the download succeeds.
+
+**Stable** (once available)
 
 ```shell
-curl -fsSL https://blob.pv.prvious.dev/install | bash
-curl -fsSL https://blob.pv.prvious.dev/install | bash -s -- --channel beta
+installer=$(curl -fsSL https://blob.pv.prvious.dev/install) && bash -s -- <<< "$installer"
+```
+
+**Beta**
+
+```shell
+installer=$(curl -fsSL https://blob.pv.prvious.dev/install) && bash -s -- --channel beta <<< "$installer"
 ```
 
 The installer downloads separate `pv` and `pv-helper` binaries, verifies both SHA-256 checksums, installs them under `~/.pv/bin/releases/<version>/`, updates the active `~/.pv/bin/pv` symlink, and runs `pv setup` unless `--no-setup` is used.
 
 The first setup needs administrator authentication on macOS or sudo on Linux to register PV's small privileged helper. Later DNS and local-CA repairs use that on-demand helper without repeated `sudo` prompts, including after reboot. PV's daemon, Gateway, DNS resolver, and Managed Resources remain unprivileged. The helper supports one owning account per machine. The original owning account must uninstall/remove its helper before the replacement account runs setup; if that account is unavailable, manual administrator recovery is required.
 
-Installer flags mirror setup behavior:
+Add installer flags after `bash -s --` and before `<<<`.
 
-- `--channel beta` selects the beta release and saves that choice during setup. With `--no-setup`, follow up with `pv setup --channel beta`.
+- `--channel beta` selects the beta release and saves that choice during setup. With `--no-setup`, follow up with `"$HOME/.pv/bin/pv" setup --channel beta`.
 - `--yes` accepts PV prompts. The system may still ask for administrator credentials.
 - `--non-interactive` disables prompts and fails if confirmation, shell profile editing, or administrator authentication is required.
 - `--no-setup` installs both user-owned binaries without running setup or registering the root helper.
@@ -32,13 +40,13 @@ Installer flags mirror setup behavior:
 
 ## Setup
 
-Run setup after installation or whenever system integration needs repair:
+The installer runs setup by default. To finish a stable install after `--no-setup` or repair system integration, run
 
 ```shell
-pv setup
+"$HOME/.pv/bin/pv" setup
 ```
 
-`pv setup` creates the PV state layout, optionally repairs the PV-managed shell profile block, installs `.test` DNS resolver configuration, trusts the PV local CA for browsers and managed PHP, registers and starts the per-user LaunchAgent daemon, and records desired default Managed Resources.
+`pv setup` creates the PV state layout, optionally repairs the PV-managed shell profile block, configures `.test` DNS, trusts the PV local CA for browsers and managed PHP, and records the default Managed Resources. It registers and starts the daemon as a LaunchAgent on macOS or a systemd user service on Linux.
 
 Fresh setup fetches the Managed Resource artifact manifest before planning default resources. If the fetch fails and a cached manifest exists, PV may use the cached manifest with a warning. If no cached manifest exists, setup fails before default-resource planning and remains safe to rerun.
 
