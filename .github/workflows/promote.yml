@@ -10,7 +10,7 @@ on:
         type: choice
         options: [app, resources]
       candidate:
-        description: Run ID of the tested beta candidate
+        description: SHA-256 from the successful Test published beta run
         required: true
         type: string
 

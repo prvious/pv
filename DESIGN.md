@@ -110,7 +110,7 @@ PV defaults to `stable`. `pv setup --channel beta` and `pv update --channel beta
 
 PV app workspace packages share the root `[workspace.package].version`; the privileged helper keeps its independent identity. App release preparation changes that shared version and the corresponding lockfile entries. The release job verifies the published beta manifest and installer byte for byte. Each platform also needs native acceptance of those downloads.
 
-The owner approves stable promotion of a specific saved beta candidate. App and resource candidates advance independently. Promotion changes only the channel in the tested metadata. It never rebuilds or copies binaries. To recover from a bad release, promote an earlier valid candidate. Installed copies keep newer versions.
+The owner approves stable promotion of a specific saved beta candidate. Promotion verifies the SHA-256 of the saved manifest against the digest from the beta test. App and resource candidates advance independently. Promotion changes only the channel in the tested metadata. It never rebuilds or copies binaries. To recover from a bad release, promote an earlier valid candidate. Installed copies keep newer versions.
 
 A stable app must cover every supported target and work with the published stable catalog. Promote resources first on the initial release. The catalog must offer a working default for every resource on every supported target, including a matching PHP and FrankenPHP pair, for the app that will be on stable. The same requirement applies to rollbacks. A candidate that still offers a build withdrawn on `main` must be refreshed and tested again.
 

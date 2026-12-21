@@ -22,8 +22,8 @@ beta="$RUNNER_TEMP/beta.json"
 stable="$RUNNER_TEMP/stable.json"
 root="$RUNNER_TEMP/release"
 stage="$RUNNER_TEMP/stage"
-read_app_channel beta "$beta"
-read_app_channel stable "$stable"
+read_channel beta app "$beta"
+read_channel stable app "$stable"
 mkdir -p "$root/pv/$version"
 targets=$(jq -r 'map(.platform) | join(",")' release/targets.json)
 while read -r platform; do
