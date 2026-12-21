@@ -2,8 +2,9 @@ use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use pv_release::record::load_release_records;
-use resources::ArtifactManifest;
+use resources::{ArtifactManifest, ArtifactPlatform};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 use crate::{assert_command_success, run_pv_release};
 
@@ -69,7 +70,24 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
     ])?;
     assert_command_success(&manifest_output, "generate-manifest")?;
     let json = fs_err::read_to_string(&manifest)?;
-    ArtifactManifest::parse(&json)?;
+    let catalog = ArtifactManifest::parse(&json)?;
+    let platforms: BTreeSet<_> = catalog
+        .artifacts()
+        .map(|artifact| artifact.platform())
+        .filter(|platform| *platform != ArtifactPlatform::Any)
+        .map(ArtifactPlatform::as_str)
+        .collect();
+    let matrix: Vec<Value> =
+        serde_json::from_slice(&fs_err::read(artifacts.join("../targets.json"))?)?;
+    let mut targets: Vec<_> = matrix
+        .iter()
+        .map(|row| row["platform"].as_str().unwrap())
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(targets, Vec::from_iter(platforms));
+    let targets = targets.join(",");
+    let app_version = env!("CARGO_PKG_VERSION");
+
     let expected: Value = serde_json::from_str(&json)?;
     let mut candidate = expected.clone();
     candidate["channel"] = json!("beta");
@@ -86,7 +104,7 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
             "--manifest",
             beta.as_str(),
             "--targets",
-            "darwin-arm64,darwin-amd64,linux-arm64,linux-amd64",
+            &targets,
             "--defaults",
             artifacts.join("default-tracks.toml").as_str(),
             "--withdrawals",
@@ -96,7 +114,10 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         ])
     };
     fs_err::write(tempdir.path().join("withdrawn.toml"), "")?;
-    assert_command_success(&promote(&candidate, "0.3.1")?, "promote saved resources")?;
+    assert_command_success(
+        &promote(&candidate, app_version)?,
+        "promote saved resources",
+    )?;
     assert_eq!(
         serde_json::from_slice::<Value>(&fs_err::read(&stable)?)?,
         expected
@@ -128,7 +149,7 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         .find(|track| track["name"] == default)
         .unwrap();
     track["artifacts"][0]["upstream_version"] = json!("8.5.999");
-    assert!(!promote(&candidate, "0.3.1")?.status.success());
+    assert!(!promote(&candidate, app_version)?.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&fs_err::read(&stable)?)?,
         expected
