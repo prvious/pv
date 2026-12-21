@@ -376,8 +376,10 @@ impl ManagedResourceCommands {
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         let manifest = self.manifest_snapshot(ManifestPolicy::AllowCached, client, progress)?;
         let track = manifest.resolve_track(adapter.resource_name(), selector)?;
+        let selection =
+            manifest.select_latest(adapter.resource_name(), track, self.target_platform)?;
 
-        self.install_track(adapter, track, &manifest, client, progress)
+        self.install_track(adapter, selection, client, progress)
     }
 
     pub fn install_php_pair(
@@ -410,14 +412,12 @@ impl ManagedResourceCommands {
     fn install_track(
         &self,
         adapter: &ResourceAdapter,
-        track: &TrackName,
-        manifest: &ArtifactManifest,
+        selection: ManifestSelection<'_>,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
-        let selection =
-            manifest.select_latest(adapter.resource_name(), track, self.target_platform)?;
         // Direct installs persist desired state before fetching, so reconciliation can retry.
+        let track = selection.artifact.track();
         let mut database = Database::open(&self.paths)?;
         database
             .request_managed_resource_install(adapter.resource_name().as_str(), track.as_str())?;
@@ -631,13 +631,7 @@ impl ManagedResourceCommands {
             if record.is_newer_than(selected.artifact)? {
                 continue;
             }
-            installs.push(self.install_track(
-                adapter,
-                &record.track,
-                &manifest,
-                client,
-                progress,
-            )?);
+            installs.push(self.install_track(adapter, selected, client, progress)?);
         }
 
         Ok(ManagedResourceUpdate {
