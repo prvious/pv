@@ -9,12 +9,8 @@ const PHP_TRACKS: &[&str] = &[PHP_8_3_RECORD, PHP_8_4_RECORD];
 
 #[test]
 fn manifest_generator_uses_default_track_metadata_for_multi_track_resources() -> Result<()> {
-    let manifest_json = generate_manifest(
-        tempdir()?.path(),
-        PHP_TRACKS,
-        "",
-        Some("[[resource]]\nname = 'php'\ndefault_track = '8.4'\n"),
-    )?;
+    let manifest_json =
+        generate_manifest(tempdir()?.path(), PHP_TRACKS, "", Some("php = '8.4'\n"))?;
     let manifest = ArtifactManifest::parse(&manifest_json)?;
     let default_track =
         manifest.resolve_track(&ResourceName::new("php")?, TrackSelector::Latest)?;
@@ -29,14 +25,8 @@ fn manifest_generator_rejects_default_track_metadata_that_does_not_match_the_rec
         generate_manifest(tempdir().unwrap().path(), records, "", defaults).unwrap_err()
     };
     let missing_default = reject(PHP_TRACKS, None);
-    let missing_track = reject(
-        PHP_TRACKS,
-        Some("[[resource]]\nname = 'php'\ndefault_track = '8.5'\n"),
-    );
-    let missing_resource = reject(
-        &[PHP_8_4_RECORD],
-        Some("[[resource]]\nname = 'mysql'\ndefault_track = '8.0'\n"),
-    );
+    let missing_track = reject(PHP_TRACKS, Some("php = '8.5'\n"));
+    let missing_resource = reject(&[PHP_8_4_RECORD], Some("mysql = '8.0'\n"));
     assert_debug_snapshot!((missing_default, missing_track, missing_resource));
 }
 

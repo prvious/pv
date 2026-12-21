@@ -236,10 +236,7 @@ fn promotion_uses_saved_defaults_and_allows_an_incomplete_optional_track() -> Re
     write_redis(&request, &DARWIN, RedisRecord::Candidate)?;
     write_redis(&request, &["darwin-arm64"], RedisRecord::OtherTrack)?;
     let candidate = stage_and_read_manifest(&request)?;
-    write_file(
-        &request.defaults,
-        "[[resource]]\nname = \"redis\"\ndefault_track = \"7.2\"\n",
-    )?;
+    write_file(&request.defaults, "redis = '7.2'\n")?;
     validate_resource_candidate(&candidate, &request.defaults, &NATIVE)?;
     Ok(())
 }
@@ -264,10 +261,7 @@ fn publication_fixture() -> Result<(Utf8TempDir, PublicationRequest)> {
         fs_err::create_dir_all(path)?;
     }
     write_file(&request.withdrawals, "")?;
-    write_file(
-        &request.defaults,
-        "[[resource]]\nname = \"redis\"\ndefault_track = \"8.2\"\n",
-    )?;
+    write_file(&request.defaults, "redis = '8.2'\n")?;
     Ok((tempdir, request))
 }
 

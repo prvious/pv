@@ -1,6 +1,5 @@
 [recipe]
 resources = ["php", "frankenphp"]
-default_track = "8.5"
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv9"
 license_files = ["LICENSE"]

@@ -8,10 +8,6 @@ expression: errors
         reason: "Redis recipe resources must be exactly `redis`",
     },
     InvalidRecipeMetadata {
-        path: "missing-default-track.toml",
-        reason: "recipe.default_track `8.0` must exist in tracks",
-    },
-    InvalidRecipeMetadata {
         path: "empty-payload-paths.toml",
         reason: "artifact.payload_paths must not be empty",
     },

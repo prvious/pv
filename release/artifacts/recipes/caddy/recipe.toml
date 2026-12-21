@@ -1,6 +1,5 @@
 [recipe]
 resources = ["caddy"]
-default_track = "2"
 minimum_pv_version = "0.2.3"
 pv_build_revision = "pv1"
 license_files = ["LICENSE"]

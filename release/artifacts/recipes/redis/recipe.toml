@@ -1,6 +1,5 @@
 [recipe]
 resources = ["redis"]
-default_track = "8.8"
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv1"
 license_files = ["LICENSE"]

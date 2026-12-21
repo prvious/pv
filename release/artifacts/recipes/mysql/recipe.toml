@@ -1,6 +1,5 @@
 [recipe]
 resources = ["mysql"]
-default_track = "8.4"
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv2"
 license_files = ["LICENSE"]
