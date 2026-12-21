@@ -5,9 +5,7 @@ description: Verify upstream source bytes and update PV recipe checksums.
 
 # Verify resource checksums
 
-Follow [Publishing resources](../../../release/artifacts/README.md#publishing-resources).
-Choose `publish` in Artifact Recipes to build and publish to beta on `main`.
-For a withdrawal or a change to defaults, choose `refresh` instead.
+Follow [RELEASING.md](../../../RELEASING.md) for the requested steps.
 
 Verify why the source changed before editing its [recipe](../../../release/artifacts/recipes).
 Compare the downloaded bytes with the upstream release and published checksum

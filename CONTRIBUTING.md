@@ -22,9 +22,6 @@ For running tests, we recommend [nextest](https://nexte.st/).
 
 Some tests require `python3` on `PATH`: a hook cleanup test in `platform`, and `pv-release`'s installer and smoke tests. They use only Python's standard library; no Python packages or virtual environment is required.
 
-The `pv-release` workflow readback test also requires `jq` on `PATH`; it executes
-the workflow's metadata comparison and success-summary script locally.
-
 To run a specific test by name:
 
 ```shell
@@ -290,16 +287,19 @@ bash scripts/linux/container.sh down ubuntu-22.04
 Containers mount the source read-only. Test-only linger applies to their user.
 Run `shellcheck scripts/linux/*.sh` when changing the scripts.
 
-For Linux acceptance, dispatch `artifact-recipes.yml` on the branch with
-`resource=all`, `track=all` and `platform=all-linux`. That run builds every
-Linux resource and Composer, then runs every resource track through install,
-setup and uninstall on Ubuntu 22.04/24.04/26.04, Debian 12/13 and Fedora 43/44
-for both CPUs, uploading each pair's step logs. To re-test acceptance changes
-without rebuilding, dispatch it again with `acceptance_run_id` set to that
-run. These workflows build and test; publishing stays a separate owner action.
+For a build rehearsal, dispatch **Artifact Recipes** with `operation=build`.
+Select `all` for the full matrix or `all-linux` for both Linux CPUs and
+Composer. Each recipe checks its archives and runs its smoke tests.
 
-To test another distribution/CPU pair, add it to the acceptance matrix, then
-list it in DESIGN.md once acceptance passes on it.
+**Test published beta** uses the same public installer and manifests on both
+Mac architectures and every [Linux distribution/CPU pair](DESIGN.md#platform-scope).
+Rerun it to test the current beta without rebuilding. Each job uploads its
+evidence. The scripts install services and remove the test installation, so
+use disposable runners. See the [release guide](RELEASING.md) for promotion.
+
+To test another Linux distribution, add its image to
+[the acceptance matrix](.github/workflows/release-rc.yml) and list it in
+DESIGN.md once it passes.
 
 The daemon-registration system test requires a disposable user's real user
 manager and refuses an existing PV home, unit file, or loaded service. Build PV

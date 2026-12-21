@@ -37,8 +37,7 @@ pub fn stage_app_publication(request: &AppPublicationRequest) -> crate::Result<(
             ),
         ));
     }
-    let (manifest, candidate) =
-        crate::app::generate_app_manifest(&records, &request.base_url, ReleaseChannel::Beta)?;
+    let (manifest, candidate) = crate::app::generate_app_manifest(&records, &request.base_url)?;
     validate_app_targets(&candidate, &request.targets)?;
     if let Some(path) = &request.current_app_manifest {
         let current = read_app_manifest(path, ReleaseChannel::Beta)?;

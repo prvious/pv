@@ -1,0 +1,107 @@
+name: Test published beta
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.download.outputs.matrix }}
+      app: ${{ steps.download.outputs.app }}
+      resources: ${{ steps.download.outputs.resources }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - name: Capture the public installer and both beta manifests
+        id: download
+        run: |
+          matrix=$(jq -c '{include: [.[] |
+            if .platform | startswith("linux-") then
+              . + {image: ("ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "debian:13", "fedora:43", "fedora:44")}
+            else . end |
+            .name = ([.platform, .image // empty] | join("-") | sub(":"; "-"))
+          ]}' release/targets.json)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          base=https://blob.pv.prvious.dev
+          mkdir -p "$RUNNER_TEMP/beta"
+          python3 -c 'import sys, tomllib; print(",".join(tomllib.load(sys.stdin.buffer)["php"]["expected_extensions"]))' \
+            < release/artifacts/recipes/php/tracks.toml > "$RUNNER_TEMP/beta/php-extensions"
+          cd "$RUNNER_TEMP/beta"
+          curl -fsS --retry 3 "$base/install" -o install
+          for kind in app resources; do
+            curl -fsS --retry 3 "$base/channels/beta/$kind.json" -o "$kind.json"
+            jq -e '.channel == "beta"' "$kind.json"
+            echo "$kind=$(sha256sum "$kind.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          done
+          code=$(curl -sS --retry 3 "$base/channels/stable/app.json" -o previous.json -w '%{http_code}')
+          case "$code" in
+            200) jq -e '.channel == "stable"' previous.json ;;
+            404) rm previous.json; echo 'First release. No stable upgrade baseline.' >> "$GITHUB_STEP_SUMMARY" ;;
+            *) echo "Failed to check stable (HTTP $code)" >&2; exit 1 ;;
+          esac
+      - name: Verify the public installer before any system runs it
+        run: |
+          inputs="$RUNNER_TEMP/beta"
+          set --
+          if [ -f "$inputs/previous.json" ]; then set -- --stable "$inputs/previous.json"; fi
+          cargo run --locked -p pv-release -- generate-channel-installer \
+            --beta "$inputs/app.json" "$@" --output "$RUNNER_TEMP/expected-install"
+          cmp "$RUNNER_TEMP/expected-install" "$inputs/install"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: published-beta
+          path: ${{ runner.temp }}/beta
+          if-no-files-found: error
+
+  acceptance:
+    needs: candidate
+    name: Test ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.candidate.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: published-beta
+          path: ${{ runner.temp }}/beta
+      - name: Install and exercise PV
+        env:
+          BASE: ${{ matrix.image }}
+          PV_RC_EVIDENCE_DIR: ${{ runner.temp }}/evidence
+        run: |
+          case "$RUNNER_OS" in
+            macOS) bash scripts/ci/privileged-macos-rc.sh ;;
+            Linux) bash scripts/ci/privileged-linux-rc.sh ;;
+            *) echo "Unsupported runner $RUNNER_OS" >&2; exit 1 ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: acceptance-${{ matrix.name }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+
+  summary:
+    needs: [candidate, acceptance]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Show the exact candidates that passed on every target
+        env:
+          APP: ${{ needs.candidate.outputs.app }}
+          RESOURCES: ${{ needs.candidate.outputs.resources }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          Promote only what changed. On first release, approve resources before starting the app promotion.
+
+              gh workflow run promote.yml --ref main -f kind=resources -f candidate=$RESOURCES
+              gh workflow run promote.yml --ref main -f kind=app -f candidate=$APP
+          EOF

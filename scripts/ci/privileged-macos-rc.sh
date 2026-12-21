@@ -6,9 +6,6 @@ set +e
 PV_RC_EVIDENCE_DIR="${PV_RC_EVIDENCE_DIR:-${RUNNER_TEMP:?}/pv-privileged-rc-evidence}"
 mkdir -p "$PV_RC_EVIDENCE_DIR"
 
-PV_RC_INSTALLER="${RUNNER_TEMP:?}/pv-privileged-rc-install.sh"
-PV_RC_BIN="${RUNNER_TEMP:?}/pv-privileged-rc-bin/pv"
-PV_RC_PROJECT="${RUNNER_TEMP:?}/pv-rc-project"
 failure_count=0
 
 record_blocked() {
@@ -57,8 +54,15 @@ collect_file() {
   fi
 }
 
-pv_ca_trust_removed() {
-  "$PV_RC_BIN" ca:status | grep -F "System keychain trust: not trusted"
+assert_system_ca() {
+  local hashes state=absent
+  [[ $PV_CA_SHA256 =~ ^[[:xdigit:]]{64}$ ]] || return 1
+  hashes=$(security find-certificate -a -Z /Library/Keychains/System.keychain) || return 1
+  if grep -Fxiq "SHA-256 hash: $PV_CA_SHA256" <<< "$hashes"; then
+    state=present
+  fi
+  printf '%s %s\n' "$PV_CA_SHA256" "$state"
+  [ "$state" = "$1" ]
 }
 
 PV_OPENSSL_CA=
@@ -206,18 +210,11 @@ time.sleep(120)' "$DNS_PORT_BEFORE_REPAIR" &
   kill -0 "$DNS_PORT_HOLDER_PID"
 }
 
-preserve_rc_binary() {
-  install -d "$(dirname "$PV_RC_BIN")" && install -m 755 "$HOME/.pv/bin/pv" "$PV_RC_BIN"
-}
-
-resolve_project_tls_cert() {
-  local project_tls_certificates=("$HOME"/.pv/certificates/projects/*/tls.crt)
-  if [ "${#project_tls_certificates[@]}" -ne 1 ] || [ ! -f "${project_tls_certificates[0]}" ]; then
-    printf 'expected exactly one Project TLS certificate leaf, found %s\n' "${#project_tls_certificates[@]}" >&2
-    return 1
-  fi
-
-  PROJECT_TLS_CERT=${project_tls_certificates[0]}
+check_project_request() {
+  local label=$1
+  shift
+  record_status "$label" required "$@" &&
+    record_status "$label-response" required jq -e '.host == "pv-acceptance.test"' "$PV_RC_EVIDENCE_DIR/$label.out"
 }
 
 record_project_tls_metadata() {
@@ -259,22 +256,6 @@ print(f"lifetime_days={lifetime.total_seconds() / 86400:.6f}")
 if lifetime > datetime.timedelta(days=366):
     raise SystemExit("Project TLS certificate lifetime exceeds 366 days")
 PY
-}
-
-require_binary_contains_url() {
-  local label=$1
-  local url=$2
-
-  if [ -z "$url" ]; then
-    return 0
-  fi
-
-  if strings "$PV_RC_BIN" | grep -Fq "$url"; then
-    return 0
-  fi
-
-  printf 'compiled PV binary does not contain %s URL: %s\n' "$label" "$url" >&2
-  return 1
 }
 
 assert_helper_installation_contract() {
@@ -346,45 +327,18 @@ helper_transaction_files_absent() {
 }
 
 record_status environment evidence sw_vers
-record_status download-installer required curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 "$RESOLVED_INSTALLER_URL" -o "$PV_RC_INSTALLER"
-record_status install-pv required bash "$PV_RC_INSTALLER" --no-setup --no-path --non-interactive
-export PATH="$HOME/.pv/bin:$PATH"
-record_status preserve-rc-binary required preserve_rc_binary
-record_status compiled-artifact-manifest required require_binary_contains_url artifact-manifest "$RESOLVED_ARTIFACT_MANIFEST_URL"
-record_status compiled-app-update-manifest required require_binary_contains_url app-update-manifest "$RESOLVED_APP_UPDATE_MANIFEST_URL"
 record_status sudo-preflight required sudo -n true || {
   record_blocked sudo-required "passwordless sudo is unavailable on this runner"
   exit 1
 }
 
-mkdir -p "$PV_RC_PROJECT/public"
-printf '%s\n' "<?php echo 'pv-privileged-rc-ok';" > "$PV_RC_PROJECT/public/index.php"
-cat > "$PV_RC_PROJECT/pv.yml" <<'YAML'
-root: public
-env:
-  VITE_DEV_SERVER_CERT: "${tls.cert}"
-  VITE_DEV_SERVER_KEY: "${tls.key}"
-YAML
-cat > "$PV_RC_EVIDENCE_DIR/checklist.txt" <<'CHECKLIST'
-Privileged macOS RC evidence checklist:
-- candidate install.sh downloaded and used to install PV
-- /etc/resolver/test installed and removed
-- System keychain CA trust installed and removed
-- PV's OpenSSL CA is root-owned and mode 0644, restored by the daemon after deletion, and removed by ca:untrust and uninstall
-- PHP streams and PHP cURL verify Project HTTPS with the default OpenSSL paths
-- root helper executable, launchd registration, metadata, and socket installed and removed
-- root helper replacement transaction completed and cleaned its temporary files
-- LaunchAgent installed, printed with its GatewayHttp and GatewayHttps sockets, restarted, and uninstalled
-- Gateway serves ports 80 and 443 from launchd's sockets
-- a root listener on port 80 fails the Gateway with the port named, doctor names its pid, and daemon:restart recovers
-- the daemon restores a deleted /etc/resolver/test, and moves to a new DNS port when another program holds it
-- Project linked and served through .test
-- PV placeholder TLS leaf recorded and verified with macOS system policy without an explicit anchor
-- Gateway HTTPS verified through installed system trust without --cacert
-- Update check and diagnostics executed
-CHECKLIST
+# The Postgres smoke hook checks the Mach-O deployment target from its recipe.
+# shellcheck source=/dev/null
+source release/artifacts/recipes/postgres/openssl.env
+export PV_POSTGRES_DEPLOYMENT_TARGET
+record_status published-release required python3 scripts/ci/published_release.py "$RUNNER_TEMP/beta" || exit 1
+export PATH="$HOME/.pv/bin:$PATH"
 
-record_status setup required pv setup --yes --no-path
 record_status helper-executable required sudo test -x /Library/PrivilegedHelperTools/com.prvious.pv.helper
 collect_file helper-launch-daemon /Library/LaunchDaemons/com.prvious.pv.helper.plist
 collect_file helper-metadata "/Library/Application Support/PV/helper.json"
@@ -408,26 +362,25 @@ record_status ca-verify evidence security verify-cert -c "$HOME/.pv/certificates
 collect_file launch-agent-plist "$HOME/Library/LaunchAgents/com.prvious.pv.daemon.plist"
 record_status launch-agent-print required launch_agent_lists_gateway_sockets
 
-record_status link required pv link "$PV_RC_PROJECT"
-record_status link-reconciliation-idle required wait_for_pv_jobs_idle
-PROJECT_TLS_CERT=
-record_status project-tls-path required resolve_project_tls_cert
+record_status setup-reconciliation-idle required wait_for_pv_jobs_idle
+PROJECT_TLS_CERT=$(pv project:env pv-acceptance.test --json | jq -er '.VITE_DEV_SERVER_CERT')
+record_status project-tls-path required test -f "$PROJECT_TLS_CERT"
 collect_file project-tls-leaf "$PROJECT_TLS_CERT"
 record_status project-tls-metadata evidence record_project_tls_metadata "$PROJECT_TLS_CERT"
-record_status project-tls-system-policy required security verify-cert -c "$PROJECT_TLS_CERT" -p ssl -s pv-rc-project.test -L
+record_status project-tls-system-policy required security verify-cert -c "$PROJECT_TLS_CERT" -p ssl -s pv-acceptance.test -L
 record_status project-tls-lifetime required assert_project_tls_lifetime "$PROJECT_TLS_CERT"
 record_status status-json required pv status --json
-record_status serve-http required curl --fail --show-error --silent --location --retry 6 --retry-delay 2 --cacert "$HOME/.pv/certificates/ca.pem" http://pv-rc-project.test/ && require_output_contains serve-http pv-privileged-rc-ok
-record_status serve-https required curl --fail --show-error --silent --retry 6 --retry-delay 2 https://pv-rc-project.test/ && require_output_contains serve-https pv-privileged-rc-ok
-record_status php-stream-https required env -u SSL_CERT_FILE -u SSL_CERT_DIR php -n <<'PHP' && require_output_contains php-stream-https pv-privileged-rc-ok
+check_project_request serve-http curl --fail --show-error --silent --location --retry 6 --retry-delay 2 --cacert "$HOME/.pv/certificates/ca.pem" http://pv-acceptance.test/
+check_project_request serve-https curl --fail --show-error --silent --retry 6 --retry-delay 2 https://pv-acceptance.test/
+check_project_request php-stream-https env -u SSL_CERT_FILE -u SSL_CERT_DIR php -n <<'PHP'
 <?php
-    $body = file_get_contents("https://pv-rc-project.test/");
+    $body = file_get_contents("https://pv-acceptance.test/");
     if ($body === false) { exit(1); }
     echo $body;
 PHP
-record_status php-curl-https required env -u SSL_CERT_FILE -u SSL_CERT_DIR php -n <<'PHP' && require_output_contains php-curl-https pv-privileged-rc-ok
+check_project_request php-curl-https env -u SSL_CERT_FILE -u SSL_CERT_DIR php -n <<'PHP'
 <?php
-    $handle = curl_init("https://pv-rc-project.test/");
+    $handle = curl_init("https://pv-acceptance.test/");
     curl_setopt($handle, CURLOPT_RETURNTRANSFER, true);
     $body = curl_exec($handle);
     if ($body === false) { fwrite(STDERR, curl_error($handle)); exit(1); }
@@ -444,8 +397,8 @@ fi
 record_status daemon-restart required pv daemon:restart
 record_status restart-reconciliation-idle required wait_for_pv_jobs_idle
 record_status post-restart-status-json required pv status --json
-record_status post-restart-serve-http required curl --fail --show-error --silent --location --retry 6 --retry-delay 2 --cacert "$HOME/.pv/certificates/ca.pem" http://pv-rc-project.test/ && require_output_contains post-restart-serve-http pv-privileged-rc-ok
-record_status post-restart-serve-https required curl --fail --show-error --silent --retry 6 --retry-delay 2 https://pv-rc-project.test/ && require_output_contains post-restart-serve-https pv-privileged-rc-ok
+check_project_request post-restart-serve-http curl --fail --show-error --silent --location --retry 6 --retry-delay 2 --cacert "$HOME/.pv/certificates/ca.pem" http://pv-acceptance.test/
+check_project_request post-restart-serve-https curl --fail --show-error --silent --retry 6 --retry-delay 2 https://pv-acceptance.test/
 record_status port-80-listener evidence sudo lsof -nP -iTCP:80 -sTCP:LISTEN
 record_status port-443-listener evidence sudo lsof -nP -iTCP:443 -sTCP:LISTEN
 record_status root-holder-daemon-disable required pv daemon:disable
@@ -458,7 +411,7 @@ require_output_contains root-holder-doctor "pid $ROOT_PORT_80_HOLDER_PID"
 record_status root-holder-stop required stop_root_port_80_holder
 record_status root-holder-daemon-restart required pv daemon:restart
 record_status root-holder-reconciliation-after-restart required wait_for_pv_jobs_idle
-record_status root-holder-serve-https required curl --fail --show-error --silent --retry 6 --retry-delay 2 https://pv-rc-project.test/ && require_output_contains root-holder-serve-https pv-privileged-rc-ok
+check_project_request root-holder-serve-https curl --fail --show-error --silent --retry 6 --retry-delay 2 https://pv-acceptance.test/
 record_status dns-port-before-repair required record_dns_port
 record_status dns-resolver-deleted required sudo rm -f /etc/resolver/test
 record_status dns-resolver-repaired required wait_for_resolver_port "$DNS_PORT_BEFORE_REPAIR"
@@ -466,18 +419,21 @@ record_status dns-holder-daemon-disable required pv daemon:disable
 record_status dns-holder-start required start_dns_port_holder
 record_status dns-holder-daemon-enable required pv daemon:enable
 record_status dns-port-moved required wait_for_moved_resolver_port
-record_status dns-moved-lookup required dscacheutil -q host -a name pv-rc-project.test && require_output_contains dns-moved-lookup "ip_address: 127.0.0.1"
+record_status dns-moved-lookup required dscacheutil -q host -a name pv-acceptance.test && require_output_contains dns-moved-lookup "ip_address: 127.0.0.1"
 record_status dns-holder-stop required kill "$DNS_PORT_HOLDER_PID"
 record_status update-check required pv update --check --json
 record_status diagnostics required pv doctor
 record_status jobs evidence pv jobs
 record_status logs evidence pv logs --all
 
-record_status uninstall required pv uninstall
+# Pruning deletes the local CA, so identify it while both copies still exist.
+PV_CA_SHA256=$(/usr/bin/openssl x509 -in "$HOME/.pv/certificates/ca.pem" -noout -sha256 -fingerprint | sed 's/.*=//;s/://g')
+record_status ca-keychain-installed required assert_system_ca present
+record_status uninstall required pv uninstall --prune --force
+record_status prune-home required test ! -e "$HOME/.pv"
 collect_file resolver-after-uninstall /etc/resolver/test
 record_status resolver-removed required test ! -e /etc/resolver/test
-record_status ca-status-after-uninstall evidence "$PV_RC_BIN" ca:status
-record_status ca-trust-removed required pv_ca_trust_removed
+record_status ca-trust-removed required assert_system_ca absent
 if [ -n "$PV_OPENSSL_CA" ]; then
   record_status openssl-ca-removed required test ! -e "$PV_OPENSSL_CA"
 fi
@@ -490,9 +446,6 @@ record_status helper-stderr-log-removed required sudo test ! -e /var/log/com.prv
 record_status helper-support-directory-removed required sudo test ! -e "/Library/Application Support/PV"
 
 {
-  printf 'artifact_manifest_url=%s\n' "$RESOLVED_ARTIFACT_MANIFEST_URL"
-  printf 'app_update_manifest_url=%s\n' "$RESOLVED_APP_UPDATE_MANIFEST_URL"
-  printf 'installer_url=%s\n' "$RESOLVED_INSTALLER_URL"
   printf 'failure_count=%s\n' "$failure_count"
   find "$PV_RC_EVIDENCE_DIR" -maxdepth 1 -type f -print | sort
 } > "$PV_RC_EVIDENCE_DIR/summary.txt"

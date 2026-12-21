@@ -1,4 +1,3 @@
-use crate::app_release_records::app_record;
 use crate::{assert_command_success, run_pv_release, sha256, write_executable, write_file};
 use anyhow::{Result, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -217,38 +216,6 @@ fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Re
 fn installer_uses_the_selected_channel_and_leaves_newer_copies_alone() -> Result<()> {
     let mut fixture = InstallerFixture::new()?;
     let root = fixture.tempdir.path();
-    let stable = root.join("stable.json");
-    let beta = root.join("beta.json");
-    let manifest = run_pv_release([
-        "generate-app-manifest",
-        "--records",
-        root.join("records").as_str(),
-        "--output",
-        stable.as_str(),
-        "--base-url",
-        STAGING_BASE_URL,
-    ])?;
-    assert_command_success(&manifest, "stable manifest")?;
-    let mut next: serde_json::Value = serde_json::from_str(&fs_err::read_to_string(&stable)?)?;
-    next["channel"] = json!("beta");
-    next["version"] = json!("0.10.0");
-    for asset in next["assets"].as_array_mut().unwrap() {
-        for field in ["/url", "/helper/url"] {
-            let url = asset.pointer_mut(field).unwrap();
-            *url = json!(url.as_str().unwrap().replace("0.9.0", "0.10.0"));
-        }
-    }
-    write_file(&beta, next.to_string())?;
-    let installer = run_pv_release([
-        "generate-channel-installer",
-        "--beta",
-        beta.as_str(),
-        "--stable",
-        stable.as_str(),
-        "--output",
-        root.join("install.sh").as_str(),
-    ])?;
-    assert_command_success(&installer, "combined installer")?;
     let mut stable_install = Command::new("/bin/bash");
     stable_install
         .arg(root.join("install.sh"))
@@ -313,7 +280,6 @@ impl InstallerFixture {
     fn prepare(mut command: Command, platforms: &[&str]) -> Result<Self> {
         let tempdir = tempdir()?;
         let root = tempdir.path();
-        let records = root.join("records");
         let installer = root.join("install.sh");
         let assets = root.join("assets");
         for platform in platforms {
@@ -327,27 +293,40 @@ impl InstallerFixture {
                 &assets.join(format!("pv-helper-1.0.0-{platform}")),
                 HELPER_BINARY,
             )?;
-            let record = app_record(
-                APP_VERSION,
-                platform,
-                binary.as_bytes(),
-                ("1.0.0", 1, HELPER_BINARY.as_bytes()),
-            );
-            write_file(
-                &records.join(format!("pv-{APP_VERSION}-{platform}.json")),
-                record.to_string(),
-            )?;
+        }
+        for (channel, version) in [("stable", APP_VERSION), ("beta", "0.10.0")] {
+            let mut downloads = Vec::new();
+            for platform in platforms {
+                let base = format!("{STAGING_BASE_URL}/pv/{version}");
+                let binary = fs_err::read(assets.join(format!("pv-{platform}")))?;
+                downloads.push(json!({
+                    "platform": platform,
+                    "url": format!("{base}/pv-{platform}"),
+                    "sha256": sha256(&binary), "size": binary.len(),
+                    "helper": {
+                        "version": "1.0.0", "protocol_version": 1,
+                        "url": format!("{base}/pv-helper-1.0.0-{platform}"),
+                        "sha256": sha256(HELPER_BINARY.as_bytes()), "size": HELPER_BINARY.len(),
+                    },
+                }));
+            }
+            let manifest = json!({
+                "schema_version": 2, "channel": channel, "version": version,
+                "minimum_pv_version": "0.1.0", "published_at": "2026-06-13T15:00:00Z",
+                "assets": downloads,
+            });
+            write_file(&root.join(format!("{channel}.json")), manifest.to_string())?;
         }
         let output = run_pv_release([
-            "generate-app-installer",
-            "--records",
-            records.as_str(),
+            "generate-channel-installer",
+            "--beta",
+            root.join("beta.json").as_str(),
+            "--stable",
+            root.join("stable.json").as_str(),
             "--output",
             installer.as_str(),
-            "--base-url",
-            STAGING_BASE_URL,
         ])?;
-        assert_command_success(&output, "generate-app-installer")?;
+        assert_command_success(&output, "generate-channel-installer")?;
         // Point the installer's host check at this fixture's systemd directory.
         let script = fs_err::read_to_string(&installer)?
             .replace("/run/systemd/system", root.join("systemd").as_str());

@@ -3,10 +3,10 @@
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
-import time
+
+from published_release import wait_for, wait_for_services
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -14,39 +14,21 @@ HOME = Path.home()
 PV_HOME = HOME / ".pv"
 INPUTS = Path(os.environ["PV_ACCEPTANCE_INPUT_DIR"])
 EVIDENCE = Path(os.environ["PV_ACCEPTANCE_EVIDENCE_DIR"])
-APP = INPUTS / "app"
-RELEASE = APP / "pv-release"
 PV = PV_HOME / "bin/pv"
 PORTS_SETTING = Path("/etc/sysctl.d/99-pv-ports.conf")
 UNPRIVILEGED_PORT_START = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")
 DNS_UNIT = Path("/etc/systemd/system/pv-dns.service")
-PLATFORM = "linux-arm64" if os.uname().machine == "aarch64" else "linux-amd64"
-EXPECTED = {
-    "php": {"8.3", "8.4", "8.5"}, "frankenphp": {"8.3", "8.4", "8.5"},
-    "mysql": {"8.0", "8.4", "9.7"}, "postgres": {"17", "18"},
-    "redis": {"8.8"}, "caddy": {"2"}, "mailpit": {"1"},
-    "rustfs": {"1"}, "composer": {"2"},
-}
 
 
-def run(label, *command, environment=None, timeout=120, cwd=None):
+def run(label, *command, timeout=120):
     print(f"Checking {label}", flush=True)
     log_path = EVIDENCE / f"{label}.log"
     with log_path.open("wb") as output:
-        result = subprocess.run(command, env=environment, cwd=cwd, timeout=timeout,
+        result = subprocess.run(command, timeout=timeout,
                                 stdout=output, stderr=subprocess.STDOUT, check=False)
     if result.returncode:
         raise RuntimeError(f"{label} failed ({result.returncode}); see {label}.log")
     return log_path.read_text()
-
-
-def wait_for(label, check, seconds=120):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if check():
-            return
-        time.sleep(1)
-    raise RuntimeError(f"{label} timed out after {seconds}s")
 
 
 def runtime_pids():
@@ -81,96 +63,12 @@ def pv_processes():
     return processes
 
 
-def prepare_artifacts():
-    records = {}
-    for path in INPUTS.rglob("*.json"):
-        value = json.loads(path.read_text())
-        if isinstance(value, dict) and "resource" in value and "object_key" in value:
-            if value["platform"] in (PLATFORM, "any"):
-                identity = value["resource"], value["track"]
-                assert identity not in records, f"duplicate artifact: {identity}"
-                records[identity] = (path, value)
-    expected = {(resource, track) for resource, tracks in EXPECTED.items() for track in tracks}
-    assert set(records) == expected, f"artifact set differs: missing={expected - records.keys()}"
-    records_dir = EVIDENCE / "records"
-    records_dir.mkdir()
-    downloads = PV_HOME / "downloads"
-    downloads.mkdir(parents=True, mode=0o700)
-    archives = {}
-    for identity, (record_path, record) in records.items():
-        filename = Path(record["object_key"]).name
-        matches = list(INPUTS.rglob(filename))
-        assert len(matches) == 1, f"expected one archive: {filename}"
-        archive = matches[0]
-        shutil.copyfile(record_path, records_dir / record_path.name)
-        shutil.copyfile(archive, downloads / f"{record['sha256']}-{filename}")
-        archives[identity] = archive
-    # Composer smoke uses the actual Linux PHP artifact, independent of distro PHP packages.
-    php_directory = EVIDENCE / "smoke-php"
-    php_directory.mkdir()
-    run("extract-smoke-php", "tar", "-xzf", str(archives["php", "8.5"]), "-C", str(php_directory))
-    php = next(php_directory.glob("*/bin/php"))
-    for (resource, track), (record_path, record) in records.items():
-        environment = os.environ.copy()
-        environment["PV_UPSTREAM_VERSION"] = record["upstream_version"]
-        environment["PV_COMPOSER_SMOKE_PHP"] = str(php)
-        hook_resource = "php" if resource == "frankenphp" else resource
-        if resource in ("php", "frankenphp"):
-            text = run(f"php-inputs-{resource}-{track}", str(RELEASE), "print-recipe-env",
-                       "--php", str(ROOT / "release/artifacts/recipes/php/tracks.toml"),
-                       "--resource", resource, "--track", track, "--platform", PLATFORM)
-            for line in text.splitlines():
-                name, value = line.split("=", 1)
-                environment[name] = shlex.split(value)[0]
-        if resource == "postgres":
-            environment["PV_POSTGRES_PLATFORM"] = PLATFORM
-            environment["PV_POSTGRES_EXTENSION_CATALOG"] = str(
-                ROOT / f"release/artifacts/recipes/postgres/catalogs/{track}.txt")
-        run(f"smoke-{resource}-{track}", str(RELEASE), "validate-archive",
-            "--archive", str(archives[resource, track]), "--record", str(record_path),
-            "--smoke-hook", str(ROOT / f"release/artifacts/recipes/{hook_resource}/smoke.sh"),
-            environment=environment, timeout=180)
-    run("generate-manifest", str(RELEASE), "generate-manifest", "--records", str(records_dir),
-        "--defaults", str(ROOT / "release/artifacts/default-tracks.toml"),
-        "--base-url", "https://artifacts.pv-linux.invalid", "--output", str(downloads / "manifest.json"))
-
-
 def install():
-    installer = EVIDENCE / "install.sh"
-    base = "https://artifacts.pv-linux.invalid"
-    run("generate-installer", str(RELEASE), "generate-app-installer", "--records",
-        str(APP / "records"), "--base-url", base, "--output", str(installer))
-    # Only fixture asset URLs change. The generated install/checksum/setup body runs intact.
-    installer.write_text(installer.read_text().replace(base, INPUTS.as_uri()))
-    run("install", "bash", str(installer), "--yes", "--no-setup", timeout=180)
-    run("uninstall-before-setup", str(PV), "uninstall", "--prune", "--force")
-    assert not PV_HOME.exists(), "PV home remains after uninstall before setup"
-    # Seed downloads after --prune, which removes the first installation's cache.
-    prepare_artifacts()
-    run("reinstall", "bash", str(installer), "--yes", "--no-setup", timeout=180)
     # Docker starts a container's network namespace at 0; a distribution starts at 1024.
     run("unprivileged-ports-default", "sudo", "-n", "sh", "-c",
         f"echo 1024 > {UNPRIVILEGED_PORT_START}")
-    run("setup", str(PV), "setup", "--yes", timeout=600)
-
-
-def https_ready():
-    result = subprocess.run(["curl", "--noproxy", "*", "--fail", "--silent", "--show-error",
-                             "--max-time", "5", "https://linux-acceptance.test/"],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    (EVIDENCE / "last-project-response.log").write_bytes(result.stdout + result.stderr)
-    if result.returncode:
-        return False
-    try:
-        body = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return False
-    assert body["php"].startswith("8.5.")
-    assert {"pdo_mysql", "pdo_pgsql", "redis"} <= set(body["extensions"])
-    if not (body["redis"] and body["mailpit"] and body["rustfs"]):
-        return False
-    (EVIDENCE / "project.json").write_text(json.dumps(body, indent=2))
-    return True
+    run("published-release", "python3", str(ROOT / "scripts/ci/published_release.py"),
+        str(INPUTS), timeout=2400)
 
 
 def test_domain_resolves():
@@ -197,25 +95,13 @@ def system_acceptance():
     run("daemon-active", "systemctl", "--user", "is-active", "pv-daemon.service")
     trust = run("browser-trust", "certutil", "-d", f"sql:{HOME / '.pki/nssdb'}", "-L")
     assert "PV Local Development CA " in trust and "C,," in trust
-    project = EVIDENCE / "project"
-    (project / "public").mkdir(parents=True)
-    shutil.copyfile(ROOT / "scripts/ci/linux-project.yml", project / "pv.yml")
-    shutil.copyfile(ROOT / "scripts/ci/linux-project.php", project / "public/index.php")
-    run("link", str(PV), "link", str(project), "--hostname", "linux-acceptance.test", timeout=300)
-    wait_for("system-trusted HTTPS and resources", https_ready)
-    wildcard = run("wildcard", "curl", "--noproxy", "*", "-fsS", "--max-time", "10",
-                   "https://tenant.linux-acceptance.test/")
-    assert json.loads(wildcard)["host"] == "tenant.linux-acceptance.test"
-    redirect = run("http-redirect", "curl", "--noproxy", "*", "-sSI", "--max-time", "10",
-                   "http://linux-acceptance.test/")
-    assert "https://linux-acceptance.test/" in redirect
     run("doctor", str(PV), "doctor", "--json")
     before = runtime_pids()
     previous_jobs = {job["id"] for job in json.loads(
         run("jobs-before-restart", str(PV), "jobs", "--json"))["jobs"]}
     run("daemon-restart", str(PV), "daemon:restart")
     wait_for("restart reconciliation", lambda: reconciliation_ready(previous_jobs))
-    wait_for("HTTPS after daemon restart", https_ready)
+    wait_for_services("HTTPS after daemon restart", INPUTS)
     assert runtime_pids() == before, "daemon restart replaced a managed runtime"
     # The daemon's health tick, every 30 s, puts PV's DNS routing back.
     run("dns-unit-stop", "sudo", "-n", "systemctl", "stop", "pv-dns.service")
@@ -224,13 +110,13 @@ def system_acceptance():
     wait_for("DNS repaired by the daemon", dns_repaired, 40)
     run("daemon-disable", str(PV), "daemon:disable", timeout=60)
     run("enable-after-stop", str(PV), "daemon:enable", timeout=300)
-    wait_for("resources after stop", https_ready)
+    wait_for_services("resources after stop", INPUTS)
     previous = runtime_pids()
     manager = f"user@{os.getuid()}.service"
     run("logout", "sudo", "-n", "systemctl", "stop", manager)
     wait_for("all PV processes stopped at logout", lambda: not pv_processes(), 30)
     run("login", "sudo", "-n", "systemctl", "start", manager)
-    wait_for("resources after login", https_ready)
+    wait_for_services("resources after login", INPUTS)
     assert runtime_pids() != previous, "login did not recreate stopped runtimes"
     public_ca = "".join((PV_HOME / "certificates/ca.pem").read_text().splitlines()[1:-1])
     run("uninstall", str(PV), "uninstall", "--prune", "--force", timeout=180)

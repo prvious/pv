@@ -539,10 +539,6 @@ fn failed_php_use_keeps_the_project_config_and_state() -> anyhow::Result<()> {
             php84_environment(paths.home(), &project.path)?
         } else {
             TestEnvironment::for_resources(paths.home(), &project.path, ScriptedClient::default())
-                .with_var(
-                    resources::ARTIFACT_MANIFEST_URL_BUILD_ENV,
-                    "https://runtime.example.test/manifest.json",
-                )
         };
 
         let mut output = run_pv(&["php:use", "8.4"], &environment)?;

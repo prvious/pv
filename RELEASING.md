@@ -50,3 +50,47 @@ rebuilding the same upstream version. Existing archives and records are immutabl
    matching tag, for example `git tag v0.4.0 <tested-commit>` and
    `git push origin v0.4.0`. This publishes beta. Linux starts at this same
    version. A rejected beta consumes its version, so use a new patch for the fix.
+
+## Test and promote
+
+If `main` has an unpublished installer template change,
+[publish an app beta](#app) with that change before testing, even if you plan
+to promote only resources. **Artifact Recipes** leaves the installer unchanged.
+
+1. Run **Test published beta** from `main`. It captures the installer and
+   manifests once. Before any system runs the installer, the job checks that
+   it matches the script generated from the checked-out code and the captured
+   app manifests. Every [supported system](DESIGN.md#platform-scope)
+   tests a clean install, optional tracks, resource connectivity, trusted
+   HTTPS, restart and uninstall. Where stable exists, it also checks that a
+   linked PHP project still serves after `pv update --channel beta`.
+2. On the first rollout, start both laptops with an empty PV home. **Back
+   up anything you want to keep first.** Run `pv uninstall --prune` with the
+   old PV and confirm deletion. This removes PV data, including local databases.
+   Plain uninstall keeps old resources that lack publication dates. Install
+   [from the new host](docs/user/README.md#install) with `--channel beta`
+   and recreate the local data. Release jobs never reset the laptops.
+3. After every target passes, copy the command for the part that changed
+   from the test summary. It selects that exact manifest for **Promote to
+   stable**. Approve the job and check the public readback. On the first
+   rollout, finish promoting resources before starting the app promotion.
+   Each promotion validates the resulting stable app and catalog together.
+4. On each laptop run `pv update --channel stable` and `pv doctor`.
+
+## Recovery
+
+- Retry a failed publishing job with its original artifacts. Different bytes
+  at an existing key require a new version or resource revision.
+- To roll back **stable**, rerun the promotion command from an earlier
+  successful beta test for the affected kind. Review the digest and approve
+  the promotion. This leaves beta unchanged.
+- To replace a bad **beta**, publish the next app patch or a new resource
+  revision. You can also withdraw a bad resource build. Machines that already
+  installed a bad release on either channel need a newer fix.
+- To withdraw a resource, add its identity and reason to
+  [withdrawn.toml](release/artifacts/withdrawn.toml), merge, and run **Artifact
+  Recipes** with `refresh`. To restore the build, merge the removal of that
+  entry and run `refresh` again. In both cases, test beta and promote the new
+  catalog. If the last usable default was withdrawn, publish a replacement
+  before promoting. A saved candidate offering a withdrawn build cannot be
+  promoted.
