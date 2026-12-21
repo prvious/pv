@@ -53,6 +53,10 @@ rebuilding the same upstream version. Existing archives and records are immutabl
 
 ## Test and promote
 
+If `main` has an unpublished installer template change,
+[publish an app beta](#app) with that change before testing, even if you plan
+to promote only resources. **Artifact Recipes** leaves the installer unchanged.
+
 1. Run **Test published beta** from `main`. It captures the installer and
    manifests once. Before any system runs the installer, the job checks that
    it matches the script generated from the checked-out code and the captured
