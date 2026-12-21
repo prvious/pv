@@ -26,7 +26,7 @@ Per-project versions are supported too — add a pv.yml file with php: "8.4" in 
 
 PV v1 targets macOS 14 and newer and Linux only. Windows builds are out of scope. Stabilizing the macOS application remains the immediate product priority.
 
-The Linux acceptance run covers these distribution/CPU pairs:
+The published beta test covers Apple Silicon and Intel macOS, plus these Linux distribution/CPU pairs.
 
 | Linux distribution | CPUs |
 | --- | --- |
@@ -108,7 +108,7 @@ Pushing a plain `v<workspace-version>` tag builds one release for every configur
 
 PV defaults to `stable`. `pv setup --channel beta` and `pv update --channel beta` opt the machine into beta. `pv update --channel stable` switches it back. The CLI and daemon read the same saved setting, even when changing channels leaves the running app in place. `pv update --check` never changes channels.
 
-PV app workspace packages share the root `[workspace.package].version`; the privileged helper keeps its independent identity. App release preparation changes that shared version and the corresponding lockfile entries. The release job verifies the published beta manifest and installer byte for byte. Each platform also needs native acceptance of those downloads.
+PV app workspace packages share the root `[workspace.package].version`; the privileged helper keeps its independent identity. App release preparation changes that shared version and the corresponding lockfile entries. On every target, the release job runs the built app and checks its helper before publishing to beta. The publisher verifies the public manifest and installer byte for byte. One acceptance run tests those downloads on all supported platforms before stable promotion.
 
 The owner approves stable promotion of a specific saved beta candidate. Promotion verifies the SHA-256 of the saved manifest against the digest from the beta test. App and resource candidates advance independently. Promotion changes only the channel in the tested metadata. It never rebuilds or copies binaries. To recover from a bad release, promote an earlier valid candidate. Installed copies keep newer versions.
 
@@ -1001,7 +1001,7 @@ Native recipe metadata requires `darwin-arm64`, `darwin-amd64`, `linux-amd64` an
 
 Linux artifacts are built separately for each CPU architecture in the digest-pinned Ubuntu 22.04 builder from `scripts/linux/builder.Dockerfile`. Its glibc 2.35 baseline is the portability ceiling. Recipe validation checks every ELF file the way it checks Mach-O files: the CPU matches the target, no symbol needs a glibc newer than 2.35, bundled files depend only on bundled libraries, glibc, libgcc and libstdc++, and library search paths are `$ORIGIN`-relative. Archive validation rejects links. Linux binaries are not signed. Linux MySQL 9.7 uses upstream’s bundled static curl 8.14.1 to retain its server and client telemetry modules without external curl dependencies. macOS keeps its system curl selection. This is a narrow dependency-provider exception to shared build flags: Linux telemetry export uses HTTP/1.1 rather than HTTP/2. The artifact carries the bundled curl license, and its smoke test loads both telemetry modules.
 
-Linux acceptance runs on each distribution/CPU pair in Platform Scope: every resource archive passes its smoke hook, then PV installs from the archives the same run built and passes setup, system-trusted Project HTTPS, resource connectivity, daemon restart, logout recovery and complete uninstall.
+Every native build must pass its archive and smoke checks before publication. On every system in Platform Scope, the published beta test installs PV, checks uninstall before setup, runs each available resource track’s smoke test from the installed files, and checks Project HTTPS and resource connectivity. Where stable exists, a linked PHP Project must still serve after updating to beta. Native checks cover DNS, trust, daemon restart and uninstall, including logout recovery on Linux.
 
 Artifact recipes prove portability through archive layout validation, adapter-required file checks, the platform-specific Mach-O or ELF checks, and target-platform smoke tests. Binary or string scans are not a substitute for these checks.
 
@@ -1093,7 +1093,7 @@ Linux artifact builds must use the shared builder definition under `scripts/linu
 
 Linux system integration tests run in disposable systemd containers, separate from the builder.
 
-The Real Artifact E2E workflow runs its Gateway, resource-matrix and runtime-contract suites on a native runner for the selected macOS or Linux architecture, defaulting to `darwin-arm64`. Its optional privileged macOS RC remains a separate macOS workflow.
+The Real Artifact E2E workflow runs its Gateway, resource-matrix and runtime-contract suites on a native runner for the selected macOS or Linux architecture, defaulting to `darwin-arm64`. Privileged checks run in Test published beta.
 
 Strict byte-for-byte reproducible Managed Resource builds are not a v1 requirement. Artifact recipes should still record provenance and pin source/dependency/tool inputs where practical, but v1 does not block publication on deterministic rebuild verification.
 

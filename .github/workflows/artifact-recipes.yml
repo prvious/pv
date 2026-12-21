@@ -8,10 +8,6 @@ on:
         type: choice
         default: build
         options: [build, publish, refresh]
-      acceptance_run_id:
-        description: "Run Linux acceptance only, using an earlier full or all-linux build"
-        required: false
-        type: string
       resource:
         description: "Resource to build: all, php, composer, redis, mysql, postgres, mailpit, rustfs, caddy"
         required: true
@@ -50,22 +46,9 @@ permissions:
   contents: read
 
 jobs:
-  linux-acceptance:
-    needs: build
-    if: >-
-      ${{ !cancelled() && ((inputs.operation == 'build' && inputs.acceptance_run_id != '') || (needs.build.result == 'success'
-      && (inputs.platform == 'all-linux' || inputs.platform == 'all')
-      && inputs.resource == 'all' && inputs.track == 'all')) }}
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/linux-acceptance.yml
-    with:
-      source_run_id: ${{ inputs.acceptance_run_id || github.run_id }}
-
   validate:
     name: validate
-    if: inputs.acceptance_run_id == '' && inputs.operation != 'refresh'
+    if: inputs.operation != 'refresh'
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.recipes.outputs.matrix }}
@@ -185,11 +168,10 @@ jobs:
 
   publish:
     name: Publish beta resources
-    needs: [build, linux-acceptance]
+    needs: [validate, build]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.acceptance_run_id == ''
-      && (inputs.operation == 'refresh' || (inputs.operation == 'publish'
-      && needs.build.result == 'success' && needs.linux-acceptance.result != 'failure')) }}
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      (inputs.operation == 'refresh' || (inputs.operation == 'publish' && needs.build.result == 'success')) }}
     runs-on: ubuntu-24.04
     concurrency:
       group: beta-resources
@@ -212,13 +194,18 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.PV_MAIN_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.PV_MAIN_SECRET_ACCESS_KEY }}
           OPERATION: ${{ inputs.operation }}
+          BUILDS: ${{ needs.validate.outputs.matrix }}
         shell: bash
         run: |
           source scripts/release/storage.sh
           builds="$RUNNER_TEMP/builds"
           stage="$RUNNER_TEMP/stage"
           if [ "$OPERATION" = publish ]; then
-            test -n "$(find "$builds/pv-records" -name '*.json' -print -quit)"
+            # An old record in the bucket could hide a missing build, including half a PHP pair.
+            jq -r '.include[] | .outputs[] as $name | [$name, .track, .platform] | @tsv' <<< "$BUILDS" \
+              | sort > "$RUNNER_TEMP/expected"
+            find "$builds/pv-records" -name '*.json' -exec jq -r '[.resource, .track, .platform] | @tsv' {} + \
+              | sort | diff -u "$RUNNER_TEMP/expected" -
           fi
           mkdir -p "$builds/pv-records" "$RUNNER_TEMP/records"
           aws s3 sync "s3://$R2_BUCKET/records/" "$RUNNER_TEMP/records" --endpoint-url "$R2_ENDPOINT"

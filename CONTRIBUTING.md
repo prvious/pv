@@ -287,21 +287,19 @@ bash scripts/linux/container.sh down ubuntu-22.04
 Containers mount the source read-only. Test-only linger applies to their user.
 Run `shellcheck scripts/linux/*.sh` when changing the scripts.
 
-For Linux acceptance, dispatch `artifact-recipes.yml` on the branch with
-`resource=all`, `track=all` and `platform=all-linux`. That run builds every
-Linux resource and Composer, then runs every resource track through install,
-setup and uninstall on Ubuntu 22.04/24.04/26.04, Debian 12/13 and Fedora 43/44
-for both CPUs, uploading each pair's step logs. To re-test acceptance changes
-without rebuilding, dispatch it again with `acceptance_run_id` set to that
-run. Use `operation=build` for these checks.
+For a build rehearsal, dispatch **Artifact Recipes** with `operation=build`.
+Select `all` for the full matrix or `all-linux` for both Linux CPUs and
+Composer. Each recipe checks its archives and runs its smoke tests.
 
-The [release guide](RELEASING.md) covers publication. **Test published beta**
-uses the same Linux environments and the privileged macOS checks with the
-public installer and both beta manifests. It requires disposable runners.
-These scripts install system services and remove the test installation.
+**Test published beta** uses the same public installer and manifests on both
+Mac architectures and every [Linux distribution/CPU pair](DESIGN.md#platform-scope).
+Rerun it to test the current beta without rebuilding. Each job uploads its
+evidence. The scripts install services and remove the test installation, so
+use disposable runners. See the [release guide](RELEASING.md) for promotion.
 
-To test another distribution/CPU pair, add it to the acceptance matrix, then
-list it in DESIGN.md once acceptance passes on it.
+To test another Linux distribution, add its image to
+[the acceptance matrix](.github/workflows/release-rc.yml) and list it in
+DESIGN.md once it passes.
 
 The daemon-registration system test requires a disposable user's real user
 manager and refuses an existing PV home, unit file, or loaded service. Build PV

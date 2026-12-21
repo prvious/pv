@@ -334,6 +334,10 @@ record_status sudo-preflight required sudo -n true || {
   exit 1
 }
 
+# The Postgres smoke hook checks the Mach-O deployment target from its recipe.
+# shellcheck source=/dev/null
+source release/artifacts/recipes/postgres/openssl.env
+export PV_POSTGRES_DEPLOYMENT_TARGET
 record_status published-release required python3 scripts/ci/published_release.py "$RUNNER_TEMP/beta" || exit 1
 export PATH="$HOME/.pv/bin:$PATH"
 record_status preserve-rc-binary required preserve_rc_binary
@@ -453,7 +457,8 @@ record_status diagnostics required pv doctor
 record_status jobs evidence pv jobs
 record_status logs evidence pv logs --all
 
-record_status uninstall required pv uninstall
+record_status uninstall required pv uninstall --prune --force
+record_status prune-home required test ! -e "$HOME/.pv"
 collect_file resolver-after-uninstall /etc/resolver/test
 record_status resolver-removed required test ! -e /etc/resolver/test
 record_status ca-status-after-uninstall evidence "$PV_RC_BIN" ca:status

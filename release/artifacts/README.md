@@ -75,7 +75,7 @@ cargo run -p pv-release -- generate-manifest \
 
 These local checks validate recipe shell syntax, recipe metadata, generated fixture records, and manifest generation. They do not build real managed-resource artifacts. Real native artifacts, including Caddy, are built only by the manual `Artifact Recipes` GitHub Actions workflow on native macOS and Linux runners.
 
-The manual `Artifact Recipes` workflow treats `resource=php` as a PHP-family build: each selected PHP track/platform produces both `php` and `frankenphp` artifacts. A full build reads tracks from the recipes with Python 3.11+. Every native recipe uses the platforms and runners in [targets.json](../targets.json). It builds Composer once and runs Linux acceptance on both CPUs. Choose `all-linux` to skip native Mac builds or a specific resource, track and platform for a targeted build.
+In **Artifact Recipes**, `resource=php` builds both `php` and `frankenphp` for each selected track and platform. A full build reads tracks from the recipes with Python 3.11+ and uses the platforms and runners in [targets.json](../targets.json) for every native recipe. It builds portable Composer once. Every platform runs the recipe checks before publication. **Test published beta** exercises the public downloads across all supported systems. Choose `all-linux` to skip native Mac builds or a specific resource, track and platform for a targeted build.
 
 ## Publishing resources
 

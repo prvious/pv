@@ -47,39 +47,32 @@ fn manifest_record(version: &str, platform: &str) -> Value {
     )
 }
 
-fn generate_manifest(records: &[Value], expected_exit: i32) -> Result<String> {
+fn rejected_publication(records: &[Value]) -> Result<String> {
     let tempdir = tempdir()?;
     let root = tempdir.path();
     let inputs = root.join("records");
     for (index, record) in records.iter().enumerate() {
         write_file(&inputs.join(format!("{index}.json")), record.to_string())?;
     }
-    let manifest = root.join("pv-app-manifest.json");
+    let stage = root.join("stage");
     let output = run_pv_release([
-        "generate-app-manifest",
-        "--records",
+        "stage-app-publication",
+        "--candidate-records",
         inputs.as_str(),
-        "--output",
-        manifest.as_str(),
+        "--source-binaries",
+        root.as_str(),
+        "--stage",
+        stage.as_str(),
+        "--run-id",
+        "987654321",
+        "--targets",
+        "darwin-arm64,darwin-amd64",
         "--base-url",
-        "https://artifacts-staging.pv.prvious.dev",
+        "https://downloads.prvious.test",
     ])?;
-    let stderr = String::from_utf8(output.stderr)?.replace(root.as_str(), "<tempdir>");
-    assert_eq!(output.status.code(), Some(expected_exit), "{stderr}");
-    if output.status.success() {
-        return Ok(fs_err::read_to_string(&manifest)?);
-    }
-    assert!(!manifest.exists());
-    Ok(stderr)
-}
-
-#[test]
-fn app_release_records_generate_self_update_manifest() -> Result<()> {
-    let records =
-        ["darwin-arm64", "darwin-amd64"].map(|platform| manifest_record("0.2.0", platform));
-    let manifest_json = generate_manifest(&records, 0)?;
-    assert_snapshot!(manifest_json);
-    Ok(())
+    assert!(!output.status.success());
+    assert!(!stage.exists());
+    Ok(String::from_utf8(output.stderr)?.replace(root.as_str(), "<tempdir>"))
 }
 
 #[test]
@@ -150,7 +143,7 @@ fn app_release_records_reject_invalid_record_metadata() -> Result<()> {
     ] {
         let mut invalid = arm64.clone();
         *invalid.pointer_mut(field).unwrap() = value;
-        failures.push((field, generate_manifest(&[invalid], 1)?));
+        failures.push((field, rejected_publication(&[invalid])?));
     }
     let mut duplicate = arm64.clone();
     duplicate["sha256"] = json!(sha256(b"other binary"));
@@ -161,7 +154,7 @@ fn app_release_records_reject_invalid_record_metadata() -> Result<()> {
             manifest_record("0.3.0", "darwin-amd64"),
         ),
     ] {
-        failures.push((case, generate_manifest(&[arm64.clone(), record], 1)?));
+        failures.push((case, rejected_publication(&[arm64.clone(), record])?));
     }
     assert_debug_snapshot!(failures);
     Ok(())

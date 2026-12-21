@@ -512,44 +512,9 @@ pub fn write_app_release_record(request: WriteAppReleaseRecordRequest) -> crate:
     write(&request.record, &json)
 }
 
-#[derive(Debug, clap::Args)]
-pub(crate) struct AppOutput {
-    #[arg(long)]
-    records: Utf8PathBuf,
-    #[arg(long)]
-    output: Utf8PathBuf,
-    #[arg(long)]
-    base_url: String,
-}
-
-impl AppOutput {
-    pub(crate) fn write_manifest(&self) -> crate::Result<()> {
-        let records = load_app_release_records(&self.records)?;
-        let (manifest, _) =
-            generate_app_manifest(&records, &self.base_url, ReleaseChannel::Stable)?;
-        write(&self.output, &manifest)
-    }
-
-    pub(crate) fn write_installer(&self) -> crate::Result<()> {
-        let records = load_app_release_records(&self.records)?;
-        if records.is_empty() {
-            return Err(crate::ReleaseError::GeneratedAppInstallerInvalid {
-                reason: "app release records must not be empty".to_string(),
-            });
-        }
-        let (_, manifest) =
-            generate_app_manifest(&records, &self.base_url, ReleaseChannel::Stable)?;
-        write(
-            &self.output,
-            &generate_app_installer_script(&[(ReleaseChannel::Stable, &manifest)]),
-        )
-    }
-}
-
 pub(crate) fn generate_app_manifest(
     records: &[AppReleaseRecord],
     base_url: &str,
-    channel: ReleaseChannel,
 ) -> crate::Result<(String, AppUpdateManifest)> {
     let Some((first_record, remaining_records)) = records.split_first() else {
         return Err(crate::ReleaseError::GeneratedAppManifestInvalid {
@@ -561,7 +526,7 @@ pub(crate) fn generate_app_manifest(
 
     let manifest = RawManifest {
         schema_version: SUPPORTED_SCHEMA_VERSION,
-        channel: channel.as_str().to_owned(),
+        channel: ReleaseChannel::Beta.as_str().to_owned(),
         version: first_record.version.to_string(),
         minimum_pv_version: first_record.minimum_pv_version.to_string(),
         published_at: first_record.published_at.clone(),
@@ -588,11 +553,9 @@ pub(crate) fn generate_app_manifest(
             reason: error.to_string(),
         }
     })?;
-    let manifest =
-        AppUpdateManifest::parse_strict_for_channel(&json, channel).map_err(|error| {
-            crate::ReleaseError::GeneratedAppManifestInvalid {
-                reason: error.to_string(),
-            }
+    let manifest = AppUpdateManifest::parse_strict_for_channel(&json, ReleaseChannel::Beta)
+        .map_err(|error| crate::ReleaseError::GeneratedAppManifestInvalid {
+            reason: error.to_string(),
         })?;
 
     Ok((json, manifest))

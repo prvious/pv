@@ -3,14 +3,15 @@ name: Test published beta
 on: workflow_dispatch
 
 permissions:
-  actions: read
   contents: read
 
 jobs:
   candidate:
     runs-on: ubuntu-24.04
     outputs:
-      macos: ${{ steps.download.outputs.macos }}
+      matrix: ${{ steps.download.outputs.matrix }}
+      app: ${{ steps.download.outputs.app }}
+      resources: ${{ steps.download.outputs.resources }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -18,15 +19,23 @@ jobs:
       - name: Capture the public installer and both beta manifests
         id: download
         run: |
-          echo "macos=$(jq -c '{include: map(select(.platform | startswith("darwin-")))}' release/targets.json)" >> "$GITHUB_OUTPUT"
+          matrix=$(jq -c '{include: [.[] |
+            if .platform | startswith("linux-") then
+              . + {image: ("ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "debian:13", "fedora:43", "fedora:44")}
+            else . end |
+            .name = ([.platform, .image // empty] | join("-") | sub(":"; "-"))
+          ]}' release/targets.json)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           base=https://blob.pv.prvious.dev
           mkdir -p "$RUNNER_TEMP/beta"
+          python3 -c 'import sys, tomllib; print(",".join(tomllib.load(sys.stdin.buffer)["php"]["expected_extensions"]))' \
+            < release/artifacts/recipes/php/tracks.toml > "$RUNNER_TEMP/beta/php-extensions"
           cd "$RUNNER_TEMP/beta"
           curl -fsS --retry 3 "$base/install" -o install
           for kind in app resources; do
             curl -fsS --retry 3 "$base/channels/beta/$kind.json" -o "$kind.json"
             jq -e '.channel == "beta"' "$kind.json"
-            echo "- $kind SHA-256 $(sha256sum "$kind.json" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+            echo "$kind=$(sha256sum "$kind.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           done
           code=$(curl -sS --retry 3 "$base/channels/stable/app.json" -o previous.json -w '%{http_code}')
           case "$code" in
@@ -40,14 +49,14 @@ jobs:
           path: ${{ runner.temp }}/beta
           if-no-files-found: error
 
-  macos:
+  acceptance:
     needs: candidate
-    name: Test ${{ matrix.platform }}
+    name: Test ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.candidate.outputs.macos) }}
+      matrix: ${{ fromJSON(needs.candidate.outputs.matrix) }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -57,14 +66,34 @@ jobs:
           name: published-beta
           path: ${{ runner.temp }}/beta
       - name: Install and exercise PV
-        run: bash scripts/ci/privileged-macos-rc.sh
+        env:
+          BASE: ${{ matrix.image }}
+          PV_RC_EVIDENCE_DIR: ${{ runner.temp }}/evidence
+        run: |
+          case "$RUNNER_OS" in
+            macOS) bash scripts/ci/privileged-macos-rc.sh ;;
+            Linux) bash scripts/ci/privileged-linux-rc.sh ;;
+            *) echo "Unsupported runner $RUNNER_OS" >&2; exit 1 ;;
+          esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: macos-rc-${{ matrix.platform }}
-          path: ${{ runner.temp }}/pv-privileged-rc-evidence
+          name: acceptance-${{ matrix.name }}
+          path: ${{ runner.temp }}/evidence
           if-no-files-found: error
 
-  linux:
-    needs: candidate
-    uses: ./.github/workflows/linux-acceptance.yml
+  summary:
+    needs: [candidate, acceptance]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Show the exact candidates that passed on every target
+        env:
+          APP: ${{ needs.candidate.outputs.app }}
+          RESOURCES: ${{ needs.candidate.outputs.resources }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          Promote only what changed. On first release, approve resources before starting the app promotion.
+
+              gh workflow run promote.yml --ref main -f kind=resources -f candidate=$RESOURCES
+              gh workflow run promote.yml --ref main -f kind=app -f candidate=$APP
+          EOF

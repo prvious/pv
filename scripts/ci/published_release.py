@@ -2,22 +2,27 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 
+ROOT = Path(__file__).resolve().parents[2]
+RECIPES = ROOT / "release/artifacts/recipes"
 HOME = Path.home() / ".pv"
 PV = HOME / "bin/pv"
 CPU = "arm64" if platform.machine() in ("arm64", "aarch64") else "amd64"
 TARGET = f"{platform.system().lower()}-{CPU}"
 
 
-def run(*command):
+def run(*command, **options):
     print("+", *command, flush=True)
-    subprocess.run(command, check=True)
+    subprocess.run(command, check=True, **options)
 
 
 def verify_install(manifest):
@@ -42,6 +47,50 @@ def verify_beta(inputs, manifest):
     assert catalog == (inputs / "resources.json").read_bytes(), (
         "the catalog used by PV differs from the candidate"
     )
+    return report["managed_resources"]
+
+
+def smoke_resources(inputs, beta):
+    catalog = json.loads((inputs / "resources.json").read_text())
+    defaults = {entry["name"]: entry["default_track"] for entry in catalog["resources"]}
+    app_version = version(beta["version"])
+    tracks = {}
+    # Ask PV to choose the actual build, including the matching PHP pair.
+    for resource in catalog["resources"]:
+        name = resource["name"]
+        for track in resource["tracks"]:
+            versions = {
+                asset["artifact_version"]: asset["upstream_version"]
+                for asset in track["artifacts"]
+                if asset["platform"] in (TARGET, "any") and not asset.get("revoked")
+                and version(asset.get("minimum_pv_version", "0.0.0")) <= app_version
+            }
+            if not versions:
+                continue
+            tracks[name, track["name"]] = versions
+            if track["name"] != defaults[name] and name != "frankenphp":
+                run(PV, f"{name}:install", track["name"])
+
+    installed = {(item["resource"], item["track"]): item for item in verify_beta(inputs, beta)}
+    assert installed.keys() == tracks.keys(), f"unexpected tracks: {installed.keys() ^ tracks.keys()}"
+    php = Path(installed["php", defaults["php"]]["current_artifact_path"]) / "bin/php"
+    extensions = (inputs / "php-extensions").read_text().strip()
+    for (name, track), item in installed.items():
+        hook = "php" if name == "frankenphp" else name
+        environment = dict(
+            os.environ,
+            PV_UPSTREAM_VERSION=tracks[name, track][item["current_artifact_version"]],
+            PV_EXPECTED_EXTENSIONS=extensions,
+            PV_COMPOSER_SMOKE_PHP=str(php),
+            PV_POSTGRES_PLATFORM=TARGET,
+            PV_POSTGRES_EXTENSION_CATALOG=str(RECIPES / f"postgres/catalogs/{track}.txt"),
+        )
+        run("sh", RECIPES / hook / "smoke.sh", item["current_artifact_path"],
+            env=environment, timeout=180)
+
+
+def version(text):
+    return tuple(map(int, text.split(".")))
 
 
 def verify_project():
@@ -53,11 +102,60 @@ def verify_project():
     assert body == b"upgrade-ok", "the linked project did not serve its PHP response"
 
 
+def wait_for(label, check, seconds=120):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(1)
+    raise RuntimeError(f"{label} timed out after {seconds}s")
+
+
+def https_ready():
+    result = subprocess.run(["curl", "--noproxy", "*", "--fail", "--silent", "--show-error",
+                             "--max-time", "5", "https://pv-acceptance.test/"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if result.returncode:
+        return False
+    try:
+        body = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return False
+    assert body["php"].startswith("8.5.")
+    assert {"pdo_mysql", "pdo_pgsql", "redis"} <= set(body["extensions"])
+    if not (body["redis"] and body["mailpit"] and body["rustfs"]):
+        return False
+    print(json.dumps(body, indent=2), flush=True)
+    return True
+
+
+def test_services():
+    project = Path.home() / "pv-acceptance"
+    (project / "public").mkdir(parents=True)
+    shutil.copyfile(ROOT / "scripts/ci/release-project.yml", project / "pv.yml")
+    shutil.copyfile(ROOT / "scripts/ci/release-project.php", project / "public/index.php")
+    run(PV, "link", project, "--hostname", "pv-acceptance.test")
+    wait_for("system-trusted HTTPS and resources", https_ready)
+    wildcard = subprocess.check_output([
+        "curl", "--noproxy", "*", "-fsS", "--max-time", "10", "https://tenant.pv-acceptance.test/",
+    ])
+    assert json.loads(wildcard)["host"] == "tenant.pv-acceptance.test"
+    redirect = subprocess.check_output([
+        "curl", "--noproxy", "*", "-sSI", "--max-time", "10", "http://pv-acceptance.test/",
+    ])
+    assert b"https://pv-acceptance.test/" in redirect
+
+
 def main(inputs):
-    if HOME.exists():
+    if HOME.exists() or HOME.is_symlink():
         raise SystemExit("Published RC checks require a fresh disposable user")
     beta = json.loads((inputs / "app.json").read_text())
     installer = ["bash", inputs / "install", "--yes", "--no-path"]
+    run(*installer, "--channel", "beta", "--no-setup")
+    verify_install(beta)
+    run(PV, "uninstall", "--prune", "--force")
+    assert not HOME.exists(), "uninstall before setup left state behind"
+
     previous = inputs / "previous.json"
     if previous.exists():
         stable = json.loads(previous.read_text())
@@ -80,7 +178,8 @@ def main(inputs):
     run(*installer, "--channel", "beta")
     verify_install(beta)
     run(PV, "update")
-    verify_beta(inputs, beta)
+    smoke_resources(inputs, beta)
+    test_services()
 
 
 if __name__ == "__main__":

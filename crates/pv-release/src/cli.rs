@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use resources::{PvVersion, ReleaseChannel, TargetPlatform, app_update};
 use std::io::{self, Write};
 
-use crate::app::{AppOutput, WriteAppReleaseRecordRequest};
+use crate::app::WriteAppReleaseRecordRequest;
 use crate::app_publication::AppPublicationRequest;
 use crate::files::digest_and_size;
 use crate::fixture::Fixtures;
@@ -32,8 +32,6 @@ enum CandidateKind {
 #[derive(Debug, Subcommand)]
 enum Command {
     GenerateManifest(ManifestRequest),
-    GenerateAppManifest(AppOutput),
-    GenerateAppInstaller(AppOutput),
     GenerateChannelInstaller {
         #[arg(long)]
         beta: Utf8PathBuf,
@@ -95,8 +93,6 @@ pub fn run() -> anyhow::Result<()> {
         Command::GenerateManifest(request) => request
             .generate()
             .with_context(|| format!("failed to generate manifest at `{}`", request.output)),
-        Command::GenerateAppManifest(output) => output.write_manifest().map_err(Into::into),
-        Command::GenerateAppInstaller(output) => output.write_installer().map_err(Into::into),
         Command::GenerateChannelInstaller {
             beta,
             stable,

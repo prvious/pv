@@ -11,7 +11,7 @@ RELEASE = Path(__file__).resolve().parents[2] / "release"
 def builds(resource, track, platform):
     targets = json.loads((RELEASE / "targets.json").read_text())
     native = {target["platform"]: target["runner"] for target in targets}
-    # Composer is portable. Build it once, including for a full Linux acceptance run.
+    # Composer is portable. Build it once.
     portable = {"any": native["darwin-arm64"]}
     for path in sorted(RELEASE.glob("artifacts/recipes/*/*.toml")):
         name = path.parent.name
@@ -28,7 +28,7 @@ def builds(resource, track, platform):
             for version in recipe["tracks"]:
                 if track in ("all", version["name"]):
                     yield dict(resource=name, track=version["name"], platform=target,
-                               runner=runner)
+                               runner=runner, outputs=recipe["recipe"]["resources"])
 
 
 if __name__ == "__main__":
