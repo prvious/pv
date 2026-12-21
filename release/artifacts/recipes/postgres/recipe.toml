@@ -1,7 +1,6 @@
 [recipe]
 resources = ["postgres"]
 default_track = "18"
-platforms = ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"]
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv1"
 license_files = ["LICENSE", "OPENSSL-LICENSE", "ZLIB-LICENSE", "PGVECTOR-LICENSE"]

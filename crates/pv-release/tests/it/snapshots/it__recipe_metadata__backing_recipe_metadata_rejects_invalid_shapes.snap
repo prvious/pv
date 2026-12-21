@@ -8,10 +8,6 @@ expression: errors
         reason: "Redis recipe resources must be exactly `redis`",
     },
     InvalidRecipeMetadata {
-        path: "missing-platform.toml",
-        reason: "Redis recipe platforms must be exactly `darwin-amd64`, `darwin-arm64`, `linux-amd64`, `linux-arm64`",
-    },
-    InvalidRecipeMetadata {
         path: "missing-default-track.toml",
         reason: "recipe.default_track `8.0` must exist in tracks",
     },
@@ -41,7 +37,7 @@ expression: errors
     },
     InvalidRecipeMetadata {
         path: "unsupported-platform-source.toml",
-        reason: "sources.platform `any` is not listed in recipe.platforms",
+        reason: "sources.platform `any` is not a native release target",
     },
     InvalidRecipeMetadata {
         path: "mixed-common-and-platform-sources.toml",

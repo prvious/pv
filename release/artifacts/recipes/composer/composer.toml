@@ -1,7 +1,6 @@
 [recipe]
 resources = ["composer"]
 default_track = "2"
-platforms = ["any"]
 pv_build_revision = "pv1"
 minimum_pv_version = "0.1.0"
 license_files = ["LICENSE"]

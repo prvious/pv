@@ -49,11 +49,6 @@ fn backing_recipe_metadata_rejects_invalid_shapes() {
     let errors = [
         redis("wrong-resource.toml", "\"redis\"", "\"mysql\""),
         redis(
-            "missing-platform.toml",
-            ", \"darwin-amd64\", \"linux-amd64\", \"linux-arm64\"",
-            "",
-        ),
-        redis(
             "missing-default-track.toml",
             "default_track = \"8.2\"",
             "default_track = \"8.0\"",
@@ -244,7 +239,6 @@ const VALID_PHP_TOML: &str = r#"
 [recipe]
 resources = ["php", "frankenphp"]
 default_track = "8.4"
-platforms = ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"]
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv2"
 license_files = ["LICENSE"]
@@ -281,7 +275,6 @@ const VALID_COMPOSER_TOML: &str = r#"
 [recipe]
 resources = ["composer"]
 default_track = "2"
-platforms = ["any"]
 pv_build_revision = "pv1"
 minimum_pv_version = "0.1.0"
 license_files = ["LICENSE"]
@@ -298,7 +291,6 @@ const VALID_REDIS_TOML: &str = r#"
 [recipe]
 resources = ["redis"]
 default_track = "8.2"
-platforms = ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"]
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv1"
 license_files = ["LICENSE"]
@@ -318,7 +310,6 @@ const VALID_MAILPIT_TOML: &str = r#"
 [recipe]
 resources = ["mailpit"]
 default_track = "1"
-platforms = ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"]
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv1"
 license_files = ["LICENSE"]
