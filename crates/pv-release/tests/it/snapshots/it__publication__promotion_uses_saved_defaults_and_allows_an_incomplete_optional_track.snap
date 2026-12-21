@@ -1,0 +1,8 @@
+---
+source: crates/pv-release/tests/it/publication.rs
+expression: error
+---
+InvalidPublicationInput {
+    path: "<tempdir>/withdrawn.toml",
+    reason: "candidate still offers withdrawn build `redis:8.2:8.2.1-pv1:darwin-amd64`. Refresh beta before promoting",
+}

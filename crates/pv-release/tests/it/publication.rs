@@ -7,7 +7,7 @@ use pv_release::ReleaseError;
 use pv_release::publication::{
     PublicationRequest, prepare_publication, validate_resource_candidate,
 };
-use resources::{ArtifactManifest, ReleaseChannel, TargetPlatform};
+use resources::{ArtifactManifest, PvVersion, ReleaseChannel, TargetPlatform};
 use serde_json::Value;
 use std::iter;
 use std::process::{Command, Output};
@@ -222,9 +222,25 @@ fn promotion_requires_defaults_on_each_target_and_honors_withdrawals() -> Result
             write_redis(&request, &["darwin-arm64"], RedisRecord::Candidate)?;
         }
         let candidate = stage_and_read_manifest(&request)?;
-        validate_resource_candidate(&candidate, &request.defaults, &NATIVE[..1])?;
-        errors
-            .push(validate_resource_candidate(&candidate, &request.defaults, &NATIVE).unwrap_err());
+        validate_resource_candidate(
+            &candidate,
+            ReleaseChannel::Beta,
+            &PvVersion::current()?,
+            &request.defaults,
+            &request.withdrawals,
+            &NATIVE[..1],
+        )?;
+        errors.push(
+            validate_resource_candidate(
+                &candidate,
+                ReleaseChannel::Beta,
+                &PvVersion::current()?,
+                &request.defaults,
+                &request.withdrawals,
+                &NATIVE,
+            )
+            .unwrap_err(),
+        );
     }
     assert_debug_snapshot!(errors);
     Ok(())
@@ -232,12 +248,30 @@ fn promotion_requires_defaults_on_each_target_and_honors_withdrawals() -> Result
 
 #[test]
 fn promotion_uses_saved_defaults_and_allows_an_incomplete_optional_track() -> Result<()> {
-    let (_tempdir, request) = publication_fixture()?;
+    let (tempdir, request) = publication_fixture()?;
     write_redis(&request, &DARWIN, RedisRecord::Candidate)?;
     write_redis(&request, &["darwin-arm64"], RedisRecord::OtherTrack)?;
     let candidate = stage_and_read_manifest(&request)?;
     write_file(&request.defaults, "redis = '7.2'\n")?;
-    validate_resource_candidate(&candidate, &request.defaults, &NATIVE)?;
+    validate_resource_candidate(
+        &candidate,
+        ReleaseChannel::Beta,
+        &PvVersion::current()?,
+        &request.defaults,
+        &request.withdrawals,
+        &NATIVE,
+    )?;
+    revoke_redis(&request, "darwin-amd64")?;
+    let error = validate_resource_candidate(
+        &candidate,
+        ReleaseChannel::Beta,
+        &PvVersion::current()?,
+        &request.defaults,
+        &request.withdrawals,
+        &NATIVE,
+    )
+    .unwrap_err();
+    snapshot_settings(tempdir.path()).bind(|| assert_debug_snapshot!(error));
     Ok(())
 }
 

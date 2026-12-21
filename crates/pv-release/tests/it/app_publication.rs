@@ -5,7 +5,8 @@ use anyhow::Result;
 use camino::Utf8PathBuf;
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::{assert_debug_snapshot, assert_snapshot};
-use serde_json::json;
+use resources::testing::{FixtureArtifact, manifest_document, single_track};
+use serde_json::{Value, json};
 use std::process::Output;
 
 const APP_PUBLICATION_BASE_URL: &str = "https://downloads.prvious.test";
@@ -57,7 +58,59 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
         stage.join("install").as_str(),
     ])?;
     assert_command_success(&output, "generate-channel-installer")?;
-    assert_staged_installer(stage, APP_PUBLICATION_BASE_URL, "1.0.0")
+    assert_staged_installer(stage, APP_PUBLICATION_BASE_URL, "1.0.0")?;
+    let stable = stage.join("stable.json");
+    let catalog = stage.join("resources.json");
+    let defaults = stage.join("defaults.toml");
+    let withdrawals = stage.join("withdrawn.toml");
+    write_file(&defaults, "composer = '2'\n")?;
+    write_file(&withdrawals, "")?;
+    let promote = |targets: &str, input: &str| {
+        run_pv_release([
+            "promote-candidate",
+            "--kind",
+            "app",
+            "--manifest",
+            input,
+            "--stable-resources",
+            catalog.as_str(),
+            "--defaults",
+            defaults.as_str(),
+            "--withdrawals",
+            withdrawals.as_str(),
+            "--targets",
+            targets,
+            "--output",
+            stable.as_str(),
+        ])
+    };
+    let targets = "darwin-arm64,darwin-amd64";
+    // A fresh stable install needs a published catalog usable by this app.
+    assert!(!promote(targets, beta.as_str())?.status.success());
+    let write_catalog = |minimum: &str| {
+        let mut composer = FixtureArtifact::new("composer", "2.8.0-pv1", "any");
+        composer.entry["minimum_pv_version"] = json!(minimum);
+        let resources = manifest_document(&[single_track("composer", "2", &[&composer])]);
+        write_file(&catalog, resources.to_string())
+    };
+    write_catalog("0.3.0")?;
+    assert!(!promote(targets, beta.as_str())?.status.success());
+    write_catalog("0.2.0")?;
+    assert!(
+        !promote("darwin-arm64,darwin-amd64,linux-arm64", beta.as_str())?
+            .status
+            .success()
+    );
+    assert!(!stable.exists());
+    assert_command_success(&promote(targets, beta.as_str())?, "promote saved app")?;
+    let mut expected: Value = serde_json::from_slice(&fs_err::read(&beta)?)?;
+    expected["channel"] = json!("stable");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs_err::read(&stable)?)?,
+        expected
+    );
+    assert!(!promote(targets, stable.as_str())?.status.success());
+    Ok(())
 }
 
 #[test]

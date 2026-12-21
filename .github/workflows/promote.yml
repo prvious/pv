@@ -1,0 +1,42 @@
+name: Promote to stable
+run-name: Promote ${{ inputs.kind }} candidate ${{ inputs.candidate }} to stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: Channel file to promote
+        required: true
+        type: choice
+        options: [app, resources]
+      candidate:
+        description: SHA-256 from the successful Test published beta run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    environment: stable
+    runs-on: ubuntu-24.04
+    concurrency:
+      # Serialize changes to either stable file and the shared installer.
+      group: pv-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: main
+          persist-credentials: false
+      - run: cargo build --locked -p pv-release
+      - name: Validate and promote the saved candidate
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.PV_MAIN_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PV_MAIN_SECRET_ACCESS_KEY }}
+          KIND: ${{ inputs.kind }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: bash scripts/release/promote.sh

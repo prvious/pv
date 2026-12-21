@@ -2,7 +2,7 @@ use crate::files::{copy_file, ensure_immutable_target_absent, json_files, matchi
 use camino::{Utf8Path, Utf8PathBuf};
 use data_encoding::HEXLOWER;
 use resources::{
-    ArtifactManifest, ArtifactPlatform, ReleaseChannel, TargetPlatform, TrackSelector,
+    ArtifactManifest, ArtifactPlatform, PvVersion, ReleaseChannel, TargetPlatform, TrackSelector,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -130,15 +130,42 @@ pub(crate) fn invalid_publication(
 /// Check the defaults saved in the candidate, even if main now picks different tracks.
 pub fn validate_resource_candidate(
     json: &str,
+    channel: ReleaseChannel,
+    app_version: &PvVersion,
     defaults: &Utf8Path,
+    withdrawals: &Utf8Path,
     targets: &[TargetPlatform],
 ) -> crate::Result<()> {
     let invalid =
         |error: resources::ResourcesError| crate::ReleaseError::GeneratedManifestInvalid {
             reason: error.to_string(),
         };
+    let complete = ArtifactManifest::parse_strict_for_channel(json, channel).map_err(invalid)?;
+    let withdrawn = load_withdrawals(withdrawals)?;
+    for artifact in complete
+        .artifacts()
+        .filter(|artifact| !artifact.revocation_state().is_revoked())
+    {
+        let key = format!(
+            "{}:{}:{}:{}",
+            artifact.resource_name(),
+            artifact.track(),
+            artifact.artifact_version(),
+            artifact.platform()
+        );
+        if withdrawn.contains_key(&key) {
+            return Err(invalid_publication(
+                withdrawals,
+                format!(
+                    "candidate still offers withdrawn build `{key}`. Refresh beta before promoting"
+                ),
+            ));
+        }
+    }
+    // Strict validation includes builds for future PV versions. Check availability
+    // using the same compatibility and PHP pairing rules as an actual installation.
     let manifest =
-        ArtifactManifest::parse_strict_for_channel(json, ReleaseChannel::Beta).map_err(invalid)?;
+        ArtifactManifest::parse_for_version(json, channel, app_version).map_err(invalid)?;
     if targets.is_empty() {
         return Err(invalid_publication("targets", "no release targets"));
     }
@@ -147,6 +174,9 @@ pub fn validate_resource_candidate(
             .resolve_track(name, TrackSelector::Latest)
             .map_err(invalid)?;
         for &target in targets {
+            if name.as_str() == "php" {
+                manifest.select_php_pair(track, target).map_err(invalid)?;
+            }
             let expected = if name.as_str() == "composer" {
                 ArtifactPlatform::Any
             } else {
