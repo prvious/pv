@@ -49,11 +49,6 @@ fn backing_recipe_metadata_rejects_invalid_shapes() {
     let errors = [
         redis("wrong-resource.toml", "\"redis\"", "\"mysql\""),
         redis(
-            "missing-default-track.toml",
-            "default_track = \"8.2\"",
-            "default_track = \"8.0\"",
-        ),
-        redis(
             "empty-payload-paths.toml",
             "\"bin/redis-server\", \"bin/redis-cli\"",
             "",
@@ -238,7 +233,6 @@ fn print_composer_recipe_env_quotes_shell_values() -> Result<()> {
 const VALID_PHP_TOML: &str = r#"
 [recipe]
 resources = ["php", "frankenphp"]
-default_track = "8.4"
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv2"
 license_files = ["LICENSE"]
@@ -274,7 +268,6 @@ php_source_sha256 = "a2def5d534d57c6a0236f2265de7537608af871900a4f7955eff463e9e3
 const VALID_COMPOSER_TOML: &str = r#"
 [recipe]
 resources = ["composer"]
-default_track = "2"
 pv_build_revision = "pv1"
 minimum_pv_version = "0.1.0"
 license_files = ["LICENSE"]
@@ -290,7 +283,6 @@ source_sha256 = "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8d
 const VALID_REDIS_TOML: &str = r#"
 [recipe]
 resources = ["redis"]
-default_track = "8.2"
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv1"
 license_files = ["LICENSE"]
@@ -309,7 +301,6 @@ source_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const VALID_MAILPIT_TOML: &str = r#"
 [recipe]
 resources = ["mailpit"]
-default_track = "1"
 minimum_pv_version = "0.1.0"
 pv_build_revision = "pv1"
 license_files = ["LICENSE"]

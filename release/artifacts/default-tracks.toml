@@ -1,35 +1,9 @@
-[[resource]]
-name = "php"
-default_track = "8.5"
-
-[[resource]]
-name = "frankenphp"
-default_track = "8.5"
-
-[[resource]]
-name = "caddy"
-default_track = "2"
-
-[[resource]]
-name = "composer"
-default_track = "2"
-
-[[resource]]
-name = "redis"
-default_track = "8.8"
-
-[[resource]]
-name = "mysql"
-default_track = "8.4"
-
-[[resource]]
-name = "postgres"
-default_track = "18"
-
-[[resource]]
-name = "mailpit"
-default_track = "1"
-
-[[resource]]
-name = "rustfs"
-default_track = "1"
+php = "8.5"
+frankenphp = "8.5"
+caddy = "2"
+composer = "2"
+redis = "8.8"
+mysql = "8.4"
+postgres = "18"
+mailpit = "1"
+rustfs = "1"

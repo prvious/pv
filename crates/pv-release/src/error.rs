@@ -8,8 +8,8 @@ pub enum ReleaseError {
     #[error("invalid app release record `{path}`: {reason}")]
     InvalidAppReleaseRecord { path: String, reason: String },
 
-    #[error("invalid revocation record `{path}`: {reason}")]
-    InvalidRevocationRecord { path: String, reason: String },
+    #[error("invalid withdrawal list `{path}`: {reason}")]
+    InvalidWithdrawals { path: String, reason: String },
 
     #[error("invalid manifest default tracks `{path}`: {reason}")]
     InvalidDefaultTracks { path: String, reason: String },
@@ -33,21 +33,8 @@ pub enum ReleaseError {
         path: String,
     },
 
-    #[error("revocation `{identity}` references missing artifact `{identity}`")]
-    RevocationTargetMissing { identity: String },
-
-    #[error("revocation `{revocation}` has invalid replacement `{replacement}`: {reason}")]
-    RevocationReplacementInvalid {
-        revocation: String,
-        replacement: String,
-        reason: String,
-    },
-
-    #[error("conflicting revocation for artifact `{identity}`")]
-    ConflictingRevocation { identity: String },
-
-    #[error("duplicate revocation for artifact `{identity}`")]
-    DuplicateRevocation { identity: String },
+    #[error("withdrawal references missing artifact `{identity}`")]
+    WithdrawalTargetMissing { identity: String },
 
     #[error("invalid artifact archive `{path}`: {reason}")]
     InvalidArchive { path: String, reason: String },

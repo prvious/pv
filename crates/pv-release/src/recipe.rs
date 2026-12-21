@@ -114,7 +114,6 @@ pub struct PhpRecipe {
 pub(crate) struct RecipeHeader {
     pub path: Utf8PathBuf,
     kind: &'static str,
-    default_track: TrackName,
     pub platforms: Vec<ArtifactPlatform>,
     pub minimum_pv_version: PvVersion,
     pub pv_build_revision: String,
@@ -175,7 +174,6 @@ struct RawBackingRecipe {
 #[serde(deny_unknown_fields)]
 struct RawRecipeHeader {
     resources: Vec<String>,
-    default_track: String,
     minimum_pv_version: String,
     pv_build_revision: String,
     license_files: Vec<String>,
@@ -441,8 +439,6 @@ impl RecipeHeader {
             return Err(invalid(path, "recipe.resources must not be empty"));
         }
         let resources = parse_names(path, "resource", raw.resources, ResourceName::new)?;
-        let default_track = TrackName::new(raw.default_track)
-            .map_err(|error| invalid_identity(path, "default_track", error))?;
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)
             .map_err(|error| invalid_identity(path, "minimum_pv_version", error))?;
         let pv_build_revision = non_empty("pv_build_revision", raw.pv_build_revision)
@@ -485,7 +481,6 @@ impl RecipeHeader {
         Ok(Self {
             path: path.to_path_buf(),
             kind,
-            default_track,
             platforms,
             minimum_pv_version,
             pv_build_revision,
@@ -583,9 +578,6 @@ impl ComposerRecipe {
         };
         if track.name.as_str() != "2" {
             return Err(invalid(path, "Composer recipe track must be `2`"));
-        }
-        if header.default_track != track.name {
-            return Err(header.missing_default_track());
         }
 
         Ok(Self { header, track })
@@ -808,28 +800,11 @@ impl RecipeHeader {
         name: impl Fn(&Raw) -> String,
         parse: impl Fn(TrackName, Raw) -> crate::Result<Track>,
     ) -> crate::Result<Vec<Track>> {
-        // Report duplicate or invalid names before source errors, and a missing default last.
-        let names = parse_names(&self.path, "track", raw.iter().map(name), TrackName::new)?;
-        let has_default = names.contains(&self.default_track);
-        let tracks = names
+        parse_names(&self.path, "track", raw.iter().map(name), TrackName::new)?
             .into_iter()
             .zip(raw)
             .map(|(name, raw)| parse(name, raw))
-            .collect::<crate::Result<_>>()?;
-        if !has_default {
-            return Err(self.missing_default_track());
-        }
-        Ok(tracks)
-    }
-
-    fn missing_default_track(&self) -> crate::ReleaseError {
-        invalid(
-            &self.path,
-            format!(
-                "recipe.default_track `{}` must exist in tracks",
-                self.default_track
-            ),
-        )
+            .collect()
     }
 
     fn require_value(&self, field: &str, actual: &str, expected: &str) -> crate::Result<()> {

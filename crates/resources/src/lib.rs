@@ -63,3 +63,4 @@ pub use registry::ResourceDescriptor;
 pub use runtime::{
     ResourceAdapter, caddy_adapter, composer_adapter, frankenphp_adapter, php_adapter,
 };
+pub use state::ReleaseChannel;

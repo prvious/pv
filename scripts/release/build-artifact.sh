@@ -19,10 +19,5 @@ esac
 mkdir -p "$HOME" "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
 "release/artifacts/recipes/$PV_RECIPE_RESOURCE/build.sh"
 
-cargo run --locked -p pv-release -- generate-manifest \
-  --records "$PV_ARTIFACT_RECORD_DIR" --revocations release/artifacts/revocations \
-  --output "$PV_ARTIFACT_OUT_DIR/manifest.json" \
-  --base-url https://artifacts.example.test
-
 if [ -d "$PV_ARTIFACT_OUT_DIR/work" ]; then chmod -R u+w "$PV_ARTIFACT_OUT_DIR/work"; fi
 rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"

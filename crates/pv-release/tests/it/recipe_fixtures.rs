@@ -59,8 +59,6 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         "generate-manifest",
         "--records",
         records.as_str(),
-        "--revocations",
-        artifacts.join("revocations").as_str(),
         "--defaults",
         artifacts.join("default-tracks.toml").as_str(),
         "--output",

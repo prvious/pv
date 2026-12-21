@@ -3,7 +3,7 @@ use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
-use pv_release::record::{ReleaseRecord, load_release_records, load_revocation_records};
+use pv_release::record::{ReleaseRecord, load_release_records};
 use serde_json::{Value, json};
 
 #[test]
@@ -110,26 +110,6 @@ fn release_record_loader_rejects_duplicate_artifact_identity() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn revocation_loader_rejects_conflicting_revocations() -> Result<()> {
-    let tempdir = tempdir()?;
-    fs_err::write(tempdir.path().join("one.json"), VALID_REVOCATION_RECORD)?;
-    let mut cases = Vec::new();
-    for (name, original, replacement) in [
-        ("same_instant", "13:00:00Z", "15:00:00+02:00"),
-        ("different_reason", "security issue", "broken archive"),
-        ("different_replacement", "7.2.6-pv1", "7.2.7-pv1"),
-        ("different_revoked_at", "13:00:00Z", "14:00:00Z"),
-    ] {
-        let second = VALID_REVOCATION_RECORD.replace(original, replacement);
-        assert_ne!(second, VALID_REVOCATION_RECORD, "{name}");
-        fs_err::write(tempdir.path().join("two.json"), second)?;
-        cases.push((name, load_revocation_records(tempdir.path())));
-    }
-    assert_debug_snapshot!(cases);
-    Ok(())
-}
-
 const FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS: &str = r#"{
   "resource": "frankenphp",
   "track": "8.4",
@@ -163,14 +143,4 @@ const FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS: &str = r#"{
     "pv_commit": "0123456789abcdef0123456789abcdef01234567",
     "build_run_id": "local-test"
   }
-}"#;
-
-const VALID_REVOCATION_RECORD: &str = r#"{
-  "resource": "redis",
-  "track": "7.2",
-  "artifact_version": "7.2.5-pv1",
-  "platform": "darwin-arm64",
-  "reason": "security issue",
-  "revoked_at": "2026-06-06T13:00:00Z",
-  "replacement_artifact_version": "7.2.6-pv1"
 }"#;
