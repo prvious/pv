@@ -10,7 +10,7 @@ mod update_tests {
     use std::process::ExitCode;
 
     use crate::support::daemon_fixture::{self, Exchange, health_response};
-    use crate::support::{RunOutput, run_pv};
+    use crate::support::{RunOutput, run_pv, trust_certificate};
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::Utf8TempDir;
     use cli::{Environment, HelperReleaseMetadata, Terminals};
@@ -18,7 +18,7 @@ mod update_tests {
     use insta::{Settings, assert_debug_snapshot};
     use platform::{
         DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION,
-        PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus,
+        KeychainCertificate, LocalCa, PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus,
     };
     use protocol::{DaemonCommand, DaemonEvent, DaemonResponse, ManagedResourceUpdateCheck};
     use resources::testing::ScriptedClient;
@@ -55,6 +55,7 @@ mod update_tests {
         launch_agent_unloaded: bool,
         first_kickstart: Cell<Option<KickstartAction>>,
         helper_status: RefCell<Option<PrivilegedHelperStatus>>,
+        trusted_certificates: RefCell<Vec<KeychainCertificate>>,
         helper_protocol_mismatch: bool,
         helper_installs: RefCell<VecDeque<HelperInstall>>,
         terminal_width: Cell<Option<usize>>,
@@ -70,6 +71,7 @@ mod update_tests {
                 launch_agent_unloaded: false,
                 first_kickstart: Cell::new(None),
                 helper_status: RefCell::new(Some(current_helper())),
+                trusted_certificates: RefCell::default(),
                 helper_protocol_mismatch: false,
                 helper_installs: RefCell::default(),
                 terminal_width: Cell::new(None),
@@ -77,7 +79,7 @@ mod update_tests {
         }
 
         fn new_app(paths: &PvPaths) -> Self {
-            Self::new_app_with_helper(paths, "5.0.0", HELPER_PROTOCOL_VERSION)
+            Self::new_app_with_helper(paths, PRIVILEGED_HELPER_VERSION, HELPER_PROTOCOL_VERSION)
         }
 
         fn new_app_with_helper(paths: &PvPaths, helper: &str, protocol: u32) -> Self {
@@ -174,6 +176,25 @@ mod update_tests {
     }
 
     impl Environment for TestEnvironment {
+        fn trusted_ca_certificates(&self) -> platform::Result<Vec<KeychainCertificate>> {
+            Ok(self.trusted_certificates.borrow().clone())
+        }
+
+        fn trust_system_ca(&self, certificate_path: &Utf8Path) -> platform::Result<()> {
+            trust_certificate(
+                &mut self.trusted_certificates.borrow_mut(),
+                certificate_path,
+            )?;
+            Ok(())
+        }
+
+        fn untrust_system_ca(&self, fingerprint: &str) -> platform::Result<()> {
+            self.trusted_certificates
+                .borrow_mut()
+                .retain(|entry| entry.metadata.fingerprint != fingerprint);
+            Ok(())
+        }
+
         fn daemon_process_for_stop(
             &self,
             _paths: &PvPaths,
@@ -337,11 +358,12 @@ mod update_tests {
 
     #[test]
     fn update_check_reports_app_helper_and_managed_resource_states() -> anyhow::Result<()> {
-        let available_app = check_manifest("99.0.0", "5.0.0", HELPER_PROTOCOL_VERSION);
+        let available_app =
+            check_manifest("99.0.0", PRIVILEGED_HELPER_VERSION, HELPER_PROTOCOL_VERSION);
         let mut unavailable: Value = serde_json::from_str(&available_app)?;
         unavailable["assets"].as_array_mut().unwrap().remove(0);
         let unavailable_app = unavailable.to_string();
-        let older_app = check_manifest("0.1.0", "5.0.0", HELPER_PROTOCOL_VERSION);
+        let older_app = check_manifest("0.1.0", PRIVILEGED_HELPER_VERSION, HELPER_PROTOCOL_VERSION);
         let helper_protocol_change =
             check_manifest(CURRENT_APP_VERSION, "5.1.0", HELPER_PROTOCOL_VERSION + 1);
         let plain = &["update", "--check"][..];
@@ -499,7 +521,7 @@ mod update_tests {
                 vec![health_response(), daemon_rejected],
                 ScriptedClient::default().with_text(&check_manifest(
                     "99.0.0",
-                    "5.0.0",
+                    PRIVILEGED_HELPER_VERSION,
                     HELPER_PROTOCOL_VERSION,
                 )),
             ),
@@ -574,8 +596,53 @@ mod update_tests {
     }
 
     #[test]
+    fn update_migrates_the_ca_and_reconciles_even_when_resources_are_current() -> anyhow::Result<()>
+    {
+        let manifest = check_manifest(
+            CURRENT_APP_VERSION,
+            PRIVILEGED_HELPER_VERSION,
+            HELPER_PROTOCOL_VERSION,
+        );
+        for trusted in [true, false] {
+            let (_tempdir, paths) = installed_app()?;
+            let environment =
+                TestEnvironment::new(&paths, ScriptedClient::default().with_text(&manifest));
+            let previous = pv_fake::seed_local_ca(&paths)?;
+            if trusted {
+                environment.trust_system_ca(&paths.ca_certificate())?;
+            }
+            let old_key = paths.certificates().join("ca-key.pem");
+            state::fs::remove_file(&paths.ca_intermediate_certificate())?;
+            state::fs::remove_file(&paths.ca_intermediate_key())?;
+            pv_fake::write_fixture(&old_key, "legacy key")?;
+
+            let output = environment.run_with_daemon(
+                &["update"],
+                [
+                    daemon_fixture::reconcile(job_response("reconciled").1),
+                    job_response("current"),
+                ],
+            )?;
+            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+            let ca = LocalCa::read(&paths)?;
+            assert_ne!(ca.metadata, previous.metadata);
+            assert!(!state::fs::path_entry_exists(&old_key)?);
+            let certificates = environment.trusted_certificates.take();
+            assert_eq!(certificates.len(), usize::from(trusted));
+            if trusted {
+                assert_eq!(certificates[0].metadata, ca.metadata);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn update_reports_current_app_without_restarting_daemon() -> anyhow::Result<()> {
-        let manifest = check_manifest(CURRENT_APP_VERSION, "5.0.0", HELPER_PROTOCOL_VERSION);
+        let manifest = check_manifest(
+            CURRENT_APP_VERSION,
+            PRIVILEGED_HELPER_VERSION,
+            HELPER_PROTOCOL_VERSION,
+        );
         for (name, summary, terminal, stale_registration) in [
             (
                 "update_reports_current_app_without_restarting_daemon",
@@ -1019,7 +1086,7 @@ mod update_tests {
                 "update_size_mismatch_leaves_active_release_untouched",
                 app_update_client(&app_manifest(
                     "99.0.0",
-                    "5.0.0",
+                    PRIVILEGED_HELPER_VERSION,
                     HELPER_PROTOCOL_VERSION,
                     APP_BINARY_SHA256,
                     999,

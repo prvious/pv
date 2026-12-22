@@ -159,11 +159,7 @@ pub(crate) fn check_rotated_ca_cleanup(
 ) -> anyhow::Result<()> {
     let current = pv_fake::seed_local_ca(paths)?;
     let old = platform::generate_local_ca()?;
-    let foreign = platform::generate_project_certificate(
-        "foreign.test",
-        &current.certificate_pem,
-        &current.private_key_pem,
-    )?;
+    let foreign = current.generate_project_certificate("foreign.test")?;
     let collision = seed_openssl_ca(directory, &paths.ca_certificate())?;
     let current_entry = collision.with_extension("1");
     let old_entry = collision.with_extension("3");

@@ -8,6 +8,6 @@ RunOutput {
             0,
         ),
     ),
-    stdout: "PV application: update available <version> -> 99.0.0 (darwin-arm64)\nPrivileged helper: current 5.0.0 (protocol 5)\nManaged Resources:\n  redis 8.8: update available 8.8.0-pv1 -> 8.8.1-pv1\n  composer 2: current 2.9.0-pv1\n  redis 7.2: revoked 7.2.0-pv1 (security vulnerability); replacement 7.2.1-pv1; newest 7.2.2-pv1 revoked: broken package\n  frankenphp 8.4: revoked 8.4.8-pv1 (bad build); no replacement PHP pair\n  mysql 8.4: blocked 8.4.0-pv1 (requires PV 0.5.0, current PV 0.1.0)\n  caddy 2: blocked 2.9.0-pv1 (no installable artifact)\n  postgres 17: failed 17.2.0-pv1 (current pointer is missing)\n  mailpit 1: unavailable 1.9.0-pv1 (ambiguous artifact selection)\n",
+    stdout: "PV application: update available <version> -> 99.0.0 (darwin-arm64)\nPrivileged helper: current 5.0.1 (protocol 5)\nManaged Resources:\n  redis 8.8: update available 8.8.0-pv1 -> 8.8.1-pv1\n  composer 2: current 2.9.0-pv1\n  redis 7.2: revoked 7.2.0-pv1 (security vulnerability); replacement 7.2.1-pv1; newest 7.2.2-pv1 revoked: broken package\n  frankenphp 8.4: revoked 8.4.8-pv1 (bad build); no replacement PHP pair\n  mysql 8.4: blocked 8.4.0-pv1 (requires PV 0.5.0, current PV 0.1.0)\n  caddy 2: blocked 2.9.0-pv1 (no installable artifact)\n  postgres 17: failed 17.2.0-pv1 (current pointer is missing)\n  mailpit 1: unavailable 1.9.0-pv1 (ambiguous artifact selection)\n",
     stderr: "",
 }

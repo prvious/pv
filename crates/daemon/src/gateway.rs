@@ -15,9 +15,10 @@ use config::{ProjectConfig, ProjectConfigFile};
 use futures_util::{StreamExt, stream};
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
-use platform::{CommandGroup, GatewayListenerSource};
+use platform::{CommandGroup, GatewayListenerSource, LocalCa};
 use resources::{
-    ManagedResourceCommandError, caddy_adapter, frankenphp_adapter, read_php_extension_metadata,
+    ManagedResourceCommandError, Sha256Digest, caddy_adapter, frankenphp_adapter,
+    read_php_extension_metadata,
 };
 use rustix::fs::fsync;
 use rustix::io::retry_on_intr;
@@ -105,7 +106,6 @@ const GATEWAY_LISTENERS_ENV: &str = "PV_GATEWAY_LISTENERS";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimePlan {
-    gateway_storage_path: Utf8PathBuf,
     proxy_routes: Vec<(RuntimeProject, u16)>,
     pub workers: BTreeMap<String, PhpWorkerRuntimePlan>,
 }
@@ -582,22 +582,8 @@ async fn recover_previous_gateway(
             }
         }
     }
-    let plan = RuntimePlan::new(paths, Vec::new(), BTreeMap::new())?;
-    if fragments.is_empty() && had_fragments {
-        return reconcile_planned_gateway(paths, listeners, &plan, gateway_spec, None).await;
-    }
-    let active_dir = paths.gateway_projects_config_dir();
-    let candidate_dir = candidate_config_dir_for(&active_dir);
-    let desired = DesiredRuntimeConfigTree {
-        candidate_content: snapshot
-            .root
-            .replace(active_dir.as_str(), candidate_dir.as_str()),
-        fingerprint: runtime_config_fingerprint(&snapshot.root, &fragments),
-        active_content: snapshot.root,
-        active_dir,
-        candidate_dir,
-        fragments,
-    };
+    // Only the routes can be reused. A saved root may still name the old CA and storage.
+    let desired = render_gateway_tree(paths, &gateway_spec, fragments)?;
     reconcile_gateway_config(paths, listeners, gateway_spec, desired).await
 }
 
@@ -608,7 +594,7 @@ async fn reconcile_planned_gateway(
     gateway_spec: ProcessSpec,
     preserved_fragments: Option<&ProjectFragments>,
 ) -> Result<()> {
-    let desired = desired_gateway_config(paths, plan, preserved_fragments)
+    let desired = desired_gateway_config(paths, &gateway_spec, plan, preserved_fragments)
         .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
     reconcile_gateway_config(paths, listeners, gateway_spec, desired).await
 }
@@ -619,6 +605,7 @@ async fn reconcile_gateway_config(
     gateway_spec: ProcessSpec,
     desired: DesiredRuntimeConfigTree,
 ) -> Result<()> {
+    let active_storage = gateway_storage_path(paths, &gateway_spec);
     reconcile_runtime(
         paths,
         gateway_spec,
@@ -628,7 +615,38 @@ async fn reconcile_gateway_config(
     )
     .await
     .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
+    // A failed start can still roll back to the old config. Only retire its keys
+    // after HTTPS is ready, and retry interrupted cleanup on later reconciliations.
+    if let Err(error) = remove_retired_gateway_storage(paths, &active_storage) {
+        structured_log::gateway_certificate_cleanup_failed(paths, &error.to_string());
+    }
     record_runtime_reconciled(paths, RuntimeSubject::Gateway)
+}
+
+fn remove_retired_gateway_storage(paths: &PvPaths, active: &Utf8Path) -> Result<()> {
+    let directory = paths.certificates();
+    if !fs::path_is_directory(directory)? {
+        return Ok(());
+    }
+    for path in fs::read_dir_paths(directory)? {
+        let Some(digest) = path
+            .file_name()
+            .and_then(|name| name.strip_prefix("caddy-"))
+        else {
+            continue;
+        };
+        // Earlier Gateways also cached an unrestricted issuer under pki/. Only
+        // remove real PV cache directories, never links or similarly named files.
+        if path != active
+            && Sha256Digest::new(digest).is_ok_and(|sha| sha.as_str() == digest)
+            && fs::path_is_directory(&path)?
+            && (fs::path_is_directory(&path.join("pki/authorities/local"))?
+                || fs::path_is_directory(&path.join("certificates/local"))?)
+        {
+            fs::remove_dir_all_if_exists(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Both admission and execution check the installed pair and all running workers.
@@ -1192,24 +1210,27 @@ fn validation_process_group_exists(process_group: Pid) -> Result<bool> {
     }
 }
 
-pub fn gateway_process_spec(paths: &PvPaths, command: &Utf8Path) -> ProcessSpec {
+pub fn gateway_process_spec(paths: &PvPaths, command: &Utf8Path) -> Result<ProcessSpec> {
     let mut private_environment = caddy_xdg_environment(paths);
     // Documents how the Gateway listens, and makes Gateways started without inherited listeners
     // fail the metadata match so reconciliation replaces them instead of loading a config that
     // binds fd/3.
     private_environment.insert(GATEWAY_LISTENERS_ENV.to_owned(), "fd:3,4".to_owned());
-    ProcessSpec {
+    // Caddy keeps live certificates in memory across loads. A new CA requires both
+    // a fresh process and fresh storage, even when the site list hasn't changed.
+    let ca = LocalCa::read(paths)?;
+    Ok(ProcessSpec {
         name: "gateway".to_owned(),
         command: command.to_owned(),
         arguments: caddyfile_arguments("run", &paths.gateway_root_config()),
         private_environment,
         config_path: paths.gateway_root_config(),
-        config_fingerprint: None,
+        config_fingerprint: Some(ca.metadata.fingerprint),
         log_path: paths.gateway_supervisor_log(),
         metadata_path: paths.gateway_runtime_metadata(),
         resource_name: "caddy".to_owned(),
         track: "2".to_owned(),
-    }
+    })
 }
 
 pub fn worker_process_spec(
@@ -1317,7 +1338,10 @@ fn plan_gateway_projects(
             },
         )?;
     }
-    let mut plan = RuntimePlan::new(paths, proxy_routes, workers)?;
+    let mut plan = RuntimePlan {
+        proxy_routes,
+        workers,
+    };
     plan.sort_projects();
     Ok(Some(plan))
 }
@@ -1329,18 +1353,6 @@ impl RuntimePlan {
                 .projects
                 .sort_by(|left, right| left.primary_hostname.cmp(&right.primary_hostname));
         }
-    }
-
-    fn new(
-        paths: &PvPaths,
-        proxy_routes: Vec<(RuntimeProject, u16)>,
-        workers: BTreeMap<String, PhpWorkerRuntimePlan>,
-    ) -> Result<Self> {
-        Ok(Self {
-            gateway_storage_path: gateway_storage_path(paths)?,
-            proxy_routes,
-            workers,
-        })
     }
 }
 
@@ -1675,21 +1687,6 @@ fn resolve_project_root(project_root: &Utf8Path, config: &ProjectConfig) -> Resu
     }
 }
 
-fn gateway_storage_path(paths: &PvPaths) -> Result<Utf8PathBuf> {
-    let mut hasher = Sha256::new();
-    for path in [paths.ca_certificate(), paths.ca_private_key()] {
-        if let Some(content) = fs::read_optional_to_string(&path)? {
-            hasher.update([1]);
-            update_fingerprint_component(&mut hasher, content.as_bytes());
-        } else {
-            hasher.update([0]);
-        }
-    }
-
-    let digest = hasher.finalize();
-    Ok(paths.certificates().join(format!("caddy-{digest:x}")))
-}
-
 fn append_persisted_runtime_project(
     paths: &PvPaths,
     database: &mut Database,
@@ -1876,6 +1873,7 @@ struct DesiredRuntimeConfigTree {
 
 fn desired_gateway_config(
     paths: &PvPaths,
+    spec: &ProcessSpec,
     plan: &RuntimePlan,
     preserved_fragments: Option<&ProjectFragments>,
 ) -> Result<DesiredRuntimeConfigTree> {
@@ -1897,11 +1895,31 @@ fn desired_gateway_config(
             fragments.insert(file_name, content);
         }
     }
+    render_gateway_tree(paths, spec, fragments)
+}
+
+fn gateway_storage_path(paths: &PvPaths, spec: &ProcessSpec) -> Utf8PathBuf {
+    let fingerprint = spec
+        .config_fingerprint
+        .as_deref()
+        .expect("a Gateway spec identifies its CA");
+    paths.certificates().join(format!("caddy-{fingerprint}"))
+}
+
+fn render_gateway_tree(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+    mut fragments: ProjectFragments,
+) -> Result<DesiredRuntimeConfigTree> {
+    let storage = gateway_storage_path(paths, spec);
     enforce_project_bind_policy(&mut fragments, GATEWAY_HTTPS_LISTENER);
     let import_project_configs = !fragments.is_empty();
-    render_config_tree(active_dir, fragments, import_project_configs, |dir| {
-        render_gateway_config(paths, &plan.gateway_storage_path, dir)
-    })
+    render_config_tree(
+        paths.gateway_projects_config_dir(),
+        fragments,
+        import_project_configs,
+        |dir| render_gateway_config(paths, &storage, dir),
+    )
 }
 
 fn desired_worker_config(
@@ -2811,10 +2829,9 @@ fn installed_gateway_spec(paths: &PvPaths) -> Result<Option<ProcessSpec>> {
 
     adapter.validate_installation(artifact_path)?;
 
-    Ok(Some(gateway_process_spec(
-        paths,
-        &adapter.executable_path(artifact_path),
-    )))
+    gateway_process_spec(paths, &adapter.executable_path(artifact_path))
+        .map(Some)
+        .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))
 }
 
 fn installed_worker_release(database: &Database, track: &str) -> Result<Option<Utf8PathBuf>> {

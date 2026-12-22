@@ -99,7 +99,9 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
     run_required_step("port setup", context, &mut replay, |context| {
         ensure_low_ports(&paths, context)
     })?;
-    run_required_step("CA trust setup", context, &mut replay, ca::trust)?;
+    run_required_step("CA trust setup", context, &mut replay, |context| {
+        ca::trust(context, ca::TrustReason::Setup)
+    })?;
     let has_php_default = record_setup_defaults(&paths, &plan)?;
     run_required_step("daemon registration", context, &mut replay, |context| {
         daemon_command::start(context, daemon_command::StartReason::Setup)

@@ -75,7 +75,8 @@ pv_layout! {
     }
     certificates => "certificates" {
         ca_certificate => "ca.pem",
-        ca_private_key => "ca-key.pem",
+        ca_intermediate_certificate => "intermediate.pem",
+        ca_intermediate_key => "intermediate-key.pem",
     }
     composer => "composer" {}
     resources => "resources" {}

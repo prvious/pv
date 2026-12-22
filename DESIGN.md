@@ -322,11 +322,15 @@ When a Project's PHP track or optional extension set changes, PV reconfigures on
 
 `pv ca:*` commands remain available as lower-level trust inspection and repair commands even though `pv setup` handles first-time CA trust.
 
-`pv ca:trust` generates PV's local CA if it is missing. The public certificate is `~/.pv/certificates/ca.pem`.
+PV trusts one local root for HTTPS. Its public certificate is `~/.pv/certificates/ca.pem`. PV creates the root key in memory, uses it to sign one intermediate and never saves it. The only CA signing key on disk belongs to that intermediate. Both certificates carry critical X.509 name constraints permitting DNS names below `.test` and excluding all IPv4 and IPv6 addresses. The intermediate is restricted to TLS server authentication and cannot delegate to another CA. PV repeats the constraints on the intermediate because clients may ignore extensions on a trusted root.
+
+`pv ca:trust` and `pv setup` reuse a healthy chain and repair trust. They replace the whole chain if it is missing, incomplete, invalid, outside the current policy or within 30 days of expiry. `pv ca:trust --rotate` requests a fresh root and intermediate immediately. PV checks for denied or custom macOS trust before replacing the local root. Clearing those settings requires an explicit `pv ca:untrust`. A retry with plain `pv ca:trust` completes an interrupted change and reuses a valid replacement.
+
+Applying `pv update` migrates an older installation and renews a chain that needs replacement. It preserves the user's decision to leave PV untrusted. Migration removes the former root key. `pv update --check`, status checks and the daemon never rotate the CA or grant new system trust. A valid chain remains usable during the renewal window, and `pv doctor` recommends `pv ca:trust`.
 
 On macOS, the helper trusts the CA in the System keychain for browsers and installs the public certificate in OpenSSL's default directory, `/etc/ssl/certs`, for PV's PHP and Composer. The helper uses `/usr/bin/openssl x509 -subject_hash` to determine the name and takes the first free numeric suffix when another entry occupies an earlier slot. It atomically installs a root-owned, mode `0644` file. PHP uses Apple's `/etc/ssl/cert.pem` for public roots and does not read authorities added to the keychain.
 
-`pv ca:untrust` and `pv uninstall` remove System keychain trust by fingerprint. The macOS helper also removes every regular file in the OpenSSL directory whose certificate has PV’s local CA subject and signing properties, including older CAs and copies left after the local files were removed. Only `pv uninstall --prune` deletes the local CA files. New PHP handshakes can read a newly installed certificate without a worker restart. A running worker may cache a removed certificate until it restarts.
+`pv ca:untrust` and `pv uninstall` remove System keychain trust by fingerprint. The macOS helper also removes every regular file in the OpenSSL directory whose certificate has PV’s local CA subject and signing properties, including older CAs and copies left after the local files were removed. Both commands keep the local CA files unless the user runs `pv uninstall --prune`. New PHP handshakes can read a newly installed certificate without a worker restart. A running worker may cache a removed certificate until it restarts.
 
 PV manages CA trust exclusively through its commands and disables Caddy's automatic trust installation in the Gateway.
 
@@ -342,7 +346,7 @@ On Linux, the same protocol 5 helper is socket-activated by `pv-helper.socket` a
 
 Linux install stages a root-owned candidate with sudo, checks its owner, mode and checksum, as macOS checks its staged helper, and runs that candidate's hidden root lifecycle command. The helper holds `/usr/local/libexec/.pv-helper-lifecycle.lock`, installs over system-bus systemd calls, and restores the previous installation on failure, like macOS. The lock stays outside the removable executable directory. After a failed fresh installation restores the prior absence, cleanup removes only empty helper directories; unexpected contents remain for recovery. Once installation has verified the new helper is ready, transaction-file cleanup failures are reported through the successful installation outcome as warnings. Removal works like macOS removal: it checks the socket unit belongs to the account, stops and disables the units with sudo `systemctl`, and deletes every helper file, leftover candidate and rollback files included. Read-only helper operations never invoke sudo.
 
-The helper accepts only versioned typed requests for status, DNS apply/removal, loopback port 80/443 inspection, CA trust apply/removal, restoring the OpenSSL CA on macOS, and, on Linux, applying and removing PV's unprivileged-port setting. Requests cannot provide commands, executable paths, destination paths, raw configuration, environment behavior, or network operations. DNS content is generated internally for fixed system destinations. `CaApply` reads only the installing account's fixed PV CA path, validates PV CA metadata and the requested fingerprint, stages that exact certificate in the fixed root work path, revalidates it, and trusts it. The helper revalidates ownership, conflicts, arguments, and expected state before each mutation. `pv.db` remains the only desired-state source of truth; root-owned helper metadata contains only the installing UID, helper version, and protocol version.
+The helper accepts only versioned typed requests for status, DNS apply/removal, loopback port 80/443 inspection, CA trust apply/removal, restoring the OpenSSL CA on macOS, and, on Linux, applying and removing PV's unprivileged-port setting. Requests cannot provide commands, executable paths, destination paths, raw configuration, environment behavior, or network operations. DNS content is generated internally for fixed system destinations. `CaApply` reads only the installing account's fixed PV CA path, checks the PV identity, self-signature, validity, CA policy and requested fingerprint, stages that exact certificate in the fixed root work path, revalidates it, and trusts it. The helper revalidates ownership, conflicts, arguments, and expected state before each mutation. `pv.db` remains the only desired-state source of truth; root-owned helper metadata contains only the installing UID, helper version, and protocol version.
 
 The socket is restricted to the installing account, and the helper verifies the Unix peer UID before decoding and dispatching a bounded request. Protocol version is validated independently from app and helper versions. Install and replacement readiness uses a small protocol-neutral lifecycle probe, separate from the versioned operational request schema, so an app may verify a newly installed helper before activating a matching protocol update. Missing or incompatible helpers produce repair guidance to run `pv setup`; `pv doctor` reports cross-account authentication failures with guidance to use the original installing account or perform manual administrator recovery. Normal DNS and CA commands never fall back to `sudo`.
 
@@ -450,7 +454,9 @@ Gateway access logs are enabled by default, stored locally under `~/.pv/logs/`, 
 
 When routing or Gateway config changes, PV loads the Gateway config through the Caddy admin API contract above. A matching owned Gateway is kept running on load rejection or API unavailability; only an absent or obsolete process may be replaced.
 
-PV owns one local CA and passes that CA to the standalone Caddy Gateway configuration. Caddy generates and manages Project certificates from that CA as needed for hostnames in PV's desired routing table: each served Project's primary hostname, plus a one-label wildcard for PHP-served Projects, such as `acme.test` and `*.acme.test`. The Gateway selects certificates by SNI.
+The Gateway receives the public root, intermediate certificate and intermediate key. Caddy issues certificates for the reserved health hostname `pv.test` and each served Project's primary hostname, plus a one-label wildcard for PHP-served Projects such as `*.acme.test`. The Gateway selects certificates by SNI.
+
+When the root changes, reconciliation replaces the Gateway and uses fresh certificate storage so it cannot keep serving cached certificates from the previous CA. After the new Gateway passes its HTTPS check, PV removes retired Gateway certificate caches, including any signing key generated by an older Caddy configuration. Unchanged PHP workers keep running. A foreground CA repair requests reconciliation if the daemon is running. Otherwise the next startup reconciles the new chain.
 
 While a Project is resource-only, PV retains any existing stable Project TLS files but does not refresh them or include the Project in Gateway TLS demand. Re-enabling serving resumes normal TLS reconciliation after hostname and document-root validation succeeds.
 
@@ -1325,7 +1331,7 @@ Placeholder names must use lowercase snake_case, such as `${url}`, `${access_key
 
 At root `env:`, `${url}` renders the URL for the primary Project hostname, such as `https://acme.test`. It does not vary by the requested subdomain. In resource and allocation `env:`, `${url}` renders that resource or allocation's URL where its placeholder contract provides one.
 
-`${tls.key}` renders the stable PV-owned path to the TLS private key for the Project's primary hostname. `${tls.cert}` renders the stable PV-owned path to the TLS certificate chain for the Project's primary hostname. `${tls.ca}` renders the path to PV's local CA certificate. PV must never expose the local CA private key through Project env placeholders.
+`${tls.key}` renders the stable PV-owned path to the TLS private key for the Project's primary hostname. `${tls.cert}` renders the stable PV-owned path to the Project's leaf certificate followed by the intermediate certificate. `${tls.ca}` renders the path to the public root certificate. PV must never expose a CA signing key through Project env placeholders.
 
 Existing Project config must replace `${tls_ca}` with `${tls.ca}`, `${tls_cert}` with `${tls.cert}`, and `${tls_key}` with `${tls.key}`. PV does not accept the old names or edit user-owned config for this rename.
 
@@ -2039,7 +2045,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | command       | what it does                  |
 | ------------- | ----------------------------- |
 | pv ca:status  | Show PV local CA trust status |
-| pv ca:trust   | Trust PV's local CA           |
+| pv ca:trust [--rotate] | Repair local HTTPS trust or replace the CA |
 | pv ca:untrust | Remove trust for PV's local CA |
 
 ## DNS

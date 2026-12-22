@@ -74,7 +74,7 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
         }
         Command::DnsStatus => dns::status(context),
         Command::CaStatus => ca::status(context),
-        Command::CaTrust => ca::trust(context),
+        Command::CaTrust { rotate } => ca::trust(context, ca::TrustReason::Command { rotate }),
         Command::CaUntrust => ca::untrust(context, ca::UntrustReason::Command),
         Command::Link(args) => project::link(args, context, runtime_lifecycle_lock),
         Command::HooksTrust => project::trust_hooks(context),
@@ -160,7 +160,7 @@ fn admit_command(
         | Command::DaemonEnable
         | Command::DaemonDisable
         | Command::DaemonRestart
-        | Command::CaTrust
+        | Command::CaTrust { .. }
         | Command::CaUntrust
         | Command::Link(_)
         | Command::HooksTrust

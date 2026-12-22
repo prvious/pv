@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/ca.rs
-expression: "(output, paths.ca_certificate(), paths.ca_private_key(),\nenvironment.operations.borrow().clone(),)"
+expression: "(output, certificate, key, environment.operations.take())"
 ---
 (
     RunOutput {
@@ -9,11 +9,11 @@ expression: "(output, paths.ca_certificate(), paths.ca_private_key(),\nenvironme
                 0,
             ),
         ),
-        stdout: "Prepared PV local CA\n  certificate: <tempdir>/home/.pv/certificates/ca.pem\n  private key: <tempdir>/home/.pv/certificates/ca-key.pem\n  fingerprint: <fingerprint>\nSystem keychain trust: not trusted\n  fingerprint: <fingerprint>\nTrusted PV local CA in the System keychain.\n",
+        stdout: "Prepared PV local CA\n  root certificate: <tempdir>/home/.pv/certificates/ca.pem\n  intermediate: <tempdir>/home/.pv/certificates/intermediate.pem\n  signing key: <tempdir>/home/.pv/certificates/intermediate-key.pem\n  fingerprint: <fingerprint>\nSystem keychain trust: not trusted\n  fingerprint: <fingerprint>\nTrusted PV local CA in the System keychain.\n",
         stderr: "",
     },
     "<tempdir>/home/.pv/certificates/ca.pem",
-    "<tempdir>/home/.pv/certificates/ca-key.pem",
+    "<tempdir>/home/.pv/certificates/intermediate-key.pem",
     [
         "trust <fingerprint>",
     ],

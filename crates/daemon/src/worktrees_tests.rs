@@ -530,8 +530,7 @@ fn a_held_worktree_stays_eligible_for_tls_repair() -> Result<()> {
         &fixture.root.join("worktrees/feat/pv.yml"),
         "env:\n  APP_CERT: \"${tls.cert}\"\n",
     )?;
-    fs::write_sensitive_file(&fixture.paths.ca_certificate(), "unused certificate")?;
-    fs::write_sensitive_file(&fixture.paths.ca_private_key(), "unused private key")?;
+    pv_fake::seed_local_ca(&fixture.paths)?;
     fixture.discover()?;
     let database = Database::open(&fixture.paths)?;
 

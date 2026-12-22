@@ -303,7 +303,7 @@ mod tests {
         Publication, openssl_ca_is_installed, openssl_ca_subject_hash, publish, unpublish,
     };
     use crate::trust::macos::{SystemCaTrust, certificate_from_der};
-    use crate::{PlatformError, generate_local_ca, generate_project_certificate};
+    use crate::{PlatformError, generate_local_ca};
     use camino::Utf8Path;
 
     #[derive(Default)]
@@ -404,8 +404,7 @@ mod tests {
         let directory = scratch.path().join("certs");
         let certificate = scratch.path().join("pv.pem");
         let ca = generate_local_ca()?;
-        let foreign =
-            generate_project_certificate("foreign.test", &ca.certificate_pem, &ca.private_key_pem)?;
+        let foreign = ca.generate_project_certificate("foreign.test")?;
         state::fs::write_sensitive_file(&certificate, &ca.certificate_pem)?;
         state::fs::ensure_user_dir(&directory)?;
         let hash = openssl_ca_subject_hash(&certificate)?;

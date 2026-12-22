@@ -3,20 +3,22 @@ use std::process::ExitCode;
 use crate::support::diagnostics::diagnostic_home;
 #[cfg(target_os = "macos")]
 use crate::support::{check_rotated_ca_cleanup, seed_openssl_ca};
-use crate::support::{run_pv, tempdir_settings};
+use crate::support::{daemon_fixture, run_pv, tempdir_settings};
 use camino::Utf8Path;
 use insta::assert_debug_snapshot;
 use platform::{CaFileState, KeychainCertificate, KeychainTrustResult};
 #[cfg(target_os = "macos")]
 use platform::{HELPER_PROTOCOL_VERSION, PlatformError};
+use protocol::{DaemonEvent, DaemonResponse};
 use pv_fake::{seed_local_ca, write_fixture};
+use state::{JobsLock, fs};
 
 #[test]
-fn ca_trust_generates_a_valid_pair_for_missing_or_malformed_files() -> anyhow::Result<()> {
+fn ca_trust_generates_a_valid_chain_for_missing_or_malformed_files() -> anyhow::Result<()> {
     for malformed in [false, true] {
         let (tempdir, paths, environment) = diagnostic_home()?;
         let certificate = paths.ca_certificate();
-        let key = paths.ca_private_key();
+        let key = paths.ca_intermediate_key();
         if malformed {
             write_fixture(&certificate, "not a certificate\n")?;
             write_fixture(&key, "not a private key\n")?;
@@ -25,8 +27,7 @@ fn ca_trust_generates_a_valid_pair_for_missing_or_malformed_files() -> anyhow::R
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         assert!(output.stderr.is_empty());
         assert_no_privileged_guidance(&output.stdout);
-        let CaFileState::Current(metadata) = platform::inspect_local_ca_files(&certificate, &key)
-        else {
+        let CaFileState::Current(metadata) = platform::inspect_local_ca_files(&paths) else {
             panic!("expected a valid certificate and matching key");
         };
         assert_eq!(
@@ -44,6 +45,171 @@ fn ca_trust_generates_a_valid_pair_for_missing_or_malformed_files() -> anyhow::R
                 );
             });
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn rotation_replaces_trust_and_reconciles_after_releasing_the_jobs_lock() -> anyhow::Result<()> {
+    let (_tempdir, paths, mut environment) = diagnostic_home()?;
+    let old = environment.seed_trusted_ca(&paths)?;
+    let database = paths.home().join(".pki/nssdb");
+    environment.browser_databases = vec![database.clone()];
+    let job_id = "rotate";
+    let output = daemon_fixture::serve(
+        &paths,
+        1,
+        || run_pv(&["ca:trust", "--rotate"], &environment),
+        |_| {
+            let _lock = JobsLock::acquire(&paths)?;
+            let accepted =
+                serde_json::to_string(&DaemonResponse::accepted("job accepted", job_id))?;
+            let completed = serde_json::to_string(&DaemonEvent::JobCompleted {
+                job_id,
+                summary: "done",
+            })?;
+            Ok(daemon_fixture::reconcile(format!(
+                "{accepted}\n{completed}"
+            )))
+        },
+    )?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    let ca = platform::LocalCa::read(&paths)?;
+    assert_ne!(ca.metadata.fingerprint, old);
+    assert_eq!(
+        environment.operations.take(),
+        [
+            format!("untrust {old}"),
+            format!("trust {}", ca.metadata.fingerprint),
+            format!("browser-trust {database}"),
+        ]
+    );
+    assert_eq!(environment.trusted_certificates.borrow().len(), 1);
+    assert_eq!(
+        environment.trusted_certificates.borrow()[0].metadata,
+        ca.metadata
+    );
+    Ok(())
+}
+
+#[test]
+fn ca_trust_recovers_from_partial_publication_and_removes_legacy_keys() -> anyhow::Result<()> {
+    for published in 0..=3 {
+        let (_tempdir, paths, environment) = diagnostic_home()?;
+        let old = environment.seed_trusted_ca(&paths)?;
+        let replacement = platform::generate_local_ca()?;
+        let legacy_key = paths.certificates().join("ca-key.pem");
+        write_fixture(&legacy_key, "obsolete root key")?;
+        fs::remove_file(&paths.ca_intermediate_certificate())?;
+        fs::remove_file(&paths.ca_intermediate_key())?;
+        for (path, pem) in [
+            (
+                paths.ca_intermediate_key(),
+                &replacement.intermediate_key_pem,
+            ),
+            (
+                paths.ca_intermediate_certificate(),
+                &replacement.intermediate_pem,
+            ),
+            (paths.ca_certificate(), &replacement.certificate_pem),
+        ]
+        .into_iter()
+        .take(published)
+        {
+            write_fixture(&path, pem)?;
+        }
+        let output = run_pv(&["ca:trust"], &environment)?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+        let ca = platform::LocalCa::read(&paths)?;
+        assert_ne!(ca.metadata.fingerprint, old);
+        if published == 3 {
+            assert_eq!(ca.metadata, replacement.metadata);
+        }
+        assert!(!fs::path_entry_exists(&legacy_key)?);
+        assert_eq!(
+            environment.operations.take(),
+            [
+                format!("untrust {old}"),
+                format!("trust {}", ca.metadata.fingerprint)
+            ]
+        );
+        let again = run_pv(&["ca:trust"], &environment)?;
+        assert_eq!(again.exit_code, ExitCode::SUCCESS, "{again:?}");
+        assert!(environment.operations.borrow().is_empty());
+        assert_eq!(platform::LocalCa::read(&paths)?.metadata, ca.metadata);
+    }
+    Ok(())
+}
+
+#[test]
+fn trust_repairs_and_removal_clear_extra_pv_roots_without_touching_other_authorities()
+-> anyhow::Result<()> {
+    for command in ["ca:trust", "ca:untrust"] {
+        let (_tempdir, paths, environment) = diagnostic_home()?;
+        environment.seed_trusted_ca(&paths)?;
+        let current = environment.seed_trusted_ca(&paths)?;
+        let mut other = platform::generate_local_ca()?.metadata;
+        other.common_name = "Other CA".to_owned();
+        environment
+            .trusted_certificates
+            .borrow_mut()
+            .push(KeychainCertificate {
+                metadata: other.clone(),
+                trust: KeychainTrustResult::TrustRoot,
+            });
+        let output = run_pv(&[command], &environment)?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+        let remaining = environment
+            .trusted_certificates
+            .take()
+            .into_iter()
+            .map(|certificate| certificate.metadata.fingerprint)
+            .collect::<Vec<_>>();
+        let mut expected = Vec::new();
+        if command == "ca:trust" {
+            expected.push(current);
+        }
+        expected.push(other.fingerprint);
+        assert_eq!(remaining, expected);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retry_after_helper_failure_finishes_rotation_with_the_same_root() -> anyhow::Result<()> {
+    let (_tempdir, paths, mut environment) = diagnostic_home()?;
+    let previous = environment.seed_trusted_ca(&paths)?;
+    environment.helper_protocol_version = HELPER_PROTOCOL_VERSION - 1;
+    let failed = run_pv(&["ca:trust", "--rotate"], &environment)?;
+    assert_eq!(failed.exit_code, ExitCode::FAILURE);
+    let replacement = platform::LocalCa::read(&paths)?.metadata;
+    assert_ne!(replacement.fingerprint, previous);
+    environment.helper_protocol_version = HELPER_PROTOCOL_VERSION;
+    let retry = run_pv(&["ca:trust"], &environment)?;
+    assert_eq!(retry.exit_code, ExitCode::SUCCESS, "{retry:?}");
+    assert_eq!(platform::LocalCa::read(&paths)?.metadata, replacement);
+    let trusted = environment.trusted_certificates.take();
+    assert_eq!(trusted.len(), 1);
+    assert_eq!(trusted[0].metadata, replacement);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ca_rotation_preserves_custom_and_denied_trust() -> anyhow::Result<()> {
+    for denied in [false, true] {
+        let (_tempdir, paths, environment) = diagnostic_home()?;
+        let old = environment.seed_trusted_ca(&paths)?;
+        if denied {
+            environment.trusted_certificates.borrow_mut()[0].trust = KeychainTrustResult::Deny;
+        } else {
+            environment.custom_macos_ca_trust.set(true);
+        }
+        let output = run_pv(&["ca:trust", "--rotate"], &environment)?;
+        assert_eq!(output.exit_code, ExitCode::FAILURE);
+        assert!(environment.operations.borrow().is_empty());
+        assert_eq!(platform::LocalCa::read(&paths)?.metadata.fingerprint, old);
     }
     Ok(())
 }
@@ -128,7 +294,10 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
     let (tempdir, paths, mut environment) = diagnostic_home()?;
     let missing = environment.run_read_only(&["ca:status"])?;
     assert!(!state::fs::path_entry_exists(&paths.ca_certificate())?);
-    assert!(!state::fs::path_entry_exists(&paths.ca_private_key())?);
+    assert!(!state::fs::path_entry_exists(&paths.ca_intermediate_key())?);
+    assert!(!state::fs::path_entry_exists(
+        &paths.ca_intermediate_certificate()
+    )?);
 
     environment.seed_trusted_ca(&paths)?;
     let current = environment.run_read_only(&["ca:status"])?;
@@ -156,8 +325,8 @@ fn trust_and_untrust_preserve_existing_local_ca_files() -> anyhow::Result<()> {
             generated.certificate_pem
         );
         assert_eq!(
-            state::fs::read_to_string(&paths.ca_private_key())?,
-            generated.private_key_pem
+            state::fs::read_to_string(&paths.ca_intermediate_key())?,
+            generated.intermediate_key_pem
         );
         Ok(())
     };

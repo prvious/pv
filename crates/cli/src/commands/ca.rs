@@ -1,20 +1,26 @@
 use std::io;
 
 use camino::Utf8PathBuf;
-use platform::{CaFileState, LocalCaMetadata, TrustDomainState};
+use daemon::{DaemonError, block_on, run_job};
+use platform::{
+    CaFileState, KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError,
+    TrustDomainState,
+};
 use serde::Serialize;
-use state::PvPaths;
+use state::{PvPaths, fs};
 
-use super::pv_paths;
+use super::{RECONCILE_KIND, SYSTEM_SCOPE, acquire_jobs_lock, pv_paths};
 use crate::environment::Environment;
 use crate::error::{ExecuteError, ExecuteResult};
 use crate::output::{CommandContext, Line, Mark, Output};
+use crate::progress::DownloadProgressRenderer;
 
 pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let environment = context.environment;
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
-    let local_metadata = local_state.metadata();
+    let root = local_state.root_metadata(&paths);
+    let local_metadata = root.as_ref();
     let trust_state = trust_state(environment, local_metadata);
     let output = &mut context.out;
 
@@ -32,46 +38,118 @@ pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     Ok(())
 }
 
-pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum TrustReason {
+    Command { rotate: bool },
+    Setup,
+    Update,
+}
+
+pub(super) fn trust(context: &mut CommandContext<'_>, reason: TrustReason) -> ExecuteResult<()> {
     let environment = context.environment;
     let paths = pv_paths(environment)?;
-    let (metadata, generated_fingerprint) = ensure_local_ca(&paths)?;
-    let trust_state = trust_state(environment, Some(&metadata));
-    let output = &mut context.out;
-    let decorated = output.surface.decorated;
-
-    output.success("Prepared PV local CA")?;
-    match generated_fingerprint {
-        Some(fingerprint) => {
-            write_ca_paths(output, &paths)?;
-            output.detail(Line::field("fingerprint: ", &fingerprint))?;
-        }
-        None => output.detail("existing local CA is current")?,
+    let legacy_key = paths.certificates().join("ca-key.pem");
+    // After an app update the restarted daemon can already be reconciling.
+    // Leave that job alone when there is no CA migration or renewal to do.
+    if reason == TrustReason::Update
+        && !fs::path_entry_exists(&legacy_key)?
+        && matches!(
+            local_ca(&paths),
+            CaFileState::Current(_) | CaFileState::Missing
+        )
+    {
+        return Ok(());
     }
-    write_trust_state(output, &format!("{SYSTEM_STORE_LABEL} trust"), &trust_state)?;
+    let lock = acquire_jobs_lock(&paths)?;
+    let local = local_ca(&paths);
+    if matches!(local, CaFileState::Unreadable { .. }) {
+        return Err(PlatformError::LocalCaUnavailable { state: local }.into());
+    }
+    let certificates = environment.trusted_ca_certificates()?;
+    let old_trust = local
+        .root_metadata(&paths)
+        .map(|root| root.system_trust(&certificates));
+    let output = &mut context.out;
 
+    // Check policy on the old certificate before overwriting the only local copy.
     #[cfg(target_os = "macos")]
-    if matches!(
-        trust_state,
-        TrustDomainState::Current { .. }
-            | TrustDomainState::NotTrusted { .. }
-            | TrustDomainState::Stale { .. }
-    ) && environment.has_custom_macos_ca_trust(&paths.ca_certificate())?
+    if old_trust.is_some()
+        && (matches!(old_trust, Some(TrustDomainState::Denied { .. }))
+            || environment.has_custom_macos_ca_trust(&paths.ca_certificate())?)
     {
         output.failure("System keychain trust has custom settings. Run `pv ca:untrust` to clear those settings before trusting PV's CA.")?;
         return Err(ExecuteError::Reported);
     }
 
-    let mut install = |previous: Option<(&str, &str)>| -> ExecuteResult<()> {
-        if let Some((_, fingerprint)) = previous {
-            environment.untrust_system_ca(fingerprint)?;
+    let rotate = matches!(reason, TrustReason::Command { rotate: true });
+    let (metadata, generated) = ensure_local_ca(&paths, local, rotate)?;
+    // Retire the unrestricted signing key even if the helper or browser fails.
+    fs::remove_file_if_exists(&legacy_key)?;
+    // Updating an intentionally untrusted installation must not grant trust.
+    if reason == TrustReason::Update && !matches!(old_trust, Some(TrustDomainState::Current { .. }))
+    {
+        output.note("Refreshed local .test certificates without installing trust.")?;
+    } else {
+        output.success(if rotate {
+            "Rotated PV local CA"
+        } else {
+            "Prepared PV local CA"
+        })?;
+        if generated {
+            write_ca_paths(output, &paths)?;
+            output.detail(Line::field("fingerprint: ", &metadata.fingerprint))?;
+        } else {
+            output.detail("existing local CA is current")?;
         }
-        environment.trust_system_ca(&paths.ca_certificate())?;
-        if let Some((reason, _)) = previous {
+        install_trust(environment, &paths, output, &metadata, certificates)?;
+    }
+    drop(lock);
+
+    // Setup reconciles after starting the daemon. An update with no resource
+    // downloads otherwise skips reconciliation entirely.
+    if reason != TrustReason::Setup && paths.daemon_socket().exists() {
+        let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
+        let completed = block_on(run_job(&paths, RECONCILE_KIND, SYSTEM_SCOPE, &mut progress));
+        drop(progress);
+        match completed {
+            Ok(_) => output.success("Reconciled local HTTPS certificates")?,
+            Err(DaemonError::Io(error)) if super::daemon_is_unavailable(&error) => {
+                context
+                    .err
+                    .warning("PV is stopped. Certificates will refresh when the daemon starts.")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn install_trust(
+    environment: &dyn Environment,
+    paths: &PvPaths,
+    output: &mut Output<'_>,
+    metadata: &LocalCaMetadata,
+    certificates: Vec<KeychainCertificate>,
+) -> ExecuteResult<()> {
+    let decorated = output.surface.decorated;
+    let trust_state = metadata.system_trust(&certificates);
+    write_trust_state(output, &format!("{SYSTEM_STORE_LABEL} trust"), &trust_state)?;
+
+    // An interrupted rotation may leave more than one trusted PV root. Keep the
+    // selected one, and never remove a denial as a side effect of rotating.
+    let permitted = certificates
+        .into_iter()
+        .filter(|entry| entry.trust != KeychainTrustResult::Deny);
+    for stale in platform::installed_pv_ca_fingerprints(permitted) {
+        if stale != metadata.fingerprint {
+            environment.untrust_system_ca(&stale)?;
             output.success(format!(
-                "Removed {reason} PV local CA trust from the {SYSTEM_STORE_LABEL}."
+                "Removed stale PV local CA trust from the {SYSTEM_STORE_LABEL}."
             ))?;
         }
+    }
+    let mut install = || -> ExecuteResult<()> {
+        environment.trust_system_ca(&paths.ca_certificate())?;
         output.success(if decorated {
             "PV’s local HTTPS certificate is trusted".to_owned()
         } else {
@@ -82,7 +160,7 @@ pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     match trust_state {
         #[cfg(target_os = "macos")]
         TrustDomainState::Current { ref fingerprint }
-            if openssl_ca_issue(environment, &paths, fingerprint).is_some() =>
+            if openssl_ca_issue(environment, paths, fingerprint).is_some() =>
         {
             environment.repair_openssl_ca(fingerprint)?;
             output.success("Repaired PV local CA in the OpenSSL certificate directory.")?;
@@ -94,17 +172,17 @@ pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
                 format!("{SYSTEM_STORE_LABEL} trust already matches PV.")
             })?;
         }
-        TrustDomainState::NotTrusted { .. } => install(None)?,
+        TrustDomainState::NotTrusted { .. } | TrustDomainState::Stale { .. } => install()?,
         #[cfg(target_os = "macos")]
         TrustDomainState::Denied { .. } => {
             output.failure("System keychain trust is denied. Run `pv ca:untrust` to clear those settings before trusting PV's CA.")?;
             return Err(ExecuteError::Reported);
         }
         #[cfg(target_os = "linux")]
-        TrustDomainState::Denied { fingerprint } => install(Some(("denied", &fingerprint)))?,
-        TrustDomainState::Stale {
-            actual_fingerprint, ..
-        } => install(Some(("stale", &actual_fingerprint)))?,
+        TrustDomainState::Denied { fingerprint } => {
+            environment.untrust_system_ca(&fingerprint)?;
+            install()?;
+        }
         TrustDomainState::Unknown { .. } | TrustDomainState::Unreadable { .. } => {
             return Err(ExecuteError::Reported);
         }
@@ -127,113 +205,76 @@ pub(super) fn untrust(
 ) -> ExecuteResult<()> {
     let environment = context.environment;
     let paths = pv_paths(environment)?;
+    let _lock = match reason {
+        UntrustReason::Command => Some(acquire_jobs_lock(&paths)?),
+        UntrustReason::Uninstall => None,
+    };
     let local_state = local_ca(&paths);
     let output = &mut context.out;
-    if (matches!(reason, UntrustReason::Uninstall) || cfg!(target_os = "macos"))
-        && matches!(local_state, CaFileState::Missing)
-    {
-        let fingerprints = environment
-            .trusted_ca_certificates()
-            .map(platform::trusted_pv_ca_fingerprints);
+    let metadata = local_state.root_metadata(&paths);
+    let certificates = environment.trusted_ca_certificates();
+    #[cfg(target_os = "macos")]
+    let fingerprint = metadata.as_ref().map(|root| root.fingerprint.as_str());
+    #[cfg(target_os = "macos")]
+    if certificates.is_err() {
+        remove_openssl_ca_if_needed(environment, &paths, fingerprint)?;
+    }
+    let certificates = certificates?;
+    if let Some(root) = &metadata {
+        output.success("Prepared PV local CA trust removal")?;
+        write_local_ca_state(output, &paths, &local_state)?;
+        write_trust_state(
+            output,
+            &format!("{SYSTEM_STORE_LABEL} trust"),
+            &root.system_trust(&certificates),
+        )?;
+    }
+
+    // The public root can change before the old trust entry is removed. Clean
+    // up every PV root, even if the selected one is already trusted.
+    let fingerprints = platform::installed_pv_ca_fingerprints(certificates);
+    if fingerprints.is_empty() {
         #[cfg(target_os = "macos")]
-        if fingerprints.as_ref().map_or(true, Vec::is_empty) {
-            remove_openssl_ca_if_needed(environment, &paths, None)?;
-        }
-        let fingerprints = fingerprints?;
-        if fingerprints.is_empty() {
-            output.note(format!(
-                "PV local CA files are absent; {SYSTEM_STORE_LABEL} trust is already absent."
-            ))?;
-        }
-        for fingerprint in fingerprints {
-            environment.untrust_system_ca(&fingerprint)?;
+        remove_openssl_ca_if_needed(environment, &paths, fingerprint)?;
+        output.note(if metadata.is_none() {
+            format!("PV local CA files are absent; {SYSTEM_STORE_LABEL} trust is already absent.")
+        } else if output.surface.decorated {
+            "PV’s local HTTPS certificate is already untrusted".to_owned()
+        } else {
+            format!("{SYSTEM_STORE_LABEL} trust is already absent.")
+        })?;
+    }
+    #[cfg(target_os = "macos")]
+    if !fingerprints.is_empty()
+        && let Some(fingerprint) = fingerprint
+        && !fingerprints.iter().any(|value| value == fingerprint)
+        && environment.has_custom_macos_ca_trust(&paths.ca_certificate())?
+    {
+        environment.untrust_system_ca(fingerprint)?;
+    }
+    for fingerprint in fingerprints {
+        environment.untrust_system_ca(&fingerprint)?;
+        if metadata
+            .as_ref()
+            .is_some_and(|root| root.fingerprint == fingerprint)
+        {
+            output.success(if output.surface.decorated {
+                "Removed trust for PV’s local HTTPS certificate".to_owned()
+            } else {
+                format!("Removed PV local CA trust from the {SYSTEM_STORE_LABEL}.")
+            })?;
+        } else {
             output.success(Line::field(
                 &format!("Removed stale PV local CA trust from the {SYSTEM_STORE_LABEL}: "),
                 &fingerprint,
             ))?;
         }
-    } else if !untrust_local_ca(environment, &paths, &local_state, output)? {
-        return Err(ExecuteError::Reported);
     }
     for database in environment.browser_ca_databases(paths.home())? {
         environment.untrust_browser_ca(&database)?;
         output.success(Line::field("Removed PV browser CA trust: ", &database))?;
     }
     Ok(())
-}
-
-fn untrust_local_ca(
-    environment: &dyn Environment,
-    paths: &PvPaths,
-    local_state: &CaFileState,
-    output: &mut Output<'_>,
-) -> ExecuteResult<bool> {
-    let local_metadata = local_state.metadata().cloned();
-    #[cfg(target_os = "macos")]
-    let local_metadata = local_metadata.or_else(|| {
-        // Removing trust only needs the public certificate.
-        let pem = state::fs::read_to_string(&paths.ca_certificate()).ok()?;
-        LocalCaMetadata::from_certificate_pem(&pem).ok()
-    });
-    let trust_state = trust_state(environment, local_metadata.as_ref());
-    let decorated = output.surface.decorated;
-
-    output.success("Prepared PV local CA trust removal")?;
-    write_local_ca_state(output, paths, local_state)?;
-    write_trust_state(output, &format!("{SYSTEM_STORE_LABEL} trust"), &trust_state)?;
-
-    #[cfg(target_os = "macos")]
-    if !matches!(
-        trust_state,
-        TrustDomainState::Current { .. }
-            | TrustDomainState::Denied { .. }
-            | TrustDomainState::Stale { .. }
-    ) {
-        remove_openssl_ca_if_needed(
-            environment,
-            paths,
-            local_metadata
-                .as_ref()
-                .map(|metadata| metadata.fingerprint.as_str()),
-        )?;
-    }
-
-    match trust_state {
-        TrustDomainState::NotTrusted { .. } => {
-            output.note(if decorated {
-                "PV’s local HTTPS certificate is already untrusted".to_owned()
-            } else {
-                format!("{SYSTEM_STORE_LABEL} trust is already absent.")
-            })?;
-        }
-        TrustDomainState::Current { fingerprint } | TrustDomainState::Denied { fingerprint } => {
-            environment.untrust_system_ca(&fingerprint)?;
-            output.success(if decorated {
-                "Removed trust for PV’s local HTTPS certificate".to_owned()
-            } else {
-                format!("Removed PV local CA trust from the {SYSTEM_STORE_LABEL}.")
-            })?;
-        }
-        TrustDomainState::Stale {
-            expected_fingerprint,
-            actual_fingerprint,
-        } => {
-            environment.untrust_system_ca(&actual_fingerprint)?;
-            #[cfg(target_os = "macos")]
-            if environment.has_custom_macos_ca_trust(&paths.ca_certificate())? {
-                environment.untrust_system_ca(&expected_fingerprint)?;
-            }
-            #[cfg(target_os = "linux")]
-            let _ = expected_fingerprint;
-            output.success(format!(
-                "Removed stale PV local CA trust from the {SYSTEM_STORE_LABEL}."
-            ))?;
-        }
-        TrustDomainState::Unknown { .. } | TrustDomainState::Unreadable { .. } => {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -259,27 +300,26 @@ fn remove_openssl_ca_if_needed(
 }
 
 pub(crate) fn local_ca(paths: &PvPaths) -> CaFileState {
-    platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key())
+    platform::inspect_local_ca_files(paths)
 }
 
-fn ensure_local_ca(paths: &PvPaths) -> ExecuteResult<(LocalCaMetadata, Option<String>)> {
-    if let CaFileState::Current(metadata) = local_ca(paths) {
-        return Ok((metadata, None));
+fn ensure_local_ca(
+    paths: &PvPaths,
+    local: CaFileState,
+    rotate: bool,
+) -> ExecuteResult<(LocalCaMetadata, bool)> {
+    if !rotate && let CaFileState::Current(metadata) = local {
+        fs::secure_sensitive_file(&paths.ca_intermediate_key())?;
+        return Ok((metadata, false));
     }
 
     let generated = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &generated.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &generated.private_key_pem)?;
-    match local_ca(paths) {
-        CaFileState::Current(metadata) => Ok((metadata, Some(generated.metadata.fingerprint))),
-        CaFileState::Missing => Err(platform::PlatformError::LocalCaPostWriteMissing.into()),
-        CaFileState::RepairRequired(reason) => {
-            Err(platform::PlatformError::LocalCaPostWriteRepairRequired { reason }.into())
-        }
-        CaFileState::Unreadable { path, message } => {
-            Err(platform::PlatformError::LocalCaPostWriteUnreadable { path, message }.into())
-        }
+    generated.write(paths)?;
+    let ca = platform::LocalCa::read(paths)?;
+    if ca.metadata != generated.metadata {
+        return Err(PlatformError::InvalidCaShape.into());
     }
+    Ok((ca.metadata, true))
 }
 
 pub(crate) fn trust_state(
@@ -389,7 +429,7 @@ fn write_local_ca_state(
         CaFileState::RepairRequired(reason) => {
             output.failure("Local CA files: repair required")?;
             write_ca_paths(output, paths)?;
-            output.detail(format!("reason: {reason:?}"))
+            output.detail(format!("reason: {reason}"))
         }
         CaFileState::Unreadable { path, message } => {
             output.failure("Local CA files: unreadable")?;
@@ -400,8 +440,12 @@ fn write_local_ca_state(
 }
 
 fn write_ca_paths(output: &mut Output<'_>, paths: &PvPaths) -> io::Result<()> {
-    output.detail(Line::field("certificate: ", paths.ca_certificate()))?;
-    output.detail(Line::field("private key: ", paths.ca_private_key()))
+    output.detail(Line::field("root certificate: ", paths.ca_certificate()))?;
+    output.detail(Line::field(
+        "intermediate: ",
+        paths.ca_intermediate_certificate(),
+    ))?;
+    output.detail(Line::field("signing key: ", paths.ca_intermediate_key()))
 }
 
 pub(crate) fn trust_state_text(state: &TrustDomainState) -> (Mark, &'static str) {

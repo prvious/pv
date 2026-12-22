@@ -19,6 +19,7 @@ expression: snapshot
             "XDG_DATA_HOME": "<redacted>",
         },
         config_path: "<tempdir>/home/.pv/config/gateway/Caddyfile",
+        config_fingerprint: "<fingerprint>",
         log_path: "<tempdir>/home/.pv/logs/gateway/supervisor.log",
         metadata_path: "<tempdir>/home/.pv/run/gateway.json",
         resource_name: "caddy",

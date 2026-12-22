@@ -95,6 +95,7 @@ fn run_managed_resource_update_phase(
     paths: &PvPaths,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<ExitCode> {
+    super::ca::trust(context, super::ca::TrustReason::Update)?;
     let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
     let job = block_on(daemon::run_job(paths, "update", "system", &mut progress))
         .map_err(managed_resource_update_daemon_error)?;
