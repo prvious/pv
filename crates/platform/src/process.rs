@@ -1,8 +1,10 @@
 use std::ffi::OsString;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::ptr;
 
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,19 @@ pub use implementation::{
     ProcessExitWatch, current_boot_session_id, current_boot_time_secs, inspect_process_identity,
     inspect_process_start_identity, process_group_has_live_members, process_is_zombie,
 };
+
+/// A command started by `nohup` inherits an ignored SIGHUP. Registering a
+/// handler for that signal would undo the caller's choice.
+pub fn ignores_hangup() -> io::Result<bool> {
+    let mut action = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: A null second argument only queries the disposition. The third
+    // points to writable storage for one sigaction, initialized on success.
+    if unsafe { libc::sigaction(libc::SIGHUP, ptr::null(), action.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: sigaction succeeded and initialized the returned disposition.
+    Ok(unsafe { action.assume_init() }.sa_sigaction == libc::SIG_IGN)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessIdentity {

@@ -146,10 +146,7 @@ mysql:
     acme_app_analytics.daily_audit import-1
     app: trigger procedure function 3 view 3 event
     # system account conflicts
-    error: MySQL import: line 3: cannot drop VIEW acme_app_admin.summary owned by a MySQL system account. Map the source to an empty allocation or review the existing object before retrying
-    error: MySQL import: line 3: cannot drop PROCEDURE acme_app_admin.Report owned by a MySQL system account. Map the source to an empty allocation or review the existing object before retrying
-    error: MySQL import: line 3: cannot drop FUNCTION acme_app_admin.total owned by a MySQL system account. Map the source to an empty allocation or review the existing object before retrying
-    error: MySQL import: line 3: cannot drop EVENT acme_app_admin.rollup owned by a MySQL system account. Map the source to an empty allocation or review the existing object before retrying
+    error: MySQL import: line 3: cannot drop objects owned by MySQL system accounts: VIEW acme_app_admin.summary, PROCEDURE acme_app_admin.Report, FUNCTION acme_app_admin.total, EVENT acme_app_admin.rollup. Map to empty allocations or review these objects before retrying
     # failed
     error: MySQL import: mysql client exited with exit status: 1: ERROR 1062 (23000) at line 4 (duplicate key; check for existing rows or conflicting values)
     import-1 locked acme\_app\_admin acme\_app\_analytics acme\_app\_mixed USAGE
@@ -234,16 +231,12 @@ impl Import {
              CREATE EVENT rollup ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1",
         )?;
         let insert = "USE admin;\nINSERT INTO marker VALUES (1);\n";
-        transcript.push("# system account conflicts".to_owned());
-        for object in [
-            "VIEW IF EXISTS summary",
-            "PROCEDURE admin.Report",
-            "FUNCTION total",
-            "EVENT rollup",
-        ] {
-            let output = finish_link(self.start(&format!("{insert}DROP {object};\n"), &[])?)?;
-            transcript.push(failure(&output)?);
-        }
+        let conflicts = format!(
+            "{insert}DROP VIEW IF EXISTS summary;\nDROP PROCEDURE admin.Report;\n\
+             DROP FUNCTION total;\nDROP EVENT rollup;\nDROP VIEW IF EXISTS summary;\n"
+        );
+        let refused = finish_link(self.start(&conflicts, &[])?)?;
+        transcript.extend(["# system account conflicts".to_owned(), failure(&refused)?]);
         let output = finish_link(self.start(insert, &[])?)?;
         ensure!(output.code == Some(0), "{output:?}");
         ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.marker")? == "1");

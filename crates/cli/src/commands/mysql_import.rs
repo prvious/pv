@@ -103,22 +103,24 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .enable_all()
         .build()?;
     let (cancel_sender, cancel) = watch::channel(false);
-    let (mut interrupt, mut terminate, mut hangup) = {
+    {
         let _entered = runtime.enter();
-        (
-            signal(SignalKind::interrupt())?,
-            signal(SignalKind::terminate())?,
-            signal(SignalKind::hangup())?,
-        )
-    };
-    runtime.spawn(async move {
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
-            _ = hangup.recv() => {},
+        for kind in [
+            SignalKind::interrupt(),
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+        ] {
+            if kind == SignalKind::hangup() && platform::ignores_hangup()? {
+                continue;
+            }
+            let mut handler = signal(kind)?;
+            let sender = cancel_sender.clone();
+            runtime.spawn(async move {
+                handler.recv().await;
+                sender.send_replace(true);
+            });
         }
-        cancel_sender.send_replace(true);
-    });
+    }
     state::fs::remove_interrupted_mysql_import(&paths)?;
     let temporary = camino_tempfile::Builder::new()
         .prefix(state::fs::MYSQL_IMPORT_DIR)
@@ -217,20 +219,24 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         nonempty,
         packet_limit,
         collations,
-        protected_drop,
+        protected_drops,
     } = runtime.block_on(bounded(
         &cancel,
-        inspect_targets(&options, &target_names, &plan),
+        inspect_targets(&options, &target_names, &plan, &requirement.track),
     ))?;
     check_cancelled(&cancel)?;
-    if let Some(object) = protected_drop {
+    if let Some(first) = protected_drops.first() {
+        let names = protected_drops
+            .iter()
+            .map(|object| format!("{} {}.{}", object.kind, object.target, object.name))
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(fail_at(
             &snapshot,
             &cancel,
-            Some(object.offset),
+            Some(first.offset),
             format!(
-                "cannot drop {} {}.{} owned by a MySQL system account. Map the source to an empty allocation or review the existing object before retrying",
-                object.kind, object.target, object.name,
+                "cannot drop objects owned by MySQL system accounts: {names}. Map to empty allocations or review these objects before retrying"
             ),
         ));
     }
@@ -384,7 +390,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         account.lock(&mut connection).await?;
         Ok::<_, ExecuteError>(())
     })).map_err(fail).and_then(|result| result).map_err(|error| fail(format!(
-        "could not lock the MySQL import account: {error}. Reconcile the MySQL track to retry"
+        "could not lock the MySQL import account: {error}. Run `pv daemon:restart` to retry locking the account"
     )));
     if let Err(error) = result {
         if let Err(cleanup) = cleanup {
@@ -645,13 +651,14 @@ struct TargetInfo<'a> {
     nonempty: Vec<String>,
     packet_limit: u64,
     collations: BTreeSet<String>,
-    protected_drop: Option<&'a StoredObjectDrop>,
+    protected_drops: Vec<&'a StoredObjectDrop>,
 }
 
 async fn inspect_targets<'a>(
     options: &MySqlConnectOptions,
     targets: &[String],
     plan: &'a ImportPlan,
+    track: &str,
 ) -> ExecuteResult<TargetInfo<'a>> {
     let mut connection = connect(options).await?;
     MysqlImportAccount::check_targets(&mut connection, targets)
@@ -665,9 +672,9 @@ async fn inspect_targets<'a>(
         .await
         .map_err(|error| fail(format!("reading MySQL import limits: {error}")))?;
     if plan.creates_function_or_trigger && requires_admin {
-        return Err(fail(
-            "this MySQL track's binary logging settings require administrator privileges to create functions or triggers. Restart the track with PV's managed settings before importing",
-        ));
+        return Err(fail(format!(
+            "this MySQL track's binary logging settings require administrator privileges to create functions or triggers. Run `pv mysql:restart {track}` to apply PV's managed settings before importing"
+        )));
     }
     let collations = if !plan.required_collations.is_empty() {
         sqlx::query_scalar::<_, String>("SELECT COLLATION_NAME FROM information_schema.COLLATIONS")
@@ -680,7 +687,7 @@ async fn inspect_targets<'a>(
     } else {
         BTreeSet::new()
     };
-    let protected_drop = protected_drop(
+    let protected_drops = protected_drops(
         &mut connection,
         &nonempty,
         &plan.dropped_objects,
@@ -691,19 +698,19 @@ async fn inspect_targets<'a>(
         nonempty,
         packet_limit,
         collations,
-        protected_drop,
+        protected_drops,
     })
 }
 
 /// MySQL refuses to drop a system user's view, routine or event even when
 /// the importer has DROP on its database. Check only drops retained in the
 /// plan. An unrelated view must not block a data-only import.
-async fn protected_drop<'a>(
+async fn protected_drops<'a>(
     connection: &mut MySqlConnection,
     nonempty: &[String],
     drops: &'a [StoredObjectDrop],
     fold_views: bool,
-) -> ExecuteResult<Option<&'a StoredObjectDrop>> {
+) -> ExecuteResult<Vec<&'a StoredObjectDrop>> {
     let key = |kind: &str, name: &str| {
         if kind == "VIEW" && !fold_views {
             name.to_owned()
@@ -735,16 +742,21 @@ async fn protected_drop<'a>(
             protected.insert((target.as_str(), key(&kind, &name), kind));
         }
     }
-    Ok(drops
-        .iter()
-        .filter(|object| {
-            protected.contains(&(
-                object.target.as_str(),
-                key(object.kind, &object.name),
-                object.kind.to_owned(),
-            ))
-        })
-        .min_by_key(|object| object.offset))
+    if protected.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Paired routine drops enter the plan in reverse order. Report each
+    // conflict once, in dump order, with the line of the first one.
+    let mut conflicts = drops.iter().collect::<Vec<_>>();
+    conflicts.sort_by_key(|object| object.offset);
+    conflicts.retain(|object| {
+        protected.remove(&(
+            object.target.as_str(),
+            key(object.kind, &object.name),
+            object.kind.to_owned(),
+        ))
+    });
+    Ok(conflicts)
 }
 
 async fn nonempty_targets(
