@@ -426,7 +426,7 @@ Safe uninstall preserves user data:
 pv uninstall
 ```
 
-By default, PV removes the daemon registration, DNS resolver config, local CA trust, registered root helper, PV app binaries, shims, runtime metadata, sockets, generated config, and download cache. macOS may request administrator authentication to remove the helper. PV preserves logs, `pv.db`, certificates, Composer home/cache, Managed Resource data, and Project `.env` blocks.
+By default, PV removes the daemon registration, DNS resolver config, local CA trust, registered root helper, PV app binaries, installed Managed Resource binaries, shims, runtime metadata, sockets, generated config, and download cache. macOS may request administrator authentication to remove the helper. PV preserves logs, `pv.db`, certificates, Composer home/cache, Managed Resource data and settings, and Project `.env` blocks. If you install PV again, `pv setup` downloads the same services and they use the data that was kept.
 
 Remove all PV-owned state:
 

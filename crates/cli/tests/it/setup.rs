@@ -35,7 +35,7 @@ use resources::{
 use sha2::{Digest, Sha256};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, MonitorReservation, PvPaths,
-    ReleaseChannel, StateError, app_release,
+    ReleaseChannel, ResourceTrack, StateError, app_release,
 };
 
 use crate::support::runtime::{RuntimeFixture, gateway_spec, write_foreign_gateway_record};
@@ -887,6 +887,60 @@ fn uninstall_prunes_user_data_only_when_requested() -> anyhow::Result<()> {
 
         fixture.snapshot(|| assert_debug_snapshot!(name, (uninstall, fixture.operations())));
     }
+    Ok(())
+}
+
+#[test]
+fn uninstall_deletes_binaries_and_setup_brings_back_the_same_tracks() -> anyhow::Result<()> {
+    let fixture = Fixture::online()?;
+    let paths = &fixture.paths;
+    let mut database = Database::open(paths)?;
+    let tracks = [("mailpit", "1"), ("redis", "7"), ("rustfs", "1")];
+    for (name, track) in tracks {
+        let release = record_install(&mut database, paths, name, track)?;
+        write_fixture(&release.join("bin").join(name), "binary\n")?;
+        let track_dir = paths.resource_track_dir(name, track);
+        state::fs::symlink_file(&release, &track_dir.join("current"))?;
+        for file in [".installing-1/partial", "data/saved", "etc/settings.conf"] {
+            write_fixture(&track_dir.join(file), "\n")?;
+        }
+    }
+    database.record_managed_resource_track_env_context(
+        "rustfs",
+        "1",
+        &[("secret_key".to_owned(), "generated".to_owned())].into(),
+    )?;
+    let mailpit = ResourceTrack::new("mailpit", "1");
+    database.record_managed_resource_tracks_removal_intent(&[mailpit], false, false)?;
+    let track_files = || -> anyhow::Result<Vec<String>> {
+        let mut files = Vec::new();
+        for (name, track) in tracks {
+            for path in state::fs::read_dir_paths(&paths.resource_track_dir(name, track))? {
+                files.push(path.strip_prefix(paths.resources())?.to_string());
+            }
+        }
+        files.sort();
+        Ok(files)
+    };
+
+    // The second run finds nothing left to delete.
+    for _ in 0..2 {
+        let output = run_pv(&["uninstall"], &fixture)?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+        assert_debug_snapshot!(
+            "uninstall_deletes_binaries_and_keeps_data_and_intent",
+            (track_files()?, resource_records(&database, paths.root())?)
+        );
+    }
+
+    let uninstalled = resource_records(&database, paths.root())?;
+    let output = fixture.setup(&["setup", "--no-path", "--yes"])?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    let mut records = resource_records(&database, paths.root())?;
+    // The daemon installs every wanted track without a path, as after a failed download.
+    assert!(records.iter().all(|record| !record.is_installed()));
+    records.retain(|record| tracks.contains(&record.key()));
+    assert_eq!(records, uninstalled);
     Ok(())
 }
 
