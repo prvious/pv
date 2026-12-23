@@ -147,7 +147,7 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
         "8.4",
         &[("app", "acme_app")],
     )?;
-    let environment = TestEnvironment::new(paths.home(), &project);
+    let environment = TestEnvironment::new(paths.home(), &record.path);
     let mut outputs = Vec::new();
     for (case, dump, options) in [
         (
@@ -174,6 +174,26 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
             "mapping the dump does not use",
             b"-- Database: app\nCREATE TABLE t (id INT);\n",
             &["--map", "shpo=store", "--yes"],
+        ),
+        (
+            "explicit mapping to a pending allocation overrides the default",
+            b"USE app; CREATE TABLE t (id INT);\n",
+            &["--map", "app=reports", "--yes"],
+        ),
+        (
+            "explicit mapping to an undeclared allocation overrides the default",
+            b"-- Database: app\nCREATE TABLE t (id INT);\n",
+            &["--map", "app=backpu", "--yes"],
+        ),
+        (
+            "two sources use one allocation",
+            b"USE app; CREATE TABLE t (id INT); USE copy; CREATE TABLE u (id INT);\n",
+            &["--map", "copy=app", "--yes"],
+        ),
+        (
+            "dump ends before the transaction commits",
+            b"USE app;\nCREATE TABLE draft (id INT);\nSTART TRANSACTION;\nINSERT INTO draft VALUES (1);\n",
+            &["--yes"],
         ),
         (
             "server-scoped SQL after a byte order mark",

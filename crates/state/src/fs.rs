@@ -1,4 +1,5 @@
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -12,6 +13,10 @@ pub use pv_fs::{
 };
 use pv_fs::{file_mode, metadata, optional, set_mode};
 use rustix::fs::OFlags;
+#[cfg(target_os = "linux")]
+use rustix::fs::ioctl_ficlone;
+#[cfg(target_os = "macos")]
+use rustix::fs::{CWD, CloneFlags, fclonefileat};
 
 use crate::{PvPaths, Result, StateError, backup};
 
@@ -122,6 +127,32 @@ pub fn copy_file_atomically(source: &Utf8Path, target: &Utf8Path) -> Result<()> 
     Ok(pv_fs::replace_atomically(target, |file| {
         pv_fs::copy_file(source, file.path())
     })?)
+}
+
+/// Try a copy-on-write clone in a private directory. On filesystems without
+/// cloning, leave the destination absent so the caller can stream the copy.
+pub fn try_clone_sensitive_file(source: impl AsFd, destination: &Utf8Path) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    if fclonefileat(
+        source,
+        CWD,
+        destination.as_std_path(),
+        CloneFlags::NOOWNERCOPY,
+    )
+    .is_err()
+    {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let file = create_new_file(destination)?;
+        if ioctl_ficlone(&file, source).is_err() {
+            remove_file(destination)?;
+            return Ok(false);
+        }
+    }
+    secure_sensitive_file(destination)?;
+    Ok(true)
 }
 
 #[expect(

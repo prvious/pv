@@ -36,7 +36,7 @@ expression: outputs
                 ),
             ),
             stdout: "",
-            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Add them to pv.yml; PV creates them when the file changes. Then run the import again:\n  \n  mysql:\n    allocations:\n      orders: {}\n  \n  `Mixed-Name` cannot be an allocation name; pass --map 'Mixed-Name=<allocation>' and declare that allocation.\n  `reports` is declared, but PV has not created it yet; check `pv status` and run the import again once it is ready.\n",
+            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Use --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has created them:\n  \n  mysql:\n    allocations:\n      orders: {}\n  \n  `Mixed-Name` cannot be an allocation name; pass --map 'Mixed-Name=<allocation>' and declare that allocation.\n  `reports` is declared, but PV has not created it yet; check `pv status` and run the import again once it is ready.\n",
         },
     ),
     (
@@ -61,6 +61,54 @@ expression: outputs
             ),
             stdout: "",
             stderr: "error: MySQL import: --map shpo=store names a database the dump does not use\n",
+        },
+    ),
+    (
+        "explicit mapping to a pending allocation overrides the default",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  `reports` is declared, but PV has not created it yet; check `pv status` and run the import again once it is ready.\n",
+        },
+    ),
+    (
+        "explicit mapping to an undeclared allocation overrides the default",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Use --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has created them:\n  \n  mysql:\n    allocations:\n      backpu: {}  # for `app`\n",
+        },
+    ),
+    (
+        "two sources use one allocation",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: multiple source databases map to physical target acme_app\n",
+        },
+    ),
+    (
+        "dump ends before the transaction commits",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 4: unsupported SQL: dump ends with uncommitted changes. Check that the export is complete before importing\n",
         },
     ),
     (

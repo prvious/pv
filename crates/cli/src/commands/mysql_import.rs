@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Stdio;
@@ -96,6 +96,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             "confirmation requires a terminal; pass --yes to accept the plan",
         ));
     }
+    let mappings = parse_mappings(&args.mappings)?;
     let input = absolute_input_path(&args.path, context.environment)?;
     if !state::fs::path_is_file(&input)? {
         return Err(fail("dump must be a regular file"));
@@ -127,24 +128,27 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     state::fs::ensure_user_dir(paths.run())?;
     let temporary = camino_tempfile::tempdir_in(paths.run())?;
     let snapshot = temporary.path().join("source.sql");
-    let mut source = BufReader::new(open_for_preflight(&input, &cancel)?);
-    if source.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+    let mut source = BufReader::new(open_required(&input)?);
+    let has_bom = source.fill_buf()?.starts_with(b"\xef\xbb\xbf");
+    if has_bom {
         source.consume(3);
+    }
+    if has_bom || !state::fs::try_clone_sensitive_file(source.get_ref(), &snapshot)? {
         let mut snapshot_file = state::fs::create_new_file(&snapshot)?;
         state::fs::secure_sensitive_file(&snapshot)?;
-        io::copy(&mut source, &mut snapshot_file)?;
-    } else {
-        // A copy-on-write clone on APFS, Btrfs or XFS takes no time or space,
-        // and like a copy it cannot change when the dump does.
-        pv_fs::copy_file(&input, &snapshot)?;
-        state::fs::secure_sensitive_file(&snapshot)?;
+        io::copy(
+            &mut CancellableReader {
+                reader: &mut source,
+                cancel: cancel.clone(),
+            },
+            &mut snapshot_file,
+        )?;
     }
     drop(source);
     check_cancelled(&cancel)?;
 
-    let header = source_database_header(open_for_preflight(&snapshot, &cancel)?).map_err(fail)?;
+    let header = source_database_header(open_cancellable(&snapshot, &cancel)?).map_err(fail)?;
     check_cancelled(&cancel)?;
-    let mappings = parse_mappings(&args.mappings)?;
     // A dump of one database without a header takes its database from --map.
     let initial = header.or_else(|| {
         (mappings.len() == 1)
@@ -164,29 +168,19 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         })
         .map(|record| (record.allocation_name, record.generated_name))
         .collect::<BTreeMap<_, _>>();
-    let mut allocations = created
-        .keys()
-        .map(|allocation| (allocation.clone(), allocation.clone()))
-        .collect::<BTreeMap<_, _>>();
+    // Resolve every override against the original allocations. Even a missing
+    // destination must shadow the source's same-name default.
+    let mut targets = created.clone();
     for (source, allocation) in &mappings {
-        if source != allocation {
-            allocations.remove(allocation);
-        }
-        if created.contains_key(allocation) {
-            allocations.insert(source.clone(), allocation.clone());
+        if let Some(target) = created.get(allocation) {
+            targets.insert(source.clone(), target.clone());
+        } else {
+            targets.remove(source);
         }
     }
-    let targets = allocations
-        .iter()
-        .filter_map(|(source, allocation)| {
-            created
-                .get(allocation)
-                .map(|target| (source.clone(), target.clone()))
-        })
-        .collect();
     let plan = preflight_dump(
-        open_for_preflight(&snapshot, &cancel)?,
-        &mut open_for_preflight(&snapshot, &cancel)?,
+        open_cancellable(&snapshot, &cancel)?,
+        &mut open_cancellable(&snapshot, &cancel)?,
         &targets,
         initial.as_deref(),
     )
@@ -194,7 +188,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         PreflightError::UnmappedDatabases { databases } => {
             missing_allocations(&databases, &mappings, &mysql_config.allocations)
         }
-        error => preflight_failure(error, &snapshot),
+        error => preflight_failure(error, &snapshot, &cancel),
     })?;
     check_cancelled(&cancel)?;
     if plan.used_source_databases.is_empty() {
@@ -208,13 +202,10 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             "--map {source}={allocation} names a database the dump does not use"
         )));
     }
-    let used_targets = plan
-        .used_source_databases
+    let used_targets = targets
         .iter()
-        .filter_map(|source| {
-            let allocation = allocations.get(source)?;
-            Some((source, allocation, created.get(allocation)?))
-        })
+        .filter(|(source, _)| plan.used_source_databases.contains(*source))
+        .map(|(source, target)| (source, mappings.get(source).unwrap_or(source), target))
         .collect::<Vec<_>>();
     let options = MySqlConnectOptions::new()
         .host("127.0.0.1")
@@ -225,9 +216,36 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .iter()
         .map(|(_, _, target)| (*target).clone())
         .collect::<Vec<_>>();
-    let (nonempty, packet_limit) =
-        runtime.block_on(bounded(&cancel, inspect_targets(&options, &target_names)))?;
+    let TargetInfo {
+        nonempty,
+        packet_limit,
+        collations,
+    } = runtime.block_on(bounded(
+        &cancel,
+        inspect_targets(&options, &target_names, !plan.table_collations.is_empty()),
+    ))?;
     check_cancelled(&cancel)?;
+    for (name, offset) in &plan.table_collations {
+        // MySQL accepts the old utf8 spelling but lists utf8mb3 in its catalog.
+        if collations.contains(name)
+            || name
+                .strip_prefix("utf8_")
+                .is_some_and(|suffix| collations.contains(&format!("utf8mb3_{suffix}")))
+        {
+            continue;
+        }
+        return Err(preflight_failure(
+            PreflightError::Unsupported {
+                offset: *offset,
+                message: format!(
+                    "MySQL {} does not provide collation {name}. Export with a compatible collation before importing",
+                    requirement.track
+                ),
+            },
+            &snapshot,
+            &cancel,
+        ));
+    }
     if plan.largest_statement >= packet_limit {
         return Err(fail(format!(
             "the dump's largest statement is {} bytes, over the MySQL track's max_allowed_packet of {packet_limit} bytes",
@@ -262,8 +280,8 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             .line("Source server replication settings skipped (GTID state, binary log position)")?;
     }
     for skipped in &plan.skipped_routines {
-        context.out.line(&format!(
-            "Routine skipped: {}.{} ({}). Calls to it fail after import. Reason: {}",
+        context.err.warning(&format!(
+            "Routine skipped: {}.{} ({}). An existing definition may remain. Reason: {}",
             skipped.routine.database,
             skipped.routine.name,
             routine_kind(skipped.kind),
@@ -271,8 +289,8 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         ))?;
     }
     for caller in &plan.broken_callers {
-        context.out.line(&format!(
-            "{} {}.{} calls skipped routine {}.{} and fails when it runs",
+        context.err.warning(&format!(
+            "{} {}.{} calls skipped routine {}.{} and may fail or use an existing definition",
             capitalized(caller.kind),
             caller.object.database,
             caller.object.name,
@@ -288,7 +306,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     }
     if !nonempty.is_empty() {
         context.out.line(&format!(
-            "Existing targets contain objects: {}",
+            "Existing targets contain objects: {}. The dump can drop tables or replace rows.",
             nonempty.join(", ")
         ))?;
     }
@@ -342,8 +360,8 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             Ok(())
         }
         Err(error) => {
-            context.out.line(&format!(
-                "Import may be partial in: {}",
+            context.err.warning(&format!(
+                "Import may be partial in: {}. Check these targets before retrying.",
                 target_names.join(", ")
             ))?;
             Err(error)
@@ -369,7 +387,11 @@ fn compressed_format(path: &Utf8Path) -> ExecuteResult<Option<&'static str>> {
 }
 
 /// Name the failing statement by line, with a hint where a flag fixes it.
-fn preflight_failure(error: PreflightError, snapshot: &Utf8Path) -> ExecuteError {
+fn preflight_failure(
+    error: PreflightError,
+    snapshot: &Utf8Path,
+    cancel: &watch::Receiver<bool>,
+) -> ExecuteError {
     let hint = match &error {
         PreflightError::MissingDatabase { .. } => {
             "; for a dump of one database, pass --map <database>=<allocation>"
@@ -378,7 +400,7 @@ fn preflight_failure(error: PreflightError, snapshot: &Utf8Path) -> ExecuteError
     };
     match error
         .offset()
-        .and_then(|offset| statement_line(snapshot, offset))
+        .and_then(|offset| statement_line(snapshot, offset, cancel))
     {
         Some(line) => fail(format!("line {line}: {error}{hint}")),
         None => fail(format!("{error}{hint}")),
@@ -387,8 +409,8 @@ fn preflight_failure(error: PreflightError, snapshot: &Utf8Path) -> ExecuteError
 
 /// The 1-based line where the statement at `offset` starts, past the blank
 /// lines and line comments a statement's frame begins with.
-fn statement_line(snapshot: &Utf8Path, offset: u64) -> Option<u64> {
-    let mut reader = BufReader::new(open_required(snapshot).ok()?);
+fn statement_line(snapshot: &Utf8Path, offset: u64, cancel: &watch::Receiver<bool>) -> Option<u64> {
+    let mut reader = BufReader::new(open_cancellable(snapshot, cancel).ok()?);
     let mut line = 1;
     let mut prefix = Read::by_ref(&mut reader).take(offset);
     let mut buffer = [0; 64 * 1024];
@@ -399,16 +421,27 @@ fn statement_line(snapshot: &Utf8Path, offset: u64) -> Option<u64> {
         }
         line += buffer[..read].iter().filter(|byte| **byte == b'\n').count() as u64;
     }
-    let mut text = Vec::new();
+    // The first SQL token can begin a multi-gigabyte line.
     loop {
-        text.clear();
-        if reader.read_until(b'\n', &mut text).ok()? == 0 {
+        let bytes = reader.fill_buf().ok()?;
+        if bytes.is_empty() {
             return Some(line);
         }
-        let trimmed = text.trim_ascii();
-        if !(trimmed.is_empty() || trimmed.starts_with(b"--") || trimmed.starts_with(b"#")) {
+        let leading = bytes.len() - bytes.trim_ascii_start().len();
+        if leading != 0 {
+            line += bytes[..leading]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count() as u64;
+            reader.consume(leading);
+            continue;
+        }
+        let first = bytes[0];
+        reader.consume(1);
+        if first != b'#' && !(first == b'-' && reader.fill_buf().ok()?.starts_with(b"-")) {
             return Some(line);
         }
+        reader.skip_until(b'\n').ok()?;
         line += 1;
     }
 }
@@ -479,7 +512,7 @@ fn missing_allocations(
         String::from("the dump uses databases that have no allocation, so nothing was imported.");
     if !snippet.is_empty() {
         message.push_str(&format!(
-            "\nAdd them to pv.yml; PV creates them when the file changes. Then run the import again:\n\nmysql:\n  allocations:\n{}\n",
+            "\nUse --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has created them:\n\nmysql:\n  allocations:\n{}\n",
             snippet.join("\n")
         ));
     }
@@ -507,31 +540,31 @@ fn capitalized(word: &str) -> String {
 
 // The private snapshot makes each pass stable. Check cancellation as it streams,
 // including inside a statement too large for the in-memory parser.
-fn open_for_preflight<'a>(
+fn open_cancellable(
     path: &Utf8Path,
-    cancel: &'a watch::Receiver<bool>,
-) -> Result<impl Read + Seek + use<'a>, ExecuteError> {
+    cancel: &watch::Receiver<bool>,
+) -> Result<impl Read + Seek + use<>, ExecuteError> {
     Ok(CancellableReader {
         reader: open_required(path)?,
-        cancel,
+        cancel: cancel.clone(),
     })
 }
 
-struct CancellableReader<'a, R> {
+struct CancellableReader<R> {
     reader: R,
-    cancel: &'a watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 }
 
-impl<R: Read> Read for CancellableReader<'_, R> {
+impl<R: Read> Read for CancellableReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if *self.cancel.borrow() {
-            return Err(io::Error::other("import cancelled; no SQL was run"));
+            return Err(io::Error::other("import cancelled"));
         }
         self.reader.read(buffer)
     }
 }
 
-impl<R: Seek> Seek for CancellableReader<'_, R> {
+impl<R: Seek> Seek for CancellableReader<R> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.reader.seek(position)
     }
@@ -569,18 +602,39 @@ async fn bounded<T>(
     }
 }
 
-/// Targets that already hold objects, and the largest statement the server accepts.
+struct TargetInfo {
+    nonempty: Vec<String>,
+    packet_limit: u64,
+    collations: BTreeSet<String>,
+}
+
 async fn inspect_targets(
     options: &MySqlConnectOptions,
     targets: &[String],
-) -> ExecuteResult<(Vec<String>, u64)> {
+    check_collations: bool,
+) -> ExecuteResult<TargetInfo> {
     let mut connection = connect(options).await?;
     let nonempty = nonempty_targets(&mut connection, targets).await?;
     let packet_limit: u64 = sqlx::query_scalar("SELECT @@max_allowed_packet")
         .fetch_one(&mut connection)
         .await
         .map_err(|error| fail(format!("reading max_allowed_packet: {error}")))?;
-    Ok((nonempty, packet_limit))
+    let collations = if check_collations {
+        sqlx::query_scalar::<_, String>("SELECT COLLATION_NAME FROM information_schema.COLLATIONS")
+            .fetch_all(&mut connection)
+            .await
+            .map_err(|error| fail(format!("reading MySQL collations: {error}")))?
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    Ok(TargetInfo {
+        nonempty,
+        packet_limit,
+        collations,
+    })
 }
 
 async fn nonempty_targets(
@@ -621,11 +675,16 @@ async fn execute_import(
     let stderr = state::fs::create_new_file(&stderr_path)?;
     state::fs::secure_sensitive_file(&stderr_path)?;
     // The rewritten dump streams to the client instead of into a second copy.
-    let source = open_required(snapshot)?;
+    let source = open_cancellable(snapshot, &cancel)?;
     let (input, mut output) = io::pipe()?;
     let mut child = tokio::process::Command::new(client.as_std_path())
         .arg(format!("--defaults-file={option_file}"))
-        .arg("--no-login-paths")
+        // Even with --defaults-file, mysql reads the user's login file. The
+        // 8.0 client supports this override but has no --no-login-paths flag.
+        .env("MYSQL_TEST_LOGIN_FILE", temporary.join("no-login-file"))
+        // A client running in the C locale can default to latin1. Start with
+        // the encoding preflight reads, then honor SET NAMES in the dump.
+        .arg("--default-character-set=utf8mb4")
         .arg("--binary-mode")
         .arg("--skip-reconnect")
         .arg("--local-infile=0")
@@ -650,7 +709,7 @@ async fn execute_import(
             changed = cancel.changed() => {
                 changed.map_err(|error| fail(format!("cancellation handler failed: {error}")))?;
                 child.kill().await?;
-                return Err(fail("import cancelled"));
+                return Err(fail("stopped sending SQL. MySQL may still finish the current statement"));
             }
             result = &mut writing, if complete.is_none() => {
                 let (result, output) = result
@@ -747,7 +806,19 @@ fn mysql_error_summary(stderr: &[u8]) -> String {
                 value.len() == 5 && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
             })
     {
-        return format!(": {prefix}");
+        // The server message can include private row contents. Offer guidance
+        // based on the code alone.
+        let hint = match code {
+            "1050" => " (table already exists; check for a previous partial import)",
+            "1062" => " (duplicate key; check for existing rows or conflicting values)",
+            "1146" => " (missing table; check that the dump includes the schema)",
+            "1273" => " (unknown collation; check the source and target MySQL versions)",
+            "1305" => " (missing routine; check the routines listed in the plan)",
+            "1406" => " (value too long for its column)",
+            "6125" => " (foreign key requires a unique parent key on this MySQL track)",
+            _ => "",
+        };
+        return format!(": {prefix}{hint}");
     }
     String::new()
 }
@@ -772,7 +843,7 @@ mod tests {
         let stderr = b"mysql: [Warning] option file warning\nERROR 1062 (23000) at line 42: Duplicate entry 'private row value' for key 'users.PRIMARY'\n";
         assert_eq!(
             mysql_error_summary(stderr),
-            ": ERROR 1062 (23000) at line 42"
+            ": ERROR 1062 (23000) at line 42 (duplicate key; check for existing rows or conflicting values)"
         );
         assert_eq!(
             mysql_error_summary(b"ERROR 2003 (HY000): Connection refused"),

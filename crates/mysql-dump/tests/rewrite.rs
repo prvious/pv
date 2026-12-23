@@ -69,8 +69,8 @@ fn overlapping_patches_are_rejected() {
 }
 
 #[test]
-fn whole_frame_omission_streams_past_patch_size_limit() -> Result<(), Box<dyn std::error::Error>> {
-    let body = "x".repeat(16_000);
+fn whole_frame_omission_streams_and_keeps_lines() -> Result<(), Box<dyn std::error::Error>> {
+    let body = "x".repeat(16_000) + "\r\nskipped\n";
     let source = format!("before;{body}after;");
     let mut output = Vec::new();
     write_transformed(
@@ -78,7 +78,11 @@ fn whole_frame_omission_streams_past_patch_size_limit() -> Result<(), Box<dyn st
         &mut output,
         [Edit::Skip(7..(7 + body.len() as u64))],
     )?;
-    assert_eq!(output, b"before;after;");
+    assert_eq!(output, b"before;\n\nafter;");
+    assert!(matches!(
+        write_transformed(b"short".as_slice(), Vec::new(), [Edit::Skip(0..8)]),
+        Err(RewriteError::TruncatedSource { start: 0 })
+    ));
     Ok(())
 }
 

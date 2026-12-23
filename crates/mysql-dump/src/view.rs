@@ -7,7 +7,9 @@ use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use thiserror::Error;
 
+use crate::calls::{Caller, RoutineCall};
 use crate::reference::{DatabaseReference, StatementReferences};
+use crate::routine::RoutineKind;
 use crate::span::SourceLines;
 
 const MAX_VIEW_BYTES: usize = 8 * 1024 * 1024;
@@ -16,8 +18,8 @@ const MAX_VIEW_BYTES: usize = 8 * 1024 * 1024;
 pub enum ViewError {
     #[error("view statement is too large to inspect")]
     TooLarge,
-    #[error("unsupported CREATE VIEW syntax: {message}")]
-    UnsupportedSyntax { message: String },
+    #[error("unsupported CREATE VIEW syntax")]
+    UnsupportedSyntax,
     #[error("expected exactly one CREATE VIEW statement")]
     WrongStatement,
     #[error("unsupported CREATE VIEW form or expression")]
@@ -31,15 +33,16 @@ pub enum ViewError {
 /// Inspect a MySQL CREATE VIEW when the primary parser cannot parse its query.
 /// Only source-verified qualifiers and the explicit definer are returned.
 pub fn view_statement_references(source: &str) -> Result<StatementReferences, ViewError> {
+    analyze_view(source).map(|(references, _)| references)
+}
+
+pub(crate) fn analyze_view(source: &str) -> Result<(StatementReferences, Caller), ViewError> {
     if source.len() > MAX_VIEW_BYTES {
         return Err(ViewError::TooLarge);
     }
     let analysis = expose_versioned_lines(source)?;
-    let parsed = Parser::parse_sql(&MySqlDialect {}, &analysis).map_err(|error| {
-        ViewError::UnsupportedSyntax {
-            message: error.to_string(),
-        }
-    })?;
+    let parsed =
+        Parser::parse_sql(&MySqlDialect {}, &analysis).map_err(|_| ViewError::UnsupportedSyntax)?;
     let [Statement::CreateView(view)] = parsed.as_slice() else {
         return Err(ViewError::WrongStatement);
     };
@@ -63,9 +66,12 @@ pub fn view_statement_references(source: &str) -> Result<StatementReferences, Vi
     let mut collector = ViewCollector {
         lines: &lines,
         references: StatementReferences::default(),
+        calls: Vec::new(),
         error: None,
     };
-    collector.add_name(&view.name);
+    let (database, name) = collector
+        .add_name(&view.name)
+        .ok_or(ViewError::UnsupportedForm)?;
     if let Some(definer) = view
         .params
         .as_ref()
@@ -90,12 +96,21 @@ pub fn view_statement_references(source: &str) -> Result<StatementReferences, Vi
         .references
         .databases
         .dedup_by(|left, right| left.span == right.span);
-    Ok(collector.references)
+    Ok((
+        collector.references,
+        Caller {
+            kind: "view",
+            database,
+            name,
+            calls: collector.calls,
+        },
+    ))
 }
 
 struct ViewCollector<'a, 'b> {
     lines: &'a SourceLines<'b>,
     references: StatementReferences,
+    calls: Vec<RoutineCall>,
     error: Option<ViewError>,
 }
 
@@ -111,16 +126,20 @@ impl ViewCollector<'_, '_> {
         });
     }
 
-    fn add_name(&mut self, name: &ObjectName) {
+    fn add_name(&mut self, name: &ObjectName) -> Option<(Option<String>, String)> {
         match name.0.as_slice() {
-            [ObjectNamePart::Identifier(_)] => {}
+            [ObjectNamePart::Identifier(name)] => Some((None, name.value.clone())),
             [
                 ObjectNamePart::Identifier(database),
-                ObjectNamePart::Identifier(_),
+                ObjectNamePart::Identifier(name),
             ] => {
                 self.add_identifier(database);
+                Some((Some(database.value.clone()), name.value.clone()))
             }
-            _ => self.error = Some(ViewError::UnsupportedForm),
+            _ => {
+                self.error = Some(ViewError::UnsupportedForm);
+                None
+            }
         }
     }
 }
@@ -161,8 +180,14 @@ impl Visitor for ViewCollector<'_, '_> {
             {
                 self.error = Some(ViewError::UnsupportedForm);
             }
-            Expr::Function(function) if function.name.0.len() > 1 => {
-                self.add_name(&function.name);
+            Expr::Function(function) => {
+                if let Some((database, name)) = self.add_name(&function.name) {
+                    self.calls.push(RoutineCall {
+                        kind: RoutineKind::Function,
+                        database,
+                        name,
+                    });
+                }
             }
             _ => {}
         }

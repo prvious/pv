@@ -154,10 +154,17 @@ pub fn analyze_stored_routine(
                 edits.push((end..end, " INTO"));
             }
         }
-        if token_is(&sql, token, "UPDATE") {
+        if token_is(&sql, token, "UPDATE")
+            && (index == 0
+                || !["FOR", "KEY"]
+                    .iter()
+                    .any(|word| token_is(&sql, tokens[index - 1], word)))
+        {
             in_update = true;
             depth = 0;
-        } else if in_update && token_is(&sql, token, "SET") && depth == 0 {
+        } else if token_text(&sql, token) == Some(";")
+            || (in_update && token_is(&sql, token, "SET") && depth == 0)
+        {
             in_update = false;
         } else if in_update {
             match token_text(&sql, token) {

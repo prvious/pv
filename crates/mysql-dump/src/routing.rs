@@ -42,9 +42,6 @@ pub fn routing_reference(source: &str) -> Result<Option<RoutingReference>, Routi
     let parsed = match squonk::parse_with(source, squonk::ParseConfig::new(MySql)) {
         Ok(parsed) => parsed,
         Err(error) => {
-            if let Ok(Some(reference)) = generated_create_database_reference(source) {
-                return Ok(Some(reference));
-            }
             if let Some(reference) = omitted_statement_reference(source)? {
                 return Ok(Some(reference));
             }
@@ -87,78 +84,6 @@ pub fn routing_reference(source: &str) -> Result<Option<RoutingReference>, Routi
         action,
         name: name.to_owned(),
         span: start..end,
-    }))
-}
-
-/// `mysqldump` wraps database options in versioned comments that squonk does
-/// not accept. Strip only those comments for routing inspection, keeping byte
-/// offsets stable. The original statement must still pass import policy and is
-/// never authorized by this function.
-fn generated_create_database_reference(
-    source: &str,
-) -> Result<Option<RoutingReference>, RoutingError> {
-    let tokens = tokenize_with_builtin(source, BuiltinDialect::MySql).map_err(|error| {
-        RoutingError::UnsupportedSyntax {
-            message: error.to_string(),
-        }
-    })?;
-    let mut normalized = source.as_bytes().to_vec();
-    let mut cursor = 0;
-    let mut found = false;
-    while let Some(relative_start) = source[cursor..].find("/*!") {
-        let start = cursor + relative_start;
-        if let Some(token) = tokens.iter().find(|token| {
-            matches!(token.kind, TokenKind::QuotedIdent | TokenKind::String)
-                && (token.span.start() as usize..token.span.end() as usize).contains(&start)
-        }) {
-            cursor = token.span.end() as usize;
-            continue;
-        }
-        let Some(relative_end) = source[start + 3..].find("*/") else {
-            return Err(RoutingError::UnsupportedSyntax {
-                message: "unterminated versioned comment in CREATE DATABASE".to_owned(),
-            });
-        };
-        let end = start + 3 + relative_end + 2;
-        for byte in &mut normalized[start..end] {
-            if *byte != b'\n' && *byte != b'\r' {
-                *byte = b' ';
-            }
-        }
-        cursor = end;
-        found = true;
-    }
-    if !found {
-        return Ok(None);
-    }
-    let normalized =
-        String::from_utf8(normalized).map_err(|error| RoutingError::UnsupportedSyntax {
-            message: error.to_string(),
-        })?;
-    let parsed =
-        squonk::parse_with(&normalized, squonk::ParseConfig::new(MySql)).map_err(|error| {
-            RoutingError::UnsupportedSyntax {
-                message: error.to_string(),
-            }
-        })?;
-    let [statement] = parsed.statements() else {
-        return Err(RoutingError::MultipleStatements);
-    };
-    let Some(name) = created_database(statement) else {
-        return Err(RoutingError::MultipleStatements);
-    };
-    let identifier = only_identifier(name)?;
-    let span = identifier.meta.span.start() as usize..identifier.meta.span.end() as usize;
-    let Some(name) = parsed.resolver().try_resolve(identifier.sym) else {
-        return Err(RoutingError::InvalidSpan);
-    };
-    if !verified_identifier(source, span.clone(), name) {
-        return Err(RoutingError::InvalidSpan);
-    }
-    Ok(Some(RoutingReference {
-        action: RoutingAction::Create,
-        name: name.to_owned(),
-        span,
     }))
 }
 

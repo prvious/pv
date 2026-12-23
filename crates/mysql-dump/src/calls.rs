@@ -1,7 +1,6 @@
 use squonk::ast::generated::Visit;
 use squonk::ast::generated::visit::{walk_expr, walk_statement};
 use squonk::ast::{Expr, ObjectName, Resolver, Statement};
-use squonk::dialect::MySql;
 
 use crate::routine::RoutineKind;
 
@@ -22,14 +21,8 @@ pub(crate) struct Caller {
     pub(crate) calls: Vec<RoutineCall>,
 }
 
-/// The object `source` defines and the routines it calls, or `None` when the
-/// parser cannot read it or it defines nothing that calls routines.
-pub(crate) fn caller(source: &str) -> Option<Caller> {
-    let parsed = squonk::parse_with(source, squonk::ParseConfig::new(MySql)).ok()?;
-    let [statement] = parsed.statements() else {
-        return None;
-    };
-    let resolver = parsed.resolver();
+/// Collect calls from the same parsed statement as the database references.
+pub(crate) fn caller(resolver: &dyn Resolver, statement: &Statement) -> Option<Caller> {
     let (kind, name) = match statement {
         Statement::CreateView { view, .. } => ("view", &view.name),
         Statement::CreateStoredTrigger { create, .. } => ("trigger", &create.name),

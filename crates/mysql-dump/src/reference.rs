@@ -9,6 +9,8 @@ use squonk::ast::{
 use squonk::dialect::MySql;
 use thiserror::Error;
 
+use crate::calls::{Caller, caller};
+
 const MAX_ANALYSIS_BYTES: usize = 8 * 1024 * 1024;
 
 /// Database qualifier found in a parsed SQL object reference.
@@ -42,6 +44,12 @@ pub enum ReferenceError {
 /// source only after verifying the original identifier bytes. This does not
 /// authorize the statement for execution.
 pub fn statement_references(source: &str) -> Result<StatementReferences, ReferenceError> {
+    analyze_statement(source).map(|(references, _)| references)
+}
+
+pub(crate) fn analyze_statement(
+    source: &str,
+) -> Result<(StatementReferences, Option<Caller>), ReferenceError> {
     if source.len() > MAX_ANALYSIS_BYTES {
         return Err(ReferenceError::TooLarge);
     }
@@ -75,7 +83,7 @@ pub fn statement_references(source: &str) -> Result<StatementReferences, Referen
         .dedup_by(|left, right| left.span == right.span);
     collector.references.definers.sort_by_key(|span| span.start);
     collector.references.definers.dedup();
-    Ok(collector.references)
+    Ok((collector.references, caller(parsed.resolver(), statement)))
 }
 
 pub fn database_references(source: &str) -> Result<Vec<DatabaseReference>, ReferenceError> {

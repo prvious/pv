@@ -14,7 +14,7 @@ pub enum RoutineAction {
     Drop,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RoutineKind {
     Function,
     Procedure,
@@ -45,7 +45,7 @@ pub struct RoutineName {
 pub enum RoutineError {
     #[error("routine statement is too large to inspect")]
     TooLarge,
-    #[error("routine statement does not end with its declared delimiter")]
+    #[error("statement does not end with its declared delimiter")]
     MissingDelimiter,
     #[error("could not tokenize routine statement: {message}")]
     Lexical { message: String },

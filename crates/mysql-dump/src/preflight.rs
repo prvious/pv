@@ -2,28 +2,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
+use squonk::ast::Statement;
 use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
 use squonk::tokenizer::{Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
-use crate::calls::{Caller, caller};
+use crate::calls::Caller;
 use crate::insert::{InsertError, large_insert_references};
 use crate::key_toggle::dump_key_toggle;
 use crate::policy::{
-    StatementPolicyError, validate_statement_effects, validate_stored_object_effects,
-    validate_stored_routine_effects_for_targets,
+    StatementPolicyError, checked_statement, validate_statement_effects,
+    validate_stored_object_effects, validate_stored_routine_effects_for_targets,
 };
 use crate::reader::{Frame, ReaderError, scan_with};
 use crate::reference::{
-    ReferenceError, StatementReferences, statement_references, verified_identifier,
+    ReferenceError, StatementReferences, analyze_statement, statement_references,
+    verified_identifier,
 };
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, routing_reference};
 use crate::session::{SessionSetup, SessionState, replication_position};
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis};
-use crate::table::{alter_table_database_references, table_database_references};
-use crate::view::view_statement_references;
+use crate::table::{alter_table_database_references, analyze_table, table_database_references};
+use crate::view::analyze_view;
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
 const INSERT_PREVIEW_BYTES: usize = 4096;
@@ -37,6 +39,8 @@ const DEFINER_REPLACEMENT: &[u8] = b"DEFINER='root'@'localhost'";
 pub struct ImportPlan {
     pub edits: Vec<Edit>,
     pub used_source_databases: BTreeSet<String>,
+    /// Explicit table and column collations and the first CREATE TABLE using each.
+    pub table_collations: BTreeMap<String, u64>,
     /// Routines the import leaves out because preflight cannot accept them.
     pub skipped_routines: Vec<SkippedRoutine>,
     /// Imported triggers, events and routines that call a skipped routine.
@@ -46,9 +50,39 @@ pub struct ImportPlan {
     /// Whether the dump set the source server's replication state, which the
     /// import leaves out.
     pub skipped_replication: bool,
-    /// Size of the largest statement in bytes, to compare with the server's
-    /// packet limit before anything runs.
+    /// Largest retained frame after rewriting, including its delimiter.
     pub largest_statement: u64,
+}
+
+impl ImportPlan {
+    fn finish_statement(&mut self, mut length: u64, edits: Range<usize>) {
+        for edit in &mut self.edits[edits] {
+            let Edit::Patch(patch) = edit else {
+                return;
+            };
+            // An account or identifier can span lines. Keep the line number
+            // of the next statement even when its replacement is shorter.
+            if patch.expected.contains(&b'\n') {
+                let lines = |bytes: &[u8]| bytes.iter().filter(|byte| **byte == b'\n').count();
+                let missing = lines(&patch.expected).saturating_sub(lines(&patch.replacement));
+                patch
+                    .replacement
+                    .extend(std::iter::repeat_n(b'\n', missing));
+            }
+            length = length - patch.expected.len() as u64 + patch.replacement.len() as u64;
+        }
+        self.largest_statement = self.largest_statement.max(length);
+    }
+}
+
+// mysqldump puts session setup between a routine's DROP and CREATE. Wait for
+// the definition before deciding whether to keep the DROP and its patches.
+struct RoutineDrop {
+    range: Range<u64>,
+    edits: Range<usize>,
+    sources: BTreeSet<String>,
+    skip: bool,
+    conditional: bool,
 }
 
 /// A routine the import leaves out, and why preflight cannot accept it.
@@ -59,8 +93,8 @@ pub struct SkippedRoutine {
     pub reason: String,
 }
 
-/// An imported object that fails when it runs, because it calls a skipped
-/// routine. MySQL creates these without checking what they call.
+/// An imported object that calls a skipped routine. MySQL permits creation
+/// even when the routine is missing, and an older definition may still exist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrokenCaller {
     /// `trigger`, `event`, `procedure` or `function`.
@@ -133,13 +167,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     targets: &BTreeMap<String, String>,
     header_database: Option<&str>,
 ) -> Result<ImportPlan, PreflightError> {
-    let mut target_names = BTreeSet::new();
     for target in targets.values() {
-        let valid = target.len() <= 63
-            && target
-                .as_bytes()
-                .first()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        let valid = !target.is_empty()
+            && target.len() <= 63
             && target
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -149,24 +179,19 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 database: target.clone(),
             });
         }
-        if !target_names.insert(target.to_ascii_lowercase()) {
-            return Err(PreflightError::TargetCollision {
-                database: target.clone(),
-            });
-        }
     }
     let mut active_database = header_database.map(str::to_owned);
     let mapped_databases = targets.keys().cloned().collect::<BTreeSet<_>>();
-    let mut lookup = Targets {
-        targets,
-        used: BTreeSet::new(),
-        unmapped: BTreeSet::new(),
-    };
+    let mut lookup = Targets::new(targets);
     let mut session = SessionState::default();
     let mut callers = Vec::new();
+    let mut drops: Vec<RoutineDrop> = Vec::new();
+    let mut pending_drops = BTreeMap::<_, Vec<usize>>::new();
+    let mut created_functions = BTreeSet::new();
     let mut plan = ImportPlan {
         edits: Vec::new(),
         used_source_databases: BTreeSet::new(),
+        table_collations: BTreeMap::new(),
         skipped_routines: Vec::new(),
         broken_callers: Vec::new(),
         truncating_routines: Vec::new(),
@@ -179,7 +204,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             return Ok(());
         };
         let length = range.end - range.start;
-        plan.largest_statement = plan.largest_statement.max(length);
+        let first_edit = plan.edits.len();
         // Most of a dump is literal INSERT data. Check it as a stream instead of
         // parsing it into a tree; anything else falls back to the full checks.
         let literal_insert = if length > MAX_STATEMENT_BYTES {
@@ -230,7 +255,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 &mut lookup,
                 Some,
             )?;
+            session.write(range.start);
             plan.edits.extend(patches);
+            plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
         inspect_source.seek(SeekFrom::Start(range.start))?;
@@ -301,6 +328,16 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 .and_then(text)
                 .is_some_and(|word| word.eq_ignore_ascii_case(expected))
         };
+        // Preflight runs before contacting the server. A newer client may
+        // parse a transaction boundary an 8.0 server will ignore.
+        let conditional = comments.iter().any(|comment| {
+            comment
+                .strip_prefix("/*!")
+                .and_then(|body| body.get(..5))
+                .is_some_and(|version| {
+                    version.bytes().all(|byte| byte.is_ascii_digit()) && version > "80000"
+                })
+        });
         if replication_position(statement) {
             plan.skipped_replication = true;
             plan.edits.push(Edit::Skip(range));
@@ -333,27 +370,39 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     // PV creates the mapped databases with provider defaults before replay.
                     plan.edits.push(Edit::Skip(range));
                 } else if let Some(target) = target {
+                    if routing.action == RoutingAction::Alter && !conditional {
+                        session.end_transaction();
+                    }
                     plan.edits.push(Edit::Patch(name_patch(
                         source,
                         range.start,
                         routing.span,
                         target,
                     )?));
+                    plan.finish_statement(length, first_edit..plan.edits.len());
                 }
             }
             return Ok(());
         }
         if active_database.as_deref().is_some_and(is_system_database) {
-            for pair in tokens.windows(2) {
-                let identifier_span = pair[0].span.start() as usize..pair[0].span.end() as usize;
-                if text(&pair[1]) == Some(".")
-                    && let Some(database) = targets.keys().find(|database| {
-                        verified_identifier(source, identifier_span.clone(), database)
-                    })
+            // Inspect actual qualifiers, including unknown databases, without
+            // mistaking a table alias in alias.column for a database.
+            if tokens.iter().any(|token| text(token) == Some(".")) {
+                let databases = if word(0, "CREATE") && word(1, "TABLE") {
+                    table_database_references(statement)
+                        .map_err(|error| unsupported(range.start, error))?
+                } else {
+                    statement_references(statement)
+                        .map_err(|error| unsupported(range.start, error))?
+                        .databases
+                };
+                if let Some(reference) = databases
+                    .into_iter()
+                    .find(|reference| !is_system_database(&reference.name))
                 {
                     return Err(PreflightError::MixedSystemSection {
                         offset: range.start,
-                        database: database.clone(),
+                        database: reference.name,
                     });
                 }
             }
@@ -375,6 +424,18 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         {
             plan.edits.push(Edit::Skip(range));
             return Ok(());
+        }
+        if conditional
+            && [
+                "BEGIN", "START", "COMMIT", "ROLLBACK", "LOCK", "UNLOCK", "SET",
+            ]
+            .iter()
+            .any(|kind| word(0, kind))
+        {
+            return Err(unsupported(
+                range.start,
+                "version-dependent transaction or session setup",
+            ));
         }
         if word(0, "SET") {
             match session
@@ -404,6 +465,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 }
                 None => return Err(unsupported(range.start, "unsupported SET statement")),
             }
+            plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
         if dump_key_toggle(statement).map_err(|error| unsupported(range.start, error))? {
@@ -411,48 +473,35 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             return Ok(());
         }
         let active = active_database.as_deref();
-        let transaction = (word(0, "START") && word(1, "TRANSACTION"))
+        if word(0, "BEGIN")
+            || (word(0, "START") && word(1, "TRANSACTION"))
             || word(0, "COMMIT")
             || word(0, "ROLLBACK")
-            || (word(0, "UNLOCK") && word(1, "TABLES"));
-        if transaction && tokens.len() <= 3 {
+            || (word(0, "UNLOCK") && word(1, "TABLES"))
+        {
             // These name no objects, so they need no database.
-            validate_statement_effects(statement)
-                .map_err(|error| unsupported(range.start, error))?;
+            let parsed =
+                checked_statement(statement).map_err(|error| unsupported(range.start, error))?;
+            match parsed.statements() {
+                [Statement::Transaction { transaction, .. }] => {
+                    session.transaction(transaction, range.start)
+                }
+                [Statement::UnlockTables { .. }] => session.lock_tables(false),
+                _ => {
+                    return Err(unsupported(
+                        range.start,
+                        StatementPolicyError::UnsupportedSyntax,
+                    ));
+                }
+            }
+            plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
-        // MySQL resolves an unqualified `DROP FUNCTION` to a server-wide loadable
-        // function before a stored one, so qualify it with the mapped database.
-        let function_drop = match &routine {
-            Some(routine)
-                if routine.action == RoutineAction::Drop
-                    && routine.kind == RoutineKind::Function
-                    && routine.database.is_none() =>
-            {
-                let database = active.ok_or(PreflightError::MissingDatabase {
-                    offset: range.start,
-                })?;
-                let expected =
-                    source
-                        .get(routine.name_span.clone())
-                        .ok_or(PreflightError::InvalidSpan {
-                            offset: range.start,
-                        })?;
-                lookup.get(database).map(|target| {
-                    Edit::Patch(Patch {
-                        range: range.start + routine.name_span.start as u64
-                            ..range.start + routine.name_span.end as u64,
-                        expected: expected.as_bytes().to_vec(),
-                        replacement: format!("`{target}`.{expected}").into_bytes(),
-                    })
-                })
-            }
-            _ => None,
-        };
-        let mut patches = if let Some(routine) = routine
-            && routine.action == RoutineAction::Create
-        {
-            let routine_database =
+        let mut deferred = None;
+        let mut function_drop = None;
+        let mut definition = None;
+        if let Some(routine) = routine {
+            let database =
                 routine
                     .database
                     .as_deref()
@@ -460,10 +509,47 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     .ok_or(PreflightError::MissingDatabase {
                         offset: range.start,
                     })?;
-            let name = RoutineName {
-                database: routine_database.to_owned(),
-                name: routine.name,
-            };
+            let key = (
+                routine.kind,
+                database.to_owned(),
+                routine.name.to_lowercase(),
+            );
+            if routine.action == RoutineAction::Create {
+                let paired = pending_drops.remove(&key).unwrap_or_default();
+                let (kind, database, _) = key;
+                let name = RoutineName {
+                    database,
+                    name: routine.name,
+                };
+                definition = Some((kind, name, paired));
+            } else {
+                // An omitted DROP must not reserve a destination or require a mapping.
+                let mut drop_targets = Targets::new(targets);
+                // MySQL resolves an unqualified DROP FUNCTION to a server-wide
+                // loadable function before a stored one.
+                if routine.kind == RoutineKind::Function && routine.database.is_none() {
+                    let expected = source.get(routine.name_span.clone()).ok_or(
+                        PreflightError::InvalidSpan {
+                            offset: range.start,
+                        },
+                    )?;
+                    function_drop = drop_targets.get(database).map(|target| {
+                        Edit::Patch(Patch {
+                            range: range.start + routine.name_span.start as u64
+                                ..range.start + routine.name_span.end as u64,
+                            expected: expected.as_bytes().to_vec(),
+                            replacement: format!("`{target}`.{expected}").into_bytes(),
+                        })
+                    });
+                }
+                deferred = Some((key, drop_targets));
+            }
+        }
+        let lookup = deferred
+            .as_mut()
+            .map_or(&mut lookup, |(_, targets)| targets);
+        let mut patches = if let Some((kind, name, paired)) = definition {
+            let routine_database = name.database.as_str();
             // A routine preflight cannot accept is left out rather than failing
             // the import; the plan lists it with the reason.
             let checked = (|| {
@@ -475,8 +561,8 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     &mapped_databases,
                 )
                 .map_err(|error| error.to_string())?;
-                let references =
-                    statement_references(&analysis.sql).map_err(|error| error.to_string())?;
+                let (references, caller) =
+                    analyze_statement(&analysis.sql).map_err(|error| error.to_string())?;
                 // MySQL resolves a routine body's unqualified names in the
                 // routine's own database.
                 let patches = reference_patches(
@@ -484,24 +570,34 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     range.start,
                     references,
                     Some(routine_database),
-                    &mut lookup,
+                    lookup,
                     |span| analysis.source_span(span),
                 )
                 .map_err(|error| error.to_string())?;
-                Ok::<_, String>((patches, truncates, caller(&analysis.sql)))
+                Ok::<_, String>((patches, truncates, caller))
             })();
             match checked {
                 Ok((patches, truncates, routine_caller)) => {
-                    if truncates {
-                        plan.truncating_routines.push(name);
+                    if kind == RoutineKind::Function && !conditional {
+                        created_functions.insert((
+                            kind,
+                            name.database.clone(),
+                            name.name.to_lowercase(),
+                        ));
                     }
                     callers
                         .extend(routine_caller.map(|caller| (routine_database.to_owned(), caller)));
+                    if truncates {
+                        plan.truncating_routines.push(name);
+                    }
                     patches
                 }
                 Err(reason) => {
+                    for index in paired {
+                        drops[index].skip = true;
+                    }
                     plan.skipped_routines.push(SkippedRoutine {
-                        kind: routine.kind,
+                        kind,
                         routine: name,
                         reason,
                     });
@@ -509,77 +605,88 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     return Ok(());
                 }
             }
-        } else if word(0, "CREATE")
-            && (word(1, "TABLE") || (word(1, "TEMPORARY") && word(2, "TABLE")))
-        {
-            let databases = table_database_references(statement)
-                .map_err(|error| unsupported(range.start, error))?;
-            reference_patches(
-                source,
-                range.start,
-                StatementReferences {
-                    databases,
-                    definers: Vec::new(),
-                },
-                active,
-                &mut lookup,
-                Some,
-            )?
-        } else if word(0, "CREATE") && (word(1, "VIEW") || word(1, "ALGORITHM")) {
-            let references = match statement_references(statement) {
-                Ok(references) => {
-                    validate_statement_effects(statement)
-                        .map_err(|error| unsupported(range.start, error))?;
-                    references
-                }
-                Err(ReferenceError::UnsupportedSyntax { .. }) => {
-                    view_statement_references(statement)
-                        .map_err(|error| unsupported(range.start, error))?
-                }
-                Err(error) => return Err(unsupported(range.start, error)),
-            };
-            if let Some(database) = active {
-                callers.extend(caller(statement).map(|caller| (database.to_owned(), caller)));
-            }
-            reference_patches(source, range.start, references, active, &mut lookup, Some)?
-        } else if word(0, "ALTER")
-            && word(1, "TABLE")
-            && matches!(
-                validate_statement_effects(statement),
-                Err(StatementPolicyError::UnsupportedSyntax)
-            )
-        {
-            // Squonk cannot read several key and column changes MySQL accepts,
-            // such as the index section phpMyAdmin writes after the data.
-            let databases = alter_table_database_references(statement)
-                .map_err(|error| unsupported(range.start, error))?;
-            reference_patches(
-                source,
-                range.start,
-                StatementReferences {
-                    databases,
-                    definers: Vec::new(),
-                },
-                active,
-                &mut lookup,
-                Some,
-            )?
         } else {
-            // Trigger and event bodies assign `SELECT … INTO` locals just as
-            // routines do, which Squonk cannot read. The mask keeps offsets.
-            let masked = stored_object_analysis(statement);
-            let statement = masked.as_deref().unwrap_or(statement);
-            if validate_stored_object_effects(statement).is_ok() {
-                if let Some(database) = active {
-                    callers.extend(caller(statement).map(|caller| (database.to_owned(), caller)));
+            let references = if word(0, "CREATE")
+                && (word(1, "TABLE") || (word(1, "TEMPORARY") && word(2, "TABLE")))
+            {
+                let databases = analyze_table(statement, |name| {
+                    plan.table_collations
+                        .entry(name.to_ascii_lowercase())
+                        .or_insert(range.start);
+                })
+                .map_err(|error| unsupported(range.start, error))?;
+                StatementReferences {
+                    databases,
+                    definers: Vec::new(),
+                }
+            } else if word(0, "ALTER")
+                && word(1, "TABLE")
+                && matches!(
+                    validate_statement_effects(statement),
+                    Err(StatementPolicyError::UnsupportedSyntax)
+                )
+            {
+                // Squonk cannot read several key and column changes MySQL accepts,
+                // such as the index section phpMyAdmin writes after the data.
+                let databases = alter_table_database_references(statement)
+                    .map_err(|error| unsupported(range.start, error))?;
+                StatementReferences {
+                    databases,
+                    definers: Vec::new(),
                 }
             } else {
-                validate_statement_effects(statement)
-                    .map_err(|error| unsupported(range.start, error))?;
-            }
-            let references =
-                statement_references(statement).map_err(|error| unsupported(range.start, error))?;
-            reference_patches(source, range.start, references, active, &mut lookup, Some)?
+                // Trigger and event bodies assign `SELECT … INTO` locals just as
+                // routines do, which Squonk cannot read. The mask keeps offsets.
+                let masked = stored_object_analysis(statement);
+                let statement = masked.as_deref().unwrap_or(statement);
+                let (references, caller) = match analyze_statement(statement) {
+                    Ok((references, caller)) => {
+                        if caller
+                            .as_ref()
+                            .is_some_and(|object| matches!(object.kind, "trigger" | "event"))
+                        {
+                            validate_stored_object_effects(statement)
+                                .map_err(|error| unsupported(range.start, error))?;
+                        } else {
+                            validate_statement_effects(statement)
+                                .map_err(|error| unsupported(range.start, error))?;
+                        }
+                        (references, caller)
+                    }
+                    Err(ReferenceError::UnsupportedSyntax { .. })
+                        if word(0, "CREATE")
+                            && tokens
+                                .iter()
+                                .filter_map(text)
+                                .any(|word| word.eq_ignore_ascii_case("VIEW")) =>
+                    {
+                        let (references, caller) = analyze_view(statement)
+                            .map_err(|error| unsupported(range.start, error))?;
+                        (references, Some(caller))
+                    }
+                    Err(ReferenceError::UnsupportedSyntax { .. }) => {
+                        return Err(unsupported(
+                            range.start,
+                            StatementPolicyError::UnsupportedSyntax,
+                        ));
+                    }
+                    Err(error) => return Err(unsupported(range.start, error)),
+                };
+                if let (Some(database), Some(mut caller)) = (active, caller) {
+                    // A later, accepted definition can satisfy a view even
+                    // though the plan still reports an earlier skipped one.
+                    if caller.kind == "view" && !created_functions.is_empty() {
+                        caller.calls.retain(|call| {
+                            let source = call.database.as_deref().unwrap_or(database);
+                            let key = (call.kind, source.to_owned(), call.name.to_lowercase());
+                            !created_functions.contains(&key) || pending_drops.contains_key(&key)
+                        });
+                    }
+                    callers.push((database.to_owned(), caller));
+                }
+                references
+            };
+            reference_patches(source, range.start, references, active, lookup, Some)?
         };
         patches.extend(function_drop);
         patches.sort_by_key(|edit| match edit {
@@ -587,12 +694,76 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             Edit::Skip(range) => range.start,
         });
         plan.edits.extend(patches);
+        let edits = first_edit..plan.edits.len();
+        if let Some((key, deferred)) = deferred {
+            pending_drops.entry(key).or_default().push(drops.len());
+            drops.push(RoutineDrop {
+                range,
+                edits,
+                sources: deferred.used,
+                skip: false,
+                conditional,
+            });
+        } else {
+            // Only retained statements affect the connection. Ordinary DDL
+            // commits implicitly, but creating or dropping a temporary table
+            // does not. A routine DROP can still be omitted with its CREATE.
+            if word(0, "LOCK") {
+                session.lock_tables(true);
+            } else if !conditional
+                && (word(0, "ALTER")
+                    || ((word(0, "CREATE") || word(0, "DROP")) && !word(1, "TEMPORARY")))
+            {
+                session.end_transaction();
+            } else if ["INSERT", "REPLACE", "UPDATE", "DELETE", "WITH"]
+                .iter()
+                .any(|kind| word(0, kind))
+            {
+                session.write(range.start);
+            }
+            plan.finish_statement(length, edits);
+        }
         Ok(())
     })?;
-    if !lookup.unmapped.is_empty() {
+    // Work backwards so replacing a drop's patches never moves earlier edits.
+    let mut last_drop = None;
+    for drop in drops.into_iter().rev() {
+        if drop.skip {
+            plan.edits.splice(drop.edits, [Edit::Skip(drop.range)]);
+        } else {
+            if !drop.conditional {
+                last_drop.get_or_insert(drop.range.start);
+            }
+            lookup.used.extend(drop.sources);
+            plan.finish_statement(drop.range.end - drop.range.start, drop.edits);
+        }
+    }
+    let unmapped = lookup
+        .used
+        .difference(&mapped_databases)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unmapped.is_empty() {
         return Err(PreflightError::UnmappedDatabases {
-            databases: lookup.unmapped.into_iter().collect(),
+            databases: unmapped,
         });
+    }
+    if let Some(offset) = session.uncommitted_write(last_drop) {
+        return Err(unsupported(
+            offset,
+            "dump ends with uncommitted changes. Check that the export is complete before importing",
+        ));
+    }
+    // An explicit mapping and a same-name default can both name the same
+    // allocation. They collide only if the dump actually uses both sources.
+    let mut target_names = BTreeSet::new();
+    for source in &lookup.used {
+        let target = &targets[source];
+        if !target_names.insert(target.to_ascii_lowercase()) {
+            return Err(PreflightError::TargetCollision {
+                database: target.clone(),
+            });
+        }
     }
     plan.used_source_databases = lookup.used;
     plan.broken_callers = broken_callers(&callers, &plan.skipped_routines)?;
@@ -604,18 +775,19 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
 struct Targets<'a> {
     targets: &'a BTreeMap<String, String>,
     used: BTreeSet<String>,
-    unmapped: BTreeSet<String>,
 }
 
 impl<'a> Targets<'a> {
-    fn get(&mut self, source: &str) -> Option<&'a str> {
-        let target = self.targets.get(source).map(String::as_str);
-        if target.is_some() {
-            self.used.insert(source.to_owned());
-        } else {
-            self.unmapped.insert(source.to_owned());
+    fn new(targets: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            targets,
+            used: BTreeSet::new(),
         }
-        target
+    }
+
+    fn get(&mut self, source: &str) -> Option<&'a str> {
+        self.used.insert(source.to_owned());
+        self.targets.get(source).map(String::as_str)
     }
 }
 
@@ -628,8 +800,15 @@ fn broken_callers(
     let mut broken = Vec::new();
     for (active, caller) in callers {
         let database = caller.database.as_deref().unwrap_or(active);
+        // A view binds bare functions in the session's current database
+        // at CREATE time, even if its own name is qualified.
+        let default_database = if caller.kind == "view" {
+            active.as_str()
+        } else {
+            database
+        };
         for call in &caller.calls {
-            let called = call.database.as_deref().unwrap_or(database);
+            let called = call.database.as_deref().unwrap_or(default_database);
             let Some(skipped) = skipped.iter().find(|skipped| {
                 skipped.kind == call.kind
                     && skipped.routine.database == called
@@ -808,11 +987,12 @@ fn name_patch(
     let expected = source
         .get(span.clone())
         .ok_or(PreflightError::InvalidSpan { offset })?;
-    let replacement = if expected.starts_with('`') {
-        format!("`{target}`")
-    } else {
-        target.to_owned()
-    };
+    let replacement =
+        if expected.starts_with('`') || target.starts_with(|c: char| c.is_ascii_digit()) {
+            format!("`{target}`")
+        } else {
+            target.to_owned()
+        };
     Ok(Patch {
         range: offset + span.start as u64..offset + span.end as u64,
         expected: expected.as_bytes().to_vec(),

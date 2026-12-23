@@ -43,7 +43,7 @@ fn unsupported_view_effects_and_unverified_definers_fail() {
             view_statement_references(source),
             Err(ViewError::UnsupportedForm
                 | ViewError::WrongStatement
-                | ViewError::UnsupportedSyntax { .. })
+                | ViewError::UnsupportedSyntax)
         ));
     }
 }

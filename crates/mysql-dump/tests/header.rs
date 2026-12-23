@@ -46,10 +46,30 @@ fn conflicting_headers_fail_and_sql_body_headers_are_ignored() {
         source_database_header(b"\xef\xbb\xbf-- Database: admin\n".as_slice()).ok(),
         Some(Some("admin".to_owned()))
     );
+    assert_eq!(
+        source_database_header(
+            b"/*M!999999\\- enable the sandbox mode */ \n-- Host: localhost    Database: admin\n"
+                .as_slice()
+        )
+        .unwrap()
+        .as_deref(),
+        Some("admin")
+    );
     let mut beyond_limit = vec![b'\n'; 64 * 1024];
     beyond_limit.extend_from_slice(b"-- Database: admin\n");
     assert_eq!(
         source_database_header(beyond_limit.as_slice()).ok(),
         Some(None)
     );
+    let mut boundary = vec![b'\n'; 64 * 1024 - b"-- Database: app".len()];
+    boundary.extend_from_slice(b"-- Database: app");
+    assert_eq!(
+        source_database_header(&boundary[..]).unwrap().as_deref(),
+        Some("app")
+    );
+    boundary.extend_from_slice(b"_archive\nCREATE TABLE t (id INT);\n");
+    assert!(matches!(
+        source_database_header(&boundary[..]),
+        Err(HeaderError::TruncatedDatabase)
+    ));
 }

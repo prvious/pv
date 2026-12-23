@@ -12,13 +12,15 @@ pub enum HeaderError {
     InvalidUtf8,
     #[error("dump header names conflicting source databases")]
     ConflictingDatabases,
+    #[error("database header extends beyond the first 64 KiB of the dump")]
+    TruncatedDatabase,
 }
 
 /// Read the optional database name from the leading `mysqldump` or phpMyAdmin
-/// comments. Reads at most 64 KiB, stopping at the first line that is neither a
-/// comment nor connection setup.
+/// comments. Only the first 64 KiB can supply a name. At the boundary, check
+/// for EOF so a longer database name never becomes a truncated one.
 pub fn source_database_header(input: impl Read) -> Result<Option<String>, HeaderError> {
-    let mut reader = BufReader::new(input.take(MAX_HEADER_BYTES));
+    let mut reader = BufReader::new(input).take(MAX_HEADER_BYTES);
     let mut database: Option<String> = None;
     let mut line = Vec::new();
     let mut first_line = true;
@@ -57,6 +59,10 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
         let Some(candidate) = candidate.filter(|name| !name.is_empty()) else {
             continue;
         };
+        if reader.limit() == 0 && !line.ends_with(b"\n") && !reader.get_mut().fill_buf()?.is_empty()
+        {
+            return Err(HeaderError::TruncatedDatabase);
+        }
         let candidate = candidate
             .strip_prefix('`')
             .and_then(|name| name.strip_suffix('`'))
@@ -75,7 +81,8 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
 
 fn connection_setup(line: &[u8]) -> bool {
     let line = line.to_ascii_uppercase();
-    line.starts_with(b"SET ")
+    line == br"/*M!999999\- ENABLE THE SANDBOX MODE */"
+        || line.starts_with(b"SET ")
         || line.starts_with(b"START TRANSACTION")
         || (line.starts_with(b"/*!") && line.windows(5).any(|word| word == b" SET "))
 }

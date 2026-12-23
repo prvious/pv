@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use squonk::Parsed;
 use squonk::ast::Resolver;
 use squonk::ast::generated::Visit;
 use squonk::ast::generated::visit::{walk_expr, walk_statement};
@@ -42,6 +43,10 @@ pub enum StatementPolicyError {
 /// Positive allowlist for ordinary, complete dump statements. Routing and
 /// session setup are checked separately before calling this function.
 pub fn validate_statement_effects(source: &str) -> Result<(), StatementPolicyError> {
+    checked_statement(source).map(|_| ())
+}
+
+pub(crate) fn checked_statement(source: &str) -> Result<Parsed, StatementPolicyError> {
     let parsed = squonk::parse_with(source, squonk::ParseConfig::new(MySql))
         .map_err(|_| StatementPolicyError::UnsupportedSyntax)?;
     let [statement] = parsed.statements() else {
@@ -79,7 +84,7 @@ pub fn validate_statement_effects(source: &str) -> Result<(), StatementPolicyErr
     if visitor.found {
         Err(StatementPolicyError::ServerFileFunction)
     } else {
-        Ok(())
+        Ok(parsed)
     }
 }
 

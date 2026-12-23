@@ -135,7 +135,7 @@ fn extra_statement_in_routine_frame_is_rejected() {
 #[test]
 fn comma_update_analysis_maps_qualified_references_to_source()
 -> Result<(), Box<dyn std::error::Error>> {
-    let source = "CREATE PROCEDURE p() BEGIN UPDATE `admin`.`users` u, (SELECT id FROM `other`.`users`) x SET u.flag=1 WHERE u.id=x.id; END$$";
+    let source = "CREATE PROCEDURE p() BEGIN UPDATE `admin`.`users` u, (SELECT id FROM `other`.`users`) x SET u.flag=1 WHERE u.id=x.id; SELECT id FROM users FOR UPDATE; SELECT 1, 2; END$$";
     let analysis = analyze_stored_routine(source, b"$$")?;
     assert!(analysis.sql.contains(" CROSS JOIN "));
     let references = statement_references(&analysis.sql)?;

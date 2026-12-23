@@ -5,7 +5,7 @@ use std::ops::Range;
 use squonk::ast::{
     Expr, Resolver, SessionStatement, SessionVariableKind, SetCharacterSetValue, SetNamesValue,
     SetParameterValue, SetVariableAssignment, SetVariableValue, Span, Spanned, Statement, Symbol,
-    SystemVariableScope, SystemVariableScopeKind,
+    SystemVariableScope, SystemVariableScopeKind, TransactionStatement,
 };
 use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
 use squonk::tokenizer::{Operator, Punctuation, Token, TokenKind};
@@ -45,11 +45,81 @@ pub enum SessionError {
 /// unchanged: it can only bring back a value this check already accepted.
 #[derive(Debug, Default)]
 pub struct SessionState {
-    /// Lowercase user variable to the lowercase system variable it saved.
-    saved: BTreeMap<String, String>,
+    saved: BTreeMap<String, SavedVariable>,
+    manual_commit: bool,
+    transaction_start: Option<u64>,
+    tables_locked: bool,
+    pending_write: Option<PendingWrite>,
+}
+
+#[derive(Debug)]
+struct PendingWrite {
+    offset: u64,
+    // An implicit commit after this point also covers this write. With
+    // autocommit on, ending the explicit transaction before the write suffices.
+    commit_after: u64,
+}
+
+#[derive(Clone, Debug)]
+enum SavedVariable {
+    Autocommit(bool),
+    Other(String),
 }
 
 impl SessionState {
+    pub(crate) fn write(&mut self, offset: u64) {
+        let commit_after = match (self.manual_commit, self.transaction_start) {
+            (true, _) => offset,
+            (false, Some(start)) => start,
+            (false, None) => return,
+        };
+        self.pending_write = Some(PendingWrite {
+            offset,
+            commit_after,
+        });
+    }
+
+    pub(crate) fn uncommitted_write(&self, last_drop: Option<u64>) -> Option<u64> {
+        self.pending_write
+            .as_ref()
+            .filter(|write| last_drop.is_none_or(|drop| drop < write.commit_after))
+            .map(|write| write.offset)
+    }
+
+    pub(crate) fn end_transaction(&mut self) {
+        self.pending_write = None;
+        self.transaction_start = None;
+    }
+
+    pub(crate) fn transaction(&mut self, transaction: &TransactionStatement, offset: u64) {
+        match transaction {
+            TransactionStatement::Begin { .. } => {
+                self.end_transaction();
+                self.transaction_start = Some(offset);
+                self.tables_locked = false;
+            }
+            TransactionStatement::Commit { chain, .. }
+            | TransactionStatement::Rollback {
+                chain,
+                to_savepoint: None,
+                ..
+            } => {
+                self.end_transaction();
+                self.transaction_start = (*chain == Some(true)).then_some(offset);
+            }
+            // Rolling back to a savepoint leaves the transaction open.
+            _ => {}
+        }
+    }
+
+    pub(crate) fn lock_tables(&mut self, lock: bool) {
+        // UNLOCK TABLES commits only when releasing actual table locks.
+        if lock || self.tables_locked {
+            self.end_transaction();
+        }
+        self.tables_locked = lock;
+    }
+
     /// Classify one framed statement's connection setup using the MySQL AST.
     ///
     /// Call this for every executed statement in dump order. This is one
@@ -134,6 +204,12 @@ impl SessionState {
                             }
                             match self.assignment(&name, expr, resolver, source)? {
                                 Assignment::Keep => {}
+                                Assignment::Autocommit(enabled) => {
+                                    if enabled && self.manual_commit {
+                                        self.end_transaction();
+                                    }
+                                    self.manual_commit = !enabled;
+                                }
                                 Assignment::Unsaved => skip = true,
                                 Assignment::Rewrite(span, value) => rewrites.push((span, value)),
                             }
@@ -178,12 +254,28 @@ impl SessionState {
             "sql_mode" => |mode| matches!(sql_mode(mode), Mode::Safe),
             _ => |_| true,
         };
+        let literal_assignment = |value: &str| {
+            if variable == "autocommit" {
+                match value.to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" => Ok(Assignment::Autocommit(false)),
+                    "1" | "on" | "true" => Ok(Assignment::Autocommit(true)),
+                    _ => Err(SessionError::UnsafeSetup),
+                }
+            } else if checked(value) {
+                Ok(Assignment::Keep)
+            } else {
+                Err(SessionError::UnsafeSetup)
+            }
+        };
         let restore = |user: Symbol| {
             let user = resolver
                 .try_resolve(user)
                 .ok_or(SessionError::UnsafeSetup)?;
             match self.saved.get(&user.to_ascii_lowercase()) {
-                Some(saved) if saved == variable => Ok(Assignment::Keep),
+                Some(SavedVariable::Autocommit(enabled)) if variable == "autocommit" => {
+                    Ok(Assignment::Autocommit(*enabled))
+                }
+                Some(SavedVariable::Other(saved)) if saved == variable => Ok(Assignment::Keep),
                 Some(_) => Err(SessionError::UnsafeSetup),
                 None => Ok(Assignment::Unsaved),
             }
@@ -207,16 +299,12 @@ impl SessionState {
                         Mode::Unsafe => Err(SessionError::UnsafeSetup),
                     };
                 }
-                if checked(value) {
-                    Ok(Assignment::Keep)
-                } else {
-                    Err(SessionError::UnsafeSetup)
-                }
+                literal_assignment(value)
             }
             // A bare name, as in `SET character_set_client = utf8mb4`.
             Expr::Column { name, .. } if variable != "sql_mode" => match name.0.as_slice() {
-                [identifier] if text(identifier.meta.span).is_some_and(checked) => {
-                    Ok(Assignment::Keep)
+                [identifier] => {
+                    literal_assignment(text(identifier.meta.span).ok_or(SessionError::UnsafeSetup)?)
                 }
                 _ => Err(SessionError::UnsafeSetup),
             },
@@ -228,11 +316,11 @@ impl SessionState {
             // HeidiSQL restores with a fallback, as in
             // `SET SQL_MODE=IFNULL(@OLD_SQL_MODE, '')`. Either value must be safe.
             Expr::Function { call, .. } => {
-                let function = call
-                    .name
-                    .0
-                    .last()
-                    .and_then(|name| resolver.try_resolve(name.sym))
+                let [function] = call.name.0.as_slice() else {
+                    return Err(SessionError::UnsafeSetup);
+                };
+                let function = resolver
+                    .try_resolve(function.sym)
                     .map(str::to_ascii_lowercase)
                     .ok_or(SessionError::UnsafeSetup)?;
                 let arguments = call
@@ -280,11 +368,10 @@ impl SessionState {
                 let Expr::Literal { literal, .. } = fallback else {
                     return Err(SessionError::UnsafeSetup);
                 };
-                if !text(literal.meta.span).is_some_and(checked) {
-                    return Err(SessionError::UnsafeSetup);
-                }
+                let fallback =
+                    literal_assignment(text(literal.meta.span).ok_or(SessionError::UnsafeSetup)?)?;
                 match restore(user)? {
-                    Assignment::Unsaved => Ok(Assignment::Keep),
+                    Assignment::Unsaved => Ok(fallback),
                     restored => Ok(restored),
                 }
             }
@@ -307,7 +394,14 @@ impl SessionState {
             } => resolver
                 .try_resolve(*name)
                 .map(str::to_ascii_lowercase)
-                .filter(|name| CONNECTION_VARIABLES.contains(&name.as_str())),
+                .filter(|name| CONNECTION_VARIABLES.contains(&name.as_str()))
+                .map(|name| {
+                    if name == "autocommit" {
+                        SavedVariable::Autocommit(!self.manual_commit)
+                    } else {
+                        SavedVariable::Other(name)
+                    }
+                }),
             Expr::SessionVariable {
                 kind: SessionVariableKind::User,
                 name,
@@ -331,6 +425,7 @@ impl SessionState {
 /// The outcome of checking one connection variable assignment.
 enum Assignment {
     Keep,
+    Autocommit(bool),
     /// Restores a user variable the dump never saved.
     Unsaved,
     Rewrite(Range<usize>, String),
