@@ -1298,7 +1298,7 @@ impl Reconciliation<'_> {
         if let Some(context) = self.hooks {
             context.stop_obsolete().await?;
             if let Err(error) = context.delete_unlinked_logs() {
-                structured_log::worktree_cleanup_failed(paths, &error.to_string());
+                structured_log::cleanup_failed(paths, &error.to_string());
             }
         }
         crate::worktrees::discover_worktrees(paths, self.hooks)?;

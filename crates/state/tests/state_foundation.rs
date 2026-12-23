@@ -1874,8 +1874,15 @@ fn linking_an_unlinked_project_again_takes_back_its_slug_and_data() -> Result<()
     let cache = [("cache", "acme-1.cache.")];
     database.replace_project_resource_allocations(&project.id, "redis", "8.8", &cache)?;
     database.replace_project_resource_allocations(&project.id, "redis", "8.8", &[])?;
+    let mysql = ResourceTrack::new("mysql", "8.4");
+    database.replace_project_managed_resources(&project.id, [&mysql])?;
 
     let unlinked = database.unlink_project(&project.id)?;
+    // Waiting data never keeps a track in use, so the user can still uninstall it.
+    assert_eq!(
+        database.managed_resource_track("mysql", "8.4")?.usage_count,
+        0
+    );
     assert_eq!(
         unlinked,
         [UnlinkedProject {
@@ -1952,7 +1959,7 @@ fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
     let begun = database.pending_cleanups()?[0].clone();
     assert!(database.begin_cleanup(&begun)?);
     // An object that only waits for its deletion still comes back.
-    database.request_cleanups()?;
+    database.request_cleanups(&database.pending_cleanups()?)?;
 
     let relinked = database.link_project(input.clone())?;
     // The begun deletion still holds the old slug, so nothing new can take its generated name.
