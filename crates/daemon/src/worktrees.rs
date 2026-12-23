@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
-use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use camino::{Utf8Path, Utf8PathBuf};
 use config::{ProjectConfigFile, RenderedProjectEnv};
 use state::WorktreeDiscoveryIssueKind::{
     CheckoutUnreadable, EntryUnreadable, GitdirMissing, GitdirUnreadable, InvalidPvId,
@@ -440,7 +440,7 @@ fn read_entry(
     // `gitdir` names the checkout's `.git` file, relative to the entry directory when Git's
     // `worktree.useRelativePaths` is on. Git truncates the file before rewriting it, so an
     // empty or partly written path is uncertain rather than a move.
-    let checkout_git_file = normalize(&entry_dir.join(gitdir.trim()));
+    let checkout_git_file = state::fs::normalize(&entry_dir.join(gitdir.trim()));
     if checkout_git_file.file_name() != Some(".git") {
         return Err(GitdirUnreadable.at(entry_dir));
     }
@@ -492,48 +492,6 @@ pub(crate) fn main_checkout(path: &Utf8Path) -> Result<Option<(&Utf8Path, &Utf8P
     Ok(None)
 }
 
-/// The folder whose hook approvals cover a Project at `path`: the same folder in the
-/// repository's main checkout, wherever a registered linked worktree lives on disk. Anything PV
-/// can't confirm, such as a submodule, a bare repository's worktree or an unreadable entry, keeps
-/// `path`, so PV asks again instead of borrowing another folder's approvals.
-pub fn hook_approval_folder(path: &Utf8Path) -> Utf8PathBuf {
-    linked_worktree_main_folder(path).unwrap_or_else(|| path.to_owned())
-}
-
-fn linked_worktree_main_folder(path: &Utf8Path) -> Option<Utf8PathBuf> {
-    let checkout = path
-        .ancestors()
-        .find(|ancestor| state::fs::path_entry_exists(&ancestor.join(".git")).unwrap_or(false))?;
-    let git_file = checkout.join(".git");
-    // A main checkout's `.git` is a directory, which reads as an error here.
-    let gitdir = state::fs::read_to_string(&git_file).ok()?;
-    let entry_dir = normalize(&checkout.join(gitdir.trim().strip_prefix("gitdir:")?.trim()));
-    // Git's entry names the checkout it registered. Comparing checkout folders, not `.git` files,
-    // rejects a hand-made `.git` file and a `.git` symlinked to a registered worktree's.
-    let registered = state::fs::read_to_string(&entry_dir.join("gitdir")).ok()?;
-    let registered_git = normalize(&entry_dir.join(registered.trim()));
-    if state::fs::canonicalize(registered_git.parent()?).ok()?
-        != state::fs::canonicalize(checkout).ok()?
-    {
-        return None;
-    }
-    let common_dir = state::fs::read_to_string(&entry_dir.join("commondir")).ok()?;
-    let common_dir =
-        state::fs::canonicalize(&normalize(&entry_dir.join(common_dir.trim()))).ok()?;
-    // A bare repository has no main checkout.
-    if common_dir.file_name() != Some(".git") {
-        return None;
-    }
-    // Git keeps the entry inside that repository; a folder elsewhere could name any repository.
-    if state::fs::canonicalize(&entry_dir).ok()?.parent()
-        != Some(common_dir.join("worktrees").as_path())
-    {
-        return None;
-    }
-
-    Some(common_dir.parent()?.join(path.strip_prefix(checkout).ok()?))
-}
-
 fn read_worktree_id(entry_dir: &Utf8Path) -> Result<Option<String>> {
     let path = entry_dir.join(WORKTREE_ID_FILE);
     if !state::fs::path_entry_exists(&path)? {
@@ -544,22 +502,6 @@ fn read_worktree_id(entry_dir: &Utf8Path) -> Result<Option<String>> {
         .map_err(|_| invalid_entry(entry_dir, InvalidPvId.reason()))?;
 
     Ok(Some(worktree_id))
-}
-
-/// Resolves `.` and `..` without touching the filesystem, since the checkout may be gone.
-fn normalize(path: &Utf8Path) -> Utf8PathBuf {
-    let mut normalized = Utf8PathBuf::new();
-    for component in path.components() {
-        match component {
-            Utf8Component::CurDir => {}
-            Utf8Component::ParentDir => {
-                normalized.pop();
-            }
-            component => normalized.push(component),
-        }
-    }
-
-    normalized
 }
 
 fn apply_change(

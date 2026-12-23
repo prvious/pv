@@ -75,7 +75,7 @@ impl Fixture {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         Database::open(&self.paths)?
-            .approve_hook_commands(&daemon::hook_approval_folder(&path), &commands)?;
+            .approve_hook_commands(&state::hook_approval_folder(&path), &commands)?;
         Ok(path)
     }
 

@@ -210,7 +210,7 @@ fn approve_hooks(
     context: &mut CommandContext<'_>,
     question: &str,
 ) -> ExecuteResult<bool> {
-    let folder = daemon::hook_approval_folder(project_path);
+    let folder = state::hook_approval_folder(project_path);
     let unapproved = database.unapproved_hook_commands(&folder, hooks.commands())?;
     if unapproved.is_empty() {
         return Ok(true);

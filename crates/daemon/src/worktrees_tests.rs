@@ -8,16 +8,14 @@ use state::WorktreeDiscoveryIssueKind::{
 use state::testing::project_input;
 use state::{
     Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus, fs,
+    WorktreeDiscoveryStatus, fs, hook_approval_folder,
 };
 
 #[cfg(target_os = "macos")]
 use crate::hooks::DaemonHooks;
 #[cfg(target_os = "macos")]
 use crate::test_host::test_gateway_listeners;
-use crate::worktrees::{
-    WorktreeChange, discover_worktrees, hook_approval_folder, plan_worktree_changes,
-};
+use crate::worktrees::{WorktreeChange, discover_worktrees, plan_worktree_changes};
 
 /// A discovered Project's worktree ID, slug, hostname, and path under the fixture root.
 type Discovered = (String, String, Option<String>, String);

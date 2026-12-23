@@ -4,6 +4,7 @@ mod cleanup;
 mod database;
 mod error;
 pub mod fs;
+mod hook_approvals;
 pub mod identity;
 mod migrations;
 mod paths;
@@ -25,12 +26,13 @@ pub use database::{
     ProjectEnvStateContext, ProjectEnvWarning, ProjectMode, ProjectPhpRuntimeInput,
     ProjectPhpRuntimeRecord, ProjectReconciliationStateInput, ProjectRecord, RUNTIME_PORTS,
     ReleaseChannel, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
-    RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure,
-    WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation,
-    WorktreeDiscoveryStatus, installed_release, php_runtime_input, php_runtime_key,
-    validate_worktree_id,
+    RestoredData, RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject,
+    UnlinkedProject, UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, installed_release, php_runtime_input,
+    php_runtime_key, validate_worktree_id,
 };
 pub use error::{Result, StateError};
+pub use hook_approvals::hook_approval_folder;
 pub use paths::PvPaths;
 pub use update_lock::{
     HelperLifecycleLock, JobsLock, MonitorReservation, RuntimeLifecycleLock, UpdateLock,

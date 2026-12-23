@@ -28,6 +28,7 @@ DatabaseInspection {
         "019:project_proxy_port",
         "020:release_channel",
         "021:cleanup_schedule",
+        "022:unlinked_projects",
     ],
     tables: [
         "cleanup_delay",

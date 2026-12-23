@@ -532,7 +532,7 @@ pub(crate) fn hooks_approved(
     project_path: &Utf8Path,
     hooks: &ProjectHooks,
 ) -> Result<bool> {
-    let folder = worktrees::hook_approval_folder(project_path);
+    let folder = state::hook_approval_folder(project_path);
 
     Ok(database
         .unapproved_hook_commands(&folder, hooks.commands())?
@@ -611,7 +611,7 @@ mod tests {
         )?;
         let mut database = Database::open(&paths)?;
         database.approve_hook_commands(
-            &crate::worktrees::hook_approval_folder(&project_path),
+            &state::hook_approval_folder(&project_path),
             &["touch setup-ran".to_owned()],
         )?;
         let source = database

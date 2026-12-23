@@ -43,6 +43,7 @@ pub const DEFAULT_MIGRATIONS: &[Migration] = &[
     migration!("019", "project_proxy_port"),
     migration!("020", "release_channel"),
     migration!("021", "cleanup_schedule"),
+    migration!("022", "unlinked_projects"),
 ];
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
