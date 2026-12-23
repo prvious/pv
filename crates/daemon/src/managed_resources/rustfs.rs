@@ -106,6 +106,7 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         &self,
         context: &ManagedResourceRuntimeContext,
         generated_name: &str,
+        _other_names: &[String],
     ) -> Result<()> {
         delete_bucket(&s3_client(&context.env)?, generated_name).await
     }

@@ -1597,6 +1597,43 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
 }
 
 #[test]
+fn a_cleanup_sees_the_other_names_recorded_on_its_track() -> Result<()> {
+    let (tempdir, _, mut database) = test_database()?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
+    let feat = database.link_discovered_project(worktree_input(
+        &source,
+        "w1",
+        &tempdir.path().join("worktrees/feat"),
+        Served,
+    ))?;
+    let mut record = |project: &ProjectRecord, resource, track, name| {
+        database.replace_project_resource_allocations(&project.id, resource, track, name)
+    };
+    // `acme_app` stays on 8.4 as a retired allocation, and `other_app` is current there.
+    record(&source, "mysql", "8.4", &[("app", "acme_app")])?;
+    record(&source, "mysql", "9.0", &[("app", "acme_app")])?;
+    record(&other, "mysql", "8.4", &[("app", "other_app")])?;
+    record(&other, "postgres", "8.4", &[("app", "other_postgres")])?;
+    let queued = [("app", "acme_feat_app"), ("jobs", "acme_feat_jobs")];
+    record(&feat, "mysql", "8.4", &queued)?;
+    database.remove_discovered_project(&feat.id)?;
+
+    let [app, jobs] = database.pending_cleanups()?.try_into().unwrap();
+    assert_eq!(
+        database.other_recorded_names(&app)?,
+        ["acme_app", "acme_feat_jobs", "other_app"]
+    );
+    database.complete_cleanup(&app)?;
+    assert_eq!(
+        database.other_recorded_names(&jobs)?,
+        ["acme_app", "other_app"]
+    );
+
+    Ok(())
+}
+
+#[test]
 fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;

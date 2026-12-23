@@ -191,12 +191,15 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
         Ok(())
     }
 
-    /// Deletes the object behind one Resource allocation: a database, the keys under a prefix, or
-    /// a bucket and its contents. Deleting an object that is already gone succeeds.
+    /// Deletes the object behind one Resource allocation: a database and its test copies, the keys
+    /// under a prefix, or a bucket and its contents. Keeps whatever belongs to one of
+    /// `other_names`, the other objects recorded on the track. Deleting an object that is already
+    /// gone succeeds.
     async fn delete_allocation(
         &self,
         _context: &ManagedResourceRuntimeContext,
         _generated_name: &str,
+        _other_names: &[String],
     ) -> Result<()> {
         let resource = self.resource_name().to_string();
 
@@ -757,8 +760,10 @@ async fn clean_up_track(
         .expect("only resources without a runtime adapter skip preparation");
 
     for cleanup in cleanups {
+        // Read for each cleanup: the previous one may have just given up its name.
+        let other_names = database.other_recorded_names(cleanup)?;
         match adapter
-            .delete_allocation(&context, &cleanup.generated_name)
+            .delete_allocation(&context, &cleanup.generated_name, &other_names)
             .await
         {
             Ok(()) => database.complete_cleanup(cleanup)?,

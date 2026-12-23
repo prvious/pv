@@ -736,6 +736,22 @@ macro_rules! select_allocations {
     };
 }
 
+// Every name PV has recorded for an object on a track: current, retired or waiting for cleanup.
+macro_rules! select_recorded_names {
+    ($clause:literal) => {
+        concat!(
+            "SELECT generated_name FROM (
+                SELECT resource_name, track, generated_name FROM resource_allocations
+                UNION ALL
+                SELECT resource_name, track, generated_name FROM retired_resource_allocations
+                UNION ALL
+                SELECT resource_name, track, generated_name FROM pending_cleanups
+             ) WHERE resource_name = ?1 AND track = ?2 ",
+            $clause
+        )
+    };
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ReleaseChannel {
     #[default]
@@ -1373,6 +1389,25 @@ impl Database {
         )?;
 
         Ok(())
+    }
+
+    /// The names of every other object PV has recorded on the cleanup's track. A test copy or a
+    /// Redis key can match the cleanup's name and still belong to one of these.
+    pub fn other_recorded_names(&self, cleanup: &PendingCleanupRecord) -> Result<Vec<String>> {
+        Ok(self
+            .connection
+            .prepare_cached(select_recorded_names!(
+                "AND generated_name <> ?3 ORDER BY generated_name"
+            ))?
+            .query_map(
+                [
+                    &cleanup.resource_name,
+                    &cleanup.track,
+                    &cleanup.generated_name,
+                ],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// Forgets a cleanup whose object is deleted, which also frees its names.
@@ -3176,19 +3211,9 @@ fn ensure_name_available(
     track: &str,
     generated_name: &str,
 ) -> Result<()> {
-    let exists: bool = transaction
-        .prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1 FROM (
-                    SELECT resource_name, track, generated_name FROM resource_allocations
-                    UNION ALL
-                    SELECT resource_name, track, generated_name FROM retired_resource_allocations
-                    UNION ALL
-                    SELECT resource_name, track, generated_name FROM pending_cleanups
-                ) WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3
-            )",
-        )?
-        .query_row([resource_name, track, generated_name], |row| row.get(0))?;
+    let exists = transaction
+        .prepare_cached(select_recorded_names!("AND generated_name = ?3"))?
+        .exists([resource_name, track, generated_name])?;
 
     if exists {
         return Err(StateError::ResourceAllocationGeneratedNameCollision {
