@@ -83,7 +83,7 @@ pub(super) fn run(args: CleanupRunArgs, context: &mut CommandContext<'_>) -> Exe
             false,
         )?
     {
-        super::write_prune_cancelled(&mut context.out)?;
+        super::write_cancelled(&mut context.out, "Cleanup")?;
         return Ok(());
     }
 

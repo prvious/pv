@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/cleanup.rs
+expression: output
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "Nothing is waiting for deletion\n",
+    stderr: "",
+}

@@ -586,7 +586,7 @@ impl CleanupStatus {
         match &self.delete_at {
             None => "kept until you run `pv cleanup:run`".to_owned(),
             Some(_) if self.due => "due now".to_owned(),
-            Some(at) => format!("deleted at {at}"),
+            Some(at) => format!("will be deleted at {at}"),
         }
     }
 }

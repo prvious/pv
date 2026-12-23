@@ -341,8 +341,8 @@ fn write_left_in_place(
 }
 
 /// Reports a declined `--prune` confirmation, which changes nothing.
-fn write_prune_cancelled(output: &mut Output<'_>) -> io::Result<()> {
-    output.note("Prune cancelled.")?;
+fn write_cancelled(output: &mut Output<'_>, action: &str) -> io::Result<()> {
+    output.note(format!("{action} cancelled."))?;
     if output.surface.decorated {
         output.detail("·  nothing changed")?;
     }
