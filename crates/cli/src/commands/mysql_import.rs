@@ -911,6 +911,7 @@ fn mysql_error_summary(stderr: &[u8]) -> String {
             "1227" => " (operation requires privileges the import account does not have)",
             "1273" => " (unknown collation; check the source and target MySQL versions)",
             "1305" => " (missing routine; check the routines listed in the plan)",
+            "1366" => " (check the column type and the dump's character set for this value)",
             "1406" => " (value too long for its column)",
             "6125" => " (foreign key requires a unique parent key on this MySQL track)",
             _ => "",
@@ -945,6 +946,10 @@ mod tests {
         assert_eq!(
             mysql_error_summary(b"ERROR 2003 (HY000): Connection refused"),
             ": ERROR 2003 (HY000)"
+        );
+        assert_eq!(
+            mysql_error_summary(b"ERROR 1366 (HY000) at line 59: Incorrect string value: 'private row value' for column 'label'"),
+            ": ERROR 1366 (HY000) at line 59 (check the column type and the dump's character set for this value)"
         );
     }
 }
