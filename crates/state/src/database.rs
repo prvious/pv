@@ -1769,6 +1769,24 @@ impl Database {
         Ok(())
     }
 
+    /// Records that a removed track's data is gone. New data gets new credentials, and files that
+    /// appear at the pruned paths later aren't deleted again.
+    pub fn finish_managed_resource_track_prune(
+        &mut self,
+        resource_name: &str,
+        track: &str,
+    ) -> Result<()> {
+        validate_resource_track(resource_name, track)?;
+
+        self.connection.execute(
+            "UPDATE managed_resource_tracks
+            SET env_json = '{}', removal_prune = 0, updated_at = ?3
+            WHERE resource_name = ?1 AND track = ?2",
+            params![resource_name, track, timestamp()?],
+        )?;
+        Ok(())
+    }
+
     // Project demand reads its records inside the same transaction. Explicit removal
     // persists the request before reading the resulting state.
     fn write_track_intents(

@@ -693,6 +693,14 @@ async fn forced_php_uninstall_stops_every_worker_and_keeps_other_projects_servin
         )
         "#);
 
+        // The shell still points other Composer installations at this directory. A finished prune
+        // must not delete what they write there.
+        let auth = paths.composer().join("auth.json");
+        write_fixture(&auth, "")?;
+        let job = daemon::submit_job(paths, "reconcile", "system").await?;
+        wait_for_finished_job(paths, &job).await?;
+        assert!(fs::path_is_file(&auth)?);
+
         // A later change to an unaffected Project doesn't need the uninstalled track.
         daemon::run_job(
             paths,

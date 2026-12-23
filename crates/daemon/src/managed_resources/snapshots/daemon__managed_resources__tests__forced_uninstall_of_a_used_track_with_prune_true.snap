@@ -14,7 +14,7 @@ expression: "(job.error, &removed, &files, messages)"
         current_artifact_path: None,
         env: {},
         usage_count: 1,
-        removal_prune: true,
+        removal_prune: false,
         removal_force: true,
         updated_at: "<timestamp>",
     },

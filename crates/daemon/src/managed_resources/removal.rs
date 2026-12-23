@@ -68,9 +68,8 @@ async fn remove_track(
     // A large data directory must not hold up the daemon's other tasks.
     tokio::task::spawn_blocking(delete_files).await??;
 
-    // New data gets new credentials, but only after the data that used the old ones is gone.
-    if prune && !record.env.is_empty() {
-        database.record_managed_resource_track_env_context(name, track, &Default::default())?;
+    if prune {
+        database.finish_managed_resource_track_prune(name, track)?;
     }
     Ok(())
 }
@@ -110,7 +109,6 @@ fn finish_interrupted_removal(paths: &PvPaths, resource: &ResourceTrack) -> Resu
 /// Deletes a track's data and settings, its logs, and the other files PV keeps for it.
 fn prune_track(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
     let (name, track) = resource.key();
-    remove_dir_atomically(&paths.resource_track_dir(name, track))?;
     match name {
         "composer" => remove_dir_atomically(paths.composer())?,
         // One worker runs per extension set, and the pair always goes together.
@@ -141,5 +139,7 @@ fn prune_track(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
             }
         }
     }
+    // The data goes last. If anything above fails, it stays with the credentials that open it.
+    remove_dir_atomically(&paths.resource_track_dir(name, track))?;
     Ok(())
 }
