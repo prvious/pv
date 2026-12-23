@@ -1359,6 +1359,9 @@ impl Reconciliation<'_> {
             &mut failed_php_tracks,
         )
         .await;
+        // Runs once the Gateway has moved Projects off their old PHP workers, and before the cleanup
+        // below, which drops the entries whose data directory was pruned.
+        let removal_result = crate::managed_resources::remove_uninstalled_tracks(paths).await;
         // The Gateway now runs without removed worktrees' routes, so their data can go. Cleanup keeps
         // its failures on the cleanup list instead of failing this job.
         if gateway_result.is_ok() {
@@ -1378,9 +1381,10 @@ impl Reconciliation<'_> {
             project_result,
             cleanup_result,
             gateway_result,
+            removal_result,
         ) {
-            (Ok(()), Ok(project_report), Ok(()), Ok(gateway)) => (project_report, gateway),
-            (resources, projects, cleanup, gateway) => {
+            (Ok(()), Ok(project_report), Ok(()), Ok(gateway), Ok(())) => (project_report, gateway),
+            (resources, projects, cleanup, gateway, removal) => {
                 // Project failures alone narrow successful coverage. Include them when another
                 // phase fails the job, preserving the order in which the phases ran.
                 let mut failures = Vec::new();
@@ -1401,6 +1405,7 @@ impl Reconciliation<'_> {
                     });
                 }
                 failures.extend(gateway.err());
+                failures.extend(removal.err());
                 return Err(combined_system_reconciliation_error(failures));
             }
         };

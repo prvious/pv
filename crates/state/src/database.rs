@@ -1750,6 +1750,25 @@ impl Database {
         read_tracks(&self.connection, tracks)
     }
 
+    /// Forgets which release a track has, before its files are deleted. The row and its intent
+    /// stay, so setup doesn't bring an uninstalled service back.
+    pub fn forget_managed_resource_track_release(
+        &mut self,
+        resource_name: &str,
+        track: &str,
+    ) -> Result<()> {
+        validate_resource_track(resource_name, track)?;
+
+        self.connection.execute(
+            "UPDATE managed_resource_tracks
+            SET installed_version = NULL, current_artifact_path = NULL, updated_at = ?3
+            WHERE resource_name = ?1 AND track = ?2
+            AND (installed_version IS NOT NULL OR current_artifact_path IS NOT NULL)",
+            params![resource_name, track, timestamp()?],
+        )?;
+        Ok(())
+    }
+
     // Project demand reads its records inside the same transaction. Explicit removal
     // persists the request before reading the resulting state.
     fn write_track_intents(

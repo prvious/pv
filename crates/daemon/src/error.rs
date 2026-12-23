@@ -220,6 +220,11 @@ pub enum DaemonError {
         failures: Vec<(String, DaemonError)>,
     },
 
+    #[error("could not finish uninstalling {}", named_failures(.failures))]
+    ManagedResourceRemovalFailures {
+        failures: Vec<(String, DaemonError)>,
+    },
+
     #[error("runtime shutdown failed; recovery records were kept: {}", named_failures(.failures))]
     RuntimeStopFailures {
         failures: Vec<(String, DaemonError)>,

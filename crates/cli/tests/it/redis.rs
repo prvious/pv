@@ -3,15 +3,17 @@ use crate::support::resource_cli::{
     resource_records,
 };
 use camino::Utf8Path;
+use cli::Answer;
 use insta::assert_debug_snapshot;
 use serde_json::json;
 use state::testing::test_home;
 use state::{
-    Database, ManagedResourceDesiredState, PortRequest, PvPaths, RuntimeObservedStatus,
-    RuntimeSubject,
+    Database, ManagedResourceDesiredState, PortRequest, PvPaths, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject,
 };
 
-use crate::support::{TestEnvironment, run_pv, tempdir_settings};
+use crate::support::prompts::Step;
+use crate::support::{TestEnvironment, register_project, run_pv, tempdir_settings};
 
 const DEFAULT_TRACK: &str = "7";
 const OLD_VERSION: &str = "7.2.4-pv1";
@@ -126,5 +128,53 @@ fn redis_uninstall_queues_removal_and_leaves_data_for_reconciliation() -> anyhow
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn redis_uninstall_prune_names_the_projects_still_using_the_track() -> anyhow::Result<()> {
+    let (tempdir, paths) = test_home()?;
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    record_installed_artifact(
+        paths.home(),
+        DEFAULT_TRACK,
+        &cli_artifact("redis", NEW_VERSION),
+    )?;
+    let mut database = Database::open(&paths)?;
+    for (name, hostname) in [("acme", Some("acme.test")), ("worker", None)] {
+        let path = tempdir.path().join(name);
+        pv_fake::write_fixture(&path.join("pv.yml"), "root: .\n")?;
+        let project = register_project(paths.home(), &path, hostname)?;
+        database.replace_project_managed_resources(
+            &project.id,
+            &[ResourceTrack::new("redis", DEFAULT_TRACK)],
+        )?;
+    }
+    let before = resource_records(&database, tempdir.path())?;
+    let command = [
+        "redis:uninstall",
+        DEFAULT_TRACK,
+        "--force",
+        "--prune",
+        "--no-color",
+    ];
+
+    let refused = run_pv(
+        &command,
+        &TestEnvironment::offline(paths.home(), tempdir.path()),
+    )?;
+    let declining = TestEnvironment::offline(paths.home(), tempdir.path())
+        .on_terminal(120)
+        .interactive([Step::Accept]);
+    let declined = run_pv(&command, &declining)?;
+    assert_eq!(resource_records(&database, tempdir.path())?, before);
+    let confirming = TestEnvironment::offline(paths.home(), tempdir.path())
+        .on_terminal(120)
+        .interactive([Step::Answer(Answer::Confirmed(true))]);
+    let confirmed = run_pv(&command, &confirming)?;
+
+    let records = resource_records(&database, tempdir.path())?;
+    assert!(records[0].removal_prune && records[0].removal_force);
+    assert_debug_snapshot!((refused, declining.prompts.transcript(), declined, confirmed));
     Ok(())
 }

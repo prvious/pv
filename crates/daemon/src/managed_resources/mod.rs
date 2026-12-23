@@ -4,6 +4,7 @@ mod mysql;
 mod mysql_tests;
 mod postgres;
 mod redis;
+mod removal;
 #[cfg(test)]
 mod runtime_contracts;
 mod rustfs;
@@ -12,6 +13,7 @@ mod sql;
 mod tests;
 
 pub(crate) use mailpit::MailpitRuntimeAdapter;
+pub(crate) use removal::remove_uninstalled_tracks;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -56,6 +58,7 @@ pub(crate) const RESOURCE_READINESS_TIMEOUT: Limit =
 const RESOURCE_STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const RESOURCE_PROCESS_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESOURCE_START_ATTEMPTS: usize = 10;
+const UNDEMANDED_RUNTIME: &str = "Managed Resource runtime stopped; no Projects require this track";
 const RESERVED_RESOURCE_PORT_NAME: &str = "default";
 /// Nothing listens on loopback port 9, so a test daemon's manifest fetch fails at once. The
 /// compiled default is a `.test` host, which a Mac with PV installed resolves to its own Gateway.
@@ -363,7 +366,7 @@ pub(crate) async fn reconcile_persisted_resource_track(
                 )));
             }
             if catalog.has_adapter(resource_name) {
-                stop_resource_runtime(paths, database, track_record).await?;
+                stop_resource_runtime(paths, database, track_record, UNDEMANDED_RUNTIME).await?;
             }
         }
 
@@ -1405,23 +1408,14 @@ async fn stop_undemanded_catalog_runtimes(
         if !catalog.has_adapter(&track.resource_name) {
             continue;
         }
-        let prune_postgres_config = track.resource_name == "postgres"
-            && track.desired_state == ManagedResourceDesiredState::Removed
-            && track.removal_prune;
-        if !prune_postgres_config && (track.usage_count > 0 || demanded.contains(&track.key())) {
+        if track.usage_count > 0 || demanded.contains(&track.key()) {
             continue;
         }
 
         if track.resource_name == "postgres" && track.has_desired_artifact() {
             resources::ensure_postgres_user_config(paths, &track.track)?;
         }
-        stop_resource_runtime(paths, database, &track).await?;
-        if prune_postgres_config {
-            state::fs::remove_file_if_exists(&resources::postgres_user_config(
-                paths,
-                &track.track,
-            ))?;
-        }
+        stop_resource_runtime(paths, database, &track, UNDEMANDED_RUNTIME).await?;
     }
 
     Ok(())
@@ -1431,6 +1425,7 @@ async fn stop_resource_runtime(
     paths: &PvPaths,
     database: &mut Database,
     track: &ManagedResourceTrackRecord,
+    reason: &str,
 ) -> Result<()> {
     supervisor::stop_subject(
         paths,
@@ -1440,7 +1435,7 @@ async fn stop_resource_runtime(
     database.record_runtime_observed_snapshot(
         RuntimeSubject::resource(track.resource_name.clone(), track.track.clone()),
         RuntimeObservedStatus::Stopped,
-        Some("Managed Resource runtime stopped; no Projects require this track"),
+        Some(reason),
     )?;
     cleanup_resource_runtime(paths, database, &track.resource_name, &track.track)
 }

@@ -225,11 +225,13 @@ impl PvPaths {
             .join(format!("resources/{resource_name}/{track}.json"))
     }
 
+    /// Holds a track's releases, data and settings.
+    pub fn resource_track_dir(&self, resource_name: &str, track: &str) -> Utf8PathBuf {
+        self.resources().join(resource_name).join(track)
+    }
+
     pub fn resource_data_dir(&self, resource_name: &str, track: &str) -> Utf8PathBuf {
-        self.resources()
-            .join(resource_name)
-            .join(track)
-            .join("data")
+        self.resource_track_dir(resource_name, track).join("data")
     }
 }
 

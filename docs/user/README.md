@@ -277,7 +277,7 @@ Aliases are available for common resource names:
 - `mail:*` aliases `mailpit:*`.
 - `s3:*` aliases `rustfs:*`.
 
-Resource uninstall preserves data by default. Use `--prune` to delete resource data and `--force` to bypass active-use guards or non-interactive prune confirmation:
+Resource uninstall preserves data by default. Use `--prune` to delete resource data and `--force` to bypass active-use guards and the prune confirmation. If linked Projects still use the track, `--prune` always asks first and names them:
 
 ```shell
 pv mysql:uninstall 8.4 --prune --force

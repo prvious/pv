@@ -27,8 +27,9 @@ use rustix::process::test_kill_process_group;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use state::{
-    Database, JobDiagnosticSubject, PortAssignment, PortOwner, ProjectMode, ProjectRecord, PvPaths,
-    ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, fs, installed_release,
+    Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
+    PortAssignment, PortOwner, ProjectMode, ProjectRecord, PvPaths, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject, StateError, fs, installed_release,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -647,10 +648,9 @@ pub(crate) fn require_php_restart_eligible(
         })?;
 
     let mut running = Vec::new();
-    for runtime_key in runtime_worker_tracks(paths)? {
-        if runtime_key.split('+').next() == Some(track)
-            && let Some(worker) =
-                supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(&runtime_key))?
+    for runtime_key in php_track_worker_keys(paths, track)? {
+        if let Some(worker) =
+            supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(&runtime_key))?
         {
             if worker.has_unapplied_config_change() {
                 return Err(DaemonError::PhpWorkerConfigNotApplied {
@@ -1398,6 +1398,9 @@ fn complete_targeted_runtime_plan(
         let Some((track, runtime_key)) = persisted_project_runtime(&project)? else {
             return Ok(false);
         };
+        if !fs::path_entry_exists(&gateway_path)? && php_track_is_removed(&database, &track)? {
+            continue;
+        }
         // Peers must already have a worker port. This pass only reuses assignments.
         let ports = match &assigned_ports {
             Some(ports) => ports,
@@ -1838,6 +1841,15 @@ fn generated_gateway_upstream(gateway_fragment: &str) -> Option<GatewayUpstream>
     })
 }
 
+/// An uninstalled PHP track serves no Project, even before its files are deleted.
+fn php_track_is_removed(database: &Database, track: &str) -> Result<bool> {
+    let records = database.managed_resource_tracks()?;
+    Ok(
+        ManagedResourceTrackRecord::find(&records, "frankenphp", track)
+            .is_some_and(|record| record.desired_state == ManagedResourceDesiredState::Removed),
+    )
+}
+
 fn append_runtime_project(
     database: &mut Database,
     projects_by_runtime_key: &mut BTreeMap<String, PhpWorkerRuntimePlan>,
@@ -1850,6 +1862,10 @@ fn append_runtime_project(
             entry.get_mut().projects.push(runtime_project);
         }
         btree_map::Entry::Vacant(entry) => {
+            // Its Projects report the removed track. The others still need the rest of the plan.
+            if php_track_is_removed(database, &track)? {
+                return Ok(());
+            }
             let port_assignment =
                 database.assign_php_worker_port(&runtime_key, loopback_tcp_port_available)?;
 
@@ -2728,6 +2744,32 @@ async fn stop_stale_worker(paths: &PvPaths, runtime_key: &str, reason: &str) -> 
     fs::remove_file_if_exists(&paths.worker_runtime_metadata(runtime_key))?;
 
     Ok(())
+}
+
+/// Stops every worker of a PHP track, whichever extensions it loads.
+pub(crate) async fn stop_php_track_workers(paths: &PvPaths, track: &str) -> Result<()> {
+    for runtime_key in php_track_worker_keys(paths, track)? {
+        stop_stale_worker(
+            paths,
+            &runtime_key,
+            "PHP worker stopped; its PHP track was uninstalled",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn php_track_worker_keys(paths: &PvPaths, track: &str) -> Result<Vec<String>> {
+    let mut keys = Vec::from_iter(runtime_worker_tracks(paths)?);
+    keys.retain(|runtime_key| worker_php_track(runtime_key) == track);
+    Ok(keys)
+}
+
+/// The PHP track of a worker, whose runtime key can also name extensions.
+pub(crate) fn worker_php_track(runtime_key: &str) -> &str {
+    runtime_key
+        .split_once('+')
+        .map_or(runtime_key, |(track, _)| track)
 }
 
 fn project_config_file_name(project_id: &str) -> String {

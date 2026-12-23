@@ -177,6 +177,24 @@ pub fn rename(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
     std::fs::rename(from, to).map_err(|source| Error::new(to, source))
 }
 
+/// Renames a directory before deleting it, so an interrupted deletion never leaves part of it at
+/// `path`. [`finish_dir_removal`] deletes what such an interruption leaves.
+pub fn remove_dir_atomically(path: &Utf8Path) -> Result<()> {
+    finish_dir_removal(path)?;
+    optional(rename(path, &removing_path(path)))?;
+    finish_dir_removal(path)
+}
+
+/// Deletes what an interrupted [`remove_dir_atomically`] left, and nothing at `path` itself.
+pub fn finish_dir_removal(path: &Utf8Path) -> Result<()> {
+    remove_dir_all_if_exists(&removing_path(path))?;
+    Ok(())
+}
+
+fn removing_path(path: &Utf8Path) -> Utf8PathBuf {
+    path.with_file_name(format!(".removing-{}", path.file_name().unwrap_or("pv")))
+}
+
 pub fn sync_directory(path: &Utf8Path) -> Result<()> {
     open_file(path)?
         .sync_all()

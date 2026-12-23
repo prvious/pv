@@ -23,6 +23,7 @@ use crate::{
         reconcile_persisted_resource_track, reconcile_project_resources,
         reconcile_system_resources,
         redis::RedisRuntimeAdapter,
+        remove_uninstalled_tracks,
         rustfs::RustfsRuntimeAdapter,
         sql::{SqlEngine, sql_env},
         stop_undemanded_system_resource_runtimes,
@@ -446,7 +447,12 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
     clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
     let waiting = Database::open(&paths)?.pending_cleanups()?;
     // `--prune` deletes the data directory, and the database with it.
-    state::fs::delete_dir_all(&data_dir)?;
+    Database::open(&paths)?.record_managed_resource_tracks_removal_intent(
+        &[ResourceTrack::new("postgres", "17")],
+        true,
+        false,
+    )?;
+    remove_uninstalled_tracks(&paths).await?;
     clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
 
     assert_debug_snapshot!(waiting);
@@ -855,26 +861,193 @@ async fn job_events(
     events
 }
 
-#[tokio::test]
-async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
-    let mut database = Database::open(&paths)?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres);
-    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
-    assert!(state::fs::path_is_file(&config)?);
+/// The names left in a track's directory and beside its log.
+fn track_files(paths: &PvPaths, resource: &str, track: &str) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for directory in [
+        paths.resource_track_dir(resource, track),
+        paths.resources().join(resource),
+        paths.logs().join("resources").join(resource),
+    ] {
+        for path in state::fs::read_dir_paths(&directory)? {
+            files.push(path.strip_prefix(paths.root())?.to_string());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
 
+#[tokio::test]
+async fn forced_uninstall_stops_a_used_track_and_prunes_only_when_asked() -> Result<()> {
     for prune in [false, true] {
+        let (tempdir, paths, mut runtimes, project) =
+            runtime_project(&format!("serve: false\n{RUSTFS_BUCKET}"))?;
+        let unaffected = link_project(
+            &paths,
+            &tempdir.path().join("unaffected"),
+            "unaffected.test",
+            &format!("serve: false\n{MAILPIT_ENV}"),
+        )?;
+        pv_fake::seed_local_ca(&paths)?;
+        let (caddy, track, version) = DEFAULT_CADDY;
+        seed_release(&paths, caddy, track, version, |release| {
+            pv_fake::install(&release.join("bin/caddy"), Persona::Caddy)
+        })?;
+        seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
+        let [api, console] = reserve_available_rustfs_ports(&paths)?;
+        seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
+        let catalog = offline_catalog()?;
+        let listeners = test_gateway_listeners()?;
+        let reconcile = async || {
+            background_job(&paths, &listeners, ReconciliationScope::System, &catalog).await
+        };
+        reconcile().await?.1?;
+
+        let mut database = Database::open(&paths)?;
+        let credentials = |database: &Database| -> Result<_> {
+            let env = database.managed_resource_track("rustfs", RUSTFS_TRACK)?.env;
+            Ok(["access_key", "secret_key"].map(|name| env[name].clone()))
+        };
+        let original_credentials = credentials(&database)?;
+        let metadata = |resource| paths.resource_runtime_metadata(resource, "1.0");
+        let rustfs_pid = runtime_pid(&metadata("rustfs"))?;
+        let mailpit_pid = runtime_pid(&metadata("mailpit"))?;
+        let track_dir = paths.resource_track_dir("rustfs", RUSTFS_TRACK);
+        let saved = paths
+            .resource_data_dir("rustfs", RUSTFS_TRACK)
+            .join("saved");
+        let logs = paths.logs().join("resources/rustfs");
+        for file in [
+            &saved,
+            &track_dir.join(".installing-1.0.1-pv1-1-1/partial"),
+            &logs.join("1.0-20260101-000000-000.log"),
+            &logs.join(".1.0.log.rotating"),
+            // Another track's log starts with the same name.
+            &logs.join("1.0-rc.log"),
+        ] {
+            write_fixture(file, "")?;
+        }
+
         database.record_managed_resource_tracks_removal_intent(
-            &[ResourceTrack::new("postgres", POSTGRES_TRACK)],
+            &[ResourceTrack::new("rustfs", RUSTFS_TRACK)],
             prune,
             true,
         )?;
-        stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
-        assert_eq!(state::fs::path_is_file(&config)?, !prune);
+        let (job, _) = reconcile().await?;
+        let removed = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
+        let files = track_files(&paths, "rustfs", RUSTFS_TRACK)?;
+        let messages = [&project, &unaffected]
+            .map(|project| database.project_env_observed_state(&project.id))
+            .into_iter()
+            .map(|observed| Ok(observed?.map(|observed| (observed.status, observed.message))))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(platform::inspect_process_start_identity(rustfs_pid)?.is_none());
+        assert_eq!(runtime_pid(&metadata("mailpit"))?, mailpit_pid);
+        runtime_settings(
+            tempdir.path(),
+            &[(api, "<api_port>"), (console, "<console_port>")],
+        )
+        .bind(|| {
+            assert_debug_snapshot!(
+                format!("forced_uninstall_of_a_used_track_with_prune_{prune}"),
+                (job.error, &removed, &files, messages)
+            );
+        });
+
+        // Repeating it changes nothing, and nothing brings the service back.
+        reconcile().await?.1.unwrap_err();
+        assert_eq!(track_files(&paths, "rustfs", RUSTFS_TRACK)?, files);
+        database.record_default_managed_resource_track("rustfs", "2.0")?;
+        assert_eq!(
+            database
+                .managed_resource_tracks()?
+                .iter()
+                .filter(|record| record.resource_name == "rustfs")
+                .count(),
+            1
+        );
+
+        // A crash can leave directories that were already moved aside.
+        for leftover in [
+            track_dir.with_file_name(".removing-1.0"),
+            track_dir.join(".removing-releases"),
+        ] {
+            write_fixture(&leftover.join("half-deleted"), "")?;
+        }
+        seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
+        database.request_managed_resource_install("rustfs", RUSTFS_TRACK)?;
+        reconcile().await?.1?;
+        assert_eq!(credentials(&database)? == original_credentials, !prune);
+        assert_eq!(state::fs::path_is_file(&saved)?, !prune);
+        assert!(
+            !track_files(&paths, "rustfs", RUSTFS_TRACK)?
+                .iter()
+                .any(|path| path.contains(".removing-"))
+        );
+        runtimes.cleanup().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn uninstall_keeps_tracks_that_are_in_use_or_may_still_run() -> Result<()> {
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
+    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
+    resources::ensure_postgres_user_config(&paths, POSTGRES_TRACK)?;
+    // This process stands in for a Postgres whose stop PV can't prove.
+    write_postgres_lock(
+        &paths,
+        std::process::id(),
+        platform::current_boot_time_secs()?,
+    )?;
+    let mut database = Database::open(&paths)?;
+    database.record_managed_resource_tracks_removal_intent(
+        &[
+            ResourceTrack::new("mailpit", FAKE_MAILPIT_TRACK),
+            ResourceTrack::new("postgres", POSTGRES_TRACK),
+            ResourceTrack::new("redis", REDIS_TRACK),
+        ],
+        true,
+        false,
+    )?;
+    // The Project started using Redis after its uninstall was accepted.
+    let project = link_project(
+        &paths,
+        &tempdir.path().join("project"),
+        "acme.test",
+        REDIS_PROJECT,
+    )?;
+    database.replace_project_managed_resources(
+        &project.id,
+        &[ResourceTrack::new("redis", REDIS_TRACK)],
+    )?;
+    let files = || -> Result<Vec<_>> {
+        [
+            ("mailpit", FAKE_MAILPIT_TRACK),
+            ("postgres", POSTGRES_TRACK),
+            ("redis", REDIS_TRACK),
+        ]
+        .into_iter()
+        .map(|(resource, track)| track_files(&paths, resource, track))
+        .collect()
+    };
+
+    let blocked = remove_uninstalled_tracks(&paths).await;
+    let kept = files()?;
+    state::fs::remove_file(
+        &paths
+            .resource_data_dir("postgres", POSTGRES_TRACK)
+            .join("postmaster.pid"),
+    )?;
+    remove_uninstalled_tracks(&paths).await?;
+    let retried = files()?;
+
+    runtime_settings(tempdir.path(), &[]).bind(|| {
+        assert_debug_snapshot!((blocked.map_err(|error| error.to_string()), kept, retried));
+    });
+    runtimes.cleanup().await
 }
 
 /// PostgreSQL's SIGTERM is its smart shutdown, which waits until every client disconnects, so PV

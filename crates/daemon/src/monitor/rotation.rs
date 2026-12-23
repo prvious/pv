@@ -50,7 +50,7 @@ pub(super) fn rotate_if_needed(
     };
     let stem = name.strip_suffix(".log").unwrap_or(name);
     // A dot file, so `pv logs` never shows a partial archive.
-    let temporary = parent.join(format!(".{name}.rotating"));
+    let temporary = partial_archive_path(parent, name);
     fs::remove_file_if_exists(&temporary)?;
     let mut archive = fs::create_new_file(&temporary)?;
     before_copy();
@@ -91,6 +91,21 @@ fn copy_prefix(log: &std::fs::File, archive: &mut std::fs::File, size: u64) -> R
     archive.sync_all()?;
 
     Ok(())
+}
+
+fn partial_archive_path(parent: &Utf8Path, name: &str) -> Utf8PathBuf {
+    parent.join(format!(".{name}.rotating"))
+}
+
+/// Deletes the log at `path` with its archives, once its monitor has stopped.
+pub(crate) fn remove_log(path: &Utf8Path) -> Result<()> {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        for archive in archives(parent, name.strip_suffix(".log").unwrap_or(name))? {
+            fs::remove_file_if_exists(&archive)?;
+        }
+        fs::remove_file_if_exists(&partial_archive_path(parent, name))?;
+    }
+    Ok(fs::remove_file_if_exists(path)?)
 }
 
 fn archive_path(parent: &Utf8Path, stem: &str, stamp: OffsetDateTime) -> Result<Utf8PathBuf> {

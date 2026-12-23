@@ -1,0 +1,36 @@
+---
+source: crates/cli/tests/it/redis.rs
+expression: "(refused, declining.prompts.transcript(), declined, confirmed)"
+---
+(
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        stdout: "",
+        stderr: "error: Refusing to prune Redis track 7 without an interactive confirmation, because linked Projects still use it: acme.test, worker.\n  Run the command in a terminal to confirm, or leave out `--prune` to keep the data.\n",
+    },
+    [
+        "Linked Projects still use Redis track 7: acme.test, worker. Prune its data? -> Confirmed(false)",
+    ],
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                0,
+            ),
+        ),
+        stdout: "○  Prune cancelled.\n   ·  nothing changed\n",
+        stderr: "",
+    },
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                0,
+            ),
+        ),
+        stdout: "✓  Removal requested for Redis track 7\n   ·  data will be pruned\n",
+        stderr: "⚠  warning: PV is not running. Start it with `pv setup`\n",
+    },
+)

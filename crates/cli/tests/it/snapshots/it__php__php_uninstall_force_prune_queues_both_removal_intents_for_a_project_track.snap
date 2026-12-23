@@ -1,8 +1,20 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(uninstall, records,)"
+expression: "(refused, environment.prompts.transcript(), uninstall, records)"
 ---
 (
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        stdout: "",
+        stderr: "error: Refusing to prune PHP/FrankenPHP track 8.4 without an interactive confirmation, because linked Projects still use it: acme.test.\n  Run the command in a terminal to confirm, or leave out `--prune` to keep the data.\n",
+    },
+    [
+        "Linked Projects still use PHP/FrankenPHP track 8.4: acme.test. Prune its data? -> Confirmed(true)",
+    ],
     RunOutput {
         exit_code: ExitCode(
             unix_exit_status(

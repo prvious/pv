@@ -134,6 +134,25 @@ pub(super) fn require_unused(paths: &PvPaths, track: &TrackName) -> ExecuteResul
     Ok(())
 }
 
+/// Projects that run on `track`, whether they pin it or follow the default.
+pub(super) fn projects_on_track(
+    paths: &PvPaths,
+    database: &Database,
+    track: &str,
+) -> ExecuteResult<Vec<ProjectRecord>> {
+    let default_track = effective_global_php_default_track(paths, database)?;
+    let mut projects = database.projects()?;
+    projects.retain(|project| {
+        project
+            .php_runtime
+            .track
+            .as_deref()
+            .or(default_track.as_deref())
+            == Some(track)
+    });
+    Ok(projects)
+}
+
 pub(super) fn list(
     database: &Database,
     paths: &PvPaths,

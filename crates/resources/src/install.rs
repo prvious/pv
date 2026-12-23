@@ -10,9 +10,11 @@ use crate::{
     Result, TrackName,
 };
 use pv_fs as fs;
+use state::PvPaths;
 
 static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const PUBLICATION_TIME: &str = ".pv-published-at";
+const STAGING_PREFIX: &str = ".installing-";
 
 // The other channel may never have listed the installed build. Keep its ordering
 // key with the release so switching the current pointer also restores the key.
@@ -392,12 +394,33 @@ fn clean_archive_path(archive_path: &Utf8Path, path: &Path) -> Result<Utf8PathBu
     Ok(clean)
 }
 
+/// Deletes a track's releases, its `current` link and its unfinished installs. Its data and
+/// settings stay. The caller must first stop every runtime that uses them.
+pub fn remove_track_releases(paths: &PvPaths, resource_name: &str, track: &str) -> Result<()> {
+    let track_dir = paths.resource_track_dir(resource_name, track);
+    // The link goes first: an install refuses one whose release is missing.
+    fs::remove_file_if_exists(&track_dir.join("current"))?;
+    fs::remove_dir_atomically(&track_dir.join("releases"))?;
+    if !fs::path_entry_exists(&track_dir)? {
+        return Ok(());
+    }
+    for path in child_directories(&track_dir)? {
+        if path
+            .file_name()
+            .is_some_and(|name| name.starts_with(STAGING_PREFIX))
+        {
+            fs::remove_dir_all_if_exists(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn staging_dir(track_dir: &Utf8Path, artifact_version: &ArtifactVersion) -> Utf8PathBuf {
     let process_id = std::process::id();
     let counter = INSTALL_COUNTER.fetch_add(1, Ordering::Relaxed);
 
     track_dir.join(format!(
-        ".installing-{}-{process_id}-{counter}",
+        "{STAGING_PREFIX}{}-{process_id}-{counter}",
         artifact_version.as_str()
     ))
 }
@@ -439,7 +462,7 @@ fn prune_old_releases(
     previous: Option<&str>,
 ) -> Result<()> {
     let mut removed = false;
-    for release in release_entries(releases_dir)? {
+    for release in child_directories(releases_dir)? {
         if release.file_name() == Some(current.as_str()) || release.file_name() == previous {
             continue;
         }
@@ -454,7 +477,7 @@ fn prune_old_releases(
     Ok(())
 }
 
-fn release_entries(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+fn child_directories(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut entries = Vec::new();
 
     for entry in fs::read_dir(path)? {
@@ -470,7 +493,7 @@ fn release_entries(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
         let path = Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| {
             ResourcesError::Filesystem {
                 path: path.to_string_lossy().into_owned(),
-                reason: "release path is not valid UTF-8".to_string(),
+                reason: "path is not valid UTF-8".to_string(),
             }
         })?;
         entries.push(path);
