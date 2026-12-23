@@ -1353,7 +1353,8 @@ impl Database {
     /// Allocation objects no linked Project owns that PV still has to delete, due or not.
     pub fn pending_cleanups(&self) -> Result<Vec<PendingCleanupRecord>> {
         self.query_all(
-            "SELECT resource_name, track, generated_name, reason, created_at, requested, last_error
+            "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
+                requested, last_error
             FROM pending_cleanups
             ORDER BY resource_name, track, generated_name",
             |row| {
@@ -1361,15 +1362,16 @@ impl Database {
                     resource_name: row.get(0)?,
                     track: row.get(1)?,
                     generated_name: row.get(2)?,
+                    project_slug: row.get(3)?,
                     // The table allows only the two reasons.
-                    reason: if row.get::<_, String>(3)? == CleanupReason::Unlinked.as_str() {
+                    reason: if row.get::<_, String>(4)? == CleanupReason::Unlinked.as_str() {
                         CleanupReason::Unlinked
                     } else {
                         CleanupReason::WorktreeRemoved
                     },
-                    queued_at: parse_timestamp(&row.get::<_, String>(4)?)?,
-                    requested: row.get(5)?,
-                    last_error: row.get(6)?,
+                    queued_at: parse_timestamp(&row.get::<_, String>(5)?)?,
+                    requested: row.get(6)?,
+                    last_error: row.get(7)?,
                 })
             },
         )
@@ -1404,11 +1406,29 @@ impl Database {
         Ok(())
     }
 
-    /// Makes everything on the cleanup list due now, and returns how many objects that is.
-    pub fn request_cleanups(&mut self) -> Result<usize> {
-        Ok(self
-            .connection
-            .execute("UPDATE pending_cleanups SET requested = 1", [])?)
+    /// Makes the given entries due now, and returns how many that is. An entry that is gone, or was
+    /// queued again since it was read, is left alone: the user agreed to delete what they were
+    /// shown. A past failure is forgotten, so each object gets a new attempt.
+    pub fn request_cleanups(&mut self, cleanups: &[PendingCleanupRecord]) -> Result<usize> {
+        let transaction = self.begin_write()?;
+        let mut requested = 0;
+        for cleanup in cleanups {
+            requested += transaction
+                .prepare_cached(
+                    "UPDATE pending_cleanups
+                    SET requested = 1, last_error = NULL
+                    WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3
+                        AND created_at = ?4",
+                )?
+                .execute(params![
+                    cleanup.resource_name,
+                    cleanup.track,
+                    cleanup.generated_name,
+                    format_timestamp(cleanup.queued_at)?,
+                ])?;
+        }
+        transaction.commit()?;
+        Ok(requested)
     }
 
     /// Claims a listed object right before PV deletes it. From then on nothing may hand the object

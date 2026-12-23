@@ -89,22 +89,18 @@ impl FromStr for CleanupDelay {
 }
 
 /// An allocation object that no linked Project owns and PV still has to delete.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingCleanupRecord {
-    #[serde(rename = "resource")]
     pub resource_name: String,
     pub track: String,
-    #[serde(rename = "name")]
     pub generated_name: String,
-    #[serde(skip)]
+    /// The slug of the Project that owned it.
+    pub project_slug: String,
     pub reason: CleanupReason,
-    #[serde(skip)]
     pub queued_at: OffsetDateTime,
     /// `pv cleanup:run` asked for it, so it doesn't wait.
-    #[serde(skip)]
     pub requested: bool,
     /// Why the last attempt didn't delete it, if one failed.
-    #[serde(rename = "error")]
     pub last_error: Option<String>,
 }
 

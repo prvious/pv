@@ -1682,8 +1682,16 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
         );
     }
 
-    // `pv cleanup:run` applies even while automatic deletion is off.
-    assert_eq!(database.request_cleanups()?, 2);
+    // `pv cleanup:run` applies even while automatic deletion is off, but only to what it listed: one
+    // entry was queued again while the user was asked.
+    let listed = database.pending_cleanups()?;
+    database.record_cleanup_failure(&listed[0], "redis stopped")?;
+    let mut requeued = listed.clone();
+    requeued[1].queued_at += second;
+    assert_eq!(database.request_cleanups(&requeued)?, 1);
+    assert_eq!(due(&database, Duration::ZERO)?, [true, false]);
+    assert_eq!(database.pending_cleanups()?[0].last_error, None);
+    assert_eq!(database.request_cleanups(&listed)?, 2);
     assert_eq!(due(&database, Duration::ZERO)?, [true, true]);
     Ok(())
 }

@@ -110,6 +110,18 @@ pub(crate) enum Command {
     #[command(name = "unlink", about = "Unlink a Project")]
     Unlink(UnlinkArgs),
 
+    #[command(
+        name = "cleanup:delay",
+        about = "Show or set how long a removed worktree's data is kept"
+    )]
+    CleanupDelay(CleanupDelayArgs),
+
+    #[command(
+        name = "cleanup:run",
+        about = "Delete the data of removed worktrees and unlinked Projects now"
+    )]
+    CleanupRun(CleanupRunArgs),
+
     #[command(name = "open", about = "Open a linked Project")]
     Open(OpenArgs),
 
@@ -401,6 +413,21 @@ pub(crate) struct InitArgs {
 pub(crate) struct UnlinkArgs {
     #[arg(value_name = "project", help = "Project slug or hostname to unlink")]
     pub(crate) hostname: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct CleanupDelayArgs {
+    #[arg(
+        value_name = "period",
+        help = "Minutes, hours or days such as 30m, 12h or 7d, 0 to delete at once, or never"
+    )]
+    pub(crate) period: Option<state::CleanupDelay>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct CleanupRunArgs {
+    #[arg(long, help = "Skip the confirmation")]
+    pub(crate) force: bool,
 }
 
 #[derive(Debug, clap::Args)]

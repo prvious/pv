@@ -1359,8 +1359,8 @@ impl Reconciliation<'_> {
             &mut failed_php_tracks,
         )
         .await;
-        // The Gateway now runs without removed worktrees' routes, so their data can go. Cleanup keeps
-        // its failures on the cleanup list instead of failing this job.
+        // The Gateway now runs without removed Projects' routes, so data that waited long enough can
+        // go. Cleanup keeps its failures on the cleanup list instead of failing this job.
         if gateway_result.is_ok() {
             // Git or a terminal unlink may have changed since discovery's initial barrier.
             // A stopped group, not a removed Project row, admits allocation deletion.
@@ -1370,7 +1370,7 @@ impl Reconciliation<'_> {
             if let Err(error) =
                 crate::managed_resources::clean_up_removed_allocations(paths, self.catalog).await
             {
-                structured_log::worktree_cleanup_failed(paths, &error.to_string());
+                structured_log::cleanup_failed(paths, &error.to_string());
             }
         }
         let (project_report, gateway) = match (

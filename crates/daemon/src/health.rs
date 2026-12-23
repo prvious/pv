@@ -7,15 +7,15 @@ use config::ProjectConfigFile;
 use futures_util::{StreamExt, stream};
 use platform::clock::{self, Limit};
 use state::{
-    Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PortAssignment, ProjectMode,
-    ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+    Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PendingCleanupRecord,
+    PortAssignment, ProjectMode, ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::ReadinessCheck;
 use crate::Result;
 use crate::gateway::{gateway_readiness_check, worker_readiness_check};
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::RuntimeCatalog;
+use crate::managed_resources::{RuntimeCatalog, untried_due_cleanups};
 use crate::project_env::{project_tls_artifact_exists, project_tls_files_are_current};
 use crate::reconciliation::ReconciliationScope;
 use crate::supervisor;
@@ -43,6 +43,8 @@ pub(crate) struct RuntimeHealthScan {
     /// Sorted by subject so recovery can drop obsolete entries without building a second index.
     observations: Vec<RuntimeHealthObservation>,
     pub(crate) maintenance_scopes: Vec<ReconciliationScope>,
+    /// Data whose period has passed and that PV hasn't tried to delete since.
+    pub(crate) due_cleanups: Vec<PendingCleanupRecord>,
     pub(crate) errors: Vec<RuntimeHealthScanError>,
 }
 
@@ -369,6 +371,7 @@ fn collect_runtime_health_probes(
             }],
             ..Default::default()
         });
+    scan.due_cleanups = untried_due_cleanups(&database)?;
     // System reconciliation writes discovery observations and applies changes. A change that failed
     // in the last discovery run waits for something it depends on to change, or for another run.
     match crate::worktrees::plan_worktree_changes(&database, &projects, hooks) {

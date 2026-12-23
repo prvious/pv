@@ -474,7 +474,7 @@ impl DaemonHooks {
                     );
                 }
                 if let Err(error) = delete_log(&run.log) {
-                    structured_log::worktree_cleanup_failed(&self.paths, &error.to_string());
+                    structured_log::cleanup_failed(&self.paths, &error.to_string());
                 }
                 return;
             };
