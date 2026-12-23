@@ -537,7 +537,8 @@ async fn recover_previous_gateway(
 ) -> Result<()> {
     // An update can change the installed Caddy while the previous one is still serving.
     // Don't stop it to try a new binary while its workers are failing.
-    if let Some(gateway) = supervisor::adopt_recorded(paths, &gateway_spec.metadata_path)?
+    let live = supervisor::adopt_recorded(paths, &gateway_spec.metadata_path)?;
+    if let Some(gateway) = &live
         && gateway.applied_config_fingerprint().is_some()
         && !gateway.uses_current_artifact(&gateway_spec.command)
     {
@@ -548,18 +549,13 @@ async fn recover_previous_gateway(
         // definitively absent may be started from the desired plan, exactly once. A live,
         // unverifiable, or never-installed Gateway is left untouched so recovery never
         // issues a competing load or materializes a Gateway the plan never ran.
-        let Some(plan) = plan else {
-            return Ok(());
-        };
-        if supervisor::recorded_config_fingerprint(paths, &gateway_spec)?.is_none() {
-            return Ok(());
+        if let Some(plan) = plan
+            && live.is_none()
+            && supervisor::recorded_config_fingerprint(paths, &gateway_spec)?.is_some()
+        {
+            return reconcile_planned_gateway(paths, listeners, plan, gateway_spec, None).await;
         }
-        match supervisor::verify_ownership(paths, &gateway_spec) {
-            Ok(None) => {
-                return reconcile_planned_gateway(paths, listeners, plan, gateway_spec, None).await;
-            }
-            Ok(Some(_)) | Err(_) => return Ok(()),
-        }
+        return Ok(());
     };
     let mut fragments = snapshot.fragments;
     let had_fragments = !fragments.is_empty();
@@ -615,15 +611,16 @@ async fn reconcile_gateway_config(
     )
     .await
     .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
-    // A failed start can still roll back to the old config. Only retire its keys
-    // after HTTPS is ready, and retry interrupted cleanup on later reconciliations.
-    if let Err(error) = remove_retired_gateway_storage(paths, &active_storage) {
-        structured_log::gateway_certificate_cleanup_failed(paths, &error.to_string());
-    }
-    record_runtime_reconciled(paths, RuntimeSubject::Gateway)
+    // A failed start can still roll back to the old config. Retire its keys
+    // only after HTTPS is ready, without undoing a working replacement.
+    record_runtime_reconciled(paths, RuntimeSubject::Gateway)?;
+    remove_retired_gateway_storage(paths, &active_storage).map_err(|source| {
+        structured_log::gateway_certificate_cleanup_failed(paths, &source.to_string());
+        DaemonError::GatewayCertificateCleanup { source }
+    })
 }
 
-fn remove_retired_gateway_storage(paths: &PvPaths, active: &Utf8Path) -> Result<()> {
+fn remove_retired_gateway_storage(paths: &PvPaths, active: &Utf8Path) -> state::Result<()> {
     let directory = paths.certificates();
     if !fs::path_is_directory(directory)? {
         return Ok(());

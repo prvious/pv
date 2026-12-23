@@ -2463,6 +2463,7 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     gateway.assert_route(&previous, worker, Some("old.test"))?;
 
     stop_recorded_runtime_preserving_files(&paths, &paths.gateway_runtime_metadata()).await?;
+    let replacement = pv_fake::seed_local_ca(&paths)?;
     projects.rename(&previous, "renamed.test")?;
     write_fixture(&previous.config_path, "php: [\n")?;
     let validation_error = project_config_error(&previous.path)?;
@@ -2473,6 +2474,10 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     let restarted_pid = gateway.pid()?;
     assert_ne!(gateway_pid, restarted_pid);
     assert!(process_is_alive(restarted_pid)?);
+    assert_eq!(
+        runtime_metadata(&paths.gateway_runtime_metadata())?["config_fingerprint"],
+        replacement.metadata.fingerprint
+    );
 
     let check_routes = |projects: &TestProjects, hostname| -> Result<()> {
         gateway.assert_route(&previous, worker, None)?;

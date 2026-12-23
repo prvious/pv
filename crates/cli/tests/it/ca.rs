@@ -56,24 +56,32 @@ fn rotation_replaces_trust_and_reconciles_after_releasing_the_jobs_lock() -> any
     let database = paths.home().join(".pki/nssdb");
     environment.browser_databases = vec![database.clone()];
     let job_id = "rotate";
+    let mut competing_lock = None;
+    let summary = "Project env reconciled for 1 of 2 Projects; failures: app.test TLS write failed";
     let output = daemon_fixture::serve(
         &paths,
-        1,
+        2,
         || run_pv(&["ca:trust", "--rotate"], &environment),
-        |_| {
+        |number| {
+            if number == 1 {
+                competing_lock = Some(JobsLock::acquire(&paths)?);
+                let error = JobsLock::acquire(&paths).unwrap_err();
+                return Ok(daemon_fixture::reconcile(serde_json::to_string(
+                    &DaemonResponse::error(error.to_string()),
+                )?));
+            }
+            drop(competing_lock.take());
             let _lock = JobsLock::acquire(&paths)?;
             let accepted =
                 serde_json::to_string(&DaemonResponse::accepted("job accepted", job_id))?;
-            let completed = serde_json::to_string(&DaemonEvent::JobCompleted {
-                job_id,
-                summary: "done",
-            })?;
+            let completed = serde_json::to_string(&DaemonEvent::JobCompleted { job_id, summary })?;
             Ok(daemon_fixture::reconcile(format!(
                 "{accepted}\n{completed}"
             )))
         },
     )?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    assert!(output.stdout.contains(summary), "{output:?}");
     let ca = platform::LocalCa::read(&paths)?;
     assert_ne!(ca.metadata.fingerprint, old);
     assert_eq!(
@@ -211,6 +219,34 @@ fn ca_rotation_preserves_custom_and_denied_trust() -> anyhow::Result<()> {
         assert!(environment.operations.borrow().is_empty());
         assert_eq!(platform::LocalCa::read(&paths)?.metadata.fingerprint, old);
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ca_trust_preserves_custom_keychain_settings_after_local_files_are_lost() -> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = diagnostic_home()?;
+    let previous = environment.seed_trusted_ca(&paths)?;
+    environment.custom_macos_ca_trust.set(true);
+    fs::remove_dir_all_if_exists(paths.certificates())?;
+
+    let output = run_pv(&["ca:trust"], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    let replacement = platform::LocalCa::read(&paths)?.metadata;
+    assert_eq!(
+        environment.operations.take(),
+        [format!("trust {}", replacement.fingerprint)]
+    );
+    assert_eq!(
+        environment.trusted_certificates.borrow()[0]
+            .metadata
+            .fingerprint,
+        previous
+    );
+
+    let output = run_pv(&["ca:untrust"], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    assert!(environment.trusted_certificates.borrow().is_empty());
     Ok(())
 }
 

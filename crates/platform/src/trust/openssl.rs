@@ -404,12 +404,13 @@ mod tests {
         let directory = scratch.path().join("certs");
         let certificate = scratch.path().join("pv.pem");
         let ca = generate_local_ca()?;
-        let foreign = ca.generate_project_certificate("foreign.test")?;
+        // A single signing certificate that parses as a CA but has a different subject.
+        let other_ca = ca.intermediate_pem;
         state::fs::write_sensitive_file(&certificate, &ca.certificate_pem)?;
         state::fs::ensure_user_dir(&directory)?;
         let hash = openssl_ca_subject_hash(&certificate)?;
         let foreign_path = directory.join(format!("{hash}.0"));
-        state::fs::write_new_file(&foreign_path, &foreign.certificate_pem)?;
+        state::fs::write_new_file(&foreign_path, &other_ca)?;
         let fingerprint = &ca.metadata.fingerprint;
         let installed_for_ca = || openssl_ca_is_installed(&directory, &certificate, fingerprint);
         let keychain = FakeKeychain::default();
@@ -449,10 +450,7 @@ mod tests {
         assert!(!state::fs::path_entry_exists(&installed)?);
         assert!(keychain.certificate.borrow().is_none());
         assert!(keychain.settings.borrow().is_none());
-        assert_eq!(
-            state::fs::read_to_string(&foreign_path)?,
-            foreign.certificate_pem
-        );
+        assert_eq!(state::fs::read_to_string(&foreign_path)?, other_ca);
         apply(fingerprint)?;
         assert_eq!(keychain.admin_certificates()?.count(), 1);
         assert_eq!(

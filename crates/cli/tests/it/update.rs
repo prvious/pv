@@ -13,7 +13,7 @@ mod update_tests {
     use crate::support::{RunOutput, run_pv, trust_certificate};
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::Utf8TempDir;
-    use cli::{Environment, HelperReleaseMetadata, Terminals};
+    use cli::{Environment, HelperReleaseMetadata, Terminals, run_with_environment};
     use fs_err::File;
     use insta::{Settings, assert_debug_snapshot};
     use platform::{
@@ -56,6 +56,7 @@ mod update_tests {
         first_kickstart: Cell<Option<KickstartAction>>,
         helper_status: RefCell<Option<PrivilegedHelperStatus>>,
         trusted_certificates: RefCell<Vec<KeychainCertificate>>,
+        fail_ca_install: Cell<bool>,
         helper_protocol_mismatch: bool,
         helper_installs: RefCell<VecDeque<HelperInstall>>,
         terminal_width: Cell<Option<usize>>,
@@ -72,6 +73,7 @@ mod update_tests {
                 first_kickstart: Cell::new(None),
                 helper_status: RefCell::new(Some(current_helper())),
                 trusted_certificates: RefCell::default(),
+                fail_ca_install: Cell::default(),
                 helper_protocol_mismatch: false,
                 helper_installs: RefCell::default(),
                 terminal_width: Cell::new(None),
@@ -181,6 +183,9 @@ mod update_tests {
         }
 
         fn trust_system_ca(&self, certificate_path: &Utf8Path) -> platform::Result<()> {
+            if self.fail_ca_install.take() {
+                return Err(platform::PlatformError::PrivilegedHelperUnavailable);
+            }
             trust_certificate(
                 &mut self.trusted_certificates.borrow_mut(),
                 certificate_path,
@@ -616,12 +621,17 @@ mod update_tests {
             state::fs::remove_file(&paths.ca_intermediate_key())?;
             pv_fake::write_fixture(&old_key, "legacy key")?;
 
-            let output = environment.run_with_daemon(
-                &["update"],
-                [
-                    daemon_fixture::reconcile(job_response("reconciled").1),
-                    job_response("current"),
-                ],
+            let output = daemon_fixture::serve(
+                &paths,
+                1,
+                || run_pv(&["update"], &environment),
+                |_| {
+                    assert!(paths.pending_ca_reconciliation().exists());
+                    assert!(!paths.pending_ca_trust().exists());
+                    Ok(job_response(
+                        "updated 0 artifact(s); reconciled: Gateway ready",
+                    ))
+                },
             )?;
             assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
             let ca = LocalCa::read(&paths)?;
@@ -633,6 +643,92 @@ mod update_tests {
                 assert_eq!(certificates[0].metadata, ca.metadata);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn update_retries_interrupted_ca_trust_unless_the_user_untrusted_it() -> anyhow::Result<()> {
+        let manifest = check_manifest(
+            CURRENT_APP_VERSION,
+            PRIVILEGED_HELPER_VERSION,
+            HELPER_PROTOCOL_VERSION,
+        );
+        for untrust in [false, true] {
+            let (_tempdir, paths) = installed_app()?;
+            let environment = TestEnvironment::new(
+                &paths,
+                ScriptedClient::default()
+                    .with_text(&manifest)
+                    .with_text(&manifest),
+            );
+            let previous = pv_fake::seed_local_ca(&paths)?;
+            environment.trust_system_ca(&paths.ca_certificate())?;
+            state::fs::remove_file(&paths.ca_intermediate_key())?;
+            environment.fail_ca_install.set(true);
+            let failed = run_pv(&["update"], &environment)?;
+            assert_eq!(failed.exit_code, ExitCode::FAILURE, "{failed:?}");
+            let replacement = LocalCa::read(&paths)?.metadata;
+            assert_ne!(replacement, previous.metadata);
+            assert!(environment.trusted_certificates.borrow().is_empty());
+            assert_eq!(
+                state::fs::read_to_string(&paths.pending_ca_trust())?,
+                replacement.fingerprint
+            );
+            assert!(paths.pending_ca_reconciliation().exists());
+
+            if untrust {
+                let output = run_pv(&["ca:untrust"], &environment)?;
+                assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+            }
+            let retry = environment.run_with_daemon(&["update"], [job_response("current")])?;
+            assert_eq!(retry.exit_code, ExitCode::SUCCESS, "{retry:?}");
+            assert_eq!(LocalCa::read(&paths)?.metadata, replacement);
+            let trusted = environment.trusted_certificates.take();
+            assert_eq!(trusted.len(), usize::from(!untrust));
+            if !untrust {
+                assert_eq!(trusted[0].metadata, replacement);
+            }
+            assert!(!paths.pending_ca_trust().exists());
+        }
+        Ok(())
+    }
+
+    // Finish startup when the continuation reports that it's waiting for the jobs lock.
+    struct StartupJob(Option<state::JobsLock>);
+
+    impl io::Write for StartupJob {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.0.take();
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn update_continuation_waits_for_startup_before_migrating_the_ca() -> anyhow::Result<()> {
+        let (_tempdir, paths) = installed_app()?;
+        let environment = TestEnvironment::new(&paths, ScriptedClient::default());
+        let previous = pv_fake::seed_local_ca(&paths)?;
+        state::fs::remove_file(&paths.ca_intermediate_key())?;
+        let mut startup = StartupJob(Some(state::JobsLock::acquire(&paths)?));
+        let code = daemon_fixture::serve(
+            &paths,
+            1,
+            || {
+                run_with_environment(
+                    ["pv", "internal:update-managed-resources"],
+                    &environment,
+                    &mut Vec::new(),
+                    &mut startup,
+                )
+            },
+            |_| Ok(job_response("current")),
+        )?;
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_ne!(LocalCa::read(&paths)?.metadata, previous.metadata);
         Ok(())
     }
 

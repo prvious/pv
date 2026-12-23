@@ -1,19 +1,20 @@
 use std::io;
 
 use camino::Utf8PathBuf;
-use daemon::{DaemonError, block_on, run_job};
+use daemon::DaemonError;
 use platform::{
     CaFileState, KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError,
     TrustDomainState,
 };
 use serde::Serialize;
-use state::{PvPaths, fs};
+use state::{JobsLock, PvPaths, StateError, fs};
 
-use super::{RECONCILE_KIND, SYSTEM_SCOPE, acquire_jobs_lock, pv_paths};
+use super::{
+    JOBS_LOCK_RETRY_INTERVAL, RECONCILE_KIND, acquire_jobs_lock, pv_paths, run_system_job,
+};
 use crate::environment::Environment;
 use crate::error::{ExecuteError, ExecuteResult};
-use crate::output::{CommandContext, Line, Mark, Output};
-use crate::progress::DownloadProgressRenderer;
+use crate::output::{CommandContext, Line, Mark, Output, Tone};
 
 pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let environment = context.environment;
@@ -53,6 +54,7 @@ pub(super) fn trust(context: &mut CommandContext<'_>, reason: TrustReason) -> Ex
     // Leave that job alone when there is no CA migration or renewal to do.
     if reason == TrustReason::Update
         && !fs::path_entry_exists(&legacy_key)?
+        && !fs::path_entry_exists(&paths.pending_ca_trust())?
         && matches!(
             local_ca(&paths),
             CaFileState::Current(_) | CaFileState::Missing
@@ -60,37 +62,45 @@ pub(super) fn trust(context: &mut CommandContext<'_>, reason: TrustReason) -> Ex
     {
         return Ok(());
     }
-    let lock = acquire_jobs_lock(&paths)?;
+    let lock = if reason == TrustReason::Update {
+        wait_for_migration_lock(&paths, &mut context.err)?
+    } else {
+        acquire_jobs_lock(&paths)?
+    };
     let local = local_ca(&paths);
     if matches!(local, CaFileState::Unreadable { .. }) {
         return Err(PlatformError::LocalCaUnavailable { state: local }.into());
     }
     let certificates = environment.trusted_ca_certificates()?;
-    let old_trust = local
-        .root_metadata(&paths)
-        .map(|root| root.system_trust(&certificates));
+    let root = local.root_metadata(&paths);
+    let old_trust = root.as_ref().map(|root| root.system_trust(&certificates));
     let output = &mut context.out;
 
     // Check policy on the old certificate before overwriting the only local copy.
     #[cfg(target_os = "macos")]
-    if old_trust.is_some()
+    if let Some(root) = &root
         && (matches!(old_trust, Some(TrustDomainState::Denied { .. }))
-            || environment.has_custom_macos_ca_trust(&paths.ca_certificate())?)
+            || environment.has_custom_macos_ca_trust(&root.fingerprint)?)
     {
         output.failure("System keychain trust has custom settings. Run `pv ca:untrust` to clear those settings before trusting PV's CA.")?;
         return Err(ExecuteError::Reported);
     }
 
-    let rotate = matches!(reason, TrustReason::Command { rotate: true });
-    let (metadata, generated) = ensure_local_ca(&paths, local, rotate)?;
+    // A failed update may already have removed the old trust entry. Resume
+    // only for the exact replacement it prepared, never for an unrelated root.
+    let pending = fs::read_optional_to_string(&paths.pending_ca_trust())?;
+    let install = reason != TrustReason::Update
+        || matches!(old_trust, Some(TrustDomainState::Current { .. }))
+        || root
+            .as_ref()
+            .is_some_and(|root| pending.as_ref() == Some(&root.fingerprint));
+    let (metadata, generated) = ensure_local_ca(&paths, local, reason, install)?;
     // Retire the unrestricted signing key even if the helper or browser fails.
     fs::remove_file_if_exists(&legacy_key)?;
-    // Updating an intentionally untrusted installation must not grant trust.
-    if reason == TrustReason::Update && !matches!(old_trust, Some(TrustDomainState::Current { .. }))
-    {
+    if !install {
         output.note("Refreshed local .test certificates without installing trust.")?;
     } else {
-        output.success(if rotate {
+        output.success(if matches!(reason, TrustReason::Command { rotate: true }) {
             "Rotated PV local CA"
         } else {
             "Prepared PV local CA"
@@ -103,16 +113,16 @@ pub(super) fn trust(context: &mut CommandContext<'_>, reason: TrustReason) -> Ex
         }
         install_trust(environment, &paths, output, &metadata, certificates)?;
     }
+    fs::remove_file_if_exists(&paths.pending_ca_trust())?;
     drop(lock);
 
-    // Setup reconciles after starting the daemon. An update with no resource
-    // downloads otherwise skips reconciliation entirely.
-    if reason != TrustReason::Setup && paths.daemon_socket().exists() {
-        let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
-        let completed = block_on(run_job(&paths, RECONCILE_KIND, SYSTEM_SCOPE, &mut progress));
-        drop(progress);
-        match completed {
-            Ok(_) => output.success("Reconciled local HTTPS certificates")?,
+    // Setup and update each have a foreground daemon job of their own.
+    if matches!(reason, TrustReason::Command { .. }) && paths.daemon_socket().exists() {
+        match run_system_job(&paths, RECONCILE_KIND, &mut context.err) {
+            Ok(job) => output.success(
+                Line::from("System reconciliation completed: ")
+                    .prose_with_quoted_values(&job.summary, Tone::Value),
+            )?,
             Err(DaemonError::Io(error)) if super::daemon_is_unavailable(&error) => {
                 context
                     .err
@@ -122,6 +132,24 @@ pub(super) fn trust(context: &mut CommandContext<'_>, reason: TrustReason) -> Ex
         }
     }
     Ok(())
+}
+
+// The new daemon can start reconciling as soon as the old CLI releases
+// jobs.lock for the update continuation. The app is already active by then.
+fn wait_for_migration_lock(paths: &PvPaths, stderr: &mut Output<'_>) -> ExecuteResult<JobsLock> {
+    let mut waiting = false;
+    loop {
+        match JobsLock::acquire(paths) {
+            Err(StateError::CoordinationLockHeld { .. }) => {
+                if !waiting {
+                    stderr.note("Waiting for the current PV job before updating local HTTPS.")?;
+                    waiting = true;
+                }
+                platform::clock::poll_blocking(JOBS_LOCK_RETRY_INTERVAL);
+            }
+            result => return Ok(result?),
+        }
+    }
 }
 
 fn install_trust(
@@ -141,12 +169,18 @@ fn install_trust(
         .into_iter()
         .filter(|entry| entry.trust != KeychainTrustResult::Deny);
     for stale in platform::installed_pv_ca_fingerprints(permitted) {
-        if stale != metadata.fingerprint {
-            environment.untrust_system_ca(&stale)?;
-            output.success(format!(
-                "Removed stale PV local CA trust from the {SYSTEM_STORE_LABEL}."
-            ))?;
+        if stale == metadata.fingerprint {
+            continue;
         }
+        #[cfg(target_os = "macos")]
+        if environment.has_custom_macos_ca_trust(&stale)? {
+            output.note("Kept custom trust settings for an older PV root. Run `pv ca:untrust` to clear them.")?;
+            continue;
+        }
+        environment.untrust_system_ca(&stale)?;
+        output.success(format!(
+            "Removed stale PV local CA trust from the {SYSTEM_STORE_LABEL}."
+        ))?;
     }
     let mut install = || -> ExecuteResult<()> {
         environment.trust_system_ca(&paths.ca_certificate())?;
@@ -209,6 +243,9 @@ pub(super) fn untrust(
         UntrustReason::Command => Some(acquire_jobs_lock(&paths)?),
         UntrustReason::Uninstall => None,
     };
+    // Explicit untrust cancels a pending trust transfer, even if the old
+    // root was already removed. The Gateway still needs the new chain.
+    fs::remove_file_if_exists(&paths.pending_ca_trust())?;
     let local_state = local_ca(&paths);
     let output = &mut context.out;
     let metadata = local_state.root_metadata(&paths);
@@ -217,7 +254,7 @@ pub(super) fn untrust(
     let fingerprint = metadata.as_ref().map(|root| root.fingerprint.as_str());
     #[cfg(target_os = "macos")]
     if certificates.is_err() {
-        remove_openssl_ca_if_needed(environment, &paths, fingerprint)?;
+        remove_openssl_ca_if_needed(environment, fingerprint)?;
     }
     let certificates = certificates?;
     if let Some(root) = &metadata {
@@ -235,7 +272,7 @@ pub(super) fn untrust(
     let fingerprints = platform::installed_pv_ca_fingerprints(certificates);
     if fingerprints.is_empty() {
         #[cfg(target_os = "macos")]
-        remove_openssl_ca_if_needed(environment, &paths, fingerprint)?;
+        remove_openssl_ca_if_needed(environment, fingerprint)?;
         output.note(if metadata.is_none() {
             format!("PV local CA files are absent; {SYSTEM_STORE_LABEL} trust is already absent.")
         } else if output.surface.decorated {
@@ -248,7 +285,7 @@ pub(super) fn untrust(
     if !fingerprints.is_empty()
         && let Some(fingerprint) = fingerprint
         && !fingerprints.iter().any(|value| value == fingerprint)
-        && environment.has_custom_macos_ca_trust(&paths.ca_certificate())?
+        && environment.has_custom_macos_ca_trust(fingerprint)?
     {
         environment.untrust_system_ca(fingerprint)?;
     }
@@ -280,23 +317,21 @@ pub(super) fn untrust(
 #[cfg(target_os = "macos")]
 fn remove_openssl_ca_if_needed(
     environment: &dyn Environment,
-    paths: &PvPaths,
     fingerprint: Option<&str>,
 ) -> platform::Result<()> {
     let openssl_ca_present = match environment.openssl_ca_directory() {
         Some(directory) => !platform::openssl_ca_fingerprints(directory)?.is_empty(),
         None => false,
     };
-    if openssl_ca_present
-        || (fingerprint.is_some()
-            && environment.has_custom_macos_ca_trust(&paths.ca_certificate())?)
-    {
-        return match fingerprint {
-            Some(fingerprint) => environment.untrust_system_ca(fingerprint),
-            None => environment.remove_openssl_ca(),
-        };
+    match fingerprint {
+        Some(fingerprint)
+            if openssl_ca_present || environment.has_custom_macos_ca_trust(fingerprint)? =>
+        {
+            environment.untrust_system_ca(fingerprint)
+        }
+        None if openssl_ca_present => environment.remove_openssl_ca(),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn local_ca(paths: &PvPaths) -> CaFileState {
@@ -306,14 +341,26 @@ pub(crate) fn local_ca(paths: &PvPaths) -> CaFileState {
 fn ensure_local_ca(
     paths: &PvPaths,
     local: CaFileState,
-    rotate: bool,
+    reason: TrustReason,
+    install: bool,
 ) -> ExecuteResult<(LocalCaMetadata, bool)> {
-    if !rotate && let CaFileState::Current(metadata) = local {
+    if !matches!(reason, TrustReason::Command { rotate: true })
+        && let CaFileState::Current(metadata) = local
+    {
         fs::secure_sensitive_file(&paths.ca_intermediate_key())?;
         return Ok((metadata, false));
     }
 
     let generated = platform::generate_local_ca()?;
+    // Publish intent before replacing any file. Only the CLI can complete
+    // trust installation. The daemon completes reconciliation under jobs.lock.
+    if reason == TrustReason::Update && install {
+        fs::write_sensitive_file(&paths.pending_ca_trust(), &generated.metadata.fingerprint)?;
+    }
+    fs::write_sensitive_file(
+        &paths.pending_ca_reconciliation(),
+        &generated.metadata.fingerprint,
+    )?;
     generated.write(paths)?;
     let ca = platform::LocalCa::read(paths)?;
     if ca.metadata != generated.metadata {
@@ -384,7 +431,7 @@ pub(crate) fn openssl_ca_drift(
         ));
     }
     let fingerprint = fingerprint?;
-    let custom = match environment.has_custom_macos_ca_trust(&paths.ca_certificate()) {
+    let custom = match environment.has_custom_macos_ca_trust(fingerprint) {
         Ok(custom) => custom,
         Err(error) => {
             return Some((

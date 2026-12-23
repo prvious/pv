@@ -159,13 +159,14 @@ pub(crate) fn check_rotated_ca_cleanup(
 ) -> anyhow::Result<()> {
     let current = pv_fake::seed_local_ca(paths)?;
     let old = platform::generate_local_ca()?;
-    let foreign = current.generate_project_certificate("foreign.test")?;
+    // A single signing certificate that parses as a CA but has a different subject.
+    let other_ca = current.intermediate_pem;
     let collision = seed_openssl_ca(directory, &paths.ca_certificate())?;
     let current_entry = collision.with_extension("1");
     let old_entry = collision.with_extension("3");
     let symlink = collision.with_extension("4");
     state::fs::rename(&collision, &current_entry)?;
-    state::fs::write_sensitive_file(&collision, &foreign.certificate_pem)?;
+    state::fs::write_sensitive_file(&collision, &other_ca)?;
     state::fs::write_sensitive_file(&old_entry, &old.certificate_pem)?;
     state::fs::symlink_file(&paths.ca_certificate(), &symlink)?;
 
@@ -173,10 +174,7 @@ pub(crate) fn check_rotated_ca_cleanup(
     assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
     assert!(!state::fs::path_entry_exists(&current_entry)?);
     assert!(!state::fs::path_entry_exists(&old_entry)?);
-    assert_eq!(
-        state::fs::read_to_string(&collision)?,
-        foreign.certificate_pem
-    );
+    assert_eq!(state::fs::read_to_string(&collision)?, other_ca);
     assert_eq!(state::fs::read_link(&symlink)?, paths.ca_certificate());
     Ok(())
 }

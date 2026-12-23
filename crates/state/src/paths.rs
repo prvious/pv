@@ -77,6 +77,8 @@ pv_layout! {
         ca_certificate => "ca.pem",
         ca_intermediate_certificate => "intermediate.pem",
         ca_intermediate_key => "intermediate-key.pem",
+        pending_ca_trust => "pending-trust",
+        pending_ca_reconciliation => "pending-reconciliation",
     }
     composer => "composer" {}
     resources => "resources" {}

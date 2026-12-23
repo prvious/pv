@@ -3,21 +3,20 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use daemon::{block_on, run_job};
 use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ManifestPolicy, ResourceName,
     TargetPlatform, TrackName, TrackSelector,
 };
 use state::{Database, PortOwner, PvPaths, ReleaseChannel, app_release};
 
+use super::{RECONCILE_KIND, pv_paths, run_system_job, with_resource_http_client};
 use super::{ca, daemon as daemon_command, dns, env};
-use super::{pv_paths, with_resource_http_client};
 use crate::args::{SetupArgs, UninstallArgs};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metadata_path};
 use crate::output::{CommandContext, Line, Mark, Output, Tone};
-use crate::progress::{DownloadProgressRenderer, step_spinner};
+use crate::progress::step_spinner;
 use crate::prompt;
 use crate::shell::{Shell, shell_quote};
 
@@ -106,9 +105,7 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
     run_required_step("daemon registration", context, &mut replay, |context| {
         daemon_command::start(context, daemon_command::StartReason::Setup)
     })?;
-    let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
-    let completed = block_on(run_job(&paths, "reconcile", "system", &mut progress));
-    drop(progress);
+    let completed = run_system_job(&paths, RECONCILE_KIND, &mut context.err);
     let php_default_after_install = if has_php_default {
         Ok(true)
     } else {

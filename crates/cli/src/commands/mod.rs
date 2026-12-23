@@ -3,8 +3,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ::daemon::{
-    DaemonError, HostIntegration, MonitorHooks, block_on, run_blocking, run_monitor_blocking,
-    run_monitor_gate, submit_job,
+    AcceptedJob, CompletedJob, DaemonError, HostIntegration, MonitorHooks, block_on, run_blocking,
+    run_monitor_blocking, run_monitor_gate, start_job,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
@@ -197,31 +197,17 @@ fn acquire_jobs_lock(paths: &PvPaths) -> ExecuteResult<state::JobsLock> {
     state::JobsLock::acquire(paths).map_err(coordination_lock_error)
 }
 
-/// Submits a reconciliation request for state a command has already committed.
-///
-/// The command releases `jobs.lock` before notifying the daemon, so a competing
-/// mutation can win the handoff and make the daemon reject this request. Retry
-/// that specific rejection until the request is admitted instead of losing the
-/// reconciliation for committed state. Warnings go to `stderr`.
-async fn submit_reconciliation(
+/// Another foreground mutation can take `jobs.lock` between committing state
+/// and notifying the daemon. Only retry admission, never a job that ran.
+async fn start_job_after_mutation(
     paths: &PvPaths,
+    kind: &str,
     scope: &str,
     stderr: &mut Output<'_>,
-) -> ExecuteResult<Option<String>> {
+) -> ::daemon::Result<AcceptedJob> {
     let mut deferred = false;
     loop {
-        let submitted = submit_job(paths, RECONCILE_KIND, scope).await;
-        match submitted {
-            Ok(job) => return Ok(Some(job)),
-            Err(DaemonError::Io(error)) if daemon_is_unavailable(&error) => {
-                if stderr.surface.decorated {
-                    let _ = stderr.warning("PV is not running. Start it with `pv setup`");
-                } else {
-                    let _ = stderr.warning(DAEMON_UNAVAILABLE_WARNING);
-                }
-
-                return Ok(None);
-            }
+        match start_job(paths, kind, scope).await {
             Err(DaemonError::DaemonRejected { message })
                 if message.contains(paths.jobs_lock().as_str()) =>
             {
@@ -231,8 +217,39 @@ async fn submit_reconciliation(
                 }
                 platform::clock::poll(JOBS_LOCK_RETRY_INTERVAL).await;
             }
-            Err(error) => return Err(error.into()),
+            result => return result,
         }
+    }
+}
+
+fn run_system_job(
+    paths: &PvPaths,
+    kind: &str,
+    stderr: &mut Output<'_>,
+) -> ::daemon::Result<CompletedJob> {
+    block_on(async {
+        let job = start_job_after_mutation(paths, kind, SYSTEM_SCOPE, stderr).await?;
+        job.wait(&mut DownloadProgressRenderer::with_output(stderr))
+            .await
+    })
+}
+
+async fn submit_reconciliation(
+    paths: &PvPaths,
+    scope: &str,
+    stderr: &mut Output<'_>,
+) -> ExecuteResult<Option<String>> {
+    match start_job_after_mutation(paths, RECONCILE_KIND, scope, stderr).await {
+        Ok(job) => Ok(Some(job.id)),
+        Err(DaemonError::Io(error)) if daemon_is_unavailable(&error) => {
+            if stderr.surface.decorated {
+                let _ = stderr.warning("PV is not running. Start it with `pv setup`");
+            } else {
+                let _ = stderr.warning(DAEMON_UNAVAILABLE_WARNING);
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

@@ -152,7 +152,7 @@ pv unlink acme.test
 - Run `pv ca:trust --rotate` to replace the CA and signing key immediately, for example if you think the key was exposed.
 - Run `pv ca:untrust` to remove trust and keep the local files.
 
-PV replaces older unrestricted CAs during setup or an update. It also renews the CA when you run `pv setup`, `pv update` or `pv ca:trust` within 30 days of expiry. An update leaves PV untrusted if you previously removed trust.
+PV replaces older unrestricted CAs during setup or an update. It also renews the CA when you run `pv setup`, `pv update` or `pv ca:trust` within 30 days of expiry. If an update stops partway through, run `pv update` again to finish with the same replacement CA. An update leaves PV untrusted if you previously removed trust.
 
 After a rotation, PV refreshes the Gateway and Project certificates when the daemon reconciles. Their paths stay the same. If you manually imported the old root into a separate trust store, remove it and import the new `ca.pem`. Restart any app that loads certificates only at startup.
 
