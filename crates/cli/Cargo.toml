@@ -42,4 +42,5 @@ platform = { path = "../platform", features = ["test-support"] }
 pv-fake = { path = "../pv-fake" }
 resources = { path = "../resources", features = ["test-support"] }
 state = { path = "../state", features = ["test-support"] }
+time = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

@@ -29,8 +29,10 @@ expression: "(before, after)"
                 "018:remove_gateway_ports",
                 "019:project_proxy_port",
                 "020:release_channel",
+                "021:cleanup_schedule",
             ],
             tables: [
+                "cleanup_delay",
                 "global_php_default_track",
                 "hook_approvals",
                 "job_diagnostic_outcomes",

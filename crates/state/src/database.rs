@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use self::ManagedResourceDesiredState::{Installed, Removed};
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
-use crate::{PvPaths, Result, StateError, fs, migrations, timestamp};
+use crate::{
+    CleanupDelay, CleanupReason, PendingCleanupRecord, PvPaths, Result, StateError,
+    format_timestamp, fs, migrations, parse_timestamp, timestamp,
+};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const RECENT_JOB_LIMIT: i64 = 100;
@@ -397,19 +400,6 @@ pub struct DiscoveredWorktree {
     pub source_project_id: String,
     pub worktree_id: String,
     first_reconciliation_pending: bool,
-}
-
-/// An allocation object of a removed worktree Project that PV still has to delete.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct PendingCleanupRecord {
-    #[serde(rename = "resource")]
-    pub resource_name: String,
-    pub track: String,
-    #[serde(rename = "name")]
-    pub generated_name: String,
-    /// Why the last attempt didn't delete it, if one failed.
-    #[serde(rename = "error")]
-    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1173,17 +1163,26 @@ impl Database {
                     resource_name,
                     track,
                     generated_name,
+                    allocation_name,
                     project_slug,
+                    project_path,
+                    reason,
                     created_at
                 )
-                SELECT resource_name, track, generated_name, ?2, ?3
+                SELECT resource_name, track, generated_name, allocation_name, ?2, ?3, ?4, ?5
                 FROM resource_allocations
                 WHERE project_id = ?1
-                UNION
-                SELECT resource_name, track, generated_name, ?2, ?3
+                UNION ALL
+                SELECT resource_name, track, generated_name, NULL, ?2, ?3, ?4, ?5
                 FROM retired_resource_allocations
                 WHERE project_id = ?1",
-                params![project_id, project.slug, timestamp()?],
+                params![
+                    project_id,
+                    project.slug,
+                    project.path.as_str(),
+                    CleanupReason::WorktreeRemoved.as_str(),
+                    timestamp()?,
+                ],
             )?;
         } else if let Some(worktree) = project.worktree {
             // Manual unlink keeps the data and opts the worktree out of discovery.
@@ -1351,10 +1350,10 @@ impl Database {
         Ok(())
     }
 
-    /// Allocation objects of removed worktree Projects that PV still has to delete.
+    /// Allocation objects no linked Project owns that PV still has to delete, due or not.
     pub fn pending_cleanups(&self) -> Result<Vec<PendingCleanupRecord>> {
         self.query_all(
-            "SELECT resource_name, track, generated_name, last_error
+            "SELECT resource_name, track, generated_name, reason, created_at, requested, last_error
             FROM pending_cleanups
             ORDER BY resource_name, track, generated_name",
             |row| {
@@ -1362,10 +1361,72 @@ impl Database {
                     resource_name: row.get(0)?,
                     track: row.get(1)?,
                     generated_name: row.get(2)?,
-                    last_error: row.get(3)?,
+                    // The table allows only the two reasons.
+                    reason: if row.get::<_, String>(3)? == CleanupReason::Unlinked.as_str() {
+                        CleanupReason::Unlinked
+                    } else {
+                        CleanupReason::WorktreeRemoved
+                    },
+                    queued_at: parse_timestamp(&row.get::<_, String>(4)?)?,
+                    requested: row.get(5)?,
+                    last_error: row.get(6)?,
                 })
             },
         )
+    }
+
+    pub fn cleanup_delay(&self) -> Result<CleanupDelay> {
+        let minutes: Option<Option<u32>> = self
+            .connection
+            .query_row(
+                "SELECT minutes FROM cleanup_delay WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match minutes {
+            None => CleanupDelay::default(),
+            Some(None) => CleanupDelay::Never,
+            Some(Some(minutes)) => CleanupDelay::Minutes(minutes),
+        })
+    }
+
+    pub fn record_cleanup_delay(&mut self, delay: CleanupDelay) -> Result<()> {
+        let minutes = match delay {
+            CleanupDelay::Minutes(minutes) => Some(minutes),
+            CleanupDelay::Never => None,
+        };
+        self.connection.execute(
+            "INSERT INTO cleanup_delay (id, minutes) VALUES (1, ?1)
+            ON CONFLICT(id) DO UPDATE SET minutes = excluded.minutes",
+            [minutes],
+        )?;
+        Ok(())
+    }
+
+    /// Makes everything on the cleanup list due now, and returns how many objects that is.
+    pub fn request_cleanups(&mut self) -> Result<usize> {
+        Ok(self
+            .connection
+            .execute("UPDATE pending_cleanups SET requested = 1", [])?)
+    }
+
+    /// Claims a listed object right before PV deletes it. From then on nothing may hand the object
+    /// back to a Project, even if the deletion fails partway. Returns false when the entry is gone
+    /// or was queued again since it was read, and then PV must not delete the object.
+    pub fn begin_cleanup(&mut self, cleanup: &PendingCleanupRecord) -> Result<bool> {
+        let claimed = self.connection.execute(
+            "UPDATE pending_cleanups
+            SET started = 1
+            WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3 AND created_at = ?4",
+            params![
+                cleanup.resource_name,
+                cleanup.track,
+                cleanup.generated_name,
+                format_timestamp(cleanup.queued_at)?,
+            ],
+        )?;
+        Ok(claimed != 0)
     }
 
     /// Forgets cleanups whose names a linked Project owns again, on its current track or as a

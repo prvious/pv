@@ -7,6 +7,9 @@ expression: after_progress
         resource_name: "mysql",
         track: "8.0",
         generated_name: "acme_feat_app",
+        reason: WorktreeRemoved,
+        queued_at: <timestamp>,
+        requested: false,
         last_error: Some(
             "mysql 8.0 isn't installed",
         ),
@@ -15,6 +18,9 @@ expression: after_progress
         resource_name: "redis",
         track: "8.8",
         generated_name: "acme-feat.cache.",
+        reason: WorktreeRemoved,
+        queued_at: <timestamp>,
+        requested: false,
         last_error: None,
     },
 ]

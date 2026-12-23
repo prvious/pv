@@ -687,6 +687,8 @@ fn ca_status(state: &CaFileState, trust: &TrustDomainState) -> (&'static str, Ma
 #[cfg(test)]
 mod tests {
     use insta::assert_snapshot;
+    use state::CleanupReason;
+    use time::OffsetDateTime;
 
     use super::*;
     use crate::output::Surface;
@@ -736,6 +738,9 @@ mod tests {
                     resource_name: "mysql".to_string(),
                     track: "8.0".to_string(),
                     generated_name: "acme_feat_app".to_string(),
+                    reason: CleanupReason::WorktreeRemoved,
+                    queued_at: OffsetDateTime::UNIX_EPOCH,
+                    requested: false,
                     last_error: Some(
                         "`mysql` track `8.0` isn't installed, so PV can't delete this object; \
                          reinstall the track, or uninstall it with --prune to delete its data"
@@ -746,6 +751,9 @@ mod tests {
                     resource_name: "redis".to_string(),
                     track: "8.8".to_string(),
                     generated_name: "acme-feat.cache.".to_string(),
+                    reason: CleanupReason::WorktreeRemoved,
+                    queued_at: OffsetDateTime::UNIX_EPOCH,
+                    requested: false,
                     last_error: None,
                 },
             ],
