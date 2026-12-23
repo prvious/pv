@@ -24,6 +24,17 @@ const USER_ONLY_DIR_MODE: u32 = 0o700;
 const SENSITIVE_FILE_MODE: u32 = 0o600;
 const EXECUTABLE_FILE_MODE: u32 = 0o700;
 
+/// The dump snapshot, private client login and diagnostics share one
+/// directory. JobsLock excludes other imports and allocation reconciliation.
+pub const MYSQL_IMPORT_DIR: &str = "mysql-import";
+
+/// Remove files left by an import that exited without running its destructors.
+/// The caller must hold the jobs lock.
+pub fn remove_interrupted_mysql_import(paths: &PvPaths) -> Result<()> {
+    remove_dir_all_if_exists(&paths.run().join(MYSQL_IMPORT_DIR))?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LayoutInspection {
     pub name: &'static str,

@@ -41,6 +41,8 @@ fn generated_multi_database_dump_is_fully_checked_before_rewrite()
     assert!(output.contains("USE `project_analytics`"));
     assert!(!output.contains("CREATE DATABASE `admin`"));
     assert!(!output.contains("CREATE DEFINER=`root`@`localhost`"));
+    assert!(output.contains("DEFINER=CURRENT_USER"));
+    assert!(plan.creates_function_or_trigger);
     assert!(!output.contains("`dynamic_probe`"));
     assert_eq!(
         output.lines().count(),
@@ -329,6 +331,7 @@ DELIMITER ;\n";
         None,
     )?;
     assert!(plan.skipped_replication);
+    assert!(plan.creates_function_or_trigger);
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let contains = |needle: &[u8]| output.windows(needle.len()).any(|window| window == needle);
@@ -336,6 +339,7 @@ DELIMITER ;\n";
     assert!(contains(b"_binary '\xff\xfe\\''"));
     assert!(contains(b"_binary '\xc3'"));
     assert!(contains(b"INTO count FROM project_admin.t"));
+    assert!(contains(b"/*!50017 DEFINER=CURRENT_USER*/"));
     assert!(!contains(b"NOTE_VERBOSITY"));
     assert!(!contains(b"GTID_PURGED") && !contains(b"CHANGE MASTER"));
     // Outside a string or comment, a raw byte could be SQL.
@@ -378,7 +382,9 @@ fn object_drops_are_rewritten_to_their_mapped_database() -> Result<(), Box<dyn s
     }
     // A skipped replacement must leave its old definition alone. Other
     // routine kinds and explicit drops after the definition are independent.
-    let source = "USE admin; DROP PROCEDURE IF EXISTS admin.Total;
+    let source = "USE admin; DROP VIEW IF EXISTS summary, admin.totals;
+DROP EVENT IF EXISTS admin.rollup;
+DROP PROCEDURE IF EXISTS admin.Total;
 DROP FUNCTION IF EXISTS total;
 DROP FUNCTION IF EXISTS admin.Total;
 CREATE FUNCTION TOTAL() RETURNS VARCHAR(64) READS SQL DATA RETURN DATABASE();
@@ -387,6 +393,21 @@ DROP FUNCTION IF EXISTS archive.total;
 CREATE FUNCTION archive.total() RETURNS VARCHAR(64) READS SQL DATA RETURN DATABASE();";
     let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
     assert_eq!(plan.skipped_routines.len(), 2);
+    let mut drops = plan.dropped_objects;
+    drops.sort_by_key(|drop| drop.offset);
+    assert_eq!(
+        drops
+            .iter()
+            .map(|drop| (drop.kind, drop.target.as_str(), drop.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("VIEW", "project_admin", "summary"),
+            ("VIEW", "project_admin", "totals"),
+            ("EVENT", "project_admin", "rollup"),
+            ("PROCEDURE", "project_admin", "Total"),
+            ("FUNCTION", "project_admin", "total"),
+        ]
+    );
     let mut output = Vec::new();
     write_transformed(source.as_bytes(), &mut output, plan.edits)?;
     assert_eq!(
@@ -394,7 +415,7 @@ CREATE FUNCTION archive.total() RETURNS VARCHAR(64) READS SQL DATA RETURN DATABA
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" "),
-        "USE project_admin; DROP PROCEDURE IF EXISTS project_admin.Total; DROP FUNCTION IF EXISTS project_admin.total;"
+        "USE project_admin; DROP VIEW IF EXISTS summary, project_admin.totals; DROP EVENT IF EXISTS project_admin.rollup; DROP PROCEDURE IF EXISTS project_admin.Total; DROP FUNCTION IF EXISTS project_admin.total;"
     );
     Ok(())
 }
@@ -440,7 +461,7 @@ fn explicit_table_collations_are_reported_before_replay() -> Result<(), Box<dyn 
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
     assert_eq!(
-        plan.table_collations,
+        plan.required_collations,
         BTreeMap::from([
             ("utf8mb4_bin".to_owned(), 10),
             ("utf8mb4_uca1400_ai_ci".to_owned(), 10),
@@ -450,10 +471,74 @@ fn explicit_table_collations_are_reported_before_replay() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn exported_return_collations_are_reported_before_replay() -> Result<(), Box<dyn std::error::Error>>
+{
+    // MySQL exports a return collation that is not its character set's default.
+    // The comma UPDATE is respelled for analysis, which moves later offsets.
+    let label = "CREATE DEFINER=`root`@`localhost` FUNCTION `label`(`returns` DECIMAL(10,2)) RETURNS varchar(64) CHARSET utf8mb4 COLLATE utf8mb4_Unicode_ci
+    READS SQL DATA
+BEGIN DECLARE result TEXT; SELECT name INTO result FROM `admin`.users WHERE id = `returns`; RETURN result; END";
+    let state = "CREATE DEFINER=`root`@`localhost` FUNCTION `state`() RETURNS enum('on','off)') CHARACTER SET latin1 COLLATE latin1_bin
+    MODIFIES SQL DATA
+BEGIN UPDATE `admin`.a, `admin`.b SET a.n = 1; RETURN 'on'; END";
+    let source = format!("USE `admin`;\nDELIMITER ;;\n{label} ;;{state} ;;\nDELIMITER ;\n");
+    let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
+    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
+    assert_eq!(plan.skipped_routines, []);
+    let offset = |statement| source.find(statement).map(|offset| offset as u64);
+    assert_eq!(
+        plan.required_collations,
+        BTreeMap::from([
+            (
+                "latin1_bin".to_owned(),
+                offset(state).ok_or("missing state")?
+            ),
+            (
+                "utf8mb4_unicode_ci".to_owned(),
+                offset(label).ok_or("missing label")?
+            ),
+        ])
+    );
+    let mut output = Vec::new();
+    write_transformed(source.as_bytes(), &mut output, plan.edits)?;
+    assert_eq!(
+        String::from_utf8(output)?,
+        source
+            .replace("`admin`", "`project_admin`")
+            .replace("`root`@`localhost`", "CURRENT_USER")
+    );
+    Ok(())
+}
+
+#[test]
+fn other_routine_collations_are_still_skipped() -> Result<(), Box<dyn std::error::Error>> {
+    let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
+    for routine in [
+        // MySQL refuses a collation without its character set.
+        "FUNCTION f() RETURNS char(9) COLLATE utf8mb4_bin DETERMINISTIC RETURN 'a'",
+        "FUNCTION f() RETURNS int CHARSET utf8mb4 COLLATE utf8mb4_bin DETERMINISTIC RETURN 1",
+        "FUNCTION f() RETURNS text CHARSET utf8mb4 COLLATE utf8mb4_bin COLLATE utf8mb4_bin DETERMINISTIC RETURN 'a'",
+        "FUNCTION f() RETURNS text CHARSET utf8mb4 COLLATE utf8mb4_bin.other DETERMINISTIC RETURN 'a'",
+        "FUNCTION f(a text CHARSET utf8mb4 COLLATE utf8mb4_bin) RETURNS int DETERMINISTIC RETURN 1",
+        "FUNCTION f() RETURNS int DETERMINISTIC BEGIN DECLARE a text CHARSET utf8mb4 COLLATE utf8mb4_bin; RETURN 1; END",
+        // An accepted header does not vouch for the body.
+        "FUNCTION f() RETURNS text CHARSET utf8mb4 COLLATE utf8mb4_bin READS SQL DATA RETURN LOAD_FILE('/etc/passwd')",
+        "FUNCTION f() RETURNS text CHARSET utf8mb4 COLLATE utf8mb4_bin BEGIN PREPARE s FROM @sql; RETURN 'a'; END",
+    ] {
+        let source = format!("USE admin;\nDELIMITER ;;\nCREATE {routine} ;;\n");
+        let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
+        assert_eq!(plan.skipped_routines.len(), 1, "{routine}");
+        // A routine left out of the import needs no collation.
+        assert_eq!(plan.required_collations, BTreeMap::new(), "{routine}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_multiline_definer_keeps_the_following_statement_on_its_line()
 -> Result<(), Box<dyn std::error::Error>> {
     let source = format!(
-        "USE admin; CREATE DEFINER{}=app@localhost VIEW v AS SELECT 1 AS n;\nINSERT INTO t VALUES (1);",
+        "USE admin; CREATE DEFINER{}=app@localhost SQL SECURITY INVOKER VIEW v AS SELECT 1 AS n;\nINSERT INTO t VALUES (1);",
         " \n".repeat(5000)
     );
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
@@ -462,6 +547,9 @@ fn a_multiline_definer_keeps_the_following_statement_on_its_line()
     write_transformed(source.as_bytes(), &mut output, plan.edits)?;
     let output = String::from_utf8(output)?;
     assert_eq!(output.lines().count(), source.lines().count());
+    assert!(output.starts_with("USE project_admin; CREATE DEFINER=CURRENT_USER\n"));
+    assert!(output.contains("SQL SECURITY INVOKER VIEW v"));
+    assert!(!plan.creates_function_or_trigger);
     assert_eq!(output.lines().last(), Some("INSERT INTO t VALUES (1);"));
     Ok(())
 }

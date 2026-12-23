@@ -1,12 +1,8 @@
 use std::ops::Range;
 
-use squonk::ast::Resolver;
-use squonk::ast::{RoutineObjectKind, Statement};
-use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
-use squonk::tokenizer::{Token, TokenKind};
 use thiserror::Error;
 
-const MAX_ROUTINE_BYTES: usize = 8 * 1024 * 1024;
+use crate::stored_routine::{MAX_ROUTINE_BYTES, Tokens, analyze_stored_routine, with_semicolon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutineAction {
@@ -53,8 +49,6 @@ pub enum RoutineError {
     InvalidName,
     #[error("routine frame contains an unsupported body boundary or trailing SQL")]
     InvalidBoundary,
-    #[error("could not parse routine drop: {message}")]
-    UnsupportedDrop { message: String },
 }
 
 /// Identify a routine in one framed statement without authorizing its body.
@@ -68,325 +62,124 @@ pub fn routine_reference(
     if source.len() > MAX_ROUTINE_BYTES {
         return Err(RoutineError::TooLarge);
     }
-    if delimiter.is_empty() {
-        return Err(RoutineError::MissingDelimiter);
-    }
-    let Some(prefix) = source.as_bytes().strip_suffix(delimiter) else {
-        return Err(RoutineError::MissingDelimiter);
-    };
-    let Some(prefix) = source.get(..prefix.len()) else {
-        return Err(RoutineError::MissingDelimiter);
-    };
-    let mut analysis = String::with_capacity(source.len());
-    analysis.push_str(prefix);
-    analysis.push(';');
-    let tokens = tokenize_with_builtin(&analysis, BuiltinDialect::MySql).map_err(|error| {
-        RoutineError::Lexical {
-            message: error.to_string(),
-        }
+    let sql = with_semicolon(source, delimiter).ok_or(RoutineError::MissingDelimiter)?;
+    let tokens = Tokens::new(&sql).map_err(|error| RoutineError::Lexical {
+        message: error.to_string(),
     })?;
-    let Some(first) = tokens.first() else {
-        return Ok(None);
-    };
-    if token_is(&analysis, *first, "CREATE") {
-        return create_reference(source, &analysis, &tokens);
-    }
-    if !token_is(&analysis, *first, "DROP") {
-        return Ok(None);
-    }
-    let Some(second) = tokens.get(1) else {
-        return Err(RoutineError::InvalidName);
-    };
-    if !token_is(&analysis, *second, "PROCEDURE") && !token_is(&analysis, *second, "FUNCTION") {
-        return Ok(None);
-    }
-    drop_reference(source, &analysis)
-}
-
-fn create_reference(
-    source: &str,
-    analysis: &str,
-    tokens: &[Token],
-) -> Result<Option<RoutineReference>, RoutineError> {
-    let Some(second) = tokens.get(1) else {
-        return Err(RoutineError::InvalidName);
-    };
-    let kind_index = if token_is(analysis, *second, "DEFINER") {
-        let Some(equals) = tokens.get(2) else {
-            return Err(RoutineError::InvalidName);
-        };
-        if token_text(analysis, *equals) != Some("=") {
-            return Err(RoutineError::InvalidName);
-        }
-        let Some(user) = tokens.get(3) else {
-            return Err(RoutineError::InvalidName);
-        };
-        let mut next = 4;
-        if token_is(analysis, *user, "CURRENT_USER")
-            && tokens
-                .get(next)
-                .is_some_and(|token| token_text(analysis, *token) == Some("("))
-        {
-            if !tokens
-                .get(next + 1)
-                .is_some_and(|token| token_text(analysis, *token) == Some(")"))
-            {
-                return Err(RoutineError::InvalidName);
-            }
-            next += 2;
-        } else if let Some(host) = tokens
-            .get(next)
-            .and_then(|token| token_text(analysis, *token))
-            && host.starts_with('@')
-        {
-            if host == "@" {
-                if tokens.get(next + 1).is_none() {
-                    return Err(RoutineError::InvalidName);
-                }
-                next += 2;
-            } else {
-                next += 1;
-            }
-        }
-        next
+    let (action, exists): (_, &[&str]) = if tokens.is(0, "CREATE") {
+        (RoutineAction::Create, &["IF", "NOT", "EXISTS"])
+    } else if tokens.is(0, "DROP") {
+        (RoutineAction::Drop, &["IF", "EXISTS"])
     } else {
-        1
-    };
-    let Some(kind_token) = tokens.get(kind_index) else {
         return Ok(None);
     };
-    let kind = if token_is(analysis, *kind_token, "PROCEDURE") {
+    let mut next = 1;
+    if action == RoutineAction::Create && tokens.is(next, "DEFINER") {
+        next = after_definer(&tokens, next)?;
+    }
+    let kind = if tokens.is(next, "PROCEDURE") {
         RoutineKind::Procedure
-    } else if token_is(analysis, *kind_token, "FUNCTION") {
+    } else if tokens.is(next, "FUNCTION") {
         RoutineKind::Function
     } else {
         return Ok(None);
     };
-    let name_index = if tokens
-        .get(kind_index + 1)
-        .is_some_and(|token| token_is(analysis, *token, "IF"))
-    {
-        if !tokens
-            .get(kind_index + 2)
-            .is_some_and(|token| token_is(analysis, *token, "NOT"))
-            || !tokens
-                .get(kind_index + 3)
-                .is_some_and(|token| token_is(analysis, *token, "EXISTS"))
-        {
-            return Err(RoutineError::InvalidName);
+    next += 1;
+    if tokens.is(next, "IF") {
+        for word in exists {
+            if !tokens.is(next, word) {
+                return Err(RoutineError::InvalidName);
+            }
+            next += 1;
         }
-        kind_index + 4
-    } else {
-        kind_index + 1
-    };
-    let Some(first_name) = tokens.get(name_index) else {
-        return Err(RoutineError::InvalidName);
-    };
-    let (database, name_token) = if tokens
-        .get(name_index + 1)
-        .and_then(|token| token_text(analysis, *token))
-        == Some(".")
-    {
-        let database = identifier(source, *first_name).ok_or(RoutineError::InvalidName)?;
-        let name = tokens
-            .get(name_index + 2)
-            .ok_or(RoutineError::InvalidName)?;
-        (Some(database), *name)
-    } else {
-        (None, *first_name)
-    };
-    let after_name = if database.is_some() {
-        name_index + 3
-    } else {
-        name_index + 1
-    };
-    if !tokens
-        .get(after_name)
-        .is_some_and(|token| token_text(analysis, *token) == Some("("))
-    {
-        return Err(RoutineError::InvalidName);
     }
-    validate_create_boundary(analysis, tokens, after_name)?;
-    let name = identifier(source, name_token).ok_or(RoutineError::InvalidName)?;
-    let span = name_token.span.start() as usize..name_token.span.end() as usize;
+    let mut database = None;
+    if tokens.is(next + 1, ".") {
+        database = Some(tokens.identifier(next).ok_or(RoutineError::InvalidName)?);
+        next += 2;
+    }
+    let name = tokens.identifier(next).ok_or(RoutineError::InvalidName)?;
+    let name_span = tokens.span(next);
+    next += 1;
+    match action {
+        RoutineAction::Create if tokens.is(next, "(") => {
+            // An accepted analysis is exactly one routine.
+            if analyze_stored_routine(source, delimiter).is_err() && !ends_with_body(&tokens, next)
+            {
+                return Err(RoutineError::InvalidBoundary);
+            }
+        }
+        RoutineAction::Drop if only_semicolons(&tokens, next) => {}
+        _ => return Err(RoutineError::InvalidName),
+    }
     Ok(Some(RoutineReference {
-        action: RoutineAction::Create,
+        action,
         kind,
         database,
         name,
-        name_span: span,
+        name_span,
     }))
 }
 
-fn validate_create_boundary(
-    analysis: &str,
-    tokens: &[Token],
-    after_name: usize,
-) -> Result<(), RoutineError> {
-    if let Ok(parsed) = squonk::parse_with(analysis, squonk::ParseConfig::new(MySql))
-        && matches!(
-            parsed.statements(),
-            [Statement::CreateFunction { .. } | Statement::CreateProcedure { .. }]
-        )
-    {
-        return Ok(());
+/// The position after `DEFINER = account`. The tokenizer reads `@host` as one
+/// token or two.
+fn after_definer(tokens: &Tokens<'_>, definer: usize) -> Result<usize, RoutineError> {
+    let account = definer + 2;
+    if !tokens.is(definer + 1, "=") {
+        return Err(RoutineError::InvalidName);
     }
-    let Some(begin) = tokens
-        .iter()
-        .enumerate()
-        .skip(after_name + 1)
-        .find_map(|(index, token)| token_is(analysis, *token, "BEGIN").then_some(index))
-    else {
-        return if tokens
-            .iter()
-            .enumerate()
-            .filter(|(_, token)| token_text(analysis, **token) == Some(";"))
-            .map(|(index, _)| index)
-            .eq([tokens.len().saturating_sub(1)])
-        {
-            Ok(())
+    if tokens.is(account, "CURRENT_USER") && tokens.is(account + 1, "(") {
+        return if tokens.is(account + 2, ")") {
+            Ok(account + 3)
         } else {
-            Err(RoutineError::InvalidBoundary)
+            Err(RoutineError::InvalidName)
         };
-    };
-    if tokens[after_name + 1..begin]
-        .iter()
-        .any(|token| token_text(analysis, *token) == Some(";"))
-    {
-        return Err(RoutineError::InvalidBoundary);
     }
-    let opening_label = begin
-        .checked_sub(2)
-        .filter(|_| {
-            tokens
-                .get(begin - 1)
-                .and_then(|token| token_text(analysis, *token))
-                == Some(":")
-        })
-        .and_then(|index| tokens.get(index))
-        .and_then(|token| identifier(analysis, *token));
+    Ok(match tokens.text(account + 1) {
+        "@" => account + 3,
+        host if host.starts_with('@') => account + 2,
+        _ => account + 1,
+    })
+}
+
+/// Whether a routine the parser cannot read is the only statement in its
+/// frame. Omitting the frame must not silently drop SQL that follows it.
+fn ends_with_body(tokens: &Tokens<'_>, parameters: usize) -> bool {
+    let Some(begin) =
+        (parameters..tokens.len()).find(|index| tokens.is_any(*index, &["BEGIN", ";"]))
+    else {
+        return false;
+    };
+    if tokens.is(begin, ";") {
+        return only_semicolons(tokens, begin);
+    }
+    // `BEGIN` and `CASE` nest, and each closes with its own `END`.
     let mut depth = 0_usize;
-    let mut case_depth = 0_usize;
-    for (index, token) in tokens.iter().enumerate().skip(begin) {
-        if token_is(analysis, *token, "BEGIN") {
+    for index in begin..tokens.len() {
+        if tokens.is(index, "BEGIN") || (tokens.is(index, "CASE") && !tokens.is(index - 1, "END")) {
             depth += 1;
-        } else if token_is(analysis, *token, "CASE")
-            && !index
-                .checked_sub(1)
-                .and_then(|previous| tokens.get(previous))
-                .is_some_and(|previous| token_is(analysis, *previous, "END"))
+        } else if tokens.is(index, "END")
+            && !tokens.is_any(index + 1, &["IF", "LOOP", "WHILE", "REPEAT"])
         {
-            case_depth += 1;
-        } else if token_is(analysis, *token, "END") {
-            let next_keyword = tokens.get(index + 1);
-            if next_keyword.is_some_and(|next| token_is(analysis, *next, "CASE")) {
-                let Some(next_depth) = case_depth.checked_sub(1) else {
-                    return Err(RoutineError::InvalidBoundary);
-                };
-                case_depth = next_depth;
-                continue;
-            }
-            if next_keyword.is_some_and(|next| {
-                ["IF", "LOOP", "WHILE", "REPEAT"]
-                    .iter()
-                    .any(|keyword| token_is(analysis, *next, keyword))
-            }) {
-                continue;
-            }
-            if case_depth > 0 {
-                case_depth -= 1;
-                continue;
-            }
-            let Some(next_depth) = depth.checked_sub(1) else {
-                return Err(RoutineError::InvalidBoundary);
-            };
-            depth = next_depth;
+            depth -= 1;
             if depth == 0 {
-                let valid_tail = match tokens.get(index + 1..) {
-                    Some([semicolon]) => token_text(analysis, *semicolon) == Some(";"),
-                    Some([label, semicolon]) => {
-                        token_text(analysis, *semicolon) == Some(";")
-                            && opening_label.as_deref().is_some_and(|opening| {
-                                identifier(analysis, *label)
-                                    .as_deref()
-                                    .is_some_and(|closing| opening.eq_ignore_ascii_case(closing))
-                            })
-                    }
-                    _ => false,
+                let labels = tokens
+                    .identifier(begin - 2)
+                    .filter(|_| tokens.is(begin - 1, ":"))
+                    .zip(tokens.identifier(index + 1));
+                let end = match labels {
+                    Some((opening, closing)) if opening.eq_ignore_ascii_case(&closing) => index + 2,
+                    _ => index + 1,
                 };
-                return if valid_tail {
-                    Ok(())
-                } else {
-                    Err(RoutineError::InvalidBoundary)
-                };
+                return only_semicolons(tokens, end);
             }
         }
     }
-    Err(RoutineError::InvalidBoundary)
+    false
 }
 
-fn drop_reference(source: &str, analysis: &str) -> Result<Option<RoutineReference>, RoutineError> {
-    let parsed =
-        squonk::parse_with(analysis, squonk::ParseConfig::new(MySql)).map_err(|error| {
-            RoutineError::UnsupportedDrop {
-                message: error.to_string(),
-            }
-        })?;
-    let [Statement::DropRoutine { kind, routines, .. }] = parsed.statements() else {
-        return Err(RoutineError::InvalidName);
-    };
-    let [routine] = routines.as_slice() else {
-        return Err(RoutineError::InvalidName);
-    };
-    let kind = match kind {
-        RoutineObjectKind::Function => RoutineKind::Function,
-        RoutineObjectKind::Procedure => RoutineKind::Procedure,
-        RoutineObjectKind::Routine => return Err(RoutineError::InvalidName),
-    };
-    let (database, name_identifier) = match routine.name.0.as_slice() {
-        [name] => (None, name),
-        [database, name] => {
-            let database_name = parsed
-                .resolver()
-                .try_resolve(database.sym)
-                .ok_or(RoutineError::InvalidName)?;
-            (Some(database_name.to_owned()), name)
-        }
-        _ => return Err(RoutineError::InvalidName),
-    };
-    let name = parsed
-        .resolver()
-        .try_resolve(name_identifier.sym)
-        .ok_or(RoutineError::InvalidName)?;
-    let span = name_identifier.meta.span.start() as usize..name_identifier.meta.span.end() as usize;
-    if source.get(span.clone()).is_none() {
-        return Err(RoutineError::InvalidName);
-    }
-    Ok(Some(RoutineReference {
-        action: RoutineAction::Drop,
-        kind,
-        database,
-        name: name.to_owned(),
-        name_span: span,
-    }))
-}
-
-fn identifier(source: &str, token: Token) -> Option<String> {
-    let raw = token_text(source, token)?;
-    match token.kind {
-        TokenKind::QuotedIdent if raw.starts_with('`') && raw.ends_with('`') => {
-            Some(raw[1..raw.len() - 1].replace("``", "`"))
-        }
-        TokenKind::Word | TokenKind::Keyword(_) => Some(raw.to_owned()),
-        _ => None,
-    }
-}
-
-fn token_text(source: &str, token: Token) -> Option<&str> {
-    source.get(token.span.start() as usize..token.span.end() as usize)
-}
-
-fn token_is(source: &str, token: Token, expected: &str) -> bool {
-    matches!(token.kind, TokenKind::Word | TokenKind::Keyword(_))
-        && token_text(source, token).is_some_and(|text| text.eq_ignore_ascii_case(expected))
+/// Whether nothing but a statement's end follows. A script can write its own
+/// `;` before a custom delimiter, which adds an empty statement.
+fn only_semicolons(tokens: &Tokens<'_>, start: usize) -> bool {
+    (start..tokens.len()).all(|index| tokens.is(index, ";"))
 }

@@ -25,7 +25,7 @@ pub use policy::{
     validate_stored_routine_effects_for_targets,
 };
 pub use preflight::{
-    BrokenCaller, DEFINER_USER, ImportPlan, PreflightError, SkippedRoutine, is_system_database,
+    BrokenCaller, ImportPlan, PreflightError, SkippedRoutine, StoredObjectDrop, is_system_database,
     preflight_dump,
 };
 pub use reader::{Frame, ReaderError, scan, scan_with};

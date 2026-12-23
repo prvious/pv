@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST, RuntimeCatalog,
     mysql::{TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
-    sql::{DatabaseAction, SqlAdmin, SqlEndpoint, SqlEngine, sql_env},
+    sql::{DatabaseAction, SqlAdmin, SqlEndpoint, SqlEngine, load_time_zones, sql_env},
     tests::runtime_settings,
 };
 use crate::{
@@ -191,8 +191,14 @@ impl SqlAdmin for Arc<RecordingMysqlAdmin> {
         Ok(())
     }
 
-    async fn ensure_time_zones(&self, _port: u16, artifact_path: &Utf8Path) -> crate::Result<()> {
-        self.0.lock().await.ensure_time_zones(artifact_path).await
+    async fn prepare_allocations(
+        &self,
+        paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+        _port: u16,
+    ) -> crate::Result<()> {
+        load_time_zones(&mut *self.0.lock().await, paths, context).await;
+        Ok(())
     }
 
     async fn execute(

@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
-use squonk::ast::Statement;
+use squonk::ast::{DropObjectKind, ObjectName, Statement};
 use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
 use squonk::tokenizer::{Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
-use crate::calls::Caller;
+use crate::calls::{Caller, qualified};
 use crate::insert::{InsertError, large_insert_references};
 use crate::key_toggle::dump_key_toggle;
 use crate::policy::{
@@ -29,9 +29,9 @@ use crate::view::analyze_view;
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
 const INSERT_PREVIEW_BYTES: usize = 4096;
-/// The account that owns imported stored objects: PV's MySQL login.
-pub const DEFINER_USER: &str = "root";
-const DEFINER_REPLACEMENT: &[u8] = b"DEFINER='root'@'localhost'";
+// Use the replay connection's own identity, just as if the dump omitted
+// DEFINER. Preserve SQL SECURITY INVOKER and SQL SECURITY DEFINER as written.
+const DEFINER_REPLACEMENT: &[u8] = b"DEFINER=CURRENT_USER";
 
 /// Complete preflight output; callers transform an immutable snapshot with
 /// these edits before opening the MySQL client.
@@ -39,8 +39,14 @@ const DEFINER_REPLACEMENT: &[u8] = b"DEFINER='root'@'localhost'";
 pub struct ImportPlan {
     pub edits: Vec<Edit>,
     pub used_source_databases: BTreeSet<String>,
-    /// Explicit table and column collations and the first CREATE TABLE using each.
-    pub table_collations: BTreeMap<String, u64>,
+    /// Explicit collations of tables, columns and the values imported functions
+    /// return, and the first CREATE statement using each.
+    pub required_collations: BTreeMap<String, u64>,
+    /// MySQL can require administrative privileges to create either of these
+    /// objects when binary logging is enabled. Omitted routines do not count.
+    pub creates_function_or_trigger: bool,
+    /// Retained drops that require an ownership check against the target server.
+    pub dropped_objects: Vec<StoredObjectDrop>,
     /// Routines the import leaves out because preflight cannot accept them.
     pub skipped_routines: Vec<SkippedRoutine>,
     /// Imported triggers, events and routines that call a skipped routine.
@@ -75,9 +81,19 @@ impl ImportPlan {
     }
 }
 
+/// MySQL protects views, events and routines owned by system accounts.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoredObjectDrop {
+    pub kind: &'static str,
+    pub target: String,
+    pub name: String,
+    pub offset: u64,
+}
+
 // mysqldump puts session setup between a routine's DROP and CREATE. Wait for
 // the definition before deciding whether to keep the DROP and its patches.
 struct RoutineDrop {
+    object: Option<StoredObjectDrop>,
     range: Range<u64>,
     edits: Range<usize>,
     sources: BTreeSet<String>,
@@ -191,7 +207,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     let mut plan = ImportPlan {
         edits: Vec::new(),
         used_source_databases: BTreeSet::new(),
-        table_collations: BTreeMap::new(),
+        required_collations: BTreeMap::new(),
+        creates_function_or_trigger: false,
+        dropped_objects: Vec::new(),
         skipped_routines: Vec::new(),
         broken_callers: Vec::new(),
         truncating_routines: Vec::new(),
@@ -542,12 +560,21 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                         })
                     });
                 }
-                deferred = Some((key, drop_targets));
+                let object = targets.get(database).map(|target| StoredObjectDrop {
+                    kind: match routine.kind {
+                        RoutineKind::Procedure => "PROCEDURE",
+                        RoutineKind::Function => "FUNCTION",
+                    },
+                    target: target.clone(),
+                    name: routine.name,
+                    offset: range.start,
+                });
+                deferred = Some((key, drop_targets, object));
             }
         }
         let lookup = deferred
             .as_mut()
-            .map_or(&mut lookup, |(_, targets)| targets);
+            .map_or(&mut lookup, |(_, targets, _)| targets);
         let mut patches = if let Some((kind, name, paired)) = definition {
             let routine_database = name.database.as_str();
             // A routine preflight cannot accept is left out rather than failing
@@ -574,10 +601,16 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     |span| analysis.source_span(span),
                 )
                 .map_err(|error| error.to_string())?;
-                Ok::<_, String>((patches, truncates, caller))
+                Ok::<_, String>((patches, truncates, caller, analysis.return_collation))
             })();
             match checked {
-                Ok((patches, truncates, routine_caller)) => {
+                Ok((patches, truncates, routine_caller, return_collation)) => {
+                    if let Some(name) = return_collation {
+                        plan.required_collations
+                            .entry(name.to_ascii_lowercase())
+                            .or_insert(range.start);
+                    }
+                    plan.creates_function_or_trigger |= kind == RoutineKind::Function;
                     if kind == RoutineKind::Function && !conditional {
                         created_functions.insert((
                             kind,
@@ -610,7 +643,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 && (word(1, "TABLE") || (word(1, "TEMPORARY") && word(2, "TABLE")))
             {
                 let databases = analyze_table(statement, |name| {
-                    plan.table_collations
+                    plan.required_collations
                         .entry(name.to_ascii_lowercase())
                         .or_insert(range.start);
                 })
@@ -648,8 +681,38 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                             validate_stored_object_effects(statement)
                                 .map_err(|error| unsupported(range.start, error))?;
                         } else {
-                            validate_statement_effects(statement)
+                            let checked = checked_statement(statement)
                                 .map_err(|error| unsupported(range.start, error))?;
+                            let (kind, names): (_, &[ObjectName]) = match checked.statements() {
+                                [Statement::Drop { drop, .. }]
+                                    if drop.object_kind == DropObjectKind::View =>
+                                {
+                                    ("VIEW", &drop.names)
+                                }
+                                [Statement::DropEvent { drop, .. }] => {
+                                    ("EVENT", std::slice::from_ref(&drop.name))
+                                }
+                                _ => ("", &[]),
+                            };
+                            for name in names {
+                                let (database, name) = qualified(checked.resolver(), name).ok_or(
+                                    PreflightError::InvalidSpan {
+                                        offset: range.start,
+                                    },
+                                )?;
+                                if let Some(target) = database
+                                    .as_deref()
+                                    .or(active)
+                                    .and_then(|db| targets.get(db))
+                                {
+                                    plan.dropped_objects.push(StoredObjectDrop {
+                                        kind,
+                                        target: target.clone(),
+                                        name,
+                                        offset: range.start,
+                                    });
+                                }
+                            }
                         }
                         (references, caller)
                     }
@@ -673,6 +736,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     Err(error) => return Err(unsupported(range.start, error)),
                 };
                 if let (Some(database), Some(mut caller)) = (active, caller) {
+                    plan.creates_function_or_trigger |= caller.kind == "trigger";
                     // A later, accepted definition can satisfy a view even
                     // though the plan still reports an earlier skipped one.
                     if caller.kind == "view" && !created_functions.is_empty() {
@@ -695,9 +759,10 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         });
         plan.edits.extend(patches);
         let edits = first_edit..plan.edits.len();
-        if let Some((key, deferred)) = deferred {
+        if let Some((key, deferred, object)) = deferred {
             pending_drops.entry(key).or_default().push(drops.len());
             drops.push(RoutineDrop {
+                object,
                 range,
                 edits,
                 sources: deferred.used,
@@ -731,6 +796,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         if drop.skip {
             plan.edits.splice(drop.edits, [Edit::Skip(drop.range)]);
         } else {
+            plan.dropped_objects.extend(drop.object);
             if !drop.conditional {
                 last_drop.get_or_insert(drop.range.start);
             }

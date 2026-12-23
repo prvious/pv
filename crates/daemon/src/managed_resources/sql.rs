@@ -2,7 +2,6 @@ use std::io;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use camino::Utf8Path;
 use platform::clock::{self, Limit};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
@@ -12,7 +11,7 @@ use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
     mysql::{self, TimeZoneTables},
-    postgres,
+    mysql_import, postgres,
 };
 use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, structured_log};
 
@@ -118,10 +117,11 @@ impl SqlEndpoint {
 pub(super) trait SqlAdmin: Clone + Send + Sync + 'static {
     fn engine(&self) -> SqlEngine;
     fn ping_admin(self, server: SqlEndpoint) -> impl Future<Output = Result<()>> + Send;
-    fn ensure_time_zones(
+    fn prepare_allocations(
         &self,
+        paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
         port: u16,
-        artifact_path: &Utf8Path,
     ) -> impl Future<Output = Result<()>> + Send;
     fn execute(
         &self,
@@ -151,16 +151,19 @@ impl SqlAdmin for SqlEngine {
         Ok(())
     }
 
-    async fn ensure_time_zones(&self, port: u16, artifact_path: &Utf8Path) -> Result<()> {
-        match self {
-            Self::Postgres => Ok(()),
-            Self::Mysql => {
-                mysql_ddl_connection(port)
-                    .await?
-                    .ensure_time_zones(artifact_path)
-                    .await
-            }
+    async fn prepare_allocations(
+        &self,
+        paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+        port: u16,
+    ) -> Result<()> {
+        if matches!(self, Self::Mysql) {
+            let mut connection = mysql_ddl_connection(port).await?;
+            mysql_import::recover(&mut connection).await?;
+            state::fs::remove_interrupted_mysql_import(paths)?;
+            load_time_zones(&mut connection, paths, context).await;
         }
+        Ok(())
     }
 
     async fn execute(
@@ -172,9 +175,11 @@ impl SqlAdmin for SqlEngine {
         let statement = sqlx::AssertSqlSafe(action.statement(*self, name)?);
         match self {
             SqlEngine::Mysql => {
-                sqlx::query(statement)
-                    .execute(&mut mysql_ddl_connection(server.port).await?)
-                    .await?;
+                let mut connection = mysql_ddl_connection(server.port).await?;
+                sqlx::query(statement).execute(&mut connection).await?;
+                if matches!(action, DatabaseAction::Drop) {
+                    mysql_import::retire(&mut connection, name).await?;
+                }
             }
             SqlEngine::Postgres => {
                 let pool = server.postgres();
@@ -191,6 +196,17 @@ impl SqlAdmin for SqlEngine {
             }
         }
         Ok(())
+    }
+}
+
+// Hosts without zone data still get their databases.
+pub(super) async fn load_time_zones(
+    connection: &mut impl TimeZoneTables,
+    paths: &PvPaths,
+    context: &ManagedResourceRuntimeContext,
+) {
+    if let Err(error) = connection.ensure_time_zones(&context.artifact_path).await {
+        structured_log::mysql_time_zones_not_loaded(paths, &context.track, &error.to_string());
     }
 }
 
@@ -266,14 +282,8 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
         allocations: &[ResourceAllocationRecord],
     ) -> Result<()> {
         let server = context.sql_endpoint()?;
-        // Check MySQL's named zones here, including on existing data directories, so
-        // health stays read-only and hosts without zone data still get their databases.
-        if let Err(error) = self
-            .ensure_time_zones(server.port, &context.artifact_path)
-            .await
-        {
-            structured_log::mysql_time_zones_not_loaded(paths, &context.track, &error.to_string());
-        }
+        self.prepare_allocations(paths, context, server.port)
+            .await?;
 
         for requested in allocations {
             // Provision only the current allocation on this track. Another project apply

@@ -89,7 +89,7 @@ pub(crate) fn checked_statement(source: &str) -> Result<Parsed, StatementPolicyE
 }
 
 /// A trigger or event body is executable later; inspect its nested SQL before
-/// accepting a root-owned definition. `TRUNCATE` remains unsupported here.
+/// accepting the definition. `TRUNCATE` remains unsupported here.
 pub fn validate_stored_object_effects(source: &str) -> Result<(), StoredRoutinePolicyError> {
     validate_effects(source, None, None, true).map(|_| ())
 }

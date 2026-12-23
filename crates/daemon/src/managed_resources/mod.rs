@@ -1,5 +1,6 @@
 mod mailpit;
 mod mysql;
+mod mysql_import;
 #[cfg(test)]
 mod mysql_tests;
 mod postgres;
@@ -12,6 +13,7 @@ mod sql;
 mod tests;
 
 pub(crate) use mailpit::MailpitRuntimeAdapter;
+pub use mysql_import::MysqlImportAccount;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;

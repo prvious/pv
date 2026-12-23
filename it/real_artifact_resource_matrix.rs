@@ -1,3 +1,5 @@
+mod mysql_import;
+
 use std::time::Duration;
 use tokio::process::Command;
 

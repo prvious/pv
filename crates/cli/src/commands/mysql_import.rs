@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectConfigFile;
+use daemon::MysqlImportAccount;
 use mysql_dump::{
-    Edit, PreflightError, RewriteError, RoutineKind, preflight_dump, source_database_header,
-    write_transformed,
+    Edit, ImportPlan, PreflightError, RewriteError, RoutineKind, StoredObjectDrop, preflight_dump,
+    source_database_header, write_transformed,
 };
 use platform::clock::{self, Limit};
 use resources::TrackSelector;
+use sqlx::Connection;
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
-use sqlx::{AssertSqlSafe, Connection};
 use state::{Database, JobsLock, PortOwner};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -66,19 +67,10 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .env
         .get("username")
         .ok_or_else(|| fail("MySQL track has no username"))?;
-    if username != mysql_dump::DEFINER_USER {
-        return Err(fail(
-            "MySQL track account does not match the import definer policy",
-        ));
-    }
     let password = track
         .env
         .get("password")
         .ok_or_else(|| fail("MySQL track has no password"))?;
-    // The option file is line-based, so keep the value to one plain token.
-    if password.is_empty() || !password.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return Err(fail("MySQL track password is not in PV's format"));
-    }
     let port = database
         .assigned_ports()?
         .into_iter()
@@ -111,22 +103,27 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .enable_all()
         .build()?;
     let (cancel_sender, cancel) = watch::channel(false);
-    let (mut interrupt, mut terminate) = {
+    let (mut interrupt, mut terminate, mut hangup) = {
         let _entered = runtime.enter();
         (
             signal(SignalKind::interrupt())?,
             signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
         )
     };
     runtime.spawn(async move {
         tokio::select! {
             _ = interrupt.recv() => {},
             _ = terminate.recv() => {},
+            _ = hangup.recv() => {},
         }
         cancel_sender.send_replace(true);
     });
-    state::fs::ensure_user_dir(paths.run())?;
-    let temporary = camino_tempfile::tempdir_in(paths.run())?;
+    state::fs::remove_interrupted_mysql_import(&paths)?;
+    let temporary = camino_tempfile::Builder::new()
+        .prefix(state::fs::MYSQL_IMPORT_DIR)
+        .rand_bytes(0)
+        .tempdir_in(paths.run())?;
     let snapshot = temporary.path().join("source.sql");
     let mut source = BufReader::new(open_required(&input)?);
     let has_bom = source.fill_buf()?.starts_with(b"\xef\xbb\xbf");
@@ -220,12 +217,24 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         nonempty,
         packet_limit,
         collations,
+        protected_drop,
     } = runtime.block_on(bounded(
         &cancel,
-        inspect_targets(&options, &target_names, !plan.table_collations.is_empty()),
+        inspect_targets(&options, &target_names, &plan),
     ))?;
     check_cancelled(&cancel)?;
-    for (name, offset) in &plan.table_collations {
+    if let Some(object) = protected_drop {
+        return Err(fail_at(
+            &snapshot,
+            &cancel,
+            Some(object.offset),
+            format!(
+                "cannot drop {} {}.{} owned by a MySQL system account. Map the source to an empty allocation or review the existing object before retrying",
+                object.kind, object.target, object.name,
+            ),
+        ));
+    }
+    for (name, offset) in &plan.required_collations {
         // MySQL accepts the old utf8 spelling but lists utf8mb3 in its catalog.
         if collations.contains(name)
             || name
@@ -329,44 +338,68 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         return Ok(());
     }
     check_cancelled(&cancel)?;
+    let accepted_nonempty = (!args.force).then_some(nonempty.as_slice());
+    let (account, mut admin) = runtime.block_on(bounded(
+        &cancel,
+        prepare_import(&options, &project.id, &target_names, accepted_nonempty),
+    ))?;
     let option_file = temporary.path().join("client.cnf");
     let default_database = initial
         .as_ref()
         .filter(|name| plan.used_source_databases.contains(*name))
         .and_then(|name| targets.get(name));
-    let mut option_contents = format!(
-        "[client]\nuser={username}\npassword={password}\nhost=127.0.0.1\nport={port}\nprotocol=tcp\n"
-    );
+    let mut option_contents = account.client_options();
+    option_contents.push_str(&format!("host=127.0.0.1\nport={port}\nprotocol=tcp\n"));
     if let Some(default_database) = default_database {
         option_contents.push_str(&format!("database={default_database}\n"));
     }
     state::fs::write_sensitive_file(&option_file, &option_contents)?;
-    let accepted_nonempty = if args.force { None } else { Some(&nonempty) };
-    runtime.block_on(bounded(
-        &cancel,
-        create_targets(&options, &target_names, accepted_nonempty),
-    ))?;
-    let result = runtime.block_on(execute_import(
-        &client,
-        &option_file,
-        &snapshot,
-        plan.edits,
-        temporary.path(),
-        cancel,
-    ));
-    match result {
-        Ok(()) => {
-            context.out.line("MySQL import completed.")?;
-            Ok(())
+    check_cancelled(&cancel)?;
+    let mut replay_started = false;
+    let result = runtime.block_on(async {
+        bounded(&cancel, async {
+            account
+                .unlock(&mut admin)
+                .await
+                .map_err(|error| fail(format!("cannot unlock MySQL import account: {error}")))
+        })
+        .await?;
+        drop(admin);
+        check_cancelled(&cancel)?;
+        replay_started = true;
+        execute_import(
+            &client,
+            &option_file,
+            &snapshot,
+            plan.edits,
+            temporary.path(),
+            cancel,
+        )
+        .await
+    });
+    // An interrupted UNLOCK may already have reached MySQL. Always lock on a
+    // fresh connection, even on cancellation or a client startup failure.
+    let cleanup = runtime.block_on(clock::timeout(&MYSQL_QUERY_LIMIT, async {
+        let mut connection = connect(&options).await?;
+        account.lock(&mut connection).await?;
+        Ok::<_, ExecuteError>(())
+    })).map_err(fail).and_then(|result| result).map_err(|error| fail(format!(
+        "could not lock the MySQL import account: {error}. Reconcile the MySQL track to retry"
+    )));
+    if let Err(error) = result {
+        if let Err(cleanup) = cleanup {
+            context.err.warning(&cleanup.to_string())?;
         }
-        Err(error) => {
+        if replay_started {
             context.err.warning(&format!(
                 "Import may be partial in: {}. Check these targets before retrying.",
                 target_names.join(", ")
             ))?;
-            Err(error)
         }
+        return Err(error);
     }
+    context.out.line("MySQL import completed.")?;
+    cleanup
 }
 
 /// The compression format a file starts with, if any. A compressed dump would
@@ -398,12 +431,18 @@ fn preflight_failure(
         }
         _ => "",
     };
-    match error
-        .offset()
-        .and_then(|offset| statement_line(snapshot, offset, cancel))
-    {
-        Some(line) => fail(format!("line {line}: {error}{hint}")),
-        None => fail(format!("{error}{hint}")),
+    fail_at(snapshot, cancel, error.offset(), format!("{error}{hint}"))
+}
+
+fn fail_at(
+    snapshot: &Utf8Path,
+    cancel: &watch::Receiver<bool>,
+    offset: Option<u64>,
+    message: String,
+) -> ExecuteError {
+    match offset.and_then(|offset| statement_line(snapshot, offset, cancel)) {
+        Some(line) => fail(format!("line {line}: {message}")),
+        None => fail(message),
     }
 }
 
@@ -602,24 +641,35 @@ async fn bounded<T>(
     }
 }
 
-struct TargetInfo {
+struct TargetInfo<'a> {
     nonempty: Vec<String>,
     packet_limit: u64,
     collations: BTreeSet<String>,
+    protected_drop: Option<&'a StoredObjectDrop>,
 }
 
-async fn inspect_targets(
+async fn inspect_targets<'a>(
     options: &MySqlConnectOptions,
     targets: &[String],
-    check_collations: bool,
-) -> ExecuteResult<TargetInfo> {
+    plan: &'a ImportPlan,
+) -> ExecuteResult<TargetInfo<'a>> {
     let mut connection = connect(options).await?;
+    MysqlImportAccount::check_targets(&mut connection, targets)
+        .await
+        .map_err(fail)?;
     let nonempty = nonempty_targets(&mut connection, targets).await?;
-    let packet_limit: u64 = sqlx::query_scalar("SELECT @@max_allowed_packet")
+    let (packet_limit, requires_admin, fold_views): (u64, bool, bool) = sqlx::query_as(
+        "SELECT @@max_allowed_packet, @@GLOBAL.log_bin AND NOT @@GLOBAL.log_bin_trust_function_creators, @@lower_case_table_names <> 0"
+    )
         .fetch_one(&mut connection)
         .await
-        .map_err(|error| fail(format!("reading max_allowed_packet: {error}")))?;
-    let collations = if check_collations {
+        .map_err(|error| fail(format!("reading MySQL import limits: {error}")))?;
+    if plan.creates_function_or_trigger && requires_admin {
+        return Err(fail(
+            "this MySQL track's binary logging settings require administrator privileges to create functions or triggers. Restart the track with PV's managed settings before importing",
+        ));
+    }
+    let collations = if !plan.required_collations.is_empty() {
         sqlx::query_scalar::<_, String>("SELECT COLLATION_NAME FROM information_schema.COLLATIONS")
             .fetch_all(&mut connection)
             .await
@@ -630,11 +680,71 @@ async fn inspect_targets(
     } else {
         BTreeSet::new()
     };
+    let protected_drop = protected_drop(
+        &mut connection,
+        &nonempty,
+        &plan.dropped_objects,
+        fold_views,
+    )
+    .await?;
     Ok(TargetInfo {
         nonempty,
         packet_limit,
         collations,
+        protected_drop,
     })
+}
+
+/// MySQL refuses to drop a system user's view, routine or event even when
+/// the importer has DROP on its database. Check only drops retained in the
+/// plan. An unrelated view must not block a data-only import.
+async fn protected_drop<'a>(
+    connection: &mut MySqlConnection,
+    nonempty: &[String],
+    drops: &'a [StoredObjectDrop],
+    fold_views: bool,
+) -> ExecuteResult<Option<&'a StoredObjectDrop>> {
+    let key = |kind: &str, name: &str| {
+        if kind == "VIEW" && !fold_views {
+            name.to_owned()
+        } else {
+            name.to_lowercase()
+        }
+    };
+    let mut protected = BTreeSet::new();
+    for target in nonempty {
+        if !drops.iter().any(|object| &object.target == target) {
+            continue;
+        }
+        let objects: Vec<(String, String)> = sqlx::query_as(
+            "SELECT obj.kind, obj.name FROM ( \
+                SELECT 'VIEW' kind, TABLE_NAME name, DEFINER FROM information_schema.VIEWS WHERE TABLE_SCHEMA=? \
+                UNION ALL SELECT ROUTINE_TYPE, ROUTINE_NAME, DEFINER FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=? \
+                UNION ALL SELECT 'EVENT', EVENT_NAME, DEFINER FROM information_schema.EVENTS WHERE EVENT_SCHEMA=? \
+             ) obj JOIN mysql.global_grants g \
+               ON CAST(obj.DEFINER AS BINARY) = CAST(CONCAT(g.USER, '@', g.HOST) AS BINARY) \
+              AND g.PRIV='SYSTEM_USER'",
+        )
+        .bind(target)
+        .bind(target)
+        .bind(target)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(|error| fail(format!("checking stored object owners in {target}: {error}")))?;
+        for (kind, name) in objects {
+            protected.insert((target.as_str(), key(&kind, &name), kind));
+        }
+    }
+    Ok(drops
+        .iter()
+        .filter(|object| {
+            protected.contains(&(
+                object.target.as_str(),
+                key(object.kind, &object.name),
+                object.kind.to_owned(),
+            ))
+        })
+        .min_by_key(|object| object.offset))
 }
 
 async fn nonempty_targets(
@@ -745,14 +855,18 @@ async fn execute_import(
     Ok(())
 }
 
-/// Create every target, first refusing one that gained objects after the user
-/// accepted the plan, unless `--force` accepted any existing objects.
-async fn create_targets(
+/// Recheck the targets as late as possible before replay. JobsLock excludes PV
+/// jobs, but cannot keep the user's application from writing to MySQL.
+async fn prepare_import(
     options: &MySqlConnectOptions,
+    project: &str,
     targets: &[String],
-    accepted_nonempty: Option<&Vec<String>>,
-) -> ExecuteResult<()> {
+    accepted_nonempty: Option<&[String]>,
+) -> ExecuteResult<(MysqlImportAccount, MySqlConnection)> {
     let mut connection = connect(options).await?;
+    let account = MysqlImportAccount::prepare(&mut connection, project, targets)
+        .await
+        .map_err(fail)?;
     if let Some(accepted) = accepted_nonempty
         && let Some(target) = nonempty_targets(&mut connection, targets)
             .await?
@@ -760,28 +874,10 @@ async fn create_targets(
             .find(|target| !accepted.contains(target))
     {
         return Err(fail(format!(
-            "target {target} gained objects after the plan; no SQL was run, so run the import again"
+            "target {target} gained objects after the plan. No dump SQL was run. Run the import again"
         )));
     }
-    for target in targets {
-        if target.is_empty()
-            || target.len() > 63
-            || !target
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
-            return Err(fail("invalid physical MySQL target database name"));
-        }
-        // MySQL cannot bind identifiers; preflight and this boundary both
-        // constrain target names before constructing SQL.
-        sqlx::query(AssertSqlSafe(format!(
-            "CREATE DATABASE IF NOT EXISTS `{target}`"
-        )))
-        .execute(&mut connection)
-        .await
-        .map_err(|error| fail(format!("creating target database {target}: {error}")))?;
-    }
-    Ok(())
+    Ok((account, connection))
 }
 
 fn mysql_error_summary(stderr: &[u8]) -> String {
@@ -812,6 +908,7 @@ fn mysql_error_summary(stderr: &[u8]) -> String {
             "1050" => " (table already exists; check for a previous partial import)",
             "1062" => " (duplicate key; check for existing rows or conflicting values)",
             "1146" => " (missing table; check that the dump includes the schema)",
+            "1227" => " (operation requires privileges the import account does not have)",
             "1273" => " (unknown collation; check the source and target MySQL versions)",
             "1305" => " (missing routine; check the routines listed in the plan)",
             "1406" => " (value too long for its column)",

@@ -101,6 +101,9 @@ fn skipped_routine_cannot_hide_trailing_sql() -> Result<(), Box<dyn std::error::
         "CREATE PROCEDURE p() BEGIN END; DROP DATABASE other;;",
         "CREATE PROCEDURE p() BEGIN PREPARE s FROM @sql; END; SET GLOBAL read_only=1;;",
         "CREATE PROCEDURE p() SELECT 1; BEGIN END;;",
+        // `DATABASE()` keeps the parser from reading these.
+        "CREATE PROCEDURE p() BEGIN SELECT DATABASE(); END; ; DROP DATABASE other;;",
+        "CREATE PROCEDURE p() SELECT DATABASE(); DROP DATABASE other;;",
     ] {
         assert!(matches!(
             routine_reference(source, b";;"),
@@ -137,6 +140,37 @@ fn skipped_routine_cannot_hide_trailing_sql() -> Result<(), Box<dyn std::error::
         routine_reference(source, b";;"),
         Err(RoutineError::InvalidBoundary)
     ));
+    Ok(())
+}
+
+#[test]
+fn ordinary_routines_have_a_valid_boundary() -> Result<(), Box<dyn std::error::Error>> {
+    for source in [
+        // `end` is a column. Only the analysis can read `INTO total`.
+        "CREATE PROCEDURE p() BEGIN DECLARE total int; SELECT COUNT(*) INTO total FROM t; SELECT start, end FROM t; END;;",
+        // `DATABASE()` keeps the parser from reading these.
+        "CREATE PROCEDURE p(x int) BEGIN CASE x WHEN 1 THEN BEGIN SELECT DATABASE(); END; END CASE; END;;",
+        "CREATE PROCEDURE p() BEGIN SELECT DATABASE(); END; ;;",
+        // A script's own `;` before the delimiter is an empty statement.
+        "DROP PROCEDURE p; ;;",
+    ] {
+        assert!(
+            matches!(
+                routine_reference(source, b";;"),
+                Ok(Some(reference)) if reference.name == "p"
+            ),
+            "{source}"
+        );
+    }
+    for source in [
+        "DROP PROCEDURE p; DROP DATABASE other;;",
+        "DROP PROCEDURE p, q;;",
+    ] {
+        assert!(matches!(
+            routine_reference(source, b";;"),
+            Err(RoutineError::InvalidName)
+        ));
+    }
     Ok(())
 }
 

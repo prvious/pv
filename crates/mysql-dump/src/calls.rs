@@ -45,7 +45,10 @@ pub(crate) fn caller(resolver: &dyn Resolver, statement: &Statement) -> Option<C
     })
 }
 
-fn qualified(resolver: &dyn Resolver, name: &ObjectName) -> Option<(Option<String>, String)> {
+pub(crate) fn qualified(
+    resolver: &dyn Resolver,
+    name: &ObjectName,
+) -> Option<(Option<String>, String)> {
     let parts = name
         .0
         .iter()
