@@ -259,14 +259,15 @@ Each row becomes a test that runs `pv link` with no terminal, the way an agent d
 | `pv cleanup:delay 12h` | Sets it. Accepts minutes, hours or days: `30m`, `12h`, `7d` |
 | `pv cleanup:delay 0` | Delete as soon as the worktree is gone, which is today's behaviour |
 | `pv cleanup:delay never` | Never delete automatically |
-| `pv cleanup:run` | Delete everything that is waiting, now |
+| `pv cleanup:run` | Delete everything that is waiting, now. It lists the data and asks first; `--force` skips the question |
 
-`pv status` shows each item that is waiting and when it will be deleted.
+`pv status` shows, for each project, how much is waiting and when it will be deleted.
 
 **How it behaves.**
 
 - PV already records the moment it noticed a worktree was gone. An item is due when that moment plus the period has passed, worked out each time PV checks. So changing the period also applies to data already waiting.
 - Nothing is deleted while PV is not running. If the machine was asleep past the deadline, deletion happens after it wakes.
+- The data of a project you unlink goes the same way, but always after 7 days: nobody confirms `pv unlink`, and linking the project again within that time takes the data back. `never` stops this deletion too.
 - There is one machine-wide value and no per-project override. An override would be extra machinery for one user; `never` plus `pv cleanup:run` covers "keep this longer".
 
 **What the window does and does not give you.** If the same worktree path is created again within the window, PV treats it as a new project with new, empty databases (Checked). The old data is still there under its old name and can be dumped by hand, but PV does not reattach it. The window is time to rescue data, not an undo.
@@ -630,7 +631,7 @@ All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Three went
 | # | Question | Decision |
 |---|---|---|
 | 1 | Which third-party Postgres extensions to build | pgvector only. The built-in ones, including `pg_trgm`, stay. The other six become a roadmap note |
-| 2 | Commands for removed worktree data | `pv cleanup:delay` and `pv cleanup:run`, with a 12-hour default |
+| 2 | Commands for removed worktree data | `pv cleanup:delay` and `pv cleanup:run`, with a 12-hour default. Data of an unlinked project always waits 7 days; `never` covers both |
 | 3 | Release channels | `stable` and `beta`. Nightly later, when automated nightly builds exist |
 | 4 | Root helper | It stays, and ships inside each app release under one version. Helper-only releases are removed |
 | 5 | Helper after a rolled-back app update | Leave the newer helper in place and report the mismatch. Chosen as the simplest: it deletes the helper-rollback code |
