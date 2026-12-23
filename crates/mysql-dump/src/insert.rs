@@ -16,15 +16,16 @@ pub enum InsertError {
     Unsupported,
 }
 
-/// Validate a large `INSERT ... VALUES` without retaining its data. The caller
-/// must check every returned database reference against the target map.
-pub(crate) fn large_insert_references<'a>(
-    preview: &'a [u8],
-    rest: impl BufRead,
+/// Check literal values directly in the frame or stream its oversized tail.
+/// The caller must check the returned references against the target map.
+pub(crate) fn literal_insert_references<'a>(
+    source: &'a [u8],
+    tail: Option<impl BufRead>,
     delimiter: &[u8],
     last_prefix: &mut Option<(String, StatementReferences)>,
 ) -> Result<(&'a str, StatementReferences), InsertError> {
-    if delimiter != b";" {
+    let preview = &source[..source.len().min(MAX_PREFIX_BYTES as usize)];
+    if delimiter != b";" || (tail.is_none() && !starts_with_insert(preview)) {
         return Err(InsertError::Unsupported);
     }
     for (index, keyword) in preview.windows(6).enumerate() {
@@ -63,15 +64,46 @@ pub(crate) fn large_insert_references<'a>(
             *last_prefix = Some((prefix.to_owned(), references.clone()));
             references
         };
-        // Keep the values already read with the prefix. Small INSERTs fit
-        // entirely here, and larger ones continue in the same frame.
-        ValueReader {
-            input: preview[prefix.len()..].chain(rest),
+        let values = &source[prefix.len()..];
+        if let Some(tail) = tail {
+            ValueReader {
+                input: values.chain(tail),
+            }
+            .validate()?;
+        } else {
+            ValueReader { input: values }.validate()?;
         }
-        .validate()?;
         return Ok((prefix, references));
     }
     Err(InsertError::Unsupported)
+}
+
+/// Whether a statement's first word is `INSERT` or `REPLACE`, past whitespace
+/// and ordinary comments. An executable comment first is not.
+fn starts_with_insert(mut rest: &[u8]) -> bool {
+    loop {
+        rest = rest.trim_ascii_start();
+        if let Some(comment) = rest.strip_prefix(b"--").or_else(|| rest.strip_prefix(b"#")) {
+            match comment.iter().position(|byte| *byte == b'\n') {
+                Some(end) => rest = &comment[end..],
+                None => return false,
+            }
+        } else if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") {
+            match rest.windows(2).position(|pair| pair == b"*/") {
+                Some(end) => rest = &rest[end + 2..],
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    [b"INSERT".as_slice(), b"REPLACE"].iter().any(|word| {
+        rest.get(..word.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(word))
+            && rest
+                .get(word.len())
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+    })
 }
 
 fn identifier_byte(byte: u8) -> bool {

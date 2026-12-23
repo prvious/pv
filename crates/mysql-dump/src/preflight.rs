@@ -8,7 +8,7 @@ use squonk::tokenizer::{Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
 use crate::calls::{Caller, qualified};
-use crate::insert::{InsertError, MAX_PREFIX_BYTES, large_insert_references};
+use crate::insert::{InsertError, MAX_PREFIX_BYTES, literal_insert_references};
 use crate::key_toggle::dump_key_toggle;
 use crate::policy::{
     StatementPolicyError, checked_statement, validate_parsed_statement,
@@ -232,23 +232,19 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             input.seek(SeekFrom::Start(range.start))?;
         }
         position = Some(range.end);
-        let preview = length.min(MAX_PREFIX_BYTES);
-        let mut source = vec![0; preview as usize];
-        input.read_exact(&mut source)?;
-        let mut rest = input.by_ref().take(length - preview);
-        // Most of a dump is literal INSERT data. Check it as a stream instead of
-        // parsing it into a tree; anything else falls back to the full checks.
+        // Read ordinary statements once. Only oversized frames need a
+        // streaming tail, and those must be literal INSERTs.
         let large = length > MAX_STATEMENT_BYTES;
-        let literal_insert = if large || (delimiter == b";" && starts_with_insert(&source)) {
-            match large_insert_references(&source, &mut rest, &delimiter, &mut last_prefix) {
+        let buffered = if large { MAX_PREFIX_BYTES } else { length };
+        let mut source = vec![0; buffered as usize];
+        input.read_exact(&mut source)?;
+        let tail = large.then(|| input.by_ref().take(length - buffered));
+        let literal_insert =
+            match literal_insert_references(&source, tail, &delimiter, &mut last_prefix) {
                 Ok(checked) => Some(checked),
-                Err(error) if large => return Err(unsupported(range.start, error)),
-                Err(InsertError::Unsupported) => None,
-                Err(InsertError::Io(error)) => return Err(error.into()),
-            }
-        } else {
-            None
-        };
+                Err(InsertError::Unsupported) if !large => None,
+                Err(error) => return Err(unsupported(range.start, error)),
+            };
         if let Some((prefix, references)) = literal_insert {
             let (_, trivia) =
                 tokenize_with_builtin_trivia(prefix, BuiltinDialect::MySql).map_err(|error| {
@@ -290,13 +286,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
-        // A nonliteral INSERT may have consumed values past the preview
-        // before falling back to the ordinary parser.
-        if rest.limit() != length - preview {
-            input.seek(SeekFrom::Start(range.start + preview))?;
-        }
-        source.resize(length as usize, 0);
-        input.read_exact(&mut source[preview as usize..])?;
         let (source, replaced) = analysis_text(source);
         let source = source.as_str();
         // Analyze with `;` in place of a custom delimiter such as `$`, which
@@ -945,34 +934,6 @@ fn analysis_text(bytes: Vec<u8>) -> (String, Vec<usize>) {
             (text, replaced)
         }
     }
-}
-
-/// Whether a statement's first word is `INSERT` or `REPLACE`, past whitespace
-/// and ordinary comments. An executable comment first is not.
-fn starts_with_insert(mut rest: &[u8]) -> bool {
-    loop {
-        rest = rest.trim_ascii_start();
-        if let Some(comment) = rest.strip_prefix(b"--").or_else(|| rest.strip_prefix(b"#")) {
-            match comment.iter().position(|byte| *byte == b'\n') {
-                Some(end) => rest = &comment[end..],
-                None => return false,
-            }
-        } else if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") {
-            match rest.windows(2).position(|pair| pair == b"*/") {
-                Some(end) => rest = &rest[end + 2..],
-                None => return false,
-            }
-        } else {
-            break;
-        }
-    }
-    [b"INSERT".as_slice(), b"REPLACE"].iter().any(|word| {
-        rest.get(..word.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(word))
-            && rest
-                .get(word.len())
-                .is_some_and(|byte| byte.is_ascii_whitespace())
-    })
 }
 
 fn block_comments<'a>(source: &'a str, trivia: &TriviaIndex) -> Vec<&'a str> {
