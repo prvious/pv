@@ -1348,7 +1348,7 @@ impl Database {
     ) -> Result<Vec<String>> {
         let mut approved = self.connection.prepare(
             "SELECT 1 FROM hook_approvals
-                WHERE folder = ?1 AND command = ?2 AND (unlinked_at IS NULL OR unlinked_at > ?3)",
+            WHERE folder = ?1 AND command = ?2 AND (unlinked_at IS NULL OR unlinked_at > ?3)",
         )?;
         let expired = expired_hook_approval_timestamp()?;
         let mut unapproved = Vec::new();

@@ -223,8 +223,8 @@ impl DaemonHooks {
     /// Deletes the logs of Projects the user unlinked, whose hooks [`Self::stop_obsolete`] has
     /// stopped by now.
     pub(crate) fn delete_unlinked_logs(&self) -> Result<()> {
-        // A hook gets its log only after its Project or source is linked, so list the logs before
-        // reading which Projects are.
+        // A hook starts its log only once its Project or source is linked. Listing the logs first
+        // means a Project linked meanwhile can't look unlinked.
         let logs = state::fs::read_dir_paths(&self.paths.logs().join("hooks"))?;
         let database = Database::open(&self.paths)?;
         let opt_outs = database.worktree_opt_outs()?;
