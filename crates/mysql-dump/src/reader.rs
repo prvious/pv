@@ -1,6 +1,7 @@
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Range;
 
+use memchr::{memchr, memchr2};
 use thiserror::Error;
 
 const MAX_DIRECTIVE_LINE: usize = 128;
@@ -155,10 +156,12 @@ where
             // quote or a backslash changes state, so skip to the next one.
             if !candidate_active && let Some(marker) = scanner.state.quote() {
                 let rest = &chunk[index..];
-                let run = rest
-                    .iter()
-                    .position(|byte| *byte == marker || (*byte == b'\\' && marker != b'`'))
-                    .unwrap_or(rest.len());
+                let run = if marker == b'`' {
+                    memchr(marker, rest)
+                } else {
+                    memchr2(marker, b'\\', rest)
+                }
+                .unwrap_or(rest.len());
                 if let Some(last) = rest[..run].last() {
                     scanner.line_start = *last == b'\n';
                     if rest[..run].contains(&b'\n') {

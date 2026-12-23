@@ -130,21 +130,8 @@ impl<'a> Tokens<'a> {
     }
 }
 
-/// Make a generated MySQL routine parseable for analysis while keeping every
-/// byte offset unchanged. The original SQL must be retained for output. This
-/// does not by itself authorize the routine's effects or database references.
-pub fn normalize_stored_routine_for_analysis(
-    source: &str,
-    delimiter: &[u8],
-) -> Result<String, StoredRoutineError> {
-    let (normalized, _) = mask_for_parser(source, delimiter)?;
-    validate_routine(&normalized)?;
-    Ok(normalized)
-}
-
-/// Also respell statements the parser rejects in their MySQL form. The
-/// original SQL is never replaced by this SQL, and an identifier it reports
-/// maps back through [`StoredRoutineAnalysis::source_span`].
+/// Normalize a routine for analysis only. Keep the original SQL for replay
+/// and map identifiers back through [`StoredRoutineAnalysis::source_span`].
 pub fn analyze_stored_routine(
     source: &str,
     delimiter: &[u8],

@@ -20,8 +20,7 @@ mod view;
 pub use header::{HeaderError, source_database_header};
 pub use key_toggle::{KeyToggleError, dump_key_toggle};
 pub use policy::{
-    StatementPolicyError, StoredRoutinePolicyError, validate_statement_effects,
-    validate_stored_object_effects, validate_stored_routine_effects,
+    StoredRoutinePolicyError, validate_stored_object_effects, validate_stored_routine_effects,
     validate_stored_routine_effects_for_targets,
 };
 pub use preflight::{
@@ -39,9 +38,6 @@ pub use routine::{
 };
 pub use routing::{RoutingAction, RoutingError, RoutingReference, routing_reference};
 pub use session::{SessionError, SessionSetup, SessionState};
-pub use stored_routine::{
-    StoredRoutineAnalysis, StoredRoutineError, analyze_stored_routine,
-    normalize_stored_routine_for_analysis,
-};
+pub use stored_routine::{StoredRoutineAnalysis, StoredRoutineError, analyze_stored_routine};
 pub use table::{TableError, alter_table_database_references, table_database_references};
 pub use view::{ViewError, view_statement_references};

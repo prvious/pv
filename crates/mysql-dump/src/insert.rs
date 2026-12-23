@@ -1,13 +1,12 @@
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::ops::Range;
+use std::io::{self, BufRead, Read};
 
+use memchr::memchr3;
 use thiserror::Error;
 
-use crate::policy::validate_statement_effects;
-use crate::reference::{StatementReferences, statement_references};
+use crate::policy::validate_parsed_statement;
+use crate::reference::{StatementReferences, analyze_statement};
 
-const MAX_PREFIX_BYTES: u64 = 64 * 1024;
-const VALUE_BUFFER_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_PREFIX_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum InsertError {
@@ -19,24 +18,15 @@ pub enum InsertError {
 
 /// Validate a large `INSERT ... VALUES` without retaining its data. The caller
 /// must check every returned database reference against the target map.
-pub(crate) fn large_insert_references<S: Read + Seek>(
-    source: &mut S,
-    frame: Range<u64>,
+pub(crate) fn large_insert_references<'a>(
+    preview: &'a [u8],
+    rest: impl BufRead,
     delimiter: &[u8],
-) -> Result<(String, StatementReferences), InsertError> {
+    last_prefix: &mut Option<(String, StatementReferences)>,
+) -> Result<(&'a str, StatementReferences), InsertError> {
     if delimiter != b";" {
         return Err(InsertError::Unsupported);
     }
-    let length = frame
-        .end
-        .checked_sub(frame.start)
-        .ok_or(InsertError::Unsupported)?;
-    source.seek(SeekFrom::Start(frame.start))?;
-    let mut preview = Vec::new();
-    source
-        .take(length.min(MAX_PREFIX_BYTES))
-        .read_to_end(&mut preview)?;
-    let mut selected = None;
     for (index, keyword) in preview.windows(6).enumerate() {
         if !keyword.eq_ignore_ascii_case(b"VALUES") {
             continue;
@@ -56,38 +46,43 @@ pub(crate) fn large_insert_references<S: Read + Seek>(
         else {
             continue;
         };
-        let synthetic = format!("{prefix} (NULL);");
-        if validate_statement_effects(&synthetic).is_ok()
-            && let Ok(references) = statement_references(&synthetic)
+        // Single-row dumps often repeat a byte-identical header. Cache just
+        // its source spans, never values or decisions about the active database.
+        let references = if let Some((previous, references)) = last_prefix
+            && previous == prefix
         {
-            selected = Some((prefix.to_owned(), references));
-            break;
+            references.clone()
+        } else {
+            let synthetic = format!("{prefix} (NULL);");
+            let Ok((references, _, parsed)) = analyze_statement(&synthetic) else {
+                continue;
+            };
+            if validate_parsed_statement(&parsed).is_err() {
+                continue;
+            }
+            *last_prefix = Some((prefix.to_owned(), references.clone()));
+            references
+        };
+        // Keep the values already read with the prefix. Small INSERTs fit
+        // entirely here, and larger ones continue in the same frame.
+        ValueReader {
+            input: preview[prefix.len()..].chain(rest),
         }
+        .validate()?;
+        return Ok((prefix, references));
     }
-    let (prefix, references) = selected.ok_or(InsertError::Unsupported)?;
-    let data_start = frame.start + prefix.len() as u64;
-    source.seek(SeekFrom::Start(data_start))?;
-    let remaining = frame.end - data_start;
-    let mut values = ValueReader::new(source.take(remaining));
-    values.validate()?;
-    Ok((prefix, references))
+    Err(InsertError::Unsupported)
 }
 
 fn identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-struct ValueReader<R: Read> {
-    input: BufReader<R>,
+struct ValueReader<R> {
+    input: R,
 }
 
-impl<R: Read> ValueReader<R> {
-    fn new(input: R) -> Self {
-        Self {
-            input: BufReader::with_capacity(VALUE_BUFFER_BYTES, input),
-        }
-    }
-
+impl<R: BufRead> ValueReader<R> {
     fn peek(&mut self) -> Result<Option<u8>, InsertError> {
         Ok(self.input.fill_buf()?.first().copied())
     }
@@ -175,10 +170,7 @@ impl<R: Read> ValueReader<R> {
         loop {
             // Most of a dump is string data, so skip ordinary bytes in bulk.
             let buffer = self.input.fill_buf()?;
-            let ordinary = buffer
-                .iter()
-                .position(|byte| *byte == quote || *byte == b'\\' || *byte == 0)
-                .unwrap_or(buffer.len());
+            let ordinary = memchr3(quote, b'\\', 0, buffer).unwrap_or(buffer.len());
             self.input.consume(ordinary);
             match self.next()? {
                 Some(b'\\') => {

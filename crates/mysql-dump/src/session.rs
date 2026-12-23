@@ -448,10 +448,7 @@ const CONNECTION_VARIABLES: [&str; 10] = [
 /// What `mysqldump --source-data=1` writes: `CHANGE MASTER TO` or `CHANGE
 /// REPLICATION SOURCE TO` with only the binary log file and position. It only
 /// makes sense on a replica, and running it would configure the shared server.
-pub(crate) fn replication_position(source: &str) -> bool {
-    let Ok(tokens) = tokenize_with_builtin(source, BuiltinDialect::MySql) else {
-        return false;
-    };
+pub(crate) fn replication_position(source: &str, tokens: &[Token]) -> bool {
     let words = tokens
         .iter()
         .map(|token| {

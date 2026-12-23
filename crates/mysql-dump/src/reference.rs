@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use squonk::Parsed;
 use squonk::ast::Resolver;
 use squonk::ast::generated::Visit;
 use squonk::ast::generated::visit::walk_expr;
@@ -44,12 +45,14 @@ pub enum ReferenceError {
 /// source only after verifying the original identifier bytes. This does not
 /// authorize the statement for execution.
 pub fn statement_references(source: &str) -> Result<StatementReferences, ReferenceError> {
-    analyze_statement(source).map(|(references, _)| references)
+    analyze_statement(source).map(|(references, _, _)| references)
 }
 
+/// Keep the parsed statement for policy checks so replay is authorized
+/// against the same syntax tree that supplied the rewrite spans.
 pub(crate) fn analyze_statement(
     source: &str,
-) -> Result<(StatementReferences, Option<Caller>), ReferenceError> {
+) -> Result<(StatementReferences, Option<Caller>, Parsed), ReferenceError> {
     if source.len() > MAX_ANALYSIS_BYTES {
         return Err(ReferenceError::TooLarge);
     }
@@ -83,7 +86,11 @@ pub(crate) fn analyze_statement(
         .dedup_by(|left, right| left.span == right.span);
     collector.references.definers.sort_by_key(|span| span.start);
     collector.references.definers.dedup();
-    Ok((collector.references, caller(parsed.resolver(), statement)))
+    Ok((
+        collector.references,
+        caller(parsed.resolver(), statement),
+        parsed,
+    ))
 }
 
 pub fn database_references(source: &str) -> Result<Vec<DatabaseReference>, ReferenceError> {

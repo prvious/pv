@@ -31,7 +31,7 @@ pub enum StoredRoutinePolicyError {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum StatementPolicyError {
+pub(crate) enum StatementPolicyError {
     #[error("unsupported MySQL syntax")]
     UnsupportedSyntax,
     #[error("statement can affect shared MySQL state or has an unsupported form")]
@@ -40,15 +40,16 @@ pub enum StatementPolicyError {
     ServerFileFunction,
 }
 
-/// Positive allowlist for ordinary, complete dump statements. Routing and
-/// session setup are checked separately before calling this function.
-pub fn validate_statement_effects(source: &str) -> Result<(), StatementPolicyError> {
-    checked_statement(source).map(|_| ())
-}
-
 pub(crate) fn checked_statement(source: &str) -> Result<Parsed, StatementPolicyError> {
     let parsed = squonk::parse_with(source, squonk::ParseConfig::new(MySql))
         .map_err(|_| StatementPolicyError::UnsupportedSyntax)?;
+    validate_parsed_statement(&parsed)?;
+    Ok(parsed)
+}
+
+/// Positive allowlist for ordinary, complete dump statements. Routing and
+/// session setup are checked separately before calling this function.
+pub(crate) fn validate_parsed_statement(parsed: &Parsed) -> Result<(), StatementPolicyError> {
     let [statement] = parsed.statements() else {
         return Err(StatementPolicyError::UnsupportedSyntax);
     };
@@ -84,7 +85,7 @@ pub(crate) fn checked_statement(source: &str) -> Result<Parsed, StatementPolicyE
     if visitor.found {
         Err(StatementPolicyError::ServerFileFunction)
     } else {
-        Ok(parsed)
+        Ok(())
     }
 }
 

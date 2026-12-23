@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
 
 use mysql_dump::{
-    StoredRoutinePolicyError, analyze_stored_routine, validate_statement_effects,
-    validate_stored_object_effects, validate_stored_routine_effects,
-    validate_stored_routine_effects_for_targets,
+    StoredRoutinePolicyError, analyze_stored_routine, validate_stored_object_effects,
+    validate_stored_routine_effects, validate_stored_routine_effects_for_targets,
 };
 
 #[test]
@@ -39,30 +38,6 @@ fn truncate_requires_every_table_to_resolve_to_a_mapped_target()
         Err(StoredRoutinePolicyError::UnmappedTruncate)
     ));
     Ok(())
-}
-
-#[test]
-fn ordinary_statement_policy_rejects_server_effects() {
-    for source in [
-        "CREATE USER thief IDENTIFIED BY 'pw';",
-        "GRANT ALL ON *.* TO thief;",
-        "SET GLOBAL general_log=ON;",
-        "SELECT LOAD_FILE('/tmp/secret');",
-        "INSERT INTO t VALUES (LOAD_FILE('/tmp/secret'));",
-        "ALTER TABLE t DISCARD TABLESPACE;",
-        "ALTER TABLE t IMPORT TABLESPACE;",
-    ] {
-        assert!(validate_statement_effects(source).is_err(), "{source}");
-    }
-    for source in [
-        "DROP TABLE IF EXISTS t;",
-        "CREATE INDEX idx ON t (id);",
-        "LOCK TABLES t WRITE;",
-        "UNLOCK TABLES;",
-        "DROP TRIGGER IF EXISTS `admin`.`audit_trigger`;",
-    ] {
-        assert!(validate_statement_effects(source).is_ok(), "{source}");
-    }
 }
 
 #[test]

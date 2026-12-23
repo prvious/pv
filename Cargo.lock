@@ -2743,6 +2743,7 @@ dependencies = [
 name = "mysql-dump"
 version = "0.3.1"
 dependencies = [
+ "memchr",
  "sqlparser",
  "squonk",
  "thiserror 2.0.18",

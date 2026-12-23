@@ -251,6 +251,8 @@ fn each_server_scoped_statement_fails_before_rewrite() {
         "SET GLOBAL general_log=ON;",
         "INSTALL PLUGIN audit SONAME 'audit.so';",
         "SELECT id INTO OUTFILE '/tmp/export' FROM users;",
+        "SELECT LOAD_FILE('/tmp/secret');",
+        "INSERT INTO users VALUES (LOAD_FILE('/tmp/secret'));",
         "CREATE TRIGGER t BEFORE INSERT ON users FOR EACH ROW BEGIN DECLARE n INT; SELECT id INTO OUTFILE '/tmp/export' FROM users; END;",
         "LOAD DATA INFILE '/tmp/import' INTO TABLE users;",
         "ALTER TABLE users DISCARD TABLESPACE;",
@@ -281,7 +283,15 @@ fn each_server_scoped_statement_fails_before_rewrite() {
 
 #[test]
 fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error::Error>> {
-    let source = b"START TRANSACTION;\nCREATE DATABASE admin;\nUSE admin;\nCREATE TABLE users (id INT);\nDROP DATABASE admin;\nCOMMIT;\n";
+    let source = b"START TRANSACTION;
+CREATE DATABASE admin;
+USE admin;
+DROP TABLE IF EXISTS users;
+CREATE TABLE users (id INT);
+CREATE INDEX idx ON users (id);
+DROP DATABASE admin;
+COMMIT;
+";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     let plan = preflight_dump(
         Cursor::new(source),
@@ -291,11 +301,18 @@ fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error
     )?;
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
-    let output = String::from_utf8(output)?;
-    assert!(output.starts_with("START TRANSACTION;"));
-    assert!(output.contains("CREATE TABLE users"));
-    assert!(!output.contains("CREATE DATABASE"));
-    assert!(!output.contains("DROP DATABASE"));
+    assert_eq!(
+        output,
+        b"START TRANSACTION;
+
+USE project_admin;
+DROP TABLE IF EXISTS users;
+CREATE TABLE users (id INT);
+CREATE INDEX idx ON users (id);
+
+COMMIT;
+"
+    );
     Ok(())
 }
 
@@ -438,6 +455,29 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
     write_transformed(Cursor::new(source.as_bytes()), &mut output, plan.edits)?;
     assert!(output.starts_with(b"INSERT INTO `project_admin`.`events` VALUES"));
     assert_eq!(plan.largest_statement, output.len() as u64);
+    // Even with identical headers a later row can need the ordinary parser.
+    // It must see the qualifier past the long string and leave the following
+    // statement at its original offset.
+    let source = format!(
+        "USE `admin`;\n\
+         INSERT INTO `admin`.events VALUES (0, 'first');\n\
+         INSERT INTO `admin`.events VALUES (1, '{}'), (2, `admin`.label());\n\
+         INSERT INTO `admin`.events VALUES (3, 'next');",
+        "a".repeat(300 * 1024)
+    );
+    let plan = preflight_dump(
+        source.as_bytes(),
+        &mut Cursor::new(source.as_bytes()),
+        &targets,
+        Some("admin"),
+    )?;
+    let mut output = Vec::new();
+    write_transformed(source.as_bytes(), &mut output, plan.edits)?;
+    assert_eq!(
+        String::from_utf8(output)?,
+        source.replace("`admin`", "`project_admin`")
+    );
+
     let unsafe_source = format!(
         "INSERT INTO `admin`.`events` VALUES (1, '{}'),(2, LOAD_FILE('/tmp/x'));",
         "a".repeat(9 * 1024 * 1024)

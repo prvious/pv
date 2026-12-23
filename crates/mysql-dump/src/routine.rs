@@ -103,8 +103,8 @@ pub fn routine_reference(
     next += 1;
     match action {
         RoutineAction::Create if tokens.is(next, "(") => {
-            // An accepted analysis is exactly one routine.
-            if analyze_stored_routine(source, delimiter).is_err() && !ends_with_body(&tokens, next)
+            // Let the parser settle boundaries the token scan cannot prove.
+            if !ends_with_body(&tokens, next) && analyze_stored_routine(source, delimiter).is_err()
             {
                 return Err(RoutineError::InvalidBoundary);
             }

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use squonk::ast::{DropObjectKind, ObjectName, Statement};
@@ -8,10 +8,10 @@ use squonk::tokenizer::{Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
 use crate::calls::{Caller, qualified};
-use crate::insert::{InsertError, large_insert_references};
+use crate::insert::{InsertError, MAX_PREFIX_BYTES, large_insert_references};
 use crate::key_toggle::dump_key_toggle;
 use crate::policy::{
-    StatementPolicyError, checked_statement, validate_statement_effects,
+    StatementPolicyError, checked_statement, validate_parsed_statement,
     validate_stored_object_effects, validate_stored_routine_effects_for_targets,
 };
 use crate::reader::{Frame, ReaderError, scan_with};
@@ -20,15 +20,15 @@ use crate::reference::{
     verified_identifier,
 };
 use crate::rewrite::{Edit, Patch};
-use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
+use crate::routine::{RoutineAction, RoutineError, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, routing_reference};
 use crate::session::{SessionSetup, SessionState, replication_position};
-use crate::stored_routine::{analyze_stored_routine, stored_object_analysis};
+use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
 use crate::table::{alter_table_database_references, analyze_table, table_database_references};
 use crate::view::analyze_view;
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
-const INSERT_PREVIEW_BYTES: usize = 4096;
+const VALUE_BUFFER_BYTES: usize = 256 * 1024;
 // Use the replay connection's own identity, just as if the dump omitted
 // DEFINER. Preserve SQL SECURITY INVOKER and SQL SECURITY DEFINER as written.
 const DEFINER_REPLACEMENT: &[u8] = b"DEFINER=CURRENT_USER";
@@ -217,22 +217,32 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         skipped_replication: false,
         largest_statement: 0,
     };
+    let mut input = BufReader::with_capacity(VALUE_BUFFER_BYTES, inspect_source);
+    let mut position = None;
+    let mut last_prefix = None;
     scan_with(scan_source, |frame| {
         let Frame::Sql { range, delimiter } = frame else {
             return Ok(());
         };
         let length = range.end - range.start;
         let first_edit = plan.edits.len();
+        // SQL frames are consecutive except across trivia and DELIMITER
+        // commands. Preserve the read buffer between adjacent statements.
+        if position != Some(range.start) {
+            input.seek(SeekFrom::Start(range.start))?;
+        }
+        position = Some(range.end);
+        let preview = length.min(MAX_PREFIX_BYTES);
+        let mut source = vec![0; preview as usize];
+        input.read_exact(&mut source)?;
+        let mut rest = input.by_ref().take(length - preview);
         // Most of a dump is literal INSERT data. Check it as a stream instead of
         // parsing it into a tree; anything else falls back to the full checks.
-        let literal_insert = if length > MAX_STATEMENT_BYTES {
-            Some(
-                large_insert_references(inspect_source, range.clone(), &delimiter)
-                    .map_err(|error| unsupported(range.start, error))?,
-            )
-        } else if delimiter == b";" && starts_with_insert(inspect_source, range.start)? {
-            match large_insert_references(inspect_source, range.clone(), &delimiter) {
+        let large = length > MAX_STATEMENT_BYTES;
+        let literal_insert = if large || (delimiter == b";" && starts_with_insert(&source)) {
+            match large_insert_references(&source, &mut rest, &delimiter, &mut last_prefix) {
                 Ok(checked) => Some(checked),
+                Err(error) if large => return Err(unsupported(range.start, error)),
                 Err(InsertError::Unsupported) => None,
                 Err(InsertError::Io(error)) => return Err(error.into()),
             }
@@ -240,12 +250,14 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             None
         };
         if let Some((prefix, references)) = literal_insert {
-            let (_, trivia) = tokenize_with_builtin_trivia(&prefix, BuiltinDialect::MySql)
-                .map_err(|error| PreflightError::Tokenize {
-                    offset: range.start,
-                    message: error.to_string(),
+            let (_, trivia) =
+                tokenize_with_builtin_trivia(prefix, BuiltinDialect::MySql).map_err(|error| {
+                    PreflightError::Tokenize {
+                        offset: range.start,
+                        message: error.to_string(),
+                    }
                 })?;
-            if unchecked_executable_comment(&block_comments(&prefix, &trivia)) {
+            if unchecked_executable_comment(&block_comments(prefix, &trivia)) {
                 return Err(unsupported(
                     range.start,
                     "executable comment for a MySQL version newer than 8.4",
@@ -266,7 +278,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 return Ok(());
             }
             let patches = reference_patches(
-                &prefix,
+                prefix,
                 range.start,
                 references,
                 active_database.as_deref(),
@@ -278,28 +290,24 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
-        inspect_source.seek(SeekFrom::Start(range.start))?;
-        let mut source = Vec::with_capacity(length as usize);
-        inspect_source.take(length).read_to_end(&mut source)?;
-        if source.len() != length as usize {
-            return Err(PreflightError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "dump changed during preflight",
-            )));
+        // A nonliteral INSERT may have consumed values past the preview
+        // before falling back to the ordinary parser.
+        if rest.limit() != length - preview {
+            input.seek(SeekFrom::Start(range.start + preview))?;
         }
+        source.resize(length as usize, 0);
+        input.read_exact(&mut source[preview as usize..])?;
         let (source, replaced) = analysis_text(source);
         let source = source.as_str();
         // Analyze with `;` in place of a custom delimiter such as `$`, which
         // the parser cannot read, keeping every offset.
-        let statement = &if delimiter == b";" {
-            source.to_owned()
+        let normalized;
+        let statement = if delimiter == b";" {
+            source
         } else {
-            let ending = std::str::from_utf8(&delimiter)
-                .map_err(|_| unsupported(range.start, "invalid delimiter"))?;
-            let prefix = source
-                .strip_suffix(ending)
+            normalized = with_semicolon(source, &delimiter)
                 .ok_or_else(|| unsupported(range.start, "missing statement delimiter"))?;
-            format!("{prefix};{}", " ".repeat(ending.len() - 1))
+            &normalized
         };
         let (tokens, trivia) = tokenize_with_builtin_trivia(statement, BuiltinDialect::MySql)
             .map_err(|error| PreflightError::Tokenize {
@@ -356,7 +364,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     version.bytes().all(|byte| byte.is_ascii_digit()) && version > "80000"
                 })
         });
-        if replication_position(statement) {
+        if word(0, "CHANGE") && replication_position(statement, &tokens) {
             plan.skipped_replication = true;
             plan.edits.push(Edit::Skip(range));
             return Ok(());
@@ -427,8 +435,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.edits.push(Edit::Skip(range));
             return Ok(());
         }
-        let routine = routine_reference(source, &delimiter)
-            .map_err(|error| unsupported(range.start, error))?;
+        if !source.as_bytes().ends_with(&delimiter) {
+            return Err(unsupported(range.start, RoutineError::MissingDelimiter));
+        }
         if unchecked_body {
             return Err(unsupported(
                 range.start,
@@ -486,7 +495,10 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
-        if dump_key_toggle(statement).map_err(|error| unsupported(range.start, error))? {
+        if word(0, "ALTER")
+            && word(1, "TABLE")
+            && dump_key_toggle(statement).map_err(|error| unsupported(range.start, error))?
+        {
             plan.edits.push(Edit::Skip(range));
             return Ok(());
         }
@@ -518,7 +530,10 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         let mut deferred = None;
         let mut function_drop = None;
         let mut definition = None;
-        if let Some(routine) = routine {
+        if (word(0, "CREATE") || word(0, "DROP"))
+            && let Some(routine) = routine_reference(source, &delimiter)
+                .map_err(|error| unsupported(range.start, error))?
+        {
             let database =
                 routine
                     .database
@@ -588,7 +603,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     &mapped_databases,
                 )
                 .map_err(|error| error.to_string())?;
-                let (references, caller) =
+                let (references, caller, _) =
                     analyze_statement(&analysis.sql).map_err(|error| error.to_string())?;
                 // MySQL resolves a routine body's unqualified names in the
                 // routine's own database.
@@ -652,28 +667,15 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     databases,
                     definers: Vec::new(),
                 }
-            } else if word(0, "ALTER")
-                && word(1, "TABLE")
-                && matches!(
-                    validate_statement_effects(statement),
-                    Err(StatementPolicyError::UnsupportedSyntax)
-                )
-            {
-                // Squonk cannot read several key and column changes MySQL accepts,
-                // such as the index section phpMyAdmin writes after the data.
-                let databases = alter_table_database_references(statement)
-                    .map_err(|error| unsupported(range.start, error))?;
-                StatementReferences {
-                    databases,
-                    definers: Vec::new(),
-                }
             } else {
                 // Trigger and event bodies assign `SELECT … INTO` locals just as
                 // routines do, which Squonk cannot read. The mask keeps offsets.
-                let masked = stored_object_analysis(statement);
+                let masked = word(0, "CREATE")
+                    .then(|| stored_object_analysis(statement))
+                    .flatten();
                 let statement = masked.as_deref().unwrap_or(statement);
                 let (references, caller) = match analyze_statement(statement) {
-                    Ok((references, caller)) => {
+                    Ok((references, caller, checked)) => {
                         if caller
                             .as_ref()
                             .is_some_and(|object| matches!(object.kind, "trigger" | "event"))
@@ -681,7 +683,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                             validate_stored_object_effects(statement)
                                 .map_err(|error| unsupported(range.start, error))?;
                         } else {
-                            let checked = checked_statement(statement)
+                            validate_parsed_statement(&checked)
                                 .map_err(|error| unsupported(range.start, error))?;
                             let (kind, names): (_, &[ObjectName]) = match checked.statements() {
                                 [Statement::Drop { drop, .. }]
@@ -715,6 +717,20 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                             }
                         }
                         (references, caller)
+                    }
+                    Err(ReferenceError::UnsupportedSyntax { .. })
+                        if word(0, "ALTER") && word(1, "TABLE") =>
+                    {
+                        // Squonk cannot read some changes phpMyAdmin writes after the data.
+                        let databases = alter_table_database_references(statement)
+                            .map_err(|error| unsupported(range.start, error))?;
+                        (
+                            StatementReferences {
+                                databases,
+                                definers: Vec::new(),
+                            },
+                            None,
+                        )
                     }
                     Err(ReferenceError::UnsupportedSyntax { .. })
                         if word(0, "CREATE")
@@ -933,36 +949,30 @@ fn analysis_text(bytes: Vec<u8>) -> (String, Vec<usize>) {
 
 /// Whether a statement's first word is `INSERT` or `REPLACE`, past whitespace
 /// and ordinary comments. An executable comment first is not.
-fn starts_with_insert<S: Read + Seek>(source: &mut S, start: u64) -> io::Result<bool> {
-    source.seek(SeekFrom::Start(start))?;
-    let mut head = Vec::with_capacity(INSERT_PREVIEW_BYTES);
-    source
-        .take(INSERT_PREVIEW_BYTES as u64)
-        .read_to_end(&mut head)?;
-    let mut rest = head.as_slice();
+fn starts_with_insert(mut rest: &[u8]) -> bool {
     loop {
         rest = rest.trim_ascii_start();
         if let Some(comment) = rest.strip_prefix(b"--").or_else(|| rest.strip_prefix(b"#")) {
             match comment.iter().position(|byte| *byte == b'\n') {
                 Some(end) => rest = &comment[end..],
-                None => return Ok(false),
+                None => return false,
             }
         } else if rest.starts_with(b"/*") && !rest.starts_with(b"/*!") {
             match rest.windows(2).position(|pair| pair == b"*/") {
                 Some(end) => rest = &rest[end + 2..],
-                None => return Ok(false),
+                None => return false,
             }
         } else {
             break;
         }
     }
-    Ok([b"INSERT".as_slice(), b"REPLACE"].iter().any(|word| {
+    [b"INSERT".as_slice(), b"REPLACE"].iter().any(|word| {
         rest.get(..word.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(word))
             && rest
                 .get(word.len())
                 .is_some_and(|byte| byte.is_ascii_whitespace())
-    }))
+    })
 }
 
 fn block_comments<'a>(source: &'a str, trivia: &TriviaIndex) -> Vec<&'a str> {
