@@ -161,6 +161,8 @@ mysql:
     import-2 locked acme\_app\_admin acme\_app\_analytics USAGE
     import-3 locked acme\_app\_admin USAGE
     app: trigger procedure function 3 view 3 event
+    # unexpected grant
+    error: MySQL import: cannot prepare the MySQL import account: MySQL grants for import-3 do not match the planned databases
     ");
     Ok(())
 }
@@ -261,12 +263,27 @@ impl Import {
         )?;
         running.signal(Signal::INT)?;
         let cancelled = finish_link(running)?;
+        let label = self.label(session.clone());
+        let locked = self.accounts()?;
         transcript.extend([
-            format!("# cancelled while {} replayed", self.label(session)),
+            format!("# cancelled while {label} replayed"),
             failure(&cancelled)?,
-            self.accounts()?,
+            locked.clone(),
             self.use_stored_objects()?,
         ]);
+        // Even a redundant table grant means the owner's permissions no
+        // longer match the plan. Leave it locked and do not replay as root.
+        let (user, host) = session.split_once('@').context("expected user@host")?;
+        self.query(&format!(
+            "GRANT SELECT ON acme_app_admin.marker TO `{user}`@`{host}`"
+        ))?;
+        let refused = finish_link(self.start(insert, &[])?)?;
+        transcript.extend([
+            "# unexpected grant".to_owned(),
+            failure(&refused)?.replace(user, &label),
+        ]);
+        ensure!(self.accounts()? == locked);
+        ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.marker")? == "1");
         Ok(transcript.join("\n"))
     }
 
