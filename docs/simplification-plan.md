@@ -728,6 +728,7 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 | 2.2 | #548 | merged 2026-12-12; manifest floor capped at 0.3.2, the first PV with per-artifact minimums |
 | 2.3 | #550 | merged 2026-12-12 |
 | 2.4–2.6 | — | designed; owner answers in (decisions 23 to 26); prerequisites merged; not started |
+| 2.10 | — | built, waiting for review; deleting an unlinked project's data follows in the next pull request |
 | 2.11 | #547, #569 | merged; pgvector shipped through #569 (#544 closed as its duplicate); preload table kept until no rollback target reads it |
 | 2.14 (PHP part) | #581, #582 | merged 2026-12-12 with the PHP stack; Intel PHP 8.3, 8.4 and 8.5 build and pass their smoke tests; non-release build inputs pinned. A full Intel build of every resource is still to do |
 | 2.12 | #545, #549, #551 | merged 2026-12-12 |
