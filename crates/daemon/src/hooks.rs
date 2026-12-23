@@ -220,6 +220,36 @@ impl DaemonHooks {
         }
     }
 
+    /// Deletes the logs of Projects the user unlinked, whose hooks [`Self::stop_obsolete`] has
+    /// stopped by now.
+    pub(crate) fn delete_unlinked_logs(&self) -> Result<()> {
+        // A hook gets its log only after its Project or source is linked, so list the logs before
+        // reading which Projects are.
+        let logs = state::fs::read_dir_paths(&self.paths.logs().join("hooks"))?;
+        let database = Database::open(&self.paths)?;
+        let opt_outs = database.worktree_opt_outs()?;
+        for log in logs {
+            let scope = log.file_stem().unwrap_or_default().replace('-', ":");
+            if self.paths.hook_log_for_scope(&scope).as_ref() != Some(&log) {
+                continue;
+            }
+            let linked = match scope.split(':').collect::<Vec<_>>()[..] {
+                ["worktree", source, worktree] => {
+                    database.project_by_id(source)?.is_some()
+                        && !opt_outs
+                            .get(source)
+                            .is_some_and(|worktrees| worktrees.contains(worktree))
+                }
+                [_, project] => database.project_by_id(project)?.is_some(),
+                _ => true,
+            };
+            if !linked {
+                delete_log(&log)?;
+            }
+        }
+        Ok(())
+    }
+
     fn cancel_obsolete(&self) -> Result<bool> {
         let mut state = self.state();
         if state.queued.is_empty() && state.active.is_empty() && state.prepares.is_empty() {

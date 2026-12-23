@@ -4,11 +4,12 @@ use std::os::unix::fs::MetadataExt;
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
-    job_request, request_lines, wait_for_jobs, wait_for_scope, with_daemon,
+    job_request, request_lines, seed_foundation_caddy, shutdown_after, start_daemon, wait_for_jobs,
+    wait_for_scope, with_daemon,
 };
 use crate::host::{
-    link_named_project, link_project, read_dotenv, read_optional_dotenv, timestamp_settings,
-    write_project_certificate, write_project_config,
+    install_postgres_fakes, link_named_project, link_project, read_dotenv, read_optional_dotenv,
+    timestamp_settings, write_project_certificate, write_project_config,
 };
 use anyhow::{Context, Result};
 use camino::Utf8Path;
@@ -17,7 +18,7 @@ use config::ProjectConfigFile;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::ProjectCertificate;
 use platform::clock;
-use pv_fake::{Persona, write_fixture};
+use pv_fake::{FakeSettings, Persona, write_fixture};
 use resources::testing::{manifest_with_resources, write_php_extensions};
 use serde_json::Value;
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
@@ -260,7 +261,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
 }
 
 #[tokio::test]
-async fn changing_env_file_and_unlinking_leave_previous_managed_blocks_untouched() -> Result<()> {
+async fn changing_env_file_leaves_the_previous_managed_block_untouched() -> Result<()> {
     let (_tempdir, paths, project) = linked_project("env:\n  APP_NAME: first\n")?;
 
     run_project_reconciliation(&paths, &project).await?;
@@ -268,14 +269,8 @@ async fn changing_env_file_and_unlinking_leave_previous_managed_blocks_untouched
     write_project_config(&project, "env_file: .env.local\nenv:\n  APP_NAME: second\n")?;
     run_project_reconciliation(&paths, &project).await?;
     let alternate_env = read_to_string(&project.path.join(".env.local"))?;
-    let mut database = Database::open(&paths)?;
-    database.unlink_project(&project.id)?;
 
     assert_eq!(read_dotenv(&project)?, original_env);
-    assert_eq!(
-        read_to_string(&project.path.join(".env.local"))?,
-        alternate_env
-    );
     assert_eq!(
         original_env,
         "# >>> PV MANAGED\nAPP_NAME=first\n# <<< PV MANAGED\n"
@@ -286,6 +281,49 @@ async fn changing_env_file_and_unlinking_leave_previous_managed_blocks_untouched
     );
 
     Ok(())
+}
+
+/// `pv unlink` clears the managed block itself, so a reconciliation that already passed the point
+/// where it read the Project must not write the block back.
+#[tokio::test]
+async fn a_running_reconciliation_leaves_dotenv_alone_once_the_project_is_unlinked() -> Result<()> {
+    let (_tempdir, paths, project) = linked_project("serve: false\n")?;
+    let release = paths.resources().join("postgres/18/releases/18.0-pv1");
+    install_postgres_fakes(&release, Persona::Postgres)?;
+    let resume = paths.home().join("resume-initdb");
+    let initdb = pv_fake::install_with_settings(
+        &release.join("bin/initdb"),
+        Persona::Initdb,
+        FakeSettings {
+            start_hold_until: Some(resume.clone()),
+            ..FakeSettings::default()
+        },
+    )?;
+    let mut database = Database::open(&paths)?;
+    database.record_managed_resource_track_installed("postgres", "18", "18.0-pv1", &release)?;
+    pv_fake::seed_resource_port(&mut database, "postgres", "18", "postgres")?;
+    seed_foundation_caddy(&paths)?;
+    let daemon = start_daemon(&paths).await?;
+    shutdown_after(daemon, &paths, async {
+        wait_for_scope(&paths, 1, "system", JobStatus::Succeeded).await?;
+        write_project_config(
+            &project,
+            "serve: false\nenv:\n  APP_NAME: acme\npostgres:\n  version: '18'\n",
+        )?;
+        write_fixture(&project.path.join(".env"), "APP_NAME=user\n")?;
+        let scope = format!("project:{}", project.id);
+        daemon::submit_job(&paths, "reconcile", &scope).await?;
+        initdb.wait_for_hold(&resume).await?;
+        database.unlink_project(&project.id)?;
+        write_fixture(&resume, "release\n")?;
+        wait_for_jobs(&paths, 1, |job| {
+            job.scope == scope && job.status != JobStatus::Running
+        })
+        .await?;
+        assert_eq!(read_dotenv(&project)?, "APP_NAME=user\n");
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -972,6 +1010,49 @@ async fn stored_resource_track_survives_a_manifest_default_change() -> Result<()
             assert_env_reconciliation(&paths, &project, snapshot).await?;
             assert_eq!(read_project_config(&project)?, config);
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relinked_project_without_a_version_returns_to_the_track_of_its_data() -> Result<()> {
+    for (uninstalled, expected) in [(false, "8.0"), (true, "8.4")] {
+        let (_tempdir, paths, project) = linked_project(
+            "postgres:\n  allocations:\n    app-db:\n      env:\n        DB_DATABASE: \"${database}\"\n",
+        )?;
+        seed_postgres_context(&paths, &project)?;
+        let mut database = Database::open(&paths)?;
+        database.unlink_project(&project.id)?;
+        // The default moves on while the Project is unlinked.
+        seed_manifest(&paths, "8.4")?;
+        seed_postgres_track(&mut database, "8.4", "3406")?;
+        if uninstalled {
+            database.record_managed_resource_tracks_removal_intent(
+                &[ResourceTrack::new("postgres", "8.0")],
+                false,
+                false,
+            )?;
+        }
+        let project = database
+            .link_project(relink_input(&project, Some("acme.test"), None))?
+            .project;
+        run_project_reconciliation(&paths, &project).await?;
+
+        assert_eq!(
+            database.project_managed_resources(&project.id)?,
+            [ResourceTrack::new("postgres", expected)]
+        );
+        let [allocation] = database
+            .resource_allocations(&project.id, "postgres")?
+            .try_into()
+            .expect("one allocation");
+        assert_eq!(
+            (
+                allocation.track.as_str(),
+                allocation.generated_name.as_str()
+            ),
+            (expected, "acme_test_app_db")
+        );
     }
     Ok(())
 }

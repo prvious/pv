@@ -1214,6 +1214,18 @@ impl Database {
         Ok(unlinked)
     }
 
+    /// Runs `write` only while the Project is linked, and lets no other process unlink it before
+    /// `write` returns. This holds the database's one write lock, so `write` must be short.
+    pub fn while_linked<T, E: From<StateError>>(
+        &mut self,
+        project_id: &str,
+        write: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let transaction = self.begin_write().map_err(StateError::from)?;
+        require_project(&transaction, project_id)?;
+        write()
+    }
+
     /// Unlinks a discovered worktree Project whose Git worktree is gone, and lists every
     /// allocation object it owned, on any track, for deletion. Its slug and generated names stay
     /// reserved until each object is deleted.

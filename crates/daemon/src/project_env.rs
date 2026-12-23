@@ -12,10 +12,10 @@ use resources::{
     resolve_php_extension_catalogs,
 };
 use state::{
-    Database, ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode,
-    ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, StateError,
-    installed_release,
+    Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, ProjectEnvObservedStatus,
+    ProjectEnvWarning, ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput,
+    ProjectRecord, PvPaths, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
+    StateError, installed_release,
 };
 
 use crate::{DaemonError, Result};
@@ -721,20 +721,39 @@ pub(crate) fn plan_project_resources(
         .into_iter()
         .map(|resource| (resource.resource_name, resource.track))
         .collect::<BTreeMap<_, _>>();
+    let tracks = database.managed_resource_tracks()?;
 
     for (resource, resource_config) in &config.resources {
         let resource_name = ResourceName::new(resource.clone())?;
+        let existing_allocations = database.resource_allocations(&project.id, resource)?;
+        // A Project linked again has its allocations back, but no recorded track. Without a version
+        // in its config, the track of its data comes before a newer default.
+        let allocated_track = || {
+            existing_allocations
+                .iter()
+                .filter(|record| {
+                    resource_config
+                        .allocations
+                        .contains_key(&record.allocation_name)
+                })
+                .map(|record| &record.track)
+                .find(|track| {
+                    ManagedResourceTrackRecord::find(&tracks, resource, track).is_some_and(
+                        |record| record.desired_state == ManagedResourceDesiredState::Installed,
+                    )
+                })
+        };
         let existing_track = discovered_demand
             .and_then(|demand| demand.latest.get(resource))
-            .or_else(|| existing_resource_tracks.get(resource));
+            .or_else(|| existing_resource_tracks.get(resource))
+            .or_else(allocated_track);
         let track = resolved_project_resource_track(
             paths,
             &resource_name,
             resource_config.track.as_deref(),
             existing_track.map(String::as_str),
         )?;
-        let mut existing_names = database
-            .resource_allocations(&project.id, resource)?
+        let mut existing_names = existing_allocations
             .into_iter()
             .map(|record| (record.allocation_name, record.generated_name))
             .collect::<BTreeMap<_, _>>();
@@ -825,7 +844,7 @@ fn apply_project_resource_plan(
 /// Returns the persisted observation and the job summary for the same write.
 fn render_project_env(
     paths: &PvPaths,
-    database: &Database,
+    database: &mut Database,
     project: &ProjectRecord,
     file: &ProjectConfigFile,
     plan: &[PlannedResource],
@@ -842,7 +861,12 @@ fn render_project_env(
     };
     let changed = if mapped || file.exists {
         let path = config::resolve_project_env_file_path(&project.path, config)?;
-        config::write_project_env_file(&path, &rendered)?.changed
+        // `pv unlink` clears the block once the Project is unlinked, so never write it back after.
+        database
+            .while_linked(&project.id, || {
+                Ok::<_, DaemonError>(config::write_project_env_file(&path, &rendered)?)
+            })?
+            .changed
     } else {
         false
     };
