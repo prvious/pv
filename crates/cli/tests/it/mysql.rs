@@ -8,6 +8,7 @@ use cli::run_with_environment;
 use insta::assert_debug_snapshot;
 use protocol::DaemonResponse;
 use pv_fake::{acme_project, write_fixture};
+use state::fs::MYSQL_IMPORT_DIR;
 use state::testing::{env_context, test_home};
 use state::{Database, JobsLock, PortRequest, PvPaths, ResourceTrack};
 
@@ -216,6 +217,16 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
         command.extend_from_slice(options);
         outputs.push((case, run_pv(&command, &environment)?));
     }
+
+    // A second import must leave the running import's private files alone.
+    let _jobs_lock = JobsLock::acquire(&paths)?;
+    let active = paths.run().join(MYSQL_IMPORT_DIR).join("active.sql");
+    write_fixture(&active, "SELECT 1;")?;
+    outputs.push((
+        "another import is active",
+        run_pv(&["mysql:import", "dump.sql", "--yes"], &environment)?,
+    ));
+    assert!(active.is_file());
 
     let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
     assert_debug_snapshot!(outputs);

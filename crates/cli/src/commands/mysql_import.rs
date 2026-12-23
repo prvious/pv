@@ -15,7 +15,7 @@ use platform::clock::{self, Limit};
 use resources::TrackSelector;
 use sqlx::Connection;
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
-use state::{Database, JobsLock, PortOwner};
+use state::{Database, JobsLock, PortOwner, StateError};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
@@ -32,7 +32,12 @@ const MYSQL_QUERY_LIMIT: Limit = Limit::new("MySQL import admin step", Duration:
 
 pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let paths = pv_paths(context.environment)?;
-    let _jobs_lock = JobsLock::acquire(&paths)?;
+    let _jobs_lock = JobsLock::acquire(&paths).map_err(|error| match error {
+        StateError::CoordinationLockHeld { .. } => {
+            fail("another PV job is active. Wait for it to finish, then retry the import")
+        }
+        error => error.into(),
+    })?;
     let database = Database::open(&paths)?;
     let project = project::resolve_project(&database, args.project.as_deref(), context, false)?;
     let config_file = ProjectConfigFile::read_from_root(&project.path)?;

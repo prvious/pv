@@ -147,4 +147,16 @@ expression: outputs
             stderr: "error: MySQL import: confirmation requires a terminal; pass --yes to accept the plan\n",
         },
     ),
+    (
+        "another import is active",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: another PV job is active. Wait for it to finish, then retry the import\n",
+        },
+    ),
 ]
