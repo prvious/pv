@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   prepare:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     if: "!github.event.deleted"
     outputs:
       matrix: ${{ steps.release.outputs.matrix }}
@@ -17,7 +17,7 @@ jobs:
       published_at: ${{ steps.release.outputs.published_at }}
       source_sha256: ${{ steps.release.outputs.source_sha256 }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - name: Check the tag and identify the source
@@ -97,12 +97,12 @@ jobs:
 
   publish:
     needs: [prepare, build]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     concurrency:
       group: pv-release
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333

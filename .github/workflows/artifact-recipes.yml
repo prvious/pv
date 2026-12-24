@@ -49,11 +49,11 @@ jobs:
   validate:
     name: validate
     if: inputs.operation != 'refresh'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     outputs:
       matrix: ${{ steps.recipes.outputs.matrix }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - name: Select recipe builds
@@ -173,12 +173,12 @@ jobs:
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' &&
       (inputs.operation == 'refresh' || (inputs.operation == 'publish' && needs.build.result == 'success')) }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     concurrency:
       group: beta-resources
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: useblacksmith/checkout@v1
         with:
           # A retry always uses current withdrawals and default tracks.
           ref: main
