@@ -111,6 +111,18 @@ fn refuse_unfinished_transactions_and_table_locks() {
     for (source, accepted) in [
         ("START TRANSACTION; INSERT INTO t VALUES (1);", false),
         ("SET autocommit=0; UPDATE t SET a=1;", false),
+        (
+            "SET @old_auto=0; SET @old_auto=1, autocommit=@old_auto; INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "SET @old_auto=1; SET @old_auto=0, autocommit=@old_auto; INSERT INTO t VALUES (1);",
+            true,
+        ),
+        (
+            "SET autocommit=0, @old_auto=@@autocommit; SET autocommit=@old_auto; INSERT INTO t VALUES (1);",
+            true,
+        ),
         ("START TRANSACTION; DELETE FROM t; SET autocommit=1;", false),
         (
             "SET autocommit=0; INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2);",
@@ -318,6 +330,8 @@ fn each_server_scoped_statement_fails_before_rewrite() {
         "CREATE USER intruder IDENTIFIED BY 'pw';",
         "GRANT ALL ON *.* TO intruder;",
         "SET GLOBAL general_log=ON;",
+        "SET @old_mode='ANSI_QUOTES'; SET sql_mode=IFNULL(@old_mode, '');",
+        "SET @old_mode=@@SESSION.sql_log_bin; SET sql_mode=COALESCE(@old_mode, '');",
         "INSTALL PLUGIN audit SONAME 'audit.so';",
         "SELECT id INTO OUTFILE '/tmp/export' FROM users;",
         "SELECT LOAD_FILE('/tmp/secret');",
@@ -332,6 +346,7 @@ fn each_server_scoped_statement_fails_before_rewrite() {
         "INSERT INTO users VALUES (1) /*!50000 ON DUPLICATE KEY UPDATE id=LOAD_FILE('/tmp/x') */;",
         "UPDATE users SET id = 1 /*!90700 , name = LOAD_FILE('/tmp/x') */ WHERE id = 2;",
         "/*!80400 USE admin */;",
+        "DELIMITER $$\nCREATE DATABASE admin CHAR SET utf8mb4; USE admin$$\nDELIMITER ;\nINSERT INTO t VALUES (1);",
         "SET NAMES gbk;",
         "CHANGE MASTER TO MASTER_HOST='replica.example', MASTER_LOG_FILE='binlog.000002';",
     ] {

@@ -222,6 +222,11 @@ impl SessionState {
             SessionStatement::SetVariables { assignments, .. } => {
                 let mut skip = false;
                 let mut rewrites = Vec::new();
+                // MySQL evaluates every right-hand side before changing any
+                // variables. Stage just this SET's changes, not the saved map.
+                let mut saves = Vec::new();
+                let mut manual_commit = self.manual_commit;
+                let mut commits = false;
                 for assignment in assignments {
                     match assignment {
                         SetVariableAssignment::SystemVariable {
@@ -250,10 +255,8 @@ impl SessionState {
                                 Assignment::Keep => {}
                                 Assignment::Collation(name) => require_collation(&name),
                                 Assignment::Autocommit(enabled) => {
-                                    if enabled && self.manual_commit {
-                                        self.end_transaction();
-                                    }
-                                    self.manual_commit = !enabled;
+                                    commits |= enabled && manual_commit;
+                                    manual_commit = !enabled;
                                 }
                                 Assignment::Unsaved => skip = true,
                                 Assignment::Rewrite(span, value) => rewrites.push((span, value)),
@@ -263,13 +266,26 @@ impl SessionState {
                             let Some(name) = resolver.try_resolve(name.sym) else {
                                 return Err(SessionError::UnsafeSetup);
                             };
-                            self.save(name.to_ascii_lowercase(), value, resolver, text)?;
+                            let user = name.to_ascii_lowercase();
+                            let saved = self.saved_value(&user, value, resolver, text)?;
+                            saves.push((user, saved));
                         }
                     }
                 }
                 if skip && assignments.len() != 1 {
                     return Err(SessionError::UnsafeSetup);
                 }
+                for (user, saved) in saves {
+                    if let Some(saved) = saved {
+                        self.saved.insert(user, saved);
+                    } else {
+                        self.saved.remove(&user);
+                    }
+                }
+                if commits {
+                    self.end_transaction();
+                }
+                self.manual_commit = manual_commit;
                 Ok(Some(if skip {
                     SessionSetup::Skip
                 } else if rewrites.is_empty() {
@@ -406,14 +422,13 @@ impl SessionState {
         }
     }
 
-    /// Record what a user variable now holds.
-    fn save<'a>(
-        &mut self,
-        user: String,
+    fn saved_value<'a>(
+        &self,
+        user: &str,
         value: &Expr,
         resolver: &dyn Resolver,
         text: impl Fn(Span) -> Option<&'a str>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<Option<SavedVariable>, SessionError> {
         let saved = match value {
             Expr::SessionVariable {
                 kind: SessionVariableKind::System | SessionVariableKind::SystemSession,
@@ -448,11 +463,7 @@ impl SessionState {
             }
             _ => return Err(SessionError::UnsafeSetup),
         };
-        match saved {
-            Some(saved) => self.saved.insert(user, saved),
-            None => self.saved.remove(&user),
-        };
-        Ok(())
+        Ok(saved)
     }
 }
 

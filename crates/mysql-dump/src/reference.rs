@@ -8,6 +8,7 @@ use squonk::ast::{
     Definer, Expr, Ident, ObjectName, SetVariableAssignment, Statement, UpdateAssignment,
 };
 use squonk::dialect::MySql;
+use squonk::tokenizer::{Token, TokenKind};
 use thiserror::Error;
 
 use crate::calls::{Caller, caller};
@@ -119,6 +120,19 @@ impl ReferenceCollector<'_> {
             name: name.to_owned(),
             span,
         });
+    }
+}
+
+/// Decode a MySQL name from a token. Keywords such as `count` can be names.
+pub(crate) fn token_identifier(source: &str, token: &Token) -> Option<String> {
+    let raw = source.get(token.span.start() as usize..token.span.end() as usize)?;
+    match token.kind {
+        TokenKind::Word | TokenKind::Keyword(_) => Some(raw.to_owned()),
+        TokenKind::QuotedIdent => raw
+            .strip_prefix('`')
+            .and_then(|name| name.strip_suffix('`'))
+            .map(|name| name.replace("``", "`")),
+        _ => None,
     }
 }
 

@@ -10,15 +10,14 @@ use thiserror::Error;
 
 use crate::calls::{Caller, qualified};
 use crate::insert::{InsertError, MAX_PREFIX_BYTES, literal_insert_references};
-use crate::key_toggle::dump_key_toggle;
 use crate::policy::{
     StatementPolicyError, checked_statement, validate_parsed_statement,
     validate_stored_object_effects, validate_stored_routine_effects_for_targets,
 };
 use crate::reader::{Frame, ReaderError, scan_with};
 use crate::reference::{
-    ReferenceError, StatementReferences, analyze_statement, statement_references,
-    verified_identifier,
+    DatabaseReference, ReferenceError, StatementReferences, analyze_statement,
+    statement_references, token_identifier, verified_identifier,
 };
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
@@ -522,13 +521,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
-        if word(0, "ALTER")
-            && word(1, "TABLE")
-            && dump_key_toggle(statement).map_err(|error| unsupported(range.start, error))?
-        {
-            plan.edits.push(Edit::Skip(range));
-            return Ok(());
-        }
         let active = active_database.as_deref();
         if transaction {
             // These name no objects, so they need no database.
@@ -683,6 +675,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     databases,
                     definers: Vec::new(),
                 }
+            } else if word(0, "ALTER")
+                && word(1, "TABLE")
+                && let Some(references) = key_toggle_references(statement, &tokens[2..])
+            {
+                references
             } else {
                 // Trigger and event bodies assign `SELECT … INTO` locals just as
                 // routines do, which Squonk cannot read. The mask keeps offsets.
@@ -1003,6 +1000,36 @@ fn require_source(
     let active = active.ok_or(PreflightError::MissingDatabase { offset })?;
     lookup.get(active);
     Ok(())
+}
+
+/// Neither parser handles mysqldump's ALTER TABLE … ENABLE/DISABLE KEYS.
+/// Replay it as ordinary DDL because it commits even on InnoDB.
+fn key_toggle_references(source: &str, tokens: &[Token]) -> Option<StatementReferences> {
+    let [table @ .., action, keys, end] = tokens else {
+        return None;
+    };
+    let span = |token: &Token| token.span.start() as usize..token.span.end() as usize;
+    let action = source.get(span(action))?;
+    if !(action.eq_ignore_ascii_case("ENABLE") || action.eq_ignore_ascii_case("DISABLE"))
+        || !source.get(span(keys))?.eq_ignore_ascii_case("KEYS")
+        || end.kind != TokenKind::Punctuation(Punctuation::Semicolon)
+    {
+        return None;
+    }
+    let mut references = StatementReferences::default();
+    let name = match table {
+        [name] => name,
+        [database, dot, name] if dot.kind == TokenKind::Punctuation(Punctuation::Dot) => {
+            references.databases.push(DatabaseReference {
+                name: token_identifier(source, database)?,
+                span: span(database),
+            });
+            name
+        }
+        _ => return None,
+    };
+    token_identifier(source, name)?;
+    Some(references)
 }
 
 fn reference_patches(

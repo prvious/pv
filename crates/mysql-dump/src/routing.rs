@@ -3,10 +3,10 @@ use std::ops::Range;
 use squonk::ast::Resolver;
 use squonk::ast::{Ident, ObjectName, Statement};
 use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
-use squonk::tokenizer::TokenKind;
+use squonk::tokenizer::{Punctuation, TokenKind};
 use thiserror::Error;
 
-use crate::reference::verified_identifier;
+use crate::reference::{token_identifier, verified_identifier};
 
 /// A database-routing statement in a framed SQL chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +107,16 @@ fn omitted_statement_reference(source: &str) -> Result<Option<RoutingReference>,
         (Some("DROP"), Some("DATABASE" | "SCHEMA")) => RoutingAction::Drop,
         _ => return Ok(None),
     };
+    // A custom delimiter can frame a second statement after the marker.
+    // Omitting a trailing USE would silently redirect subsequent writes.
+    if tokens
+        .iter()
+        .rev()
+        .skip(1)
+        .any(|token| token.kind == TokenKind::Punctuation(Punctuation::Semicolon))
+    {
+        return Err(RoutingError::MultipleStatements);
+    }
     let mut index = 2;
     if word(index).as_deref() == Some("IF") {
         let expected: &[&str] = match action {
@@ -120,20 +130,13 @@ fn omitted_statement_reference(source: &str) -> Result<Option<RoutingReference>,
             index += 1;
         }
     }
-    let Some(token) = tokens.get(index).filter(|token| {
-        matches!(
-            token.kind,
-            TokenKind::Word | TokenKind::QuotedIdent | TokenKind::Keyword(_)
-        )
-    }) else {
+    let Some(token) = tokens.get(index) else {
+        return Ok(None);
+    };
+    let Some(name) = token_identifier(source, token) else {
         return Ok(None);
     };
     let span = token.span.start() as usize..token.span.end() as usize;
-    let raw = &source[span.clone()];
-    let name = raw
-        .strip_prefix('`')
-        .and_then(|inner| inner.strip_suffix('`'))
-        .map_or_else(|| raw.to_owned(), |inner| inner.replace("``", "`"));
     if !verified_identifier(source, span.clone(), &name) {
         return Err(RoutingError::InvalidSpan);
     }

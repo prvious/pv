@@ -3,7 +3,6 @@
 mod calls;
 mod header;
 mod insert;
-mod key_toggle;
 mod policy;
 mod preflight;
 mod reader;
@@ -18,7 +17,6 @@ mod table;
 mod view;
 
 pub use header::{HeaderError, source_database_header};
-pub use key_toggle::{KeyToggleError, dump_key_toggle};
 pub use policy::{
     StoredRoutinePolicyError, validate_stored_object_effects, validate_stored_routine_effects,
     validate_stored_routine_effects_for_targets,

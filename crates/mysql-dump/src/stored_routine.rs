@@ -2,9 +2,11 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use squonk::dialect::{BuiltinDialect, tokenize_with_builtin};
-use squonk::tokenizer::{LexError, Token, TokenKind};
+use squonk::tokenizer::{LexError, Token};
 use squonk::{ParseConfig, ast::Statement, dialect::MySql};
 use thiserror::Error;
+
+use crate::reference::token_identifier;
 
 pub(crate) const MAX_ROUTINE_BYTES: usize = 8 * 1024 * 1024;
 const UPDATE_JOIN: &str = " CROSS JOIN ";
@@ -116,17 +118,8 @@ impl<'a> Tokens<'a> {
         expected.iter().any(|expected| self.is(index, expected))
     }
 
-    /// A decoded name. Keywords such as `count` or `name` are valid names.
     pub(crate) fn identifier(&self, index: usize) -> Option<String> {
-        let raw = self.text(index);
-        match self.tokens.get(index)?.kind {
-            TokenKind::Word | TokenKind::Keyword(_) => Some(raw.to_owned()),
-            TokenKind::QuotedIdent => raw
-                .strip_prefix('`')
-                .and_then(|name| name.strip_suffix('`'))
-                .map(|name| name.replace("``", "`")),
-            _ => None,
-        }
+        token_identifier(self.sql, self.tokens.get(index)?)
     }
 }
 

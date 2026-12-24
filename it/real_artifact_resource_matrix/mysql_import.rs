@@ -275,6 +275,13 @@ impl Import {
         self.query("SET GLOBAL autocommit=1, GLOBAL completion_type=0")?;
         ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.marker")? == "1");
 
+        // Even on InnoDB, mysqldump's key change commits the preceding row.
+        let keys = "USE admin; START TRANSACTION; INSERT INTO marker VALUES (2);\n\
+                    /*!40000 ALTER TABLE `admin`.`marker` ENABLE KEYS */; ROLLBACK;\n";
+        let output = finish_link(self.start(keys, force)?)?;
+        ensure!(output.code == Some(0), "{output:?}");
+        ensure!(self.query("SELECT id FROM acme_app_admin.marker WHERE id=2")? == "2");
+
         let duplicate = "INSERT INTO half VALUES (1);\n";
         let failed = finish_link(self.start(
             &format!("USE admin;\nCREATE TABLE half (id INT PRIMARY KEY);\n{duplicate}{duplicate}"),
@@ -324,7 +331,7 @@ impl Import {
             failure(&refused)?.replace(user, &label),
         ]);
         ensure!(self.accounts()? == locked);
-        ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.marker")? == "1");
+        ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.marker")? == "2");
         Ok(transcript.join("\n"))
     }
 
