@@ -20,8 +20,8 @@ pub enum SessionSetup {
     /// Keep the statement with these byte ranges replaced. A `sql_mode` value
     /// loses modes MySQL 8 removed, which it would otherwise reject.
     Rewrite(Vec<(Range<usize>, String)>),
-    /// Restores an unsaved variable or adjusts server-wide statistics
-    /// collection or event scheduling. The import omits it.
+    /// Omit a restore of an unsaved variable (MySQL reads it as `NULL`) or
+    /// an exporter adjustment to server statistics or event scheduling.
     Skip,
     /// Replication state from a source server with GTIDs. Only a replica needs
     /// it, and `GTID_PURGED` would change the shared server, so the import
@@ -47,7 +47,7 @@ pub struct SessionState {
     saved: BTreeMap<String, SavedVariable>,
     manual_commit: bool,
     transaction_start: Option<u64>,
-    table_lock: Option<u64>,
+    tables_locked: bool,
     pending_write: Option<PendingWrite>,
 }
 
@@ -95,7 +95,7 @@ impl SessionState {
             TransactionStatement::Begin { .. } => {
                 self.end_transaction();
                 self.transaction_start = Some(offset);
-                self.table_lock = None;
+                self.tables_locked = false;
             }
             TransactionStatement::Commit { chain, .. }
             | TransactionStatement::Rollback {
@@ -111,16 +111,12 @@ impl SessionState {
         }
     }
 
-    pub(crate) fn lock_tables(&mut self, offset: Option<u64>) {
+    pub(crate) fn lock_tables(&mut self, lock: bool) {
         // UNLOCK TABLES commits only when releasing actual table locks.
-        if offset.is_some() || self.table_lock.is_some() {
+        if lock || self.tables_locked {
             self.end_transaction();
         }
-        self.table_lock = offset;
-    }
-
-    pub(crate) fn table_lock(&self) -> Option<u64> {
-        self.table_lock
+        self.tables_locked = lock;
     }
 
     /// Classify one framed statement's connection setup using the MySQL AST.
@@ -509,7 +505,7 @@ pub(crate) fn replication_position(source: &str, tokens: &[Token]) -> bool {
         })
 }
 
-/// Match single assignments that mysqldump emits for its source server.
+/// Match single assignments mysqldump writes for replication or InnoDB statistics.
 /// GTID_PURGED can use adjacent strings that the parser cannot read.
 fn omitted_setup(source: &str) -> Option<SessionSetup> {
     let tokens = tokenize_with_builtin(source, BuiltinDialect::MySql).ok()?;

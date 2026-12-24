@@ -25,7 +25,7 @@ use crate::routine::{RoutineAction, RoutineError, RoutineKind, RoutineName, rout
 use crate::routing::{RoutingAction, routing_reference};
 use crate::session::{SessionSetup, SessionState, replication_position, unquote};
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
-use crate::table::{alter_table_database_references, analyze_table, table_database_references};
+use crate::table::{alter_table_database_references, table_database_references};
 use crate::view::analyze_view;
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
@@ -34,8 +34,8 @@ const VALUE_BUFFER_BYTES: usize = 256 * 1024;
 // DEFINER. Preserve SQL SECURITY INVOKER and SQL SECURITY DEFINER as written.
 const DEFINER_REPLACEMENT: &[u8] = b"DEFINER=CURRENT_USER";
 
-/// Complete preflight output; callers transform an immutable snapshot with
-/// these edits before opening the MySQL client.
+/// Callers apply the preflight edits to an immutable snapshot while streaming
+/// it to the MySQL client.
 #[derive(Debug)]
 pub struct ImportPlan {
     pub edits: Vec<Edit>,
@@ -202,6 +202,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     let mapped_databases = targets.keys().cloned().collect::<BTreeSet<_>>();
     let mut lookup = Targets::new(targets);
     let mut session = SessionState::default();
+    let mut source_lock = None;
     let mut callers = Vec::new();
     let mut drops: Vec<RoutineDrop> = Vec::new();
     let mut pending_drops = BTreeMap::<_, Vec<usize>>::new();
@@ -292,6 +293,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
+        // An incomplete statement in an omitted section can mean the export
+        // lost subsequent user databases. Literal inserts check their own end.
+        if !bytes.ends_with(&delimiter) {
+            return Err(unsupported(range.start, RoutineError::MissingDelimiter));
+        }
         let (source, replaced) = analysis_text(&bytes);
         let source = source.as_ref();
         // Analyze with `;` in place of a custom delimiter such as `$`, which
@@ -350,7 +356,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 .is_some_and(|word| word.eq_ignore_ascii_case(expected))
         };
         // Preflight's parser can see a transaction boundary an 8.0 server
-        // will ignore. We don't know the server version at this point.
+        // will ignore. This check isn't given the target track.
         let conditional = comments.iter().any(|comment| {
             comment
                 .strip_prefix("/*!")
@@ -369,9 +375,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 .entry(name.to_ascii_lowercase())
                 .or_insert(range.start);
         };
-        // Both ALTER TABLE parsers and ALTER DATABASE use the same syntax.
-        // Token boundaries keep comments and quoted text out of the search.
-        let mut collect_alter_collations = || {
+        // COLLATE clauses have the same spelling in definitions and expressions
+        // across both DDL parsers. Quoted text and comments aren't keywords.
+        let mut collect_collations = || {
             for index in 2..tokens.len() {
                 if word(index, "COLLATE") && !word(index - 1, ".") {
                     let next = index + 1 + usize::from(word(index + 1, "="));
@@ -409,7 +415,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     plan.edits.push(Edit::Skip(range));
                 } else if let Some(target) = target {
                     if routing.action == RoutingAction::Alter {
-                        collect_alter_collations();
+                        collect_collations();
                         if !conditional {
                             session.end_transaction();
                         }
@@ -425,13 +431,18 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             }
             return Ok(());
         }
-        // The first database in a dump header can be mysql. Session setup
-        // and transaction boundaries still apply to later user databases.
-        let transaction = word(0, "BEGIN")
-            || (word(0, "START") && word(1, "TRANSACTION"))
-            || word(0, "COMMIT")
-            || word(0, "ROLLBACK")
-            || (word(0, "UNLOCK") && word(1, "TABLES"));
+        // Even a skipped LOCK can reveal a truncated export. Only locks
+        // replayed on the target can commit a pending user transaction.
+        let begin = word(0, "BEGIN") || (word(0, "START") && word(1, "TRANSACTION"));
+        let unlock = word(0, "UNLOCK") && word(1, "TABLES");
+        if word(0, "LOCK") {
+            source_lock = Some(range.start);
+        } else if begin || unlock {
+            source_lock = None;
+        }
+        // A dump can name mysql first. Connection setup and transaction
+        // boundaries still apply to later user databases.
+        let transaction = begin || unlock || word(0, "COMMIT") || word(0, "ROLLBACK");
         if active_database.as_deref().is_some_and(is_system_database)
             && !word(0, "SET")
             && !transaction
@@ -459,9 +470,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             }
             plan.edits.push(Edit::Skip(range));
             return Ok(());
-        }
-        if !source.as_bytes().ends_with(&delimiter) {
-            return Err(unsupported(range.start, RoutineError::MissingDelimiter));
         }
         if unchecked_body {
             return Err(unsupported(
@@ -534,7 +542,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 [Statement::Transaction { transaction, .. }] => {
                     session.transaction(transaction, range.start)
                 }
-                [Statement::UnlockTables { .. }] => session.lock_tables(None),
+                [Statement::UnlockTables { .. }] => session.lock_tables(false),
                 _ => {
                     return Err(unsupported(
                         range.start,
@@ -673,7 +681,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             let references = if word(0, "CREATE")
                 && (word(1, "TABLE") || (word(1, "TEMPORARY") && word(2, "TABLE")))
             {
-                let databases = analyze_table(statement, require_collation)
+                let databases = table_database_references(statement)
                     .map_err(|error| unsupported(range.start, error))?;
                 StatementReferences {
                     databases,
@@ -763,9 +771,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     }
                     Err(error) => return Err(unsupported(range.start, error)),
                 };
-                if word(0, "ALTER") && word(1, "TABLE") {
-                    collect_alter_collations();
-                }
                 if let (Some(database), Some(mut caller)) = (active, caller) {
                     plan.creates_function_or_trigger |= caller.kind == "trigger";
                     // A later, accepted definition can satisfy a view even
@@ -781,6 +786,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 }
                 references
             };
+            if word(0, "CREATE") || word(0, "ALTER") {
+                collect_collations();
+            }
             reference_patches(&bytes, range.start, references, active, lookup, Some)?
         };
         patches.extend(function_drop);
@@ -805,7 +813,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             // commits implicitly, but creating or dropping a temporary table
             // does not. A routine DROP can still be omitted with its CREATE.
             if word(0, "LOCK") {
-                session.lock_tables(Some(range.start));
+                session.lock_tables(true);
             } else if !conditional
                 && (word(0, "ALTER")
                     || ((word(0, "CREATE") || word(0, "DROP")) && !word(1, "TEMPORARY")))
@@ -851,7 +859,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             "dump ends with uncommitted changes. Check that the export is complete before importing",
         ));
     }
-    if let Some(offset) = session.table_lock() {
+    if let Some(offset) = source_lock {
         return Err(unsupported(
             offset,
             "dump ends with tables still locked. The export may be incomplete. Check the source or export it again",

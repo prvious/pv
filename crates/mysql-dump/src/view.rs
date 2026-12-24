@@ -197,6 +197,13 @@ impl Visitor for ViewCollector<'_, '_> {
             Expr::CompoundIdentifier(parts) if parts.len() == 3 => {
                 self.add_identifier(&parts[0]);
             }
+            Expr::MatchAgainst { columns, .. } => {
+                for column in columns {
+                    if let [ObjectNamePart::Identifier(database), _, _] = column.0.as_slice() {
+                        self.add_identifier(database);
+                    }
+                }
+            }
             Expr::Function(function)
                 if function
                     .name

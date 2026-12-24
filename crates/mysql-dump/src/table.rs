@@ -32,13 +32,6 @@ pub enum TableError {
 /// Find database qualifiers in a CREATE TABLE definition that Squonk may not
 /// parse. The original source must still pass import policy before execution.
 pub fn table_database_references(source: &str) -> Result<Vec<DatabaseReference>, TableError> {
-    analyze_table(source, |_| {})
-}
-
-pub(crate) fn analyze_table(
-    source: &str,
-    mut collation: impl FnMut(&str),
-) -> Result<Vec<DatabaseReference>, TableError> {
     if source.len() > MAX_TABLE_BYTES {
         return Err(TableError::TooLarge);
     }
@@ -70,17 +63,8 @@ pub(crate) fn analyze_table(
             SqlOption::KeyValue { key, value }
                 if matches!(key.value.as_str(), "COLLATE" | "DEFAULT COLLATE") =>
             {
-                match value {
-                    Expr::Identifier(name) => collation(&name.value),
-                    Expr::Value(value) => collation(
-                        &value
-                            .clone()
-                            .into_string()
-                            .ok_or(TableError::UnsupportedForm)?,
-                    ),
-                    _ => return Err(TableError::UnsupportedForm),
-                }
-                true
+                matches!(value, Expr::Identifier(_))
+                    || matches!(value, Expr::Value(literal) if literal.clone().into_string().is_some())
             }
             SqlOption::KeyValue { key, .. } => safe_table_option_name(&key.value),
             SqlOption::NamedParenthesizedList(engine) => {
@@ -110,13 +94,6 @@ pub(crate) fn analyze_table(
         }
     }
     for column in &create.columns {
-        for option in &column.options {
-            if let ColumnOption::Collation(name) = &option.option
-                && let [ObjectNamePart::Identifier(name)] = name.0.as_slice()
-            {
-                collation(&name.value);
-            }
-        }
         column_references(&mut references, &lines, column)?;
     }
     references.sort_by_key(|reference| reference.span.start);

@@ -3,7 +3,7 @@ use mysql_dump::{Patch, ViewError, view_statement_references, write_patched};
 #[test]
 fn fallback_finds_only_verified_database_names_and_explicit_definer()
 -> Result<(), Box<dyn std::error::Error>> {
-    let source = "CREATE ALGORITHM=UNDEFINED DEFINER=`prod`@`%` SQL SECURITY DEFINER VIEW `admin`.`v` AS SELECT `analytics`.`t`.*, `analytics`.`t`.`id`, t.*, 'admin.t' AS label FROM `analytics`.`t` WHERE t.id IN (SELECT id FROM `other`.`records`);";
+    let source = "CREATE ALGORITHM=UNDEFINED DEFINER=`prod`@`%` SQL SECURITY DEFINER VIEW `admin`.`v` AS SELECT `analytics`.`t`.*, `analytics`.`t`.`id`, t.*, 'admin.t' AS label FROM `analytics`.`t` WHERE MATCH (`analytics`.`t`.`body`) AGAINST ('x') AND t.id IN (SELECT id FROM `other`.`records`);";
     let references = view_statement_references(source)?;
     let names: Vec<_> = references
         .databases
@@ -12,7 +12,14 @@ fn fallback_finds_only_verified_database_names_and_explicit_definer()
         .collect();
     assert_eq!(
         names,
-        ["admin", "analytics", "analytics", "analytics", "other"]
+        [
+            "admin",
+            "analytics",
+            "analytics",
+            "analytics",
+            "analytics",
+            "other"
+        ]
     );
     assert_eq!(references.definers.len(), 1);
     assert_eq!(
@@ -29,7 +36,7 @@ fn fallback_finds_only_verified_database_names_and_explicit_definer()
     let output = String::from_utf8(output)?;
     assert_eq!(
         output,
-        "CREATE ALGORITHM=UNDEFINED DEFINER=`prod`@`%` SQL SECURITY DEFINER VIEW `project_admin`.`v` AS SELECT `project_analytics`.`t`.*, `project_analytics`.`t`.`id`, t.*, 'admin.t' AS label FROM `project_analytics`.`t` WHERE t.id IN (SELECT id FROM `project_other`.`records`);"
+        "CREATE ALGORITHM=UNDEFINED DEFINER=`prod`@`%` SQL SECURITY DEFINER VIEW `project_admin`.`v` AS SELECT `project_analytics`.`t`.*, `project_analytics`.`t`.`id`, t.*, 'admin.t' AS label FROM `project_analytics`.`t` WHERE MATCH (`project_analytics`.`t`.`body`) AGAINST ('x') AND t.id IN (SELECT id FROM `project_other`.`records`);"
     );
     Ok(())
 }

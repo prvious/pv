@@ -177,6 +177,24 @@ fn refuse_unfinished_transactions_and_table_locks() {
         // A disconnected mysqldump can end on a syntactically complete INSERT.
         ("LOCK TABLES t WRITE; INSERT INTO t VALUES (1);", false),
         ("LOCK TABLES t WRITE; START TRANSACTION; COMMIT;", true),
+        // A cut in a skipped schema can lose subsequent user databases.
+        (
+            "CREATE TABLE t (id INT); USE mysql; CREATE TABLE x (id",
+            false,
+        ),
+        (
+            "CREATE TABLE t (id INT); USE mysql; LOCK TABLES x WRITE; INSERT INTO x VALUES (1);",
+            false,
+        ),
+        (
+            "CREATE TABLE t (id INT); USE mysql; LOCK TABLES x WRITE; INSERT INTO x VALUES (1); UNLOCK TABLES;",
+            true,
+        ),
+        // An omitted LOCK cannot implicitly commit a user transaction.
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); USE mysql; LOCK TABLES x WRITE; UNLOCK TABLES;",
+            false,
+        ),
         (
             "START TRANSACTION; COMMIT AND CHAIN; INSERT INTO t VALUES (1);",
             false,
@@ -531,6 +549,8 @@ fn explicit_collations_are_reported_before_replay() -> Result<(), Box<dyn std::e
         "ALTER TABLE t MODIFY COLUMN a TEXT COLLATE utf8mb4_uca1400_ai_ci;",
         "ALTER TABLE t CHANGE a b TEXT COLLATE utf8mb4_uca1400_ai_ci;",
         "ALTER DATABASE admin DEFAULT COLLATE = utf8mb4_uca1400_ai_ci;",
+        "CREATE VIEW v AS SELECT name COLLATE utf8mb4_uca1400_ai_ci AS label FROM t;",
+        "CREATE TABLE t (name TEXT, CHECK (name COLLATE utf8mb4_uca1400_ai_ci <> ''));",
         "SET NAMES utf8mb4 COLLATE UTF8MB4_uca1400_ai_ci;",
         "/*!50003 SET collation_connection = 'utf8mb4_uca1400_ai_ci' */;",
         "SET @@session.collation_connection=utf8mb4_uca1400_ai_ci, SQL_NOTES=0;",
