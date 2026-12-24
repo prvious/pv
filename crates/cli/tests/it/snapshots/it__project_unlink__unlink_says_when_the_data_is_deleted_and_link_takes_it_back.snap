@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/project_unlink.rs
-expression: "[unlinked, relinked, kept,\nmoved].map(|output| (output.exit_code, output.stdout))"
+expression: "[unlinked, relinked, kept, moved,\ncustom_hostname].map(|output| (output.exit_code, output.stdout))"
 ---
 [
     (
@@ -34,5 +34,13 @@ expression: "[unlinked, relinked, kept,\nmoved].map(|output| (output.exit_code, 
             ),
         ),
         "Linked https://acme.test -> <tempdir>/moved/acme\n  Took back its data (2 objects) from the Project unlinked at <tempdir>/acme\n",
+    ),
+    (
+        ExitCode(
+            unix_exit_status(
+                0,
+            ),
+        ),
+        "Unlinked shop.test -> <tempdir>/moved/acme\n  Its data (2 objects) is kept until you run `pv cleanup:run`\n  get the data back: pv link '<tempdir>/moved/acme' --hostname shop.test\n",
     ),
 ]

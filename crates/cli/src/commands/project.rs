@@ -330,10 +330,17 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
         }
     }
     if unlinked.iter().any(|(unlinked, _)| unlinked.objects > 0) {
-        output.hint(
-            "get the data back",
-            &format!("pv link {}", shell_quote(project.path.as_str())),
-        )?;
+        let mut command = format!("pv link {}", shell_quote(project.path.as_str()));
+        // Without the option, linking picks the hostname from the folder name.
+        if let Some(hostname) = &project.primary_hostname
+            && config::hostname_from_project_path(&project.path)
+                .ok()
+                .as_ref()
+                != Some(hostname)
+        {
+            command.push_str(&format!(" --hostname {hostname}"));
+        }
+        output.hint("get the data back", &command)?;
     }
     for (UnlinkedProject { project, .. }, env_error) in &unlinked {
         if let Some(error) = env_error {
