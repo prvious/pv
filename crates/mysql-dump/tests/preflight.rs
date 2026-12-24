@@ -123,6 +123,39 @@ fn refuse_unfinished_transactions_and_table_locks() {
             "SET autocommit=0, @old_auto=@@autocommit; SET autocommit=@old_auto; INSERT INTO t VALUES (1);",
             true,
         ),
+        // A write can run a trigger or a stored function in this session.
+        (
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET @old_auto=0; SET @old_auto=1; INSERT INTO t VALUES (1); SET autocommit=@old_auto; INSERT INTO t VALUES (2);",
+            false,
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET @`Old_Auto`:=0; SET @old_auto=1; UPDATE t SET a=2; SET @saved_copy=@old_auto; SET autocommit=@saved_copy;",
+            false,
+        ),
+        (
+            "CREATE PROCEDURE change_setting() SET @old_auto=0; CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW CALL change_setting(); SET @old_auto=1; INSERT INTO t VALUES (1); SET autocommit=@old_auto; INSERT INTO t VALUES (2);",
+            false,
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE DELETE ON t FOR EACH ROW SET @old_mode='NO_BACKSLASH_ESCAPES'; DELETE FROM t; SET sql_mode=IFNULL(@old_mode,'');",
+            false,
+        ),
+        (
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET @@session.completion_type=1; START TRANSACTION; INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2);",
+            false,
+        ),
+        (
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET @other=0; SET @old_auto=@@autocommit, autocommit=0; INSERT INTO t VALUES (1); SET autocommit=@old_auto;",
+            true,
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET @old_auto=0; INSERT INTO t VALUES (1); SET @old_auto=1; SET autocommit=@old_auto; INSERT INTO t VALUES (2);",
+            true,
+        ),
+        (
+            "SET @old_auto=1; INSERT INTO t VALUES (1); CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET @old_auto=0; SET autocommit=@old_auto;",
+            true,
+        ),
         ("START TRANSACTION; DELETE FROM t; SET autocommit=1;", false),
         (
             "SET autocommit=0; INSERT INTO t VALUES (1); COMMIT; INSERT INTO t VALUES (2);",
@@ -626,6 +659,23 @@ fn object_drops_are_rewritten_to_their_mapped_database() -> Result<(), Box<dyn s
         write_transformed(Cursor::new(source), &mut output, plan.edits)?;
         assert!(String::from_utf8(output)?.contains(expected), "{source}");
     }
+    // Both regular SELECTs and views parsed by the JSON_TABLE fallback can
+    // replace protected objects. Only replacements need ownership checks.
+    let source = "USE admin;
+CREATE OR REPLACE VIEW recent AS SELECT 1 AS id;
+CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW admin.details AS SELECT jt.id FROM JSON_TABLE('[1]', '$[*]' COLUMNS (id INT PATH '$')) jt;
+CREATE VIEW summary AS SELECT 1 AS id;";
+    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    assert_eq!(
+        plan.dropped_objects
+            .iter()
+            .map(|drop| (drop.kind, drop.target.as_str(), drop.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("VIEW", "project_admin", "recent"),
+            ("VIEW", "project_admin", "details")
+        ]
+    );
     // A skipped replacement must leave its old definition alone. Other
     // routine kinds and explicit drops after the definition are independent.
     let source = "USE admin; DROP VIEW IF EXISTS summary, admin.totals;

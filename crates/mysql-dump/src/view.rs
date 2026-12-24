@@ -103,6 +103,7 @@ pub(crate) fn analyze_view(source: &str) -> Result<(StatementReferences, Caller)
             kind: "view",
             database,
             name,
+            replaces_view: view.or_replace,
             calls: collector.calls,
         },
     ))

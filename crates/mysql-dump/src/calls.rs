@@ -18,6 +18,8 @@ pub(crate) struct Caller {
     pub(crate) kind: &'static str,
     pub(crate) database: Option<String>,
     pub(crate) name: String,
+    /// Whether the statement is `CREATE OR REPLACE VIEW`.
+    pub(crate) replaces_view: bool,
     pub(crate) calls: Vec<RoutineCall>,
 }
 
@@ -41,6 +43,7 @@ pub(crate) fn caller(resolver: &dyn Resolver, statement: &Statement) -> Option<C
         kind,
         database,
         name,
+        replaces_view: matches!(statement, Statement::CreateView { view, .. } if view.or_replace),
         calls: collector.calls,
     })
 }

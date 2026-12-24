@@ -4,7 +4,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 use squonk::ast::{DropObjectKind, ObjectName, Statement};
-use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
+use squonk::dialect::{BuiltinDialect, tokenize_with_builtin, tokenize_with_builtin_trivia};
 use squonk::tokenizer::{Operator, Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
@@ -23,7 +23,10 @@ use crate::reference::{
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, RoutingError, after_semicolons, routing_reference};
-use crate::session::{ImplicitCommit, SessionSetup, SessionState, replication_position, unquote};
+use crate::session::{
+    ImplicitCommit, SessionError, SessionInput, SessionSetup, SessionState, replication_position,
+    stored_session_inputs, unquote,
+};
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
 use crate::table::{alter_table_database_references, table_database_references};
 use crate::view::{analyze_view, view_statement_references};
@@ -39,6 +42,7 @@ const DEFINER_REPLACEMENT: &[u8] = b"DEFINER=CURRENT_USER";
 /// it to the MySQL client.
 #[derive(Debug)]
 pub struct ImportPlan {
+    read_after_write: BTreeSet<SessionInput>,
     pub edits: Vec<Edit>,
     pub used_source_databases: BTreeSet<String>,
     /// Explicit database, table, column, return and connection collations
@@ -47,7 +51,8 @@ pub struct ImportPlan {
     /// MySQL can require administrative privileges to create either of these
     /// objects when binary logging is enabled. Omitted routines do not count.
     pub creates_function_or_trigger: bool,
-    /// Retained drops that require an ownership check against the target server.
+    /// Retained drops, including views replaced by `CREATE OR REPLACE VIEW`,
+    /// that require an ownership check against the target server.
     pub dropped_objects: Vec<StoredObjectDrop>,
     /// Routines the import leaves out because preflight cannot accept them.
     pub skipped_routines: Vec<SkippedRoutine>,
@@ -63,6 +68,23 @@ pub struct ImportPlan {
 }
 
 impl ImportPlan {
+    /// Whether a trigger or routine in an existing target can invalidate
+    /// the session settings used to check this dump.
+    pub fn needs_stored_body_check(&self) -> bool {
+        !self.read_after_write.is_empty()
+    }
+
+    /// Check an existing trigger action or stored routine body before replay.
+    pub fn check_stored_body(&self, body: &str) -> Result<(), SessionError> {
+        let tokens = tokenize_with_builtin(body, BuiltinDialect::MySql)
+            .map_err(|_| SessionError::AmbiguousRestore)?;
+        if stored_session_inputs(body, &tokens).any(|input| self.read_after_write.contains(&input))
+        {
+            return Err(SessionError::AmbiguousRestore);
+        }
+        Ok(())
+    }
+
     fn finish_statement(&mut self, mut length: u64, edits: Range<usize>) {
         for edit in &mut self.edits[edits] {
             let Edit::Patch(patch) = edit else {
@@ -212,6 +234,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     let mapped_databases = targets.keys().cloned().collect::<BTreeSet<_>>();
     let mut lookup = Targets::new(targets);
     let mut session = SessionState::default();
+    let mut stored_inputs = BTreeMap::new();
     let mut skipped_commit = None;
     let mut source_lock = None;
     let mut callers = Vec::new();
@@ -219,6 +242,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     let mut pending_drops = BTreeMap::<_, Vec<usize>>::new();
     let mut created_functions = BTreeSet::new();
     let mut plan = ImportPlan {
+        read_after_write: BTreeSet::new(),
         edits: Vec::new(),
         used_source_databases: BTreeSet::new(),
         required_collations: BTreeMap::new(),
@@ -352,6 +376,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         }
         let text =
             |token: &Token| statement.get(token.span.start() as usize..token.span.end() as usize);
+        let mut record_stored_inputs = || {
+            for input in stored_session_inputs(statement, &tokens) {
+                stored_inputs.entry(input).or_insert(range.start);
+            }
+        };
         let comments = block_comments(statement, &trivia);
         // An unchecked comment can switch databases even in a system section.
         if unchecked_executable_comment(&comments) {
@@ -733,6 +762,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             })();
             match checked {
                 Ok((patches, truncates, routine_caller, return_collation)) => {
+                    record_stored_inputs();
                     if let Some(name) = return_collation {
                         require_collation(&name);
                     }
@@ -859,7 +889,23 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     Err(error) => return Err(unsupported(range.start, error)),
                 };
                 if let (Some(database), Some(mut caller)) = (active, caller) {
-                    plan.creates_function_or_trigger |= caller.kind == "trigger";
+                    if caller.kind == "trigger" {
+                        record_stored_inputs();
+                        plan.creates_function_or_trigger = true;
+                    }
+                    // Replacing a view drops the existing one, so MySQL
+                    // protects its owner just as it does for DROP VIEW.
+                    if caller.replaces_view
+                        && let Some(target) =
+                            targets.get(caller.database.as_deref().unwrap_or(database))
+                    {
+                        plan.dropped_objects.push(StoredObjectDrop {
+                            kind: "VIEW",
+                            target: target.clone(),
+                            name: caller.name.clone(),
+                            offset: range.start,
+                        });
+                    }
                     // A later, accepted definition can satisfy a view even
                     // though the plan still reports an earlier skipped one.
                     if caller.kind == "view" && !created_functions.is_empty() {
@@ -982,6 +1028,15 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         }
     }
     plan.used_source_databases = lookup.used;
+    // A trigger created after the last relevant write could not have fired.
+    for (input, write) in session.read_after_write {
+        if let Some(&definition) = stored_inputs.get(&input)
+            && definition < write
+        {
+            return Err(unsupported(definition, SessionError::AmbiguousRestore));
+        }
+        plan.read_after_write.insert(input);
+    }
     plan.broken_callers = broken_callers(&callers, &plan.skipped_routines)?;
     Ok(plan)
 }

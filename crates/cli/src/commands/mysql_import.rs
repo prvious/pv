@@ -213,11 +213,15 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .filter(|(source, _)| plan.used_source_databases.contains(*source))
         .map(|(source, target)| (source, mappings.get(source).unwrap_or(source), target))
         .collect::<Vec<_>>();
-    let options = MySqlConnectOptions::new()
-        .host("127.0.0.1")
-        .port(port)
-        .username(username)
-        .password(password);
+    let server = ImportServer {
+        options: MySqlConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .username(username)
+            .password(password),
+        data_dir: state::fs::canonicalize(&paths.resource_data_dir("mysql", &requirement.track))
+            .map_err(|_| fail("cannot verify this MySQL track's data directory. Check `pv status` before retrying"))?,
+    };
     let target_names = used_targets
         .iter()
         .map(|(_, _, target)| (*target).clone())
@@ -230,7 +234,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         protected_drops,
     } = runtime.block_on(bounded(
         &cancel,
-        inspect_targets(&options, &target_names, &plan, &requirement.track),
+        inspect_targets(&server, &target_names, &plan, &requirement.track),
     ))?;
     check_cancelled(&cancel)?;
     if let Some(first) = protected_drops.first() {
@@ -244,7 +248,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             &cancel,
             Some(first.offset),
             format!(
-                "cannot drop objects owned by MySQL system accounts: {names}. Map to empty allocations or review these objects before retrying"
+                "cannot drop or replace objects owned by MySQL system accounts: {names}. Map to empty allocations or review these objects before retrying"
             ),
         ));
     }
@@ -360,7 +364,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     let accepted_nonempty = (!args.force).then_some(nonempty.as_slice());
     let (account, mut admin) = runtime.block_on(bounded(
         &cancel,
-        prepare_import(&options, &project.id, &target_names, accepted_nonempty),
+        prepare_import(&server, &project.id, &target_names, accepted_nonempty),
     ))?;
     let option_file = temporary.path().join("client.cnf");
     let default_database = initial
@@ -404,7 +408,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     // An interrupted UNLOCK may already have reached MySQL. Always lock on a
     // fresh connection, even on cancellation or a client startup failure.
     let cleanup = runtime.block_on(clock::timeout(&MYSQL_QUERY_LIMIT, async {
-        let mut connection = connect(&options).await?;
+        let mut connection = server.connect().await?;
         account.lock(&mut connection).await?;
         Ok::<_, ExecuteError>(())
     })).map_err(fail).and_then(|result| result).map_err(|error| fail(format!(
@@ -643,16 +647,41 @@ fn open_required(path: &Utf8Path) -> Result<std::fs::File, ExecuteError> {
     })
 }
 
-async fn connect(options: &MySqlConnectOptions) -> Result<MySqlConnection, ExecuteError> {
-    fn failure(error: impl std::fmt::Display) -> ExecuteError {
-        fail(format!(
-            "connecting to the MySQL track: {error}. Check `pv status`"
-        ))
-    }
-    clock::timeout(&MYSQL_CONNECT_LIMIT, MySqlConnection::connect_with(options))
+struct ImportServer {
+    options: MySqlConnectOptions,
+    data_dir: Utf8PathBuf,
+}
+
+impl ImportServer {
+    /// The saved port can belong to another MySQL installation, including
+    /// after confirmation. Verify every admin connection before using it.
+    async fn connect(&self) -> ExecuteResult<MySqlConnection> {
+        fn failure(error: impl std::fmt::Display) -> ExecuteError {
+            fail(format!(
+                "connecting to the MySQL track: {error}. Check `pv status`"
+            ))
+        }
+        let mut connection = clock::timeout(
+            &MYSQL_CONNECT_LIMIT,
+            MySqlConnection::connect_with(&self.options),
+        )
         .await
         .map_err(failure)?
-        .map_err(failure)
+        .map_err(failure)?;
+        let reported: String = sqlx::query_scalar("SELECT @@GLOBAL.datadir")
+            .fetch_one(&mut connection)
+            .await
+            .map_err(failure)?;
+        let path = Utf8Path::new(&reported);
+        if !path.is_absolute()
+            || !state::fs::canonicalize(path).is_ok_and(|actual| actual == self.data_dir)
+        {
+            return Err(fail(
+                "the server on the assigned port does not match this MySQL track. Check `pv status` before retrying",
+            ));
+        }
+        Ok(connection)
+    }
 }
 
 /// Run an admin step until it finishes, the user cancels or the limit passes.
@@ -683,16 +712,39 @@ struct TargetInfo<'a> {
 }
 
 async fn inspect_targets<'a>(
-    options: &MySqlConnectOptions,
+    server: &ImportServer,
     targets: &[String],
     plan: &'a ImportPlan,
     track: &str,
 ) -> ExecuteResult<TargetInfo<'a>> {
-    let mut connection = connect(options).await?;
+    let mut connection = server.connect().await?;
     MysqlImportAccount::check_targets(&mut connection, targets)
         .await
         .map_err(fail)?;
     let nonempty = nonempty_targets(&mut connection, targets).await?;
+    if plan.needs_stored_body_check() {
+        // A write can fire a trigger that was already on the target. The
+        // trigger can in turn call a procedure or a stored function.
+        for target in &nonempty {
+            let bodies: Vec<(String, String)> = sqlx::query_as(
+                "SELECT CONCAT('TRIGGER ', TRIGGER_NAME), ACTION_STATEMENT \
+                 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? \
+                   AND (LOCATE('@', ACTION_STATEMENT) OR LOCATE('completion_type', LOWER(ACTION_STATEMENT))) \
+                 UNION ALL SELECT CONCAT(ROUTINE_TYPE, ' ', ROUTINE_NAME), ROUTINE_DEFINITION \
+                 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=? \
+                   AND (LOCATE('@', ROUTINE_DEFINITION) OR LOCATE('completion_type', LOWER(ROUTINE_DEFINITION)))",
+            )
+            .bind(target)
+            .bind(target)
+            .fetch_all(&mut connection)
+            .await
+            .map_err(|error| fail(format!("reading triggers and routines in {target}: {error}")))?;
+            for (object, body) in bodies {
+                plan.check_stored_body(&body)
+                    .map_err(|error| fail(format!("{target} ({object}): {error}")))?;
+            }
+        }
+    }
     let (packet_limit, requires_admin, fold_views, sql_mode): (u64, bool, bool, String) =
         sqlx::query_as(
             "SELECT @@max_allowed_packet, @@GLOBAL.log_bin AND NOT @@GLOBAL.log_bin_trust_function_creators, \
@@ -739,8 +791,8 @@ async fn inspect_targets<'a>(
 }
 
 /// MySQL refuses to drop a system user's view, routine or event even when
-/// the importer has DROP on its database. Check only drops retained in the
-/// plan. An unrelated view must not block a data-only import.
+/// the importer has DROP on its database. Check retained drops and view
+/// replacements. An unrelated view must not block a data-only import.
 async fn protected_drops<'a>(
     connection: &mut MySqlConnection,
     nonempty: &[String],
@@ -917,12 +969,12 @@ async fn execute_import(
 /// Recheck the targets as late as possible before replay. JobsLock excludes PV
 /// jobs, but cannot keep the user's application from writing to MySQL.
 async fn prepare_import(
-    options: &MySqlConnectOptions,
+    server: &ImportServer,
     project: &str,
     targets: &[String],
     accepted_nonempty: Option<&[String]>,
 ) -> ExecuteResult<(MysqlImportAccount, MySqlConnection)> {
-    let mut connection = connect(options).await?;
+    let mut connection = server.connect().await?;
     let account = MysqlImportAccount::prepare(&mut connection, project, targets)
         .await
         .map_err(fail)?;

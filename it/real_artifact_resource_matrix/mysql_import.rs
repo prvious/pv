@@ -89,6 +89,12 @@ mysql:
         reconciled.context("creating the allocations timed out")??;
         shutdown?;
         let login = database.managed_resource_track("mysql", track)?.env;
+        drop(database);
+        // Another PV home recorded this port but owns a different MySQL data directory.
+        let other = PvPaths::for_home(tempdir.path().join("other"));
+        state::fs::ensure_layout(&other)?;
+        state::fs::ensure_user_dir(&other.resource_data_dir("mysql", track))?;
+        state::fs::copy_file_atomically(paths.db(), other.db())?;
         let app_options = tempdir.path().join("app.cnf");
         state::fs::write_sensitive_file(
             &app_options,
@@ -99,15 +105,30 @@ mysql:
         )?;
         let mut import = Import {
             client: artifact.join("bin/mysql"),
-            home: paths.home().to_owned(),
+            home: other.home().to_owned(),
             dump: tempdir.path().join("dump.sql"),
             project,
             app_options,
             accounts: Vec::new(),
         };
+        let refused = finish_link(
+            import.start("USE admin; CREATE TABLE wrong_track(id INT);", &["--force"])?,
+        )?;
+        let wrong_track = failure(&refused)?;
+        ensure!(import.accounts()?.is_empty());
+        ensure!(import.query("SHOW TABLES FROM acme_app_admin")?.is_empty());
+
+        import.home = paths.home().to_owned();
         let run_files = sorted_entries(paths.run())?;
         let transcript = import.transcript(&Utf8Path::new(FIXTURES).join(dumps))?;
-        ensure!(database.managed_resource_track("mysql", track)?.env == login);
+        let transcript =
+            format!("# different server on the recorded port\n{wrong_track}\n{transcript}");
+        ensure!(
+            Database::open(&paths)?
+                .managed_resource_track("mysql", track)?
+                .env
+                == login
+        );
         // Every import kept its account's password in a file here.
         ensure!(sorted_entries(paths.run())? == run_files);
         Ok(transcript.replace(&format!("MySQL {track}"), "MySQL [track]"))
@@ -120,6 +141,8 @@ mysql:
     let transcript = pv_fake::propagate_after_cleanup(transcript, cleanup)?;
 
     assert_snapshot!(transcript, @r"
+    # different server on the recorded port
+    error: MySQL import: the server on the assigned port does not match this MySQL track. Check `pv status` before retrying
     # named definers
     import-1 locked acme\_app\_admin acme\_app\_analytics acme\_app\_mixed USAGE
     acme_app_admin.user_total import-1
@@ -146,13 +169,15 @@ mysql:
     acme_app_analytics.daily_audit import-1
     app: trigger procedure function 3 view 3 event
     # system account conflicts
-    error: MySQL import: line 3: cannot drop objects owned by MySQL system accounts: VIEW acme_app_admin.summary, PROCEDURE acme_app_admin.Report, FUNCTION acme_app_admin.total, EVENT acme_app_admin.rollup. Map to empty allocations or review these objects before retrying
+    error: MySQL import: line 3: cannot drop or replace objects owned by MySQL system accounts: VIEW acme_app_admin.summary, PROCEDURE acme_app_admin.Report, FUNCTION acme_app_admin.total, EVENT acme_app_admin.rollup, VIEW acme_app_admin.recent, VIEW acme_app_admin.details. Map to empty allocations or review these objects before retrying
     # populated target without --force
     error: MySQL import: existing targets contain objects; pass --force to continue
     # unsupported collation after an insert
     error: MySQL import: line 3: unsupported SQL: MySQL [track] does not provide collation utf8mb4_uca1400_ai_ci. Export with a compatible collation before importing
     # incompatible server quoting
     error: MySQL import: the MySQL track's sql_mode is incompatible with import. Check for ANSI_QUOTES or NO_BACKSLASH_ESCAPES before retrying
+    # existing trigger changes a saved setting
+    error: MySQL import: acme_app_admin (TRIGGER change_setting): a trigger or stored routine could change a session value used after a write. Export with explicit settings and transaction boundaries
     # failed
     warning: Import may be partial in: acme_app_admin. Check these targets before retrying.
     error: MySQL import: mysql client exited with exit status: 1: ERROR 1062 (23000) at line 4 (duplicate key; check for existing rows or conflicting values)
@@ -242,13 +267,16 @@ impl Import {
         self.query(
             "USE acme_app_admin; CREATE TABLE marker (id INT); \
              CREATE VIEW summary AS SELECT 1 AS n; CREATE PROCEDURE report() SELECT 1; \
+             CREATE VIEW recent AS SELECT 1 AS n; CREATE VIEW details AS SELECT 1 AS n; \
              CREATE FUNCTION total() RETURNS INT DETERMINISTIC RETURN 1; \
              CREATE EVENT rollup ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1",
         )?;
         let insert = "USE admin;\nINSERT INTO marker VALUES (1);\n";
         let conflicts = format!(
             "{insert}DROP VIEW IF EXISTS summary;\nDROP PROCEDURE admin.Report;\n\
-             DROP FUNCTION total;\nDROP EVENT rollup;\nDROP VIEW IF EXISTS summary;\n"
+             DROP FUNCTION total;\nDROP EVENT rollup;\nDROP VIEW IF EXISTS summary;\n\
+             CREATE OR REPLACE VIEW recent AS SELECT 2 AS n;\n\
+             CREATE OR REPLACE VIEW admin.details AS SELECT DATABASE() AS n;\n"
         );
         let refused = finish_link(self.start(&conflicts, force)?)?;
         transcript.extend(["# system account conflicts".to_owned(), failure(&refused)?]);
@@ -299,6 +327,21 @@ impl Import {
         let output = finish_link(self.start(keys, force)?)?;
         ensure!(output.code == Some(0), "{output:?}");
         ensure!(self.query("SELECT id FROM acme_app_admin.marker WHERE id=2")? == "2");
+
+        // The trigger changes the replay connection. Without the preflight
+        // check the client exits successfully and MySQL rolls back row two.
+        self.query(
+            "USE acme_app_admin; CREATE TABLE restored (id INT) ENGINE=InnoDB; \
+             CREATE TRIGGER change_setting BEFORE INSERT ON restored FOR EACH ROW SET @old_auto=0",
+        )?;
+        let restore = "USE admin; SET @old_auto=1; INSERT INTO restored VALUES (1); \
+                       SET autocommit=@old_auto; INSERT INTO restored VALUES (2);";
+        let refused = finish_link(self.start(restore, force)?)?;
+        transcript.extend([
+            "# existing trigger changes a saved setting".to_owned(),
+            failure(&refused)?,
+        ]);
+        ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.restored")? == "0");
 
         let duplicate = "INSERT INTO half VALUES (1);\n";
         let failed = finish_link(self.start(

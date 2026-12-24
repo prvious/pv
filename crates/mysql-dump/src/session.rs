@@ -34,6 +34,10 @@ pub enum SessionError {
     UnsupportedSyntax { message: String },
     #[error("session setup changes server state or uses an unsafe expression")]
     UnsafeSetup,
+    #[error(
+        "a trigger or stored routine could change a session value used after a write. Export with explicit settings and transaction boundaries"
+    )]
+    AmbiguousRestore,
 }
 
 /// Connection setup seen so far in one dump.
@@ -43,11 +47,53 @@ pub enum SessionError {
 /// direct assignments. An unset user variable reads as `NULL`.
 #[derive(Debug, Default)]
 pub struct SessionState {
-    saved: BTreeMap<String, SavedVariable>,
+    saved: BTreeMap<String, Save>,
+    last_write: Option<u64>,
+    pub(crate) read_after_write: BTreeMap<SessionInput, u64>,
     manual_commit: bool,
     transaction_start: Option<u64>,
     tables_locked: bool,
     pending_write: Option<PendingWrite>,
+}
+
+#[derive(Debug)]
+struct Save {
+    value: Option<SavedVariable>,
+    last_write: Option<u64>,
+}
+
+/// A value preflight relies on that a trigger or stored routine can change
+/// on the replay connection. Even a rolled-back write can leave it changed.
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum SessionInput {
+    User(String),
+    CompletionType,
+}
+
+pub(crate) fn stored_session_inputs<'a>(
+    source: &'a str,
+    tokens: &'a [Token],
+) -> impl Iterator<Item = SessionInput> + 'a {
+    let text = |token: &Token| &source[token.span.start() as usize..token.span.end() as usize];
+    tokens.iter().enumerate().filter_map(move |(index, token)| {
+        let raw = text(token);
+        let next = || tokens.get(index + 1).map(text);
+        // Count references too: an OUT argument can assign a user variable
+        // without an adjacent '='. A quoted name follows a separate '@'.
+        if let Some(user) = raw.strip_prefix('@').filter(|name| !name.starts_with('@')) {
+            let name = if user.is_empty() {
+                unquote(next()?)
+            } else {
+                user
+            };
+            return Some(SessionInput::User(name.to_ascii_lowercase()));
+        }
+        // Squonk emits @@session.name as one token.
+        let setting = raw.rsplit_once('.').map_or(raw, |(_, name)| name);
+        (unquote(setting.trim_start_matches('@')).eq_ignore_ascii_case("completion_type")
+            && matches!(next(), Some("=" | ":=")))
+        .then_some(SessionInput::CompletionType)
+    })
 }
 
 #[derive(Debug)]
@@ -119,6 +165,7 @@ impl CheckedLiteral {
 
 impl SessionState {
     pub(crate) fn write(&mut self, offset: u64) {
+        self.last_write = Some(offset);
         let commit_after = match (self.manual_commit, self.transaction_start) {
             (true, _) => offset,
             (false, Some(start)) => start,
@@ -183,6 +230,12 @@ impl SessionState {
                 to_savepoint: None,
                 ..
             } => {
+                if chain.is_none()
+                    && let Some(write) = self.last_write
+                {
+                    self.read_after_write
+                        .insert(SessionInput::CompletionType, write);
+                }
                 self.end_transaction();
                 self.transaction_start = (*chain == Some(true)).then_some(offset);
             }
@@ -316,11 +369,13 @@ impl SessionState {
                     return Err(SessionError::UnsafeSetup);
                 }
                 for (user, saved) in saves {
-                    if let Some(saved) = saved {
-                        self.saved.insert(user, saved);
-                    } else {
-                        self.saved.remove(&user);
-                    }
+                    self.saved.insert(
+                        user,
+                        Save {
+                            value: saved,
+                            last_write: self.last_write,
+                        },
+                    );
                 }
                 if commits {
                     self.end_transaction();
@@ -338,9 +393,23 @@ impl SessionState {
         }
     }
 
+    fn read_saved(&mut self, name: &str) -> Option<&SavedVariable> {
+        let name = name.to_ascii_lowercase();
+        let saved = self.saved.get(&name);
+        // An unset variable can also be changed, affecting a fallback or
+        // causing preflight to omit a restore that would actually run.
+        if let Some(write) = self.last_write
+            && saved.is_none_or(|save| save.last_write != self.last_write)
+        {
+            self.read_after_write
+                .insert(SessionInput::User(name), write);
+        }
+        saved.and_then(|save| save.value.as_ref())
+    }
+
     /// Check one connection variable assignment.
     fn assignment(
-        &self,
+        &mut self,
         variable: &str,
         value: &Expr,
         resolver: &dyn Resolver,
@@ -349,11 +418,11 @@ impl SessionState {
         let raw = |span: Span| source.get(span.start() as usize..span.end() as usize);
         let text = |span: Span| raw(span).map(unquote);
         let literal_assignment = |value: &str| CheckedLiteral::new(value).assign(variable);
-        let restore = |user: Symbol| {
+        let mut restore = |user: Symbol| {
             let user = resolver
                 .try_resolve(user)
                 .ok_or(SessionError::UnsafeSetup)?;
-            match self.saved.get(&user.to_ascii_lowercase()) {
+            match self.read_saved(user) {
                 Some(SavedVariable::Autocommit(enabled)) if variable == "autocommit" => {
                     Ok(Assignment::Autocommit(*enabled))
                 }
@@ -463,7 +532,7 @@ impl SessionState {
     }
 
     fn saved_value<'a>(
-        &self,
+        &mut self,
         user: &str,
         value: &Expr,
         resolver: &dyn Resolver,
@@ -490,7 +559,7 @@ impl SessionState {
                 ..
             } => resolver
                 .try_resolve(*name)
-                .and_then(|name| self.saved.get(&name.to_ascii_lowercase()).cloned()),
+                .and_then(|name| self.read_saved(name).cloned()),
             Expr::Literal { literal, .. }
                 if user.starts_with("old_") || user.starts_with("saved_") =>
             {
