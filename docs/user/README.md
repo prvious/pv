@@ -145,9 +145,10 @@ pv unlink acme.test
 ```
 
 PV deletes the Project's databases, Redis keys, and buckets 30 minutes later.
-Until then, `pv link` in the same folder brings them back, also after you moved
-the folder. `pv unlink` and `pv status` show what is waiting. To keep it longer, run
-`pv cleanup:delay never`; to delete it now, run `pv cleanup:run`.
+Until then, `pv link` in the same folder brings them back, and says so. That also
+works after you moved the folder, but not after you renamed it. `pv unlink` and
+`pv status` show what is waiting. To keep it longer, run `pv cleanup:delay never`; to
+delete it now, run `pv cleanup:run`.
 
 If you delete a Project's folder without unlinking it, PV unlinks the Project
 after 2 hours, and its data waits another 30 minutes. `pv status` shows when. PV
