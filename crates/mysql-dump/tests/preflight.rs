@@ -601,6 +601,14 @@ fn explicit_collations_are_reported_before_replay() -> Result<(), Box<dyn std::e
                   USE mysql;ALTER TABLE t ADD COLUMN a TEXT COLLATE utf8mb4_bin;";
     let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
     assert!(plan.required_collations.is_empty());
+    let saved = "USE admin;SET @old_collation='utf8mb4_bin';";
+    let source =
+        format!("{saved}SET collation_connection=IFNULL(@old_collation,'utf8mb4_unicode_ci');");
+    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
+    assert_eq!(
+        plan.required_collations,
+        BTreeMap::from([("utf8mb4_bin".to_owned(), saved.len() as u64)])
+    );
     Ok(())
 }
 

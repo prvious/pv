@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
 
 use squonk::ast::{
     Expr, LiteralKind, Resolver, SessionStatement, SessionVariableKind, SetCharacterSetValue,
@@ -63,7 +62,48 @@ struct PendingWrite {
 enum SavedVariable {
     Autocommit(bool),
     Other(String),
-    Literal(Arc<str>),
+    Literal(CheckedLiteral),
+}
+
+/// Exporters can copy a user variable before the destination setting is
+/// known. Keep the checks for each setting, not the potentially large value.
+#[derive(Clone, Debug)]
+struct CheckedLiteral {
+    autocommit: Option<bool>,
+    collation: Option<String>,
+    charset: bool,
+    storage_engine: bool,
+    sql_mode: bool,
+}
+
+impl CheckedLiteral {
+    fn new(value: &str) -> Self {
+        Self {
+            autocommit: match value.to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" => Some(false),
+                "1" | "on" | "true" => Some(true),
+                _ => None,
+            },
+            collation: safe_collation(value).then(|| value.to_owned()),
+            charset: safe_charset(value),
+            storage_engine: safe_table_engine(value),
+            sql_mode: matches!(sql_mode(value), Mode::Safe),
+        }
+    }
+
+    fn assign(&self, variable: &str) -> Result<Assignment, SessionError> {
+        match variable {
+            "autocommit" => self.autocommit.map(Assignment::Autocommit),
+            "collation_connection" => self.collation.clone().map(Assignment::Collation),
+            "character_set_client" | "character_set_results" => {
+                self.charset.then_some(Assignment::Keep)
+            }
+            "default_storage_engine" => self.storage_engine.then_some(Assignment::Keep),
+            "sql_mode" => self.sql_mode.then_some(Assignment::Keep),
+            _ => Some(Assignment::Keep),
+        }
+        .ok_or(SessionError::UnsafeSetup)
+    }
 }
 
 impl SessionState {
@@ -252,28 +292,7 @@ impl SessionState {
     ) -> Result<Assignment, SessionError> {
         let raw = |span: Span| source.get(span.start() as usize..span.end() as usize);
         let text = |span: Span| raw(span).map(unquote);
-        let checked: fn(&str) -> bool = match variable {
-            "character_set_client" | "character_set_results" => safe_charset,
-            "collation_connection" => safe_collation,
-            "default_storage_engine" => safe_table_engine,
-            "sql_mode" => |mode| matches!(sql_mode(mode), Mode::Safe),
-            _ => |_| true,
-        };
-        let literal_assignment = |value: &str| {
-            if variable == "autocommit" {
-                match value.to_ascii_lowercase().as_str() {
-                    "0" | "off" | "false" => Ok(Assignment::Autocommit(false)),
-                    "1" | "on" | "true" => Ok(Assignment::Autocommit(true)),
-                    _ => Err(SessionError::UnsafeSetup),
-                }
-            } else if !checked(value) {
-                Err(SessionError::UnsafeSetup)
-            } else if variable == "collation_connection" {
-                Ok(Assignment::Collation(value.to_owned()))
-            } else {
-                Ok(Assignment::Keep)
-            }
-        };
+        let literal_assignment = |value: &str| CheckedLiteral::new(value).assign(variable);
         let restore = |user: Symbol| {
             let user = resolver
                 .try_resolve(user)
@@ -283,7 +302,7 @@ impl SessionState {
                     Ok(Assignment::Autocommit(*enabled))
                 }
                 Some(SavedVariable::Other(saved)) if saved == variable => Ok(Assignment::Keep),
-                Some(SavedVariable::Literal(value)) => literal_assignment(value),
+                Some(SavedVariable::Literal(value)) => value.assign(variable),
                 Some(_) => Err(SessionError::UnsafeSetup),
                 None => Ok(Assignment::Unsaved),
             }
@@ -424,7 +443,7 @@ impl SessionState {
                     None
                 } else {
                     let value = text(literal.meta.span).ok_or(SessionError::UnsafeSetup)?;
-                    Some(SavedVariable::Literal(value.into()))
+                    Some(SavedVariable::Literal(CheckedLiteral::new(value)))
                 }
             }
             _ => return Err(SessionError::UnsafeSetup),
@@ -632,8 +651,11 @@ fn safe_charset(name: &str) -> bool {
 }
 
 fn safe_collation(name: &str) -> bool {
-    name.split_once('_')
-        .is_some_and(|(charset, _)| safe_charset(charset))
+    // The MySQL catalog allows at most 64 characters in a collation name.
+    name.len() <= 64
+        && name
+            .split_once('_')
+            .is_some_and(|(charset, _)| safe_charset(charset))
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
