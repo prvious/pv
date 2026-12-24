@@ -213,7 +213,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         skipped_routines: Vec::new(),
         broken_callers: Vec::new(),
         truncating_routines: Vec::new(),
-        skipped_system_databases: BTreeSet::new(),
+        skipped_system_databases: active_database
+            .iter()
+            .filter(|name| is_system_database(name))
+            .cloned()
+            .collect(),
         skipped_replication: false,
         largest_statement: 0,
     };
@@ -343,8 +347,8 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 .and_then(text)
                 .is_some_and(|word| word.eq_ignore_ascii_case(expected))
         };
-        // Preflight runs before contacting the server. A newer client may
-        // parse a transaction boundary an 8.0 server will ignore.
+        // Preflight's parser can see a transaction boundary an 8.0 server
+        // will ignore. We don't know the server version at this point.
         let conditional = comments.iter().any(|comment| {
             comment
                 .strip_prefix("/*!")
@@ -399,7 +403,17 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             }
             return Ok(());
         }
-        if active_database.as_deref().is_some_and(is_system_database) {
+        // The first database in a dump header can be mysql. Session setup
+        // and transaction boundaries still apply to later user databases.
+        let transaction = word(0, "BEGIN")
+            || (word(0, "START") && word(1, "TRANSACTION"))
+            || word(0, "COMMIT")
+            || word(0, "ROLLBACK")
+            || (word(0, "UNLOCK") && word(1, "TABLES"));
+        if active_database.as_deref().is_some_and(is_system_database)
+            && !word(0, "SET")
+            && !transaction
+        {
             // Inspect actual qualifiers, including unknown databases, without
             // mistaking a table alias in alias.column for a database.
             if tokens.iter().any(|token| text(token) == Some(".")) {
@@ -492,12 +506,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             return Ok(());
         }
         let active = active_database.as_deref();
-        if word(0, "BEGIN")
-            || (word(0, "START") && word(1, "TRANSACTION"))
-            || word(0, "COMMIT")
-            || word(0, "ROLLBACK")
-            || (word(0, "UNLOCK") && word(1, "TABLES"))
-        {
+        if transaction {
             // These name no objects, so they need no database.
             let parsed =
                 checked_statement(statement).map_err(|error| unsupported(range.start, error))?;

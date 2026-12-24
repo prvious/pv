@@ -37,6 +37,10 @@ fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Er
         // SQLyog, before a dump's events. MySQL runs the scheduler already.
         "/*!50106 set global event_scheduler = 1*/;",
         "SET @@GLOBAL.event_scheduler = 1;",
+        // mysqldump includes these when dumping the mysql schema.
+        "/*!50606 SET @OLD_INNODB_STATS_AUTO_RECALC=@@INNODB_STATS_AUTO_RECALC */;",
+        "/*!50606 SET GLOBAL INNODB_STATS_AUTO_RECALC=OFF */;",
+        "/*!50606 SET GLOBAL INNODB_STATS_AUTO_RECALC=@OLD_INNODB_STATS_AUTO_RECALC */;",
     ] {
         assert_eq!(session_setup(source)?, Some(SessionSetup::Skip), "{source}");
     }
@@ -71,7 +75,8 @@ fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Er
 fn server_scope_and_unsafe_expressions_fail_preflight() {
     for source in [
         "SET GLOBAL general_log=ON;",
-        "/*!50606 SET GLOBAL INNODB_STATS_AUTO_RECALC=OFF */;",
+        "SET GLOBAL INNODB_STATS_AUTO_RECALC=ON;",
+        "SET GLOBAL INNODB_STATS_AUTO_RECALC=OFF, SQL_NOTES=0;",
         "SET @@global.foreign_key_checks=0;",
         "SET PERSIST sql_mode='';",
         "SET foreign_key_checks=(SELECT 0);",

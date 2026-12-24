@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use mysql_dump::{
     BrokenCaller, PreflightError, RoutineKind, RoutineName, SkippedRoutine, preflight_dump,
-    write_transformed,
+    source_database_header, write_transformed,
 };
 
 #[test]
@@ -56,19 +56,34 @@ fn system_sections_are_removed_and_user_section_is_imported()
 -> Result<(), Box<dyn std::error::Error>> {
     let source = include_bytes!("../../../it/fixtures/mysql-import/system-sections.sql");
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
+    let header = source_database_header(source.as_slice())?;
     let plan = preflight_dump(
         Cursor::new(source),
         &mut Cursor::new(source),
         &targets,
-        None,
+        header.as_deref(),
     )?;
-    assert_eq!(plan.skipped_system_databases.len(), 3);
+    assert_eq!(plan.skipped_system_databases.len(), 4);
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let output = String::from_utf8(output)?;
-    assert!(!output.contains("CREATE TABLE should_skip"));
-    assert!(output.contains("CREATE TABLE users"));
-    assert!(output.contains("USE `project_admin`"));
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>(),
+        [
+            "-- Host: localhost    Database: mysql",
+            "/*!50503 SET NAMES utf8mb4 */;",
+            "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;",
+            "USE `project_admin`;",
+            "CREATE TABLE users (id integer AUTO_INCREMENT PRIMARY KEY);",
+            "START TRANSACTION;",
+            "INSERT INTO users VALUES (0);",
+            "COMMIT;",
+            "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;",
+        ]
+    );
     Ok(())
 }
 

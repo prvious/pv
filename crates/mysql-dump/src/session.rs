@@ -20,9 +20,8 @@ pub enum SessionSetup {
     /// Keep the statement with these byte ranges replaced. A `sql_mode` value
     /// loses modes MySQL 8 removed, which it would otherwise reject.
     Rewrite(Vec<(Range<usize>, String)>),
-    /// Restores a user variable the dump never saved, which MySQL would read
-    /// as `NULL` and reject, or turns on the event scheduler, which MySQL
-    /// already runs. The import omits it.
+    /// Restores an unsaved variable or adjusts server-wide statistics
+    /// collection or event scheduling. The import omits it.
     Skip,
     /// Replication state from a source server with GTIDs. Only a replica needs
     /// it, and `GTID_PURGED` would change the shared server, so the import
@@ -122,12 +121,11 @@ impl SessionState {
 
     /// Classify one framed statement's connection setup using the MySQL AST.
     ///
-    /// Call this for every executed statement in dump order. This is one
-    /// preflight check, not authorization to run the rest of a dump. Callers
-    /// must omit [`SessionSetup::Skip`] frames from executable output.
+    /// Check `SET` statements in dump order. Omit [`SessionSetup::Skip`]
+    /// and [`SessionSetup::Replication`] frames from executable output.
     pub fn setup(&mut self, source: &str) -> Result<Option<SessionSetup>, SessionError> {
-        if replication_statement(source) {
-            return Ok(Some(SessionSetup::Replication));
+        if let Some(setup) = omitted_setup(source) {
+            return Ok(Some(setup));
         }
         let parsed =
             squonk::parse_with(source, squonk::ParseConfig::new(MySql)).map_err(|error| {
@@ -498,14 +496,10 @@ pub(crate) fn replication_position(source: &str, tokens: &[Token]) -> bool {
         })
 }
 
-/// What `mysqldump` writes for a server with GTIDs: `SET @@SESSION.SQL_LOG_BIN`
-/// around the dump and `SET @@GLOBAL.GTID_PURGED` at its start. MySQL joins
-/// GTID_PURGED's adjacent strings, which the parser cannot read, so this
-/// matches the statement's tokens: one assignment of plain values.
-fn replication_statement(source: &str) -> bool {
-    let Ok(tokens) = tokenize_with_builtin(source, BuiltinDialect::MySql) else {
-        return false;
-    };
+/// Match single assignments that mysqldump emits for its source server.
+/// GTID_PURGED can use adjacent strings that the parser cannot read.
+fn omitted_setup(source: &str) -> Option<SessionSetup> {
+    let tokens = tokenize_with_builtin(source, BuiltinDialect::MySql).ok()?;
     let text = |token: &Token| {
         source
             .get(token.span.start() as usize..token.span.end() as usize)
@@ -516,13 +510,11 @@ fn replication_statement(source: &str) -> bool {
         Some((last, rest)) if last.kind == TokenKind::Punctuation(Punctuation::Semicolon) => rest,
         _ => &tokens[..],
     };
-    let Some(equals) = tokens
+    let equals = tokens
         .iter()
-        .position(|token| token.kind == TokenKind::Operator(Operator::Eq))
-    else {
-        return false;
-    };
-    let (target, value) = tokens.split_at(equals);
+        .position(|token| token.kind == TokenKind::Operator(Operator::Eq))?;
+    let (target, assignment) = tokens.split_at(equals);
+    let value = &assignment[1..];
     let target = target.iter().map(text).collect::<Vec<_>>();
     let variable = match target
         .iter()
@@ -532,18 +524,35 @@ fn replication_statement(source: &str) -> bool {
     {
         ["SET", variable] => (*variable).to_owned(),
         ["SET", scope, variable] => format!("@@{scope}.{variable}"),
-        _ => return false,
+        _ => return None,
     };
-    matches!(
+    // Including the mysql schema adds a save, a global switch and a
+    // restore for InnoDB statistics. Never change the shared server.
+    if let [token] = value
+        && matches!(
+            (variable.as_str(), text(token).as_str()),
+            (
+                "@OLD_INNODB_STATS_AUTO_RECALC",
+                "@@INNODB_STATS_AUTO_RECALC"
+            ) | (
+                "@@GLOBAL.INNODB_STATS_AUTO_RECALC",
+                "OFF" | "@OLD_INNODB_STATS_AUTO_RECALC"
+            )
+        )
+    {
+        return Some(SessionSetup::Skip);
+    }
+    (matches!(
         variable.as_str(),
         "@@GLOBAL.GTID_PURGED" | "@@SESSION.SQL_LOG_BIN" | "@@SQL_LOG_BIN" | "SQL_LOG_BIN"
-    ) && value.len() > 1
-        && value[1..].iter().all(|token| {
+    ) && !value.is_empty()
+        && value.iter().all(|token| {
             matches!(
                 token.kind,
                 TokenKind::String | TokenKind::Number | TokenKind::Variable
             )
-        })
+        }))
+    .then_some(SessionSetup::Replication)
 }
 
 /// SQLyog writes `SET GLOBAL event_scheduler = 1` before a dump's events. The
