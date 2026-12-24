@@ -36,5 +36,7 @@ fn linked_worktree_main_folder(path: &Utf8Path) -> Option<Utf8PathBuf> {
         return None;
     }
 
-    Some(common_dir.parent()?.join(path.strip_prefix(checkout).ok()?))
+    let folder = common_dir.parent()?.join(path.strip_prefix(checkout).ok()?);
+    // Joining an empty path adds a trailing slash, and approvals match the folder's exact text.
+    Some(fs::normalize(&folder))
 }
