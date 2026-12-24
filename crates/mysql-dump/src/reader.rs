@@ -32,6 +32,10 @@ pub enum ReaderError {
     InvalidDelimiter { offset: u64 },
     #[error("unterminated quoted string or comment at end of dump")]
     Unterminated,
+    #[error(
+        "final statement is missing its delimiter. Check that the export is complete before importing"
+    )]
+    MissingDelimiter { offset: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,16 +251,18 @@ where
         | State::BlockStar => return Err(ReaderError::Unterminated.into()),
         _ => {}
     }
-    if scanner.start < offset {
-        let range = scanner.start..offset;
-        if scanner.has_code {
-            (scanner.callback)(Frame::Sql {
-                range,
-                delimiter: scanner.delimiter,
-            })?;
-        } else {
-            (scanner.callback)(Frame::Trivia { range })?;
+    // Only a delimiter matched outside quotes and comments ends SQL.
+    // Even an omitted system section can hide a cut before later databases.
+    if scanner.has_code {
+        return Err(ReaderError::MissingDelimiter {
+            offset: scanner.start,
         }
+        .into());
+    }
+    if scanner.start < offset {
+        (scanner.callback)(Frame::Trivia {
+            range: scanner.start..offset,
+        })?;
     }
     Ok(())
 }

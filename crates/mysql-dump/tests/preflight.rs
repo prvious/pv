@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use mysql_dump::{
-    BrokenCaller, PreflightError, RoutineKind, RoutineName, SkippedRoutine, preflight_dump,
-    source_database_header, write_transformed,
+    BrokenCaller, PreflightError, ReaderError, RoutineKind, RoutineName, SkippedRoutine,
+    preflight_dump, source_database_header, write_transformed,
 };
 
 #[test]
@@ -208,6 +208,10 @@ fn refuse_unfinished_transactions_and_table_locks() {
             false,
         ),
         (
+            "CREATE TABLE t (id INT); USE mysql; CREATE TABLE x (id INT -- truncated;",
+            false,
+        ),
+        (
             "CREATE TABLE t (id INT); USE mysql; LOCK TABLES x WRITE; INSERT INTO x VALUES (1);",
             false,
         ),
@@ -239,7 +243,11 @@ fn refuse_unfinished_transactions_and_table_locks() {
             assert!(plan.is_ok(), "{source}: {plan:?}");
         } else {
             assert!(
-                matches!(plan, Err(PreflightError::Unsupported { .. })),
+                matches!(
+                    plan,
+                    Err(PreflightError::Unsupported { .. }
+                        | PreflightError::Reader(ReaderError::MissingDelimiter { .. }))
+                ),
                 "{source}: {plan:?}"
             );
         }

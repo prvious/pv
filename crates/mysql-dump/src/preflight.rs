@@ -21,7 +21,7 @@ use crate::reference::{
     verified_identifier,
 };
 use crate::rewrite::{Edit, Patch};
-use crate::routine::{RoutineAction, RoutineError, RoutineKind, RoutineName, routine_reference};
+use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, routing_reference};
 use crate::session::{SessionSetup, SessionState, replication_position, unquote};
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
@@ -162,7 +162,8 @@ impl PreflightError {
     /// Byte offset of the statement that failed, if one did.
     pub fn offset(&self) -> Option<u64> {
         match self {
-            Self::InvalidUtf8 { offset }
+            Self::Reader(ReaderError::MissingDelimiter { offset })
+            | Self::InvalidUtf8 { offset }
             | Self::Tokenize { offset, .. }
             | Self::MissingDatabase { offset }
             | Self::SystemDatabaseReference { offset, .. }
@@ -292,11 +293,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.edits.extend(patches);
             plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
-        }
-        // An incomplete statement in an omitted section can mean the export
-        // lost subsequent user databases. Literal inserts check their own end.
-        if !bytes.ends_with(&delimiter) {
-            return Err(unsupported(range.start, RoutineError::MissingDelimiter));
         }
         let (source, replaced) = analysis_text(&bytes);
         let source = source.as_ref();

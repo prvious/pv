@@ -204,13 +204,20 @@ fn malformed_delimiters_fail_preflight() {
 }
 
 #[test]
-fn final_sql_without_delimiter_is_framed() -> Result<(), Box<dyn std::error::Error>> {
-    let source = b"SELECT 1 -- trailing comment";
-    let found = frames(source)?;
-    assert!(
-        matches!(&found[..], [Frame::Sql { range, delimiter }] if range == &(0..source.len() as u64) && delimiter == b";")
-    );
-    Ok(())
+fn final_sql_requires_a_delimiter_outside_comments() {
+    for source in [
+        "SELECT 1 -- trailing comment",
+        "SELECT 1 -- trailing comment;",
+        "SELECT 1 # trailing comment;",
+    ] {
+        assert!(
+            matches!(
+                frames(source.as_bytes()),
+                Err(ReaderError::MissingDelimiter { offset: 0 })
+            ),
+            "{source}"
+        );
+    }
 }
 
 #[test]
