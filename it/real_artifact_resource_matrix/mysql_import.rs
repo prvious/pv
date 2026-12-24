@@ -164,6 +164,8 @@ mysql:
     import-2 locked acme\_app\_admin acme\_app\_analytics USAGE
     import-3 locked acme\_app\_admin USAGE
     app: trigger procedure function 3 view 3 event
+    # retry while MySQL is finishing the cancelled import
+    error: MySQL import: a previous MySQL import is still connected to a target database. Wait for it to finish and check the data before retrying
     # unexpected grant
     error: MySQL import: cannot prepare the MySQL import account: MySQL grants for import-3 do not match the planned databases
     ");
@@ -261,10 +263,16 @@ impl Import {
             "# unsupported collation after an insert".to_owned(),
             failure(&refused)?,
         ]);
-        // The catalog lists utf8mb3_unicode_ci under its new name.
-        let accepted = format!("SET collation_connection=utf8_unicode_ci;\n{insert}");
+        // The catalog lists utf8mb3_unicode_ci under its new name. The
+        // insert following COMMIT must persist even with nonstandard defaults.
+        self.query("SET GLOBAL autocommit=0, GLOBAL completion_type=1")?;
+        let accepted = format!(
+            "SET collation_connection=utf8_unicode_ci;\nSTART TRANSACTION; COMMIT;\n{insert}"
+        );
         let output = finish_link(self.start(&accepted, force)?)?;
         ensure!(output.code == Some(0), "{output:?}");
+        ensure!(self.query("SELECT @@GLOBAL.autocommit, @@GLOBAL.completion_type")? == "0\tCHAIN");
+        self.query("SET GLOBAL autocommit=1, GLOBAL completion_type=0")?;
         ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.marker")? == "1");
 
         let duplicate = "INSERT INTO half VALUES (1);\n";
@@ -275,14 +283,18 @@ impl Import {
         transcript.extend(["# failed".to_owned(), failure(&failed)?, self.accounts()?]);
 
         let mut running = self.start("USE admin;\nUPDATE half SET id = SLEEP(300);\n", force)?;
-        let session = self.wait_for(
-            "SELECT CONCAT(user, '@', account.host) \
+        let running_session = self.wait_for(
+            "SELECT CONCAT(user, '@', account.host), id \
              FROM performance_schema.processlist JOIN mysql.user account USING (user) \
              WHERE state = 'User sleep'",
         )?;
+        let (session, connection) = running_session
+            .split_once('\t')
+            .context("expected connection id")?;
+        let connection = connection.parse::<u64>()?;
         running.signal(Signal::INT)?;
         let cancelled = finish_link(running)?;
-        let label = self.label(session.clone());
+        let label = self.label(session.to_owned());
         let locked = self.accounts()?;
         transcript.extend([
             format!("# cancelled while {label} replayed"),
@@ -290,6 +302,16 @@ impl Import {
             locked.clone(),
             self.use_stored_objects()?,
         ]);
+        let refused = finish_link(self.start(insert, force)?)?;
+        transcript.extend([
+            "# retry while MySQL is finishing the cancelled import".to_owned(),
+            failure(&refused)?,
+        ]);
+        // End the test's SLEEP without waiting for its five-minute deadline.
+        self.query(&format!("KILL QUERY {connection}"))?;
+        self.wait_for(&format!(
+            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM performance_schema.processlist WHERE id={connection})"
+        ))?;
         // Even a redundant table grant means the owner's permissions no
         // longer match the plan. Leave it locked and do not replay as root.
         let (user, host) = session.split_once('@').context("expected user@host")?;

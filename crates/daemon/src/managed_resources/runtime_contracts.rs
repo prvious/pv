@@ -388,6 +388,14 @@ async fn real_mysql_deletes_allocations(
         let grants = owners().await?;
         ensure!(grants.len() == 2 && grants.iter().all(|(locked, _)| locked == "Y"));
         ensure!(!state::fs::path_entry_exists(&scratch)?);
+        // A file where the scratch directory belongs prevents its removal.
+        // It must not block allocation provisioning or be overwritten.
+        state::fs::write_sensitive_file(&scratch, "occupied")?;
+        adapter
+            .reconcile_allocations(paths, &mut database, context, &[])
+            .await?;
+        ensure!(state::fs::read_to_string(&scratch)? == "occupied");
+        state::fs::remove_file(&scratch)?;
         sqlx::query("SELECT 1 FROM mysql.time_zone_name LIMIT 1")
             .fetch_one(&pool)
             .await

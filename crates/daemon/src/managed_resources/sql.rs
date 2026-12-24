@@ -160,7 +160,13 @@ impl SqlAdmin for SqlEngine {
         if matches!(self, Self::Mysql) {
             let mut connection = mysql_ddl_connection(port).await?;
             mysql_import::recover(&mut connection).await?;
-            state::fs::remove_interrupted_mysql_import(paths)?;
+            if let Err(error) = state::fs::remove_interrupted_mysql_import(paths) {
+                structured_log::mysql_import_cleanup_failed(
+                    paths,
+                    &context.track,
+                    &error.to_string(),
+                );
+            }
             load_time_zones(&mut connection, paths, context).await;
         }
         Ok(())
@@ -176,9 +182,13 @@ impl SqlAdmin for SqlEngine {
         match self {
             SqlEngine::Mysql => {
                 let mut connection = mysql_ddl_connection(server.port).await?;
-                sqlx::query(statement).execute(&mut connection).await?;
-                if matches!(action, DatabaseAction::Drop) {
-                    mysql_import::retire(&mut connection, name).await?;
+                match action {
+                    DatabaseAction::Create => {
+                        sqlx::query(statement).execute(&mut connection).await?;
+                    }
+                    DatabaseAction::Drop => {
+                        mysql_import::drop_database(&mut connection, name, statement).await?;
+                    }
                 }
             }
             SqlEngine::Postgres => {

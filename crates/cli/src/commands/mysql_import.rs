@@ -829,6 +829,9 @@ async fn execute_import(
         // A client running in the C locale can default to latin1. Start with
         // the encoding preflight reads, then honor SET NAMES in the dump.
         .arg("--default-character-set=utf8mb4")
+        // Start in the transaction state preflight models even if an app
+        // changed the server defaults. The dump can still set autocommit.
+        .arg("--init-command=SET SESSION autocommit=1, SESSION completion_type=0")
         .arg("--binary-mode")
         .arg("--skip-reconnect")
         .arg("--local-infile=0")

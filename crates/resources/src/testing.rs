@@ -51,7 +51,7 @@ pub fn local_mysql_home(
     let Ok(builds) = std::env::var("PV_E2E_MYSQL_ARTIFACTS") else {
         return Ok(None);
     };
-    let artifact = Utf8PathBuf::from(builds).join(track);
+    let artifact = state::fs::canonicalize(&Utf8PathBuf::from(builds).join(track))?;
     let (tempdir, paths) = initialized_home()?;
     Database::open(&paths)?
         .record_managed_resource_track_installed("mysql", track, "local", &artifact)?;

@@ -94,7 +94,7 @@ impl MysqlImportAccount {
         let partial_revokes = Self::check_targets(connection, targets).await?;
         // Always rotate the credential while locked, including after a crash.
         // The password is never interpolated into SQL or retained in pv.db.
-        let owners = recover_owners(connection, false).await?;
+        let owners = recover_owners(connection, targets).await?;
         let authentication = "IDENTIFIED BY RANDOM PASSWORD ACCOUNT LOCK";
         let statement = if owners.iter().any(|(_, owner)| *owner == scope) {
             format!("ALTER USER {account} {authentication}")
@@ -190,23 +190,24 @@ async fn lock(connection: &mut MySqlConnection, username: &str) -> Result<()> {
 }
 
 pub(super) async fn recover(connection: &mut MySqlConnection) -> Result<()> {
-    recover_owners(connection, true).await?;
+    recover_owners(connection, &[]).await?;
     Ok(())
 }
 
-/// Lock any unlocked owners and return the matching accounts. Recognize
-/// only accounts whose recorded scope and generated name agree.
+/// Lock any unlocked owners and return those covering at least one target.
+/// Regular allocation reconciliation only needs to lock interrupted logins.
+/// Recognize only accounts whose recorded scope and generated name agree.
 /// Matching a prefix alone would claim users PV didn't create.
 async fn recover_owners(
     connection: &mut MySqlConnection,
-    only_unlocked: bool,
+    targets: &[String],
 ) -> Result<Vec<(String, Scope)>> {
     let accounts: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT User, User_attributes->>'$.metadata.pv_import', account_locked='Y' \
          FROM mysql.user WHERE Host='127.0.0.1' AND (NOT ? OR account_locked='N') \
          AND User_attributes->'$.metadata.pv_import' IS NOT NULL",
     )
-    .bind(only_unlocked)
+    .bind(targets.is_empty())
     .fetch_all(&mut *connection)
     .await?;
     let mut owners = Vec::new();
@@ -217,7 +218,21 @@ async fn recover_owners(
             if !locked {
                 lock(connection, &username).await?;
             }
-            owners.push((username, scope));
+            if targets.iter().any(|target| scope.targets.contains(target)) {
+                owners.push((username, scope));
+            }
+        }
+    }
+    // ACCOUNT LOCK prevents a new login but a surviving client may still
+    // have buffered statements. Check even already-locked owners on retry.
+    if !owners.is_empty() {
+        let connected = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT USER FROM performance_schema.processlist WHERE USER IS NOT NULL",
+        )
+        .fetch_all(&mut *connection)
+        .await?;
+        if owners.iter().any(|(user, _)| connected.contains(user)) {
+            return Err(DaemonError::MysqlImportActive);
         }
     }
     Ok(owners)
@@ -225,11 +240,14 @@ async fn recover_owners(
 
 /// DROP DATABASE leaves schema grants behind. Retire each one on worktree
 /// cleanup, retaining the definer until its last database has been removed.
-pub(super) async fn retire(connection: &mut MySqlConnection, target: &str) -> Result<()> {
-    for (username, scope) in recover_owners(connection, false).await? {
-        if !scope.targets.contains(target) {
-            continue;
-        }
+pub(super) async fn drop_database(
+    connection: &mut MySqlConnection,
+    target: &str,
+    statement: AssertSqlSafe<String>,
+) -> Result<()> {
+    let owners = recover_owners(connection, &[target.to_owned()]).await?;
+    sqlx::query(statement).execute(&mut *connection).await?;
+    for (username, _) in owners {
         let grants = sqlx::query_scalar::<_, String>(
             "SELECT Db FROM mysql.db WHERE User=? AND Host='127.0.0.1'",
         )
