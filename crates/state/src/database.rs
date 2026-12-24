@@ -766,7 +766,7 @@ macro_rules! select_pending_cleanups {
     ($clause:literal) => {
         concat!(
             "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
-                requested, last_error
+                requested, last_error, worktree_id
             FROM pending_cleanups ",
             $clause
         )
@@ -1176,10 +1176,7 @@ impl Database {
             let id = generate_project_id(&transaction)?;
             let base = project_slug_base(&input.path)?;
             let waiting = waiting_projects(&transaction)?;
-            let previous = waiting
-                .iter()
-                .find(|previous| previous.path == input.path)
-                .or_else(|| moved_waiting_project(&waiting, &input.path));
+            let previous = waiting_project_at(&waiting, &input.path);
             let (slug, objects) = take_back(&transaction, previous, &base, false)?;
             insert_project(&transaction, &id, &slug, input, None)?;
             restore_allocations(&transaction, &id, &objects)?;
@@ -1197,6 +1194,27 @@ impl Database {
             project,
             restored,
         })
+    }
+
+    /// Starts the waiting period over for the data that linking `path` takes back, and for that of
+    /// its worktrees, so it outlasts the hooks that run before the link.
+    pub fn restart_cleanup_period(&mut self, path: &Utf8Path) -> Result<()> {
+        let transaction = self.begin_write()?;
+        let waiting = waiting_projects(&transaction)?;
+        if let Some(previous) = waiting_project_at(&waiting, path) {
+            transaction.execute(
+                "UPDATE pending_cleanups SET created_at = ?1
+                WHERE ?2 IN (project_slug, source_slug) AND reason = ?3 AND started = 0",
+                [
+                    timestamp()?.as_str(),
+                    &previous.slug,
+                    CleanupReason::Unlinked.as_str(),
+                ],
+            )?;
+            transaction.commit()?;
+        }
+
+        Ok(())
     }
 
     /// Unlinks a Project at the user's request, and with a source also its discovered Projects.
@@ -1294,23 +1312,6 @@ impl Database {
         transaction.commit()?;
 
         Ok(project)
-    }
-
-    /// Starts the waiting time of a worktree's data over, so it isn't deleted right before the
-    /// worktree is linked again and takes it back.
-    pub fn restart_cleanup_period(
-        &mut self,
-        source_project_id: &str,
-        worktree_id: &str,
-    ) -> Result<()> {
-        self.connection.execute(
-            "UPDATE pending_cleanups SET created_at = ?1
-            WHERE worktree_id = ?2 AND started = 0
-                AND source_slug = (SELECT project_slug FROM projects WHERE id = ?3)",
-            [timestamp()?.as_str(), worktree_id, source_project_id],
-        )?;
-
-        Ok(())
     }
 
     /// Follows `git worktree move`: the discovered Project keeps its ID, slug, hostname, and
@@ -3178,6 +3179,7 @@ fn pending_cleanup_from_row(row: &Row<'_>) -> Result<PendingCleanupRecord> {
         queued_at: parse_timestamp(&row.get::<_, String>(5)?)?,
         requested: row.get(6)?,
         last_error: row.get(7)?,
+        worktree_id: row.get(8)?,
     })
 }
 
@@ -3635,6 +3637,17 @@ fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
             })
         })?
         .collect()
+}
+
+/// The unlinked Project whose data linking `path` takes back.
+fn waiting_project_at<'a>(
+    waiting: &'a [WaitingProject],
+    path: &Utf8Path,
+) -> Option<&'a WaitingProject> {
+    waiting
+        .iter()
+        .find(|previous| previous.path == path)
+        .or_else(|| moved_waiting_project(waiting, path))
 }
 
 /// The unlinked Project whose folder moved to `path`. Only the folder name tells, so exactly one

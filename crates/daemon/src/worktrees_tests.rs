@@ -7,11 +7,12 @@ use state::WorktreeDiscoveryIssueKind::{
 };
 use state::testing::{execute_batch, project_input};
 use state::{
-    CleanupDelay, Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue,
-    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, fs, hook_approval_folder,
+    Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryStatus, fs, hook_approval_folder,
 };
 
 use crate::hooks::DaemonHooks;
+use crate::managed_resources::{RuntimeCatalog, clean_up_removed_allocations};
 #[cfg(target_os = "macos")]
 use crate::test_host::test_gateway_listeners;
 use crate::worktrees::{WorktreeChange, discover_worktrees, plan_worktree_changes};
@@ -650,32 +651,41 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
 }
 
 #[tokio::test]
-async fn data_waits_on_while_the_prepare_hook_of_its_returning_worktree_runs() -> Result<()> {
-    let (fixture, source, _) = Fixture::with_worktree()?;
-    fixture.discover()?;
-    let mut database = Database::open(&fixture.paths)?;
-    let worktree = database.discovered_projects(&source.id)?.remove(0);
-    let cache = [("cache", "repo-feat.cache.")];
-    database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
-    database.unlink_project(&source.id)?;
-    execute_batch(
-        &mut database,
-        "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
-    )?;
-
-    fixture.link("repo", "repo.test")?;
-    fs::write_sensitive_file(
-        &worktree.path.join("pv.yml"),
+async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Result<()> {
+    let catalog = RuntimeCatalog::without_adapters()?;
+    for config in [
         "hooks:\n  prepare:\n    - echo pending\n",
-    )?;
-    database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
-    let hooks = DaemonHooks::new(fixture.paths.clone());
-    discover_worktrees(&fixture.paths, Some(&hooks))?;
+        "php: [not, a, version]\n",
+    ] {
+        let (fixture, source, _) = Fixture::with_worktree()?;
+        fixture.discover()?;
+        let mut database = Database::open(&fixture.paths)?;
+        let worktree = database.discovered_projects(&source.id)?.remove(0);
+        let cache = [("cache", "repo-feat.cache.")];
+        database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+        // PV drops a cleanup whose track has no data left.
+        fs::ensure_user_dir(&fixture.paths.resource_data_dir("redis", "8.8"))?;
+        database.unlink_project(&source.id)?;
+        execute_batch(
+            &mut database,
+            "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+        )?;
 
-    assert!(fixture.discovered()?.is_empty(), "the hook runs first");
-    let waiting = database.pending_cleanups()?.remove(0);
-    let now = platform::clock::system_time().into();
-    assert!(!waiting.is_due(CleanupDelay::default(), now));
+        fixture.link("repo", "repo.test")?;
+        fs::write_sensitive_file(&worktree.path.join("pv.yml"), config)?;
+        database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
+        let hooks = DaemonHooks::new(fixture.paths.clone());
+        discover_worktrees(&fixture.paths, Some(&hooks))?;
+        clean_up_removed_allocations(&fixture.paths, &catalog).await?;
+        assert!(fixture.discovered()?.is_empty(), "{config}");
+        assert_eq!(database.pending_cleanups()?[0].last_error, None, "{config}");
+
+        // PV tries to delete the data once nothing can take it back, but the track isn't installed.
+        fs::delete_dir_all(&worktree.path)?;
+        clean_up_removed_allocations(&fixture.paths, &catalog).await?;
+        let error = &database.pending_cleanups()?[0].last_error;
+        assert!(error.is_some(), "{config}");
+    }
     Ok(())
 }
 

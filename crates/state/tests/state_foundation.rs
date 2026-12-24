@@ -206,25 +206,25 @@ fn hook_approvals_expire_after_their_last_project_is_unlinked() -> Result<()> {
             .unapproved_hook_commands(folder, &commands)?
             .is_empty())
     };
-    let wait = |days: i64| -> Result<()> {
+    let wait = |minutes: i64| -> Result<()> {
         connection.execute(
             "UPDATE hook_approvals
             SET unlinked_at = strftime('%Y-%m-%dT%H:%M:%SZ', unlinked_at, ?1)",
-            [format!("-{days} days")],
+            [format!("-{minutes} minutes")],
         )?;
         Ok(())
     };
 
     let project = link_test_project(&mut database, temporary.path(), "acme")?;
     database.unlink_project(&project.id)?;
-    wait(6)?;
+    wait(29)?;
     assert!(approved(&database, &acme)?);
     // Linking in time keeps the approval for good, and the next unlink starts a new period.
     let project = link_test_project(&mut database, temporary.path(), "acme")?;
-    wait(6)?;
+    wait(29)?;
     assert!(approved(&database, &acme)?);
     database.unlink_project(&project.id)?;
-    wait(6)?;
+    wait(29)?;
     assert!(approved(&database, &acme)?);
     wait(1)?;
     assert!(!approved(&database, &acme)?);

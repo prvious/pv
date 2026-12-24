@@ -4,7 +4,7 @@ use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino_tempfile::Utf8TempDir;
 use insta::assert_debug_snapshot;
 use pv_fake::acme_project;
-use state::testing::{project_input, worktree_input};
+use state::testing::{execute_batch, project_input, worktree_input};
 use state::{CleanupDelay, Database, ProjectMode, ProjectRecord, PvPaths};
 
 fn linked_project() -> anyhow::Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
@@ -128,6 +128,50 @@ fn unlink_says_when_the_data_is_deleted_and_link_takes_it_back() -> anyhow::Resu
             [unlinked, relinked, kept, moved].map(|output| (output.exit_code, output.stdout))
         );
     });
+    Ok(())
+}
+
+#[test]
+fn data_outlasts_the_prepare_hook_of_the_link_that_takes_it_back() -> anyhow::Result<()> {
+    let (root, paths, source) = linked_project()?;
+    let mut database = Database::open(&paths)?;
+    let path = root.path().join("worktrees/feat");
+    let input = worktree_input(&source, "w1", &path, ProjectMode::Served);
+    let worktree = database.link_discovered_project(input)?;
+    let other_path = root.path().join("other");
+    let other = database
+        .link_project(project_input(&other_path, "other.test", None))?
+        .project;
+    for project in [&source, &worktree, &other] {
+        let prefix = format!("{}.", project.slug);
+        let cache = [("cache", prefix.as_str())];
+        database.replace_project_resource_allocations(&project.id, "redis", "8.8", &cache)?;
+    }
+    database.unlink_project(&source.id)?;
+    database.unlink_project(&other.id)?;
+    execute_batch(
+        &mut database,
+        "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+    )?;
+
+    // The hook fails, so the Project isn't linked and its data still waits.
+    let config = "php: 8.4\nhooks:\n  prepare:\n    - exit 1\n";
+    state::fs::write_sensitive_file(&source.config_path, config)?;
+    database.approve_hook_commands(&source.path, &["exit 1".to_owned()])?;
+    let environment = TestEnvironment::new(paths.home(), &source.path);
+    let linked = run_pv(&["link"], &environment)?;
+
+    assert_ne!(linked.exit_code, ExitCode::SUCCESS);
+    let restarted = database
+        .pending_cleanups()?
+        .into_iter()
+        .map(|cleanup| (cleanup.project_slug, cleanup.queued_at.year() > 2000))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        restarted,
+        [("acme-feat", true), ("acme", true), ("other", false)]
+            .map(|(slug, restarted)| (slug.to_owned(), restarted))
+    );
     Ok(())
 }
 

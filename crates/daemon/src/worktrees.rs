@@ -175,6 +175,21 @@ pub(crate) fn plan_worktree_changes(
     Ok(plan)
 }
 
+/// The IDs of the worktrees PV still has to link, such as while their prepare hook runs or their
+/// config can't be read.
+pub(crate) fn worktrees_to_link(database: &Database) -> Result<BTreeSet<String>> {
+    // Without `hooks`, the plan also has the worktrees whose prepare hook runs or failed.
+    let plan = plan_worktree_changes(database, &database.projects()?, None)?;
+    Ok(plan
+        .changes
+        .into_iter()
+        .filter_map(|change| match change {
+            WorktreeChange::Link { worktree, .. } => worktree.worktree_id,
+            _ => None,
+        })
+        .collect())
+}
+
 /// Applies discovery's changes while system reconciliation holds the jobs lock. Commands are
 /// handed to the independent runner; a discovery change that fails is logged, remembered in
 /// `hooks` so the health scan doesn't keep requesting it, and retried by every system
@@ -537,8 +552,6 @@ fn apply_change(
                 && hooks_approved
                 && !hooks.is_prepared(source_project_id, worktree_id)
             {
-                // The worktree takes back its data only once it is linked.
-                database.restart_cleanup_period(source_project_id, worktree_id)?;
                 hooks.queue_prepare(
                     source_project_id,
                     worktree_id,
