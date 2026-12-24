@@ -17,8 +17,8 @@ use state::{
 use crate::daemon_fixture::{seed_php_cli, wait_for_jobs, with_daemon};
 use crate::host::daemon_log_events;
 
-/// PV deletes leftovers once they are more than seven days old.
-const EXPIRED: Duration = Duration::from_secs(7 * 24 * 60 * 60 + 60);
+/// PV deletes leftovers once they are more than a day old.
+const EXPIRED: Duration = Duration::from_secs(24 * 60 * 60 + 60);
 
 #[tokio::test]
 async fn daemon_start_removes_expired_leftovers_of_interrupted_work() -> Result<()> {

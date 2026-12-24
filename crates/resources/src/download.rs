@@ -14,7 +14,7 @@ use crate::http::ResourceHttpClient;
 use crate::{ManifestArtifact, ResourcesError, Result};
 
 const DOWNLOAD_ATTEMPTS: usize = 2;
-const DOWNLOAD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const DOWNLOAD_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a download waits after a transient failure before its second attempt.
 pub const DOWNLOAD_RETRY_BACKOFF: Limit =
     Limit::new("download retry backoff", Duration::from_millis(300));

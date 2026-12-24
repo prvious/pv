@@ -21,7 +21,7 @@ use crate::project_env::{resolve_project_php_runtime, resolve_project_php_runtim
 use crate::{Result, structured_log};
 
 /// How long a leftover stays before PV deletes it.
-const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 /// Dates an overlay from the first sweep that found it unneeded. The overlay's own age says
 /// nothing about its use: a program the shim started passes the path on to its children.
 const UNNEEDED_MARKER: &str = "unneeded";
