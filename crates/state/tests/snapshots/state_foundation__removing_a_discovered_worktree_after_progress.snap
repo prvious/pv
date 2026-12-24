@@ -8,8 +8,11 @@ expression: after_progress
         track: "8.8",
         generated_name: "acme-feat.cache.",
         project_slug: "acme-feat",
-        worktree_id: Some(
-            "w1",
+        worktree: Some(
+            (
+                "w1",
+                "acme",
+            ),
         ),
         reason: WorktreeRemoved,
         queued_at: <timestamp>,
@@ -21,8 +24,11 @@ expression: after_progress
         track: "8.0",
         generated_name: "acme_feat_app",
         project_slug: "acme-feat",
-        worktree_id: Some(
-            "w1",
+        worktree: Some(
+            (
+                "w1",
+                "acme",
+            ),
         ),
         reason: WorktreeRemoved,
         queued_at: <timestamp>,

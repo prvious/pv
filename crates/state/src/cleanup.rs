@@ -96,8 +96,8 @@ pub struct PendingCleanupRecord {
     pub generated_name: String,
     /// The slug of the Project that owned it.
     pub project_slug: String,
-    /// The Git worktree of a discovered Project.
-    pub worktree_id: Option<String>,
+    /// The Git worktree and source slug of a discovered Project.
+    pub worktree: Option<(String, String)>,
     pub reason: CleanupReason,
     pub queued_at: OffsetDateTime,
     /// `pv cleanup:run` asked for it, so it doesn't wait.

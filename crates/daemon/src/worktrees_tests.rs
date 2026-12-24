@@ -651,17 +651,45 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
 
 #[tokio::test]
 async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Result<()> {
+    type Hold = fn(&Utf8Path, &Utf8Path) -> state::Result<()>;
     let catalog = RuntimeCatalog::without_adapters()?;
-    for config in [
-        "hooks:\n  prepare:\n    - echo pending\n",
-        "php: [not, a, version]\n",
-    ] {
-        let (fixture, source, _) = Fixture::with_worktree()?;
+    // What keeps PV from linking the worktree, given its checkout and its Git entry, and whether
+    // that also leaves open if another source's worktree in the repository returns.
+    let holds: [(&str, bool, Hold); 4] = [
+        ("prepare hook pending", false, |checkout, _| {
+            let config = "hooks:\n  prepare:\n    - echo pending\n";
+            fs::write_sensitive_file(&checkout.join("pv.yml"), config)
+        }),
+        ("config can't be read", false, |checkout, _| {
+            fs::write_sensitive_file(&checkout.join("pv.yml"), "php: [not, a, version]\n")
+        }),
+        ("entry can't be read", true, |_, entry| {
+            fs::write_sensitive_file(&entry.join("gitdir"), "")
+        }),
+        ("entries can't be read", true, |_, entry| {
+            let registrations = entry.parent().expect("an entry has a parent");
+            fs::rename(registrations, &registrations.with_extension("moved"))?;
+            fs::write_sensitive_file(registrations, "")
+        }),
+    ];
+    for (name, holds_other, hold) in holds {
+        let fixture = Fixture::new()?;
+        let source = fixture.link("repo", "repo.test")?;
+        fixture.link("repo/api", "api.test")?;
+        let entry = fixture.add_worktree("feat")?;
+        let checkout = fixture.root.join("worktrees/feat");
+        fs::ensure_user_dir(&checkout.join("api"))?;
         fixture.discover()?;
         let mut database = Database::open(&fixture.paths)?;
-        let worktree = database.discovered_projects(&source.id)?.remove(0);
-        let cache = [("cache", "repo-feat.cache.")];
-        database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+        for slug in ["repo-feat", "api-feat"] {
+            let worktree = database.project_by_slug(slug)?.context("not discovered")?;
+            let prefix = format!("{slug}.");
+            let cache = [("cache", prefix.as_str())];
+            database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+            if slug == "api-feat" {
+                database.unlink_project(&worktree.id)?;
+            }
+        }
         // PV drops a cleanup whose track has no data left.
         fs::ensure_user_dir(&fixture.paths.resource_data_dir("redis", "8.8"))?;
         database.unlink_project(&source.id)?;
@@ -669,21 +697,32 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
             &mut database,
             "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
         )?;
+        // PV tries to delete data that nothing takes back, but fails without the track.
+        let tried = async |database: &mut Database| -> Result<Vec<String>> {
+            clean_up_removed_allocations(&fixture.paths, &catalog).await?;
+            let mut tried = database.pending_cleanups()?;
+            tried.retain(|cleanup| cleanup.last_error.is_some());
+            Ok(tried
+                .into_iter()
+                .map(|cleanup| cleanup.project_slug)
+                .collect())
+        };
 
         fixture.link("repo", "repo.test")?;
-        fs::write_sensitive_file(&worktree.path.join("pv.yml"), config)?;
+        hold(&checkout, &entry)?;
         database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
         let hooks = DaemonHooks::new(fixture.paths.clone());
         discover_worktrees(&fixture.paths, Some(&hooks))?;
-        clean_up_removed_allocations(&fixture.paths, &catalog).await?;
-        assert!(fixture.discovered()?.is_empty(), "{config}");
-        assert_eq!(database.pending_cleanups()?[0].last_error, None, "{config}");
+        assert!(fixture.discovered()?.is_empty(), "{name}");
+        let expected: &[&str] = if holds_other { &[] } else { &["api-feat"] };
+        assert_eq!(tried(&mut database).await?, expected, "{name}");
 
-        // PV tries to delete the data once nothing can take it back, but the track isn't installed.
-        fs::delete_dir_all(&worktree.path)?;
-        clean_up_removed_allocations(&fixture.paths, &catalog).await?;
-        let error = &database.pending_cleanups()?[0].last_error;
-        assert!(error.is_some(), "{config}");
+        fs::delete_dir_all(&checkout)?;
+        fs::remove_file_if_exists(&fixture.repo.join(".git/worktrees"))
+            .or_else(|_| fs::delete_dir_all(&fixture.repo.join(".git/worktrees")))?;
+        let mut all = tried(&mut database).await?;
+        all.sort();
+        assert_eq!(all, ["api-feat", "repo-feat"], "{name}");
     }
     Ok(())
 }
