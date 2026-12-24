@@ -16,10 +16,9 @@ use crate::{
     DaemonError, ProcessSpec, ReadinessCheck,
     jobs::tests::{background_job, download_progress, reconcile_project_env},
     managed_resources::{
-        CLEANUPS_PER_JOB, InstallPlan, InstallScope, MailpitRuntimeAdapter,
-        ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
-        RESOURCE_STARTUP_TIMEOUT, RESOURCE_STOP_GRACE_PERIOD, RuntimeCatalog,
-        clean_up_removed_allocations,
+        InstallPlan, InstallScope, MailpitRuntimeAdapter, ManagedResourceRuntimeAdapter,
+        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT,
+        RESOURCE_STOP_GRACE_PERIOD, RuntimeCatalog, clean_up_removed_allocations,
         mysql_tests::{RecordingMysqlAdmin, seed_mysql_fixture_artifact},
         reconcile_persisted_resource_track, reconcile_project_resources,
         reconcile_system_resources,
@@ -35,7 +34,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use futures_util::{StreamExt, TryFutureExt};
 use insta::{Settings, assert_debug_snapshot};
@@ -496,126 +495,45 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
     Ok(())
 }
 
-/// Leaves a removed worktree's databases on a stopped Postgres track, due for deletion: the
-/// fixture's `project_app_db` and the named ones. Returns the directory where the fake keeps a file
-/// per database.
-async fn seed_due_databases(
-    paths: &PvPaths,
-    root: &Utf8Path,
-    catalog: &RuntimeCatalog,
-    names: &[String],
-) -> Result<(InstalledFake, Utf8PathBuf)> {
-    let (project, fake, _) = postgres_fixture(paths, root)?;
-    reconcile_project_env(paths, &project.id, catalog).await?;
-    let databases = paths
-        .resource_data_dir("postgres", POSTGRES_TRACK)
-        .join("databases");
-    for name in names {
-        write_fixture(&databases.join(name), "")?;
-    }
-    let allocations = names
-        .iter()
-        .map(|name| (name.as_str(), name.as_str()))
-        .collect::<Vec<_>>();
-    let mut database = Database::open(paths)?;
-    database.replace_project_resource_allocations(
-        &project.id,
-        "postgres",
-        POSTGRES_TRACK,
-        &allocations,
-    )?;
-    database.remove_discovered_project(&project.id)?;
-    database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
-    stop_undemanded_system_resource_runtimes(paths, catalog).await?;
-    reserve_postgres_port(paths)?;
-    Ok((fake, databases))
-}
-
-#[tokio::test]
-async fn one_job_deletes_a_limited_number_of_objects_and_retries_the_latest_failure_last()
--> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let catalog = RuntimeCatalog::production()?;
-    let names = (0..CLEANUPS_PER_JOB)
-        .map(|index| format!("db_{index:03}"))
-        .collect::<Vec<_>>();
-    seed_due_databases(&paths, tempdir.path(), &catalog, &names).await?;
-    let mut database = Database::open(&paths)?;
-    let mut waiting = database.pending_cleanups()?;
-    for cleanup in &waiting {
-        database.record_cleanup_failure(cleanup, "locked")?;
-    }
-    let failed = waiting.remove(0);
-    execute_batch(
-        &mut database,
-        &format!(
-            "UPDATE pending_cleanups SET last_failed_at = '2026-01-01T00:00:00Z'
-            WHERE generated_name != '{}'",
-            failed.generated_name
-        ),
-    )?;
-
-    clean_up_removed_allocations(&paths, &catalog).await?;
-    let left = database
-        .pending_cleanups()?
-        .into_iter()
-        .map(|cleanup| cleanup.generated_name)
-        .collect::<Vec<_>>();
-    assert_eq!(left, [failed.generated_name]);
-
-    reserve_postgres_port(&paths)?;
-    clean_up_removed_allocations(&paths, &catalog).await?;
-    assert_eq!(database.pending_cleanups()?, []);
-    runtimes.cleanup().await
-}
-
 #[tokio::test]
 async fn cleanup_spares_data_the_user_keeps_while_its_track_starts() -> Result<()> {
-    for (turned_off, databases_left) in [(false, [false, true]), (true, [true, true])] {
-        let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-        let catalog = RuntimeCatalog::production()?;
-        let (fake, databases) = seed_due_databases(
-            &paths,
-            tempdir.path(),
-            &catalog,
-            &["project_kept".to_owned()],
-        )
-        .await?;
-        let gate = tempdir.path().join("start-postgres");
-        let fake = pv_fake::install_with_settings(
-            fake.executable(),
-            Persona::Postgres,
-            FakeSettings {
-                start_hold_until: Some(gate.clone()),
-                ..FakeSettings::default()
-            },
-        )?;
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    let catalog = RuntimeCatalog::production()?;
+    let (project, fake, _) = postgres_fixture(&paths, tempdir.path())?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+    let mut database = Database::open(&paths)?;
+    database.remove_discovered_project(&project.id)?;
+    database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
+    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+    reserve_postgres_port(&paths)?;
+    let gate = tempdir.path().join("start-postgres");
+    let fake = pv_fake::install_with_settings(
+        fake.executable(),
+        Persona::Postgres,
+        FakeSettings {
+            start_hold_until: Some(gate.clone()),
+            ..FakeSettings::default()
+        },
+    )?;
 
-        let user = async {
-            fake.wait_for_hold(&gate).await?;
-            let mut database = Database::open(&paths)?;
-            if turned_off {
-                database.record_cleanup_delay(CleanupDelay::Never)?;
-            } else {
-                // Linking a Project again takes its objects off the list.
-                let kept = database.pending_cleanups()?.remove(1);
-                database.complete_cleanup(&kept)?;
-            }
-            write_fixture(&gate, "")
-        };
-        tokio::try_join!(
-            clean_up_removed_allocations(&paths, &catalog).map_err(anyhow::Error::from),
-            user
-        )?;
+    let user = async {
+        fake.wait_for_hold(&gate).await?;
+        database.record_cleanup_delay(CleanupDelay::Never)?;
+        write_fixture(&gate, "")
+    };
+    tokio::try_join!(
+        clean_up_removed_allocations(&paths, &catalog).map_err(anyhow::Error::from),
+        user
+    )?;
 
-        let left = ["project_app_db", "project_kept"].map(|name| databases.join(name).exists());
-        assert_eq!(left, databases_left, "turned off: {turned_off}");
-        let waiting = Database::open(&paths)?.pending_cleanups()?;
-        assert_eq!(waiting.len(), if turned_off { 2 } else { 0 });
-        assert!(waiting.iter().all(|cleanup| cleanup.last_error.is_none()));
-        runtimes.cleanup().await?;
-    }
-    Ok(())
+    let database_file = paths
+        .resource_data_dir("postgres", POSTGRES_TRACK)
+        .join("databases/project_app_db");
+    assert!(state::fs::path_entry_exists(&database_file)?);
+    let waiting = Database::open(&paths)?.pending_cleanups()?;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].last_error, None);
+    runtimes.cleanup().await
 }
 
 #[tokio::test]

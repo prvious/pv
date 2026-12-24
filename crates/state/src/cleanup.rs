@@ -76,9 +76,6 @@ impl FromStr for CleanupDelay {
             .into_iter()
             .find_map(|(suffix, unit)| Some((value.strip_suffix(suffix)?, unit)))
             .ok_or(EXPECTED)?;
-        if !count.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(EXPECTED);
-        }
         count
             .parse::<u32>()
             .ok()
@@ -123,7 +120,6 @@ impl PendingCleanupRecord {
     }
 
     pub fn is_due(&self, delay: CleanupDelay, now: OffsetDateTime) -> bool {
-        // The clock may have gone back since the object was queued.
-        self.requested || self.due_at(delay).is_some_and(|due_at| due_at <= now)
+        self.due_at(delay).is_some_and(|due_at| due_at <= now)
     }
 }
