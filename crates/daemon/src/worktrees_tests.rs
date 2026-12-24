@@ -5,13 +5,12 @@ use pv_fake::register_worktree;
 use state::WorktreeDiscoveryIssueKind::{
     GitdirMissing, GitdirUnreadable, InvalidPvId, RegistrationDirectoryUnreadable, RepeatedPvId,
 };
-use state::testing::project_input;
+use state::testing::{execute_batch, project_input};
 use state::{
-    Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus, fs, hook_approval_folder,
+    CleanupDelay, Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, fs, hook_approval_folder,
 };
 
-#[cfg(target_os = "macos")]
 use crate::hooks::DaemonHooks;
 #[cfg(target_os = "macos")]
 use crate::test_host::test_gateway_listeners;
@@ -647,6 +646,36 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
     assert!(!hooks.prepare_is_blocked(&source.id, &worktree));
     assert!(!hooks.is_prepared(&source.id, &worktree));
     assert!(fixture.discovered()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn data_waits_on_while_the_prepare_hook_of_its_returning_worktree_runs() -> Result<()> {
+    let (fixture, source, _) = Fixture::with_worktree()?;
+    fixture.discover()?;
+    let mut database = Database::open(&fixture.paths)?;
+    let worktree = database.discovered_projects(&source.id)?.remove(0);
+    let cache = [("cache", "repo-feat.cache.")];
+    database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+    database.unlink_project(&source.id)?;
+    execute_batch(
+        &mut database,
+        "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+    )?;
+
+    fixture.link("repo", "repo.test")?;
+    fs::write_sensitive_file(
+        &worktree.path.join("pv.yml"),
+        "hooks:\n  prepare:\n    - echo pending\n",
+    )?;
+    database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
+    let hooks = DaemonHooks::new(fixture.paths.clone());
+    discover_worktrees(&fixture.paths, Some(&hooks))?;
+
+    assert!(fixture.discovered()?.is_empty(), "the hook runs first");
+    let waiting = database.pending_cleanups()?.remove(0);
+    let now = platform::clock::system_time().into();
+    assert!(!waiting.is_due(CleanupDelay::default(), now));
     Ok(())
 }
 

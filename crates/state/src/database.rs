@@ -431,7 +431,8 @@ pub struct UnlinkedProject {
 struct WaitingProject {
     slug: String,
     path: Utf8PathBuf,
-    worktree_id: Option<String>,
+    /// The Git worktree and source slug of a discovered Project.
+    worktree: Option<(String, String)>,
 }
 
 struct WaitingObject {
@@ -1266,8 +1267,10 @@ impl Database {
         let base = discovered_project_slug_base(&source, &input.worktree_name);
         let waiting = waiting_projects(&transaction)?;
         // Git can register another worktree at a removed one's path, but never with its ID.
-        let previous = waiting.iter().find(|previous| match &previous.worktree_id {
-            Some(worktree_id) => *worktree_id == input.worktree_id,
+        let previous = waiting.iter().find(|previous| match &previous.worktree {
+            Some((worktree_id, source_slug)) => {
+                *worktree_id == input.worktree_id && *source_slug == source.slug
+            }
             None => previous.path == input.path,
         });
         let (project_slug, objects) = take_back(&transaction, previous, &base, true)?;
@@ -1291,6 +1294,23 @@ impl Database {
         transaction.commit()?;
 
         Ok(project)
+    }
+
+    /// Starts the waiting time of a worktree's data over, so it isn't deleted right before the
+    /// worktree is linked again and takes it back.
+    pub fn restart_cleanup_period(
+        &mut self,
+        source_project_id: &str,
+        worktree_id: &str,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE pending_cleanups SET created_at = ?1
+            WHERE worktree_id = ?2
+                AND source_slug = (SELECT project_slug FROM projects WHERE id = ?3)",
+            [timestamp()?.as_str(), worktree_id, source_project_id],
+        )?;
+
+        Ok(())
     }
 
     /// Follows `git worktree move`: the discovered Project keeps its ID, slug, hostname, and
@@ -2042,8 +2062,20 @@ impl Database {
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
-        let check_name =
-            |name: &str| ensure_name_available(&transaction, resource_name, track, name);
+        // A name this Project left on the track earlier reconnects to its own object there. Any
+        // other owner of the name, active or retired, is a collision: two Project slugs and
+        // allocation names can generate the same name.
+        let claim_name = |name: &str| {
+            transaction.execute(
+                "DELETE FROM retired_resource_allocations
+                WHERE project_id = ?1
+                AND resource_name = ?2
+                AND track = ?3
+                AND generated_name = ?4",
+                params![project_id, resource_name, track, name],
+            )?;
+            ensure_name_available(&transaction, resource_name, track, name)
+        };
         let existing = project_allocations(&transaction, project_id, resource_name)?;
         let mut remaining = existing
             .iter()
@@ -2053,18 +2085,7 @@ impl Database {
         for &(name, generated) in allocations {
             if let Some(existing) = remaining.remove(name) {
                 if existing.track != track {
-                    // Moving back to a track reconnects to this Project's own object there. Any
-                    // other owner of the name on the new track, active or retired, is a collision:
-                    // two Project slugs and allocation names can generate the same name.
-                    transaction.execute(
-                        "DELETE FROM retired_resource_allocations
-                        WHERE project_id = ?1
-                        AND resource_name = ?2
-                        AND track = ?3
-                        AND generated_name = ?4",
-                        params![project_id, resource_name, track, existing.generated_name],
-                    )?;
-                    check_name(&existing.generated_name)?;
+                    claim_name(&existing.generated_name)?;
                     // The object on the previous track stays in place, so keep a record of it
                     // for cleanup.
                     transaction.execute(
@@ -2095,7 +2116,7 @@ impl Database {
                     params![track, status.as_str(), updated_at, existing.id],
                 )?;
             } else {
-                check_name(generated)?;
+                claim_name(generated)?;
 
                 let id = next_resource_allocation_id(&transaction)?;
                 transaction.execute(
@@ -3570,14 +3591,17 @@ fn queue_cleanups(
             project_slug,
             project_path,
             worktree_id,
+            source_slug,
             reason,
             created_at
         )
-        SELECT resource_name, track, generated_name, allocation_name, ?2, ?3, ?4, ?5, ?6
+        SELECT resource_name, track, generated_name, allocation_name, ?2, ?3, ?4,
+            (SELECT project_slug FROM projects WHERE id = ?5), ?6, ?7
         FROM resource_allocations
         WHERE project_id = ?1
         UNION ALL
-        SELECT resource_name, track, generated_name, NULL, ?2, ?3, ?4, ?5, ?6
+        SELECT resource_name, track, generated_name, NULL, ?2, ?3, ?4,
+            (SELECT project_slug FROM projects WHERE id = ?5), ?6, ?7
         FROM retired_resource_allocations
         WHERE project_id = ?1",
         params![
@@ -3585,6 +3609,7 @@ fn queue_cleanups(
             project.slug,
             project.path.as_str(),
             worktree.map(|worktree| worktree.worktree_id.as_str()),
+            worktree.map(|worktree| worktree.source_project_id.as_str()),
             reason.as_str(),
             timestamp()?,
         ],
@@ -3596,7 +3621,7 @@ fn queue_cleanups(
 fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
     connection
         .prepare(
-            "SELECT project_slug, project_path, worktree_id
+            "SELECT project_slug, project_path, worktree_id, source_slug
             FROM pending_cleanups
             WHERE reason = ?1 AND started = 0
             GROUP BY project_slug
@@ -3606,7 +3631,7 @@ fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
             Ok(WaitingProject {
                 slug: row.get(0)?,
                 path: Utf8PathBuf::from(row.get::<_, String>(1)?),
-                worktree_id: row.get(2)?,
+                worktree: row.get::<_, Option<_>>(2)?.zip(row.get(3)?),
             })
         })?
         .collect()

@@ -537,6 +537,8 @@ fn apply_change(
                 && hooks_approved
                 && !hooks.is_prepared(source_project_id, worktree_id)
             {
+                // The worktree takes back its data only once it is linked.
+                database.restart_cleanup_period(source_project_id, worktree_id)?;
                 hooks.queue_prepare(
                     source_project_id,
                     worktree_id,
