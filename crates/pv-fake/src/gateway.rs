@@ -627,7 +627,9 @@ impl Runtime {
             .headers
             .get(CACHE_CONTROL)
             .is_some_and(|value| value == "must-revalidate");
-        let result = self.route(endpoint, &method, path, body, forced).await;
+        let result = self
+            .route(endpoint, &method, &parts.uri, body, forced)
+            .await;
 
         Ok(result.unwrap_or_else(|error| {
             let message = format!("pv-fake: {method} {path}: {error:#}\n");
@@ -647,12 +649,34 @@ impl Runtime {
         self: Arc<Self>,
         endpoint: Endpoint,
         method: &Method,
-        path: &str,
+        uri: &hyper::Uri,
         body: Incoming,
         forced: bool,
     ) -> Result<Response<Full<Bytes>>> {
         let body = body.collect().await?.to_bytes();
+        let path = uri.path();
         match (endpoint, method, path) {
+            (Endpoint::Admin, _, "/pv/profile") => {
+                let Some(mut status) = self.records.read_control()?.profile else {
+                    return Ok(response(StatusCode::NOT_FOUND, None, ""));
+                };
+                self.records
+                    .request(method, path, 200, std::str::from_utf8(&body)?)?;
+                status["id"] = if method == Method::POST {
+                    let request: serde_json::Value = serde_json::from_slice(&body)?;
+                    request["id"].clone()
+                } else {
+                    json!(uri.query().and_then(|query| query.strip_prefix("id=")))
+                };
+                if method == Method::DELETE {
+                    status["active"] = json!(false);
+                }
+                Ok(response(
+                    StatusCode::OK,
+                    Some("application/json"),
+                    status.to_string(),
+                ))
+            }
             (Endpoint::Admin, &Method::GET, "/config/") => {
                 self.records.request(method, path, 200, "")?;
                 self.hold_readiness().await;

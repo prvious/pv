@@ -10,6 +10,8 @@ use crate::identity::valid_artifact_path;
 use crate::{ResourcesError, Result, php_track_defaults};
 
 pub const PHP_EXTENSION_METADATA_PATH: &str = "share/pv/php-extensions.json";
+/// Loaded by the managed worker and explicit profiled commands only.
+pub const SPX_EXTENSION_PATH: &str = "lib/php/extensions/spx.so";
 
 /// The extensions every PV PHP build loads: the PHP recipe's `expected_extensions`, which each
 /// release checks. A Project that lists one already has it, so PV neither loads nor ignores it.

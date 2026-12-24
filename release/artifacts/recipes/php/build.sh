@@ -20,6 +20,7 @@ need cargo
 need curl
 need git
 need jq
+need patch
 need tar
 
 case "$PLATFORM" in
@@ -358,6 +359,8 @@ esac
 
 php_source_dir=$(download_source php "$PHP_PHP_VERSION" "$PHP_SOURCE_URL" "$PHP_SOURCE_SHA256")
 frankenphp_source_dir=$(download_source frankenphp "$FRANKENPHP_ARTIFACT_VERSION" "$FRANKENPHP_SOURCE_URL" "$FRANKENPHP_SOURCE_SHA256")
+spx_source_dir=$(download_source php-spx "$PV_SPX_VERSION" "$PV_SPX_SOURCE_URL" "$PV_SPX_SOURCE_SHA256")
+patch -s -d "$spx_source_dir" -p1 <"$recipe_dir/spx.patch"
 rar_source_dir=
 if csv_contains "$PHP_OPTIONAL_EXTENSIONS" rar; then
   rar_source_dir=$(download_source php-rar "$PHP_RAR_SOURCE_REVISION" "$PHP_RAR_SOURCE_URL" "$PHP_RAR_SOURCE_SHA256")
@@ -365,6 +368,7 @@ if csv_contains "$PHP_OPTIONAL_EXTENSIONS" rar; then
 fi
 prepare_staticphp_local_source php-src "$php_source_dir"
 prepare_staticphp_local_source frankenphp "$frankenphp_source_dir"
+prepare_staticphp_local_source ext-spx "$spx_source_dir"
 if [ -n "$rar_source_dir" ]; then
   prepare_staticphp_local_source ext-rar "$rar_source_dir"
 fi
@@ -414,11 +418,6 @@ EOF
   if [ -n "$rar_source_dir" ]; then
     set -- "$@" --dl-custom-local "ext-rar:$rar_source_dir"
   fi
-  # StaticPHP dependency downloads default to no retries; GNU mirrors can return transient 5xxs.
-  optional_shared_args=
-  if [ -n "$PHP_OPTIONAL_EXTENSIONS" ]; then
-    optional_shared_args="--build-shared=$PHP_OPTIONAL_EXTENSIONS"
-  fi
   if csv_contains "$PHP_OPTIONAL_EXTENSIONS" imagick; then
     ensure_pkg_config
     # StaticPHP v3 finds this header but omits its parent include dir for shared imagick builds.
@@ -429,6 +428,8 @@ EOF
   fi
   # Cgo must find FrankenPHP's types.h before libwebp's namesake header.
   export frankenphp_CFLAGS="-I$frankenphp_source_dir"
+  # Preserve StaticPHP 3.0.0's default modules when adding the local worker matcher.
+  export SPC_CMD_VAR_FRANKENPHP_XCADDY_MODULES="--with github.com/dunglas/mercure/caddy --with github.com/dunglas/vulcain/caddy --with github.com/dunglas/caddy-cbrotli --with github.com/prvious/pv/pvprofile=$recipe_dir/pvprofile"
   case "$PLATFORM" in
     darwin-arm64 | darwin-amd64)
       export PATH="$recipe_dir/darwin:$PATH"
@@ -450,9 +451,8 @@ EOF
   export SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS frankenphp_LDFLAGS
   build_status=0
   # StaticPHP v3 selects mbregex separately from mbstring; Laravel uses mb_split().
-  # shellcheck disable=SC2086
   "$spc" build:php "$PHP_BUILD_EXTENSIONS,mbregex" \
-    $optional_shared_args \
+    --build-shared="${PHP_OPTIONAL_EXTENSIONS:+$PHP_OPTIONAL_EXTENSIONS,}spx" \
     --with-packages=freetype,libjpeg,libavif,libwebp \
     --build-cli \
     --build-frankenphp \
@@ -462,6 +462,7 @@ EOF
     --dl-with-php="$PHP_PHP_VERSION" \
     --dl-retry=3 \
     "$@" \
+    --dl-custom-local "ext-spx:$spx_source_dir" \
     --dl-custom-local "php-src:$php_source_dir" \
     --dl-custom-local "frankenphp:$frankenphp_source_dir" || build_status=$?
 
@@ -487,7 +488,7 @@ EOF
 [ -f "$spc_work_dir/buildroot/bin/php" ] || die "StaticPHP pair build did not produce buildroot/bin/php"
 [ -f "$spc_work_dir/buildroot/bin/frankenphp" ] || die "StaticPHP pair build did not produce buildroot/bin/frankenphp"
 
-stage_optional_php_extensions() {
+stage_php_extensions() {
   root_dir=$1
   optional_extensions=$2
   mkdir -p "$root_dir/lib/php/extensions" "$root_dir/share/pv"
@@ -496,10 +497,10 @@ stage_optional_php_extensions() {
   first=1
   old_ifs=$IFS
   IFS=,
-  for extension in $optional_extensions; do
+  for extension in $optional_extensions spx; do
     [ -n "$extension" ] || continue
     module=$(find "$spc_work_dir/buildroot" -type f -name "$extension.so" | head -n 1)
-    [ -n "$module" ] || die "optional PHP extension $extension did not produce a shared module"
+    [ -n "$module" ] || die "PHP extension $extension did not produce a shared module"
     staged_module="$root_dir/lib/php/extensions/$extension.so"
     cp "$module" "$staged_module"
     case "$PLATFORM:$TRACK:$extension" in
@@ -512,6 +513,8 @@ stage_optional_php_extensions() {
           die "$staged_module is missing ELF FLAGS_1 NODELETE"
         ;;
     esac
+    # PV selects SPX privately for a worker or a single CLI invocation.
+    [ "$extension" != spx ] || continue
     load_kind=extension
     [ "$extension" = "xdebug" ] && load_kind=zend_extension
     [ "$first" -eq 1 ] || printf ',' >>"$metadata"
@@ -537,7 +540,10 @@ stage_artifact() {
   mkdir -p "$root_dir/bin"
   cp "$spc_work_dir/buildroot/bin/$binary_name" "$root_dir/bin/$binary_name"
   [ -f "$root_dir/bin/$binary_name" ] || die "$resource artifact did not produce bin/$binary_name"
-  stage_optional_php_extensions "$root_dir" "$optional_extensions"
+  stage_php_extensions "$root_dir" "$optional_extensions"
+  mkdir -p "$root_dir/share/pv/php-spx"
+  cp "$spx_source_dir/LICENSE" "$recipe_dir/spx.patch" \
+    "$OUT_DIR/sources/php-spx-$PV_SPX_VERSION-source.tar.gz" "$root_dir/share/pv/php-spx/"
   cp "$inputs" "$root_dir/share/pv/build-inputs.txt"
   case "$PLATFORM" in
     darwin-arm64 | darwin-amd64)
@@ -560,6 +566,9 @@ stage_artifact() {
     printf 'Upstream version: %s\n' "$upstream_version"
     printf 'Source URL: %s\n' "$source_url"
     printf 'Source SHA-256: %s\n' "$source_sha256"
+    printf 'PV revision: %s\n' "$PV_COMMIT"
+    printf 'SPX source URL: %s\n' "$PV_SPX_SOURCE_URL"
+    printf 'SPX source SHA-256: %s\n' "$PV_SPX_SOURCE_SHA256"
     if [ "$resource" = "frankenphp" ]; then
       printf 'PHP source URL: %s\n' "$PHP_SOURCE_URL"
       printf 'PHP source SHA-256: %s\n' "$PHP_SOURCE_SHA256"
@@ -600,6 +609,7 @@ write_staged_artifact() {
   if csv_contains "$optional_extensions" rar; then
     set -- "$@" --source-input rar "$PHP_RAR_SOURCE_URL" "$PHP_RAR_SOURCE_SHA256"
   fi
+  set -- "$@" --source-input spx "$PV_SPX_SOURCE_URL" "$PV_SPX_SOURCE_SHA256"
 
   write_record "$record" "$resource" "$TRACK" "$upstream_version" "$pv_build_revision" "$PLATFORM" "$object_key" "$archive" "$source_url" "$source_sha256" release/artifacts/recipes/php/build.sh "$PV_COMMIT" "$BUILD_RUN_ID" "$minimum_pv_version" "$@"
 

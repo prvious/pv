@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -18,7 +18,7 @@ use daemon::gateway::{build_runtime_plan, worker_process_spec};
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
-use protocol::{DaemonCommand, DaemonRequest, DaemonResponse, PROTOCOL_VERSION};
+use protocol::{DaemonCommand, DaemonResponse};
 use pv_fake::{
     ChildGuard, Signal, acme_project, laravel_project, register_worktree, write_fixture,
 };
@@ -36,7 +36,7 @@ use state::{
 use state::{
     PortRequest, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, testing::project_input,
 };
-use support::{PREPARE_HOOK, TRUST_HOOKS, assert_hook_trust, run_pv_in};
+use support::{PREPARE_HOOK, TRUST_HOOKS, assert_hook_trust, daemon_request, run_pv_in};
 
 mod real_artifact_resource_matrix;
 mod support;
@@ -959,26 +959,9 @@ fn finish_link(mut child: ChildGuard) -> Result<CommandOutput> {
 }
 
 fn link_request(listener: &UnixListener) -> Result<(UnixStream, String)> {
-    listener.set_nonblocking(true)?;
-    let deadline = real::now() + Duration::from_secs(20);
-    let socket = loop {
-        match listener.accept() {
-            Ok((socket, _)) => break socket,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && real::now() < deadline => {
-                clock::poll_blocking(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    socket.set_nonblocking(false)?;
-    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut line = String::new();
-    BufReader::new(&socket).read_line(&mut line)?;
-    let request: DaemonRequest = serde_json::from_str(&line)?;
-    assert_eq!(request.protocol_version, PROTOCOL_VERSION);
-    let DaemonCommand::RunJob { kind, scope } = request.command else {
-        anyhow::bail!("expected a job submission, got {request:?}");
+    let (socket, command) = daemon_request(listener)?;
+    let DaemonCommand::RunJob { kind, scope } = command else {
+        anyhow::bail!("expected a job submission, got {command:?}");
     };
     assert_eq!(kind, "reconcile");
     Ok((socket, scope))

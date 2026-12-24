@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use daemon::{DaemonError, block_on};
 use platform::hooks::composer_env_overlay;
+use protocol::{ProfileAction, ProfileMetrics};
 use resources::{
     ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceTrack, TrackName, TrackSelector,
 };
@@ -194,15 +195,21 @@ struct PhpListTrack<'a> {
     path: &'a str,
 }
 
+pub(super) enum Invocation {
+    Php,
+    Composer,
+    Profile(ProfileMetrics),
+}
+
 pub(super) fn shim(
     mut args: Vec<String>,
-    composer: bool,
+    invocation: Invocation,
     environment: &dyn Environment,
     runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
 ) -> ExecuteResult<ExitCode> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
-    let mut env = if composer {
+    let mut env = if matches!(invocation, Invocation::Composer) {
         let tracks = database.managed_resource_tracks()?;
         let release = installed_release(&tracks, "composer", COMPOSER_TRACK)
             .ok_or(CliError::MissingComposer)?;
@@ -236,6 +243,46 @@ pub(super) fn shim(
         env.push((key.into(), value.into()));
     }
     let executable = adapter.executable_path(release);
+
+    if let Invocation::Profile(metrics) = invocation {
+        let project = resolve_current_project(&database, environment)?;
+        let extension = release.join(resources::php_extensions::SPX_EXTENSION_PATH);
+        if !state::fs::path_is_file(&extension)? {
+            return Err(DaemonError::Profile(daemon::profile::MISSING_EXTENSION.to_owned()).into());
+        }
+        // exec preserves the PID, standard streams, signals and exit status.
+        // The daemon receives no arguments. SPX may include them in raw,
+        // private metadata, so the viewer redacts command lines by default.
+        let action = ProfileAction::Command {
+            pid: std::process::id(),
+            metrics,
+        };
+        let status = block_on(daemon::profile::control(&paths, &project.id, action))?;
+        let directory = paths.profiles().join(&status.id);
+        // The CLI reporter takes its destination from the environment.
+        // A later PHP -d option must never redirect it into a web root.
+        args.splice(..0, ["-d".into(), format!("extension={extension}")]);
+        env.push((
+            "PV_SPX_DIRECTORY".into(),
+            directory.into_std_path_buf().into_os_string(),
+        ));
+        let builtins = if metrics == ProfileMetrics::All {
+            "1"
+        } else {
+            "0"
+        };
+        for (key, value) in [
+            ("SPX_ENABLED", "1"),
+            ("SPX_REPORT", "full"),
+            ("SPX_METRICS", metrics.keys()),
+            ("SPX_BUILTINS", builtins),
+            ("SPX_AUTO_START", "1"),
+            ("SPX_SAMPLING_PERIOD", "0"),
+            ("SPX_DEPTH", "0"),
+        ] {
+            env.push((key.into(), value.into()));
+        }
+    }
 
     // Admission covers initialization, not the lifetime of the PHP command.
     drop(runtime_lifecycle_lock);
@@ -347,7 +394,7 @@ fn effective_global_php_default_track(
     super::cached_default_track(paths, "php").map(Some)
 }
 
-fn resolve_current_project(
+pub(super) fn resolve_current_project(
     database: &Database,
     environment: &dyn Environment,
 ) -> ExecuteResult<ProjectRecord> {

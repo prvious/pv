@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::ProfileAction;
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DaemonRequest {
     pub protocol_version: u16,
@@ -17,6 +19,10 @@ pub enum DaemonCommand {
         scope: String,
     },
     ManagedResourceUpdateCheck,
+    Profile {
+        project_id: String,
+        action: ProfileAction,
+    },
     #[serde(other, skip_serializing)]
     Unknown,
 }

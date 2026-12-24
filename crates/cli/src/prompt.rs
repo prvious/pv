@@ -10,6 +10,8 @@
 use std::io;
 use std::sync::Arc;
 
+use console::Term;
+
 use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::CommandContext;
 
@@ -176,7 +178,10 @@ pub(crate) fn interact(prompt: &Prompt<'_>) -> io::Result<Answer> {
             .interact()
             .map(Answer::Confirmed),
         PromptKind::Select { choices } => {
-            let mut select = cliclack::select(message).initial_value(0);
+            // Leave room for the prompt, instructions and scroll indicators.
+            let (height, _) = Term::stderr().size();
+            let rows = usize::from(height.saturating_sub(7).max(1));
+            let mut select = cliclack::select(message).initial_value(0).max_rows(rows);
             for (index, choice) in choices.iter().enumerate() {
                 select = select.item(index, choice.label, choice.hint);
             }

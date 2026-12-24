@@ -101,6 +101,11 @@ impl PvPaths {
         &self.root
     }
 
+    /// Created on first recording. Reports survive worker restarts.
+    pub fn profiles(&self) -> Utf8PathBuf {
+        self.root.join("profiles")
+    }
+
     pub fn db(&self) -> &Utf8Path {
         &self.db
     }

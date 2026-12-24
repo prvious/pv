@@ -104,7 +104,10 @@ fn frankenphp_smoke_checks_cli_modules_and_http_configuration() -> Result<()> {
         ("missing-redis", 43),
         ("complete", 0),
         ("missing-module", 43),
+        ("missing-spx", 43),
         ("unsafe-config-path", 46),
+        ("public-report", 50),
+        ("changed-php-response", 50),
     ] {
         let (output, log) = run_frankenphp_smoke(response)?;
         assert_eq!(
@@ -115,17 +118,17 @@ fn frankenphp_smoke_checks_cli_modules_and_http_configuration() -> Result<()> {
         );
         if response == "missing-redis" {
             assert_php_smoke_failure(&output, 43, "missing PHP extension: redis");
-            assert!(!log.contains("php-server"));
+            assert!(!log.contains("run "));
             continue;
         }
         if response == "both-binaries" {
-            assert!(log.starts_with("php-cli -r version\nphp-cli -r extensions\nphp-cli -r mbregex\nphp-cli -r capabilities\nphp-server 127.0.0.1:"));
+            assert!(log.starts_with("php-cli -r version\nphp-cli -r extensions\nphp-cli -r mbregex\nphp-cli -r capabilities\nrun 127.0.0.1:"));
         }
         let listener = log
             .lines()
             .last()
             .unwrap()
-            .strip_prefix("php-server 127.0.0.1:")
+            .strip_prefix("run 127.0.0.1:")
             .unwrap();
         listeners.push(listener.parse::<u16>()?);
     }
@@ -153,6 +156,7 @@ fn run_frankenphp_smoke(response: &str) -> Result<(Output, String)> {
 set -eu
 case "${1:-}" in
   php-cli)
+    [ -z "${PV_SMOKE_REPORTS:-}" ] || exit 0
     [ "${2:-}" = "-r" ] || exit 99
     code=${3:-}
     if [ "$code" = 'printf("PHP %s\n", PHP_VERSION);' ]; then
@@ -172,19 +176,8 @@ case "${1:-}" in
       exit 99
     fi
     ;;
-  php-server)
-    shift
-    listen=
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --listen)
-          shift
-          listen=${1:-}
-          ;;
-      esac
-      shift
-    done
-    printf 'php-server %s\n' "$listen" >>"$PV_TEST_FRANKENPHP_LOG"
+  run)
+    printf 'run %s\n' "$PV_SMOKE_ADDRESS" >>"$PV_TEST_FRANKENPHP_LOG"
     exec sleep 60
     ;;
   *) exit 99 ;;
@@ -195,7 +188,30 @@ esac
         "curl",
         r#"#!/bin/sh
 set -eu
-grep -F 'php-server 127.0.0.1:' "$PV_TEST_FRANKENPHP_LOG" >/dev/null || exit 28
+grep -Fx "run $PV_SMOKE_ADDRESS" "$PV_TEST_FRANKENPHP_LOG" >/dev/null || exit 28
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output) body=$2; shift ;;
+    */asset.txt) printf public >"$body"; printf 200; exit ;;
+    */report.txt)
+      if [ "$PV_TEST_FRANKENPHP_RESPONSE" = public-report ]; then
+        printf private >"$body"
+        printf 200
+      else
+        : >"$body"
+        printf 404
+      fi
+      exit ;;
+    *'?SPX_ENABLED=0'*)
+      if [ "$PV_TEST_FRANKENPHP_RESPONSE" = changed-php-response ]; then
+        printf '%s\n' server-loaded=1
+      fi ;;
+  esac
+  shift
+done
+if [ "$PV_TEST_FRANKENPHP_RESPONSE" != missing-spx ] && [ -f "$PHP_INI_SCAN_DIR/99-spx.ini" ]; then
+  printf '%s\n' spx
+fi
 if [ "$PV_TEST_FRANKENPHP_RESPONSE" != both-binaries ]; then
   [ -f "$PHP_INI_SCAN_DIR/10-sqlsrv.ini" ]
   [ -f "$PHP_INI_SCAN_DIR/20-pdo_sqlsrv.ini" ]
@@ -239,7 +255,7 @@ case "$1" in
   {responses}
   -m) printf '%s\n' json ;;
   --ini) printf '%s\n' 'Configuration File (php.ini) Path: /var/empty/com.prvious.pv/php' ;;
-  -r) exit 0 ;;
+  -r|-n) exit 0 ;;
   *) exit 99 ;;
 esac
 "#
@@ -1560,6 +1576,7 @@ fn run_php_build_recipe_smoke(
         .join("work")
         .join(format!("php-pair-{recipe_track}-{platform}"));
     let rar_source_archive = root.join("php-rar-source.tar.gz");
+    let spx_source_archive = root.join("php-spx-source.tar.gz");
     let spc_archive = root.join("staticphp.tar.gz");
     let xcaddy_archive = root.join("xcaddy.tar.gz");
 
@@ -1573,6 +1590,13 @@ fn run_php_build_recipe_smoke(
         write_source_archive(&source_archive, "frankenphp-source")?;
     }
     write_source_archive(&php_source_archive, "php-source")?;
+    write_archive(
+        &spx_source_archive,
+        &[
+            ("php-spx-source/LICENSE", b"SPX license fixture\n"),
+            ("php-spx-source/src/php_spx.c", b"stock\n"),
+        ],
+    )?;
     write_archive(
         &rar_source_archive,
         &[(
@@ -1603,7 +1627,12 @@ fn run_php_build_recipe_smoke(
     };
     let source_checksum = file_sha256(&source_archive)?;
     let xcaddy_checksum = file_sha256(&xcaddy_archive)?;
+    let spx_checksum = file_sha256(&spx_source_archive)?;
     let fixture_recipe = fixture_recipes.join("php");
+    fs_err::write(
+        fixture_recipe.join("spx.patch"),
+        "--- a/src/php_spx.c\n+++ b/src/php_spx.c\n@@ -1 +1 @@\n-stock\n+patched\n",
+    )?;
     fs_err::write(
         fixture_recipe.join("staticphp.env"),
         format!(
@@ -1617,6 +1646,9 @@ fn run_php_build_recipe_smoke(
              PV_XCADDY_MAC_AMD64_SHA256={xcaddy_checksum}\n\
              PV_XCADDY_LINUX_ARM64_SHA256={xcaddy_checksum}\n\
              PV_XCADDY_LINUX_AMD64_SHA256={xcaddy_checksum}\n\
+             PV_SPX_VERSION=0.0.0\n\
+             PV_SPX_SOURCE_URL=https://sources.example.test/php-spx.tar.gz\n\
+             PV_SPX_SOURCE_SHA256={spx_checksum}\n\
              PV_STATICPHP_SOURCES='libtiff https://sources.example.test/tiff-4.7.2.tar.xz {source_checksum}'\n\
              PV_LIBJXL_SOURCES='. https://sources.example.test/libjxl-1.tar.gz {source_checksum}\n\
              third_party/highway https://sources.example.test/highway-2.tar.gz {source_checksum}'\n"
@@ -1649,6 +1681,7 @@ fn run_php_build_recipe_smoke(
             file_sha256(&php_source_archive)?,
         )
         .env("PV_TEST_RAR_SOURCE_ARCHIVE", &rar_source_archive)
+        .env("PV_TEST_SPX_SOURCE_ARCHIVE", &spx_source_archive)
         .env("PV_TEST_SPC_ARCHIVE", &spc_archive)
         .env("PV_TEST_XCADDY_ARCHIVE", &xcaddy_archive)
         .env(
@@ -1703,6 +1736,19 @@ fn run_php_build_recipe_smoke(
             validation.read_regular_file_to_string(&format!("{}/{file}", validation.root()))
         };
         assert_eq!(read("share/pv/build-inputs.txt")?, inputs);
+        for file in [
+            "lib/php/extensions/spx.so",
+            "share/pv/php-spx/LICENSE",
+            "share/pv/php-spx/spx.patch",
+            "share/pv/php-spx/php-spx-0.0.0-source.tar.gz",
+        ] {
+            assert!(
+                validation
+                    .regular_files()
+                    .contains(&format!("{}/{file}", validation.root())),
+                "missing {file} in {archive}"
+            );
+        }
         artifacts.push(BuiltPhp {
             record,
             notice: read("NOTICE")?,
@@ -1715,7 +1761,7 @@ fn run_php_build_recipe_smoke(
         fs_err::rename(fixture.out.join("work"), root.join("hidden-build"))?;
         for (binary, version) in pair {
             let root = relocated.join(format!("{binary}-{version}-{platform}"));
-            for extension in ["redis", "xdebug"] {
+            for extension in ["redis", "xdebug", "spx"] {
                 let loaded = Command::new(root.join("bin").join(binary))
                     .arg(root.join(format!("lib/php/extensions/{extension}.so")))
                     .env_remove("LD_LIBRARY_PATH")
@@ -1989,6 +2035,8 @@ case "$url" in
     archive=$PV_TEST_PHP_SOURCE_ARCHIVE ;;
   https://sources.example.test/php-rar.tar.gz)
     archive=$PV_TEST_RAR_SOURCE_ARCHIVE ;;
+  https://sources.example.test/php-spx.tar.gz)
+    archive=$PV_TEST_SPX_SOURCE_ARCHIVE ;;
   https://sources.example.test/openssl.tar.gz | \
   https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz)
     archive=$PV_TEST_OPENSSL_SOURCE_ARCHIVE ;;
@@ -2677,6 +2725,8 @@ if [ "$PV_TEST_REPLACE_XCADDY" = true ]; then
 fi
 
 [ "$1" = build:php ] || exit 78
+[ -f "${SPC_CMD_VAR_FRANKENPHP_XCADDY_MODULES##*=}/go.mod" ] || exit 89
+[ "$(cat source/ext-spx/src/php_spx.c)" = patched ] || exit 90
 {
   printf 'pwd=%s\n' "$PWD"
   printf 'spc-cflags=%s\n' "${CFLAGS:-}"

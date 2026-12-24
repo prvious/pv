@@ -4,6 +4,7 @@
 #![cfg(test)]
 
 use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
@@ -11,13 +12,17 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use insta::assert_snapshot;
 use platform::clock::{self, real};
 use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
-use pv_fake::{acme_project, laravel_project, register_worktree};
-use state::testing::{resource_only_input, test_home};
+use protocol::{DaemonCommand, DaemonResponse, ProfileAction, ProfileStatus, WebProfile};
+use pv_fake::{acme_project, laravel_project, register_worktree, write_fixture};
+use serde_json::{Value, json};
+use state::testing::{project_input, resource_only_input, test_home};
 use state::{Database, PvPaths};
-use support::{PREPARE_HOOK, TRUST_HOOKS, assert_hook_trust, run_pv_in};
+use support::{PREPARE_HOOK, TRUST_HOOKS, assert_hook_trust, daemon_request, run_pv_in};
 
 mod support;
 
@@ -30,6 +35,7 @@ const ENTER: &str = "\r";
 const ESCAPE: &str = "\u{1b}";
 const CTRL_C: &str = "\u{3}";
 const DOWN: &str = "\u{1b}[B";
+const RIGHT: &str = "\u{1b}[C";
 const BACKSPACE: &str = "\u{7f}";
 
 // Footer hints end each prompt frame, so waiting for them means the whole
@@ -393,6 +399,208 @@ fn human_output_on_a_real_terminal_is_decorated_and_honors_no_color() -> Result<
     Ok(())
 }
 
+fn write_profile(paths: &PvPaths, project: &Utf8Path) -> Result<&'static str> {
+    let id = "0000000000000000000000000000000a";
+    let folder = paths.profiles().join(id);
+    let project = state::fs::canonicalize(project)?;
+    let record = Database::open(paths)?
+        .link_project(project_input(&project, "acme.test", Some("8.5")))?
+        .project;
+    let manifest = json!({
+        "id":id,"project_id":record.id,"host":"acme.test","started_at_ms":100000,
+        "source":{"Web":{"worker":"8.5","settings":{"next":1,"route":null,"metrics":"default"}}},
+        "process":{"pid":42,"boot":"7064f029-20c3-4faf-b62f-8feeee4ccdac","start":{"seconds":1,"microseconds":0}}
+    });
+    let status = json!({"id":id,"active":false,"admitted":1,"pending":0,"interrupted":false,"completed_at_ms":100001});
+    let metadata = json!({
+        "key":"spx-full-1","exec_ts":100,"host_name":"private-machine","process_pid":22,"process_tid":0,
+        "process_pwd":"/private/secret","cli":0,"cli_command_line":"artisan secret","http_request_uri":"/checkout?token=secret",
+        "http_method":"POST","http_host":"acme.test","custom_metadata_str":"secret",
+        "wall_time_ms":100,"peak_memory_usage":128,"called_function_count":2,
+        "call_count":81,"recorded_call_count":81,"enabled_metrics":["wt","zm"]
+    });
+    for (file, value) in [
+        ("recording", manifest),
+        ("status", status),
+        ("spx-full-1", metadata),
+    ] {
+        write_fixture(&folder.join(format!("{file}.json")), &value.to_string())?;
+    }
+    // More repeated calls than fit in the compact occurrence strip.
+    let mut trace = GzEncoder::new(Vec::new(), Compression::fast());
+    writeln!(trace, "[events]\n0 1 0 0")?;
+    for i in 0..80 {
+        writeln!(trace, "1 1 {} 0\n1 0 {} 8", i * 1000, (i + 1) * 1000)?;
+    }
+    writeln!(
+        trace,
+        "0 0 100000 128\n[functions]\n/private/secret/index.php\nCart::checkout"
+    )?;
+    fs_err::write(folder.join("spx-full-1.txt.gz"), trace.finish()?)?;
+    Ok(id)
+}
+
+#[test]
+fn profile_viewer_preserves_focus_and_restores_the_terminal() -> Result<()> {
+    let (_directory, paths, project) = acme_project("php: 8.5\n")?;
+    let id = write_profile(&paths, &project)?;
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_pv"));
+    command.args(["profile:show", id]);
+    let mut session = Session::with_size(command, &project, paths.home(), 80, 24)?;
+    session.wait_for("Quit")?;
+    assert!(session.parser.screen().alternate_screen());
+    assert_snapshot!("profile_compact", session.screen());
+    session.press("@80\r")?;
+    session.wait_for("80 / 80")?;
+    // Clamping at the top of the ranking or changing its order keeps @80.
+    session.press("2\x1b[Asss4")?;
+    session.wait_for("80 on path")?;
+    // Moving past the only merged bar must preserve the specific call.
+    session.press(RIGHT)?;
+    session.press("5")?;
+    session.wait_for("2 metrics captured")?;
+    session.wait_for("@80")?;
+    session.press("6")?;
+    session.wait_for("Events 159 ↔ 160")?;
+    assert!(session.screen().contains("160 / 162"));
+    session.press(" ")?;
+    session.wait_for("161 / 162")?;
+    session.press(" ")?;
+    session.wait_for("160 / 162")?;
+    // Ctrl-Y must leave the confirmation unanswered. Enter cancels it.
+    for dismiss in [ENTER, "\x19\r"] {
+        session.press("7r")?;
+        session.wait_for("Reveal private metadata")?;
+        session.press(dismiss)?;
+        session.press("2")?;
+        session.wait_for("Flat profile")?;
+        assert!(!session.raw().contains("secret"));
+    }
+    session.press("7ry")?;
+    session.wait_for("/checkout?token=secret")?;
+    session.press("27")?;
+    session.wait_for("Private fields hidden")?;
+    assert!(!session.screen().contains("secret"));
+    session.press("q")?;
+    session.expect_exit(0)?;
+    assert!(!session.parser.screen().alternate_screen());
+
+    let mut history = Session::spawn(&["--no-color", "profile:show"], &project, paths.home())?;
+    history.wait_for("Local reports")?;
+    history.press(ENTER)?;
+    history.wait_for("Flat profile")?;
+    // An interrupted paste never sends its end marker. Ctrl-C must still exit.
+    history.press("\x1b[200~partial")?;
+    history.press(CTRL_C)?;
+    history.expect_exit(130)?;
+    assert!(!history.parser.screen().alternate_screen());
+    assert!(!history.raw().contains("[38;"));
+    assert!(!history.raw().contains("[48;"));
+
+    Ok(())
+}
+
+#[test]
+fn profile_viewer_repeats_only_on_confirmation_and_handles_ctrl_c_during_admission() -> Result<()> {
+    let (_directory, paths, project) = acme_project("php: 8.5\n")?;
+    let previous = write_profile(&paths, &project)?;
+    let old = paths.profiles().join(previous);
+    let mut manifest: Value =
+        serde_json::from_str(&fs_err::read_to_string(old.join("recording.json"))?)?;
+    let settings = json!({"next":3, "route":"POST /checkout", "metrics":"all"});
+    manifest["source"]["Web"]["settings"] = settings.clone();
+    write_fixture(&old.join("recording.json"), &manifest.to_string())?;
+
+    let listener = UnixListener::bind(paths.daemon_socket())?;
+    let mut session = Session::spawn(&["profile:show", previous], &project, paths.home())?;
+    session.wait_for("Flat profile")?;
+    session.press("8\r")?;
+    session.wait_for("Record again?")?;
+    session.press("n2")?;
+    session.wait_for("Flat profile")?;
+    session.press("8\ry")?;
+    let (mut start, command) = daemon_request(&listener)?;
+    let DaemonCommand::Profile {
+        project_id,
+        action: ProfileAction::Start(actual),
+    } = command
+    else {
+        bail!("expected a repeat request, got {command:?}");
+    };
+    assert_eq!(manifest["project_id"], project_id);
+    assert_eq!(actual, serde_json::from_value::<WebProfile>(settings)?);
+
+    // The worker has accepted the repeat, but the CLI does not know its ID yet.
+    session.press(CTRL_C)?;
+    let id = "0000000000000000000000000000000b";
+    manifest["id"] = json!(id);
+    let new = paths.profiles().join(id);
+    write_fixture(&new.join("recording.json"), &manifest.to_string())?;
+    let status = new.join("status.json");
+    let mut progress = json!({"id":id,"active":true,"admitted":0,"pending":0,"interrupted":false,"completed_at_ms":null});
+    write_fixture(&status, &progress.to_string())?;
+    let mut response = DaemonResponse::ok("recording status");
+    response.profile = Some(serde_json::from_value::<ProfileStatus>(progress.clone())?);
+    writeln!(start, "{}", serde_json::to_string(&response)?)?;
+    let (mut stop, command) = daemon_request(&listener)?;
+    let DaemonCommand::Profile {
+        project_id: target,
+        action: ProfileAction::Stop { id: stopped },
+    } = command
+    else {
+        bail!("expected the acknowledged recording to stop, got {command:?}");
+    };
+    assert_eq!((target, stopped.as_str()), (project_id, id));
+    progress["active"] = json!(false);
+    progress["completed_at_ms"] = json!(100002);
+    write_fixture(&status, &progress.to_string())?;
+    response.profile = Some(serde_json::from_value(progress)?);
+    writeln!(stop, "{}", serde_json::to_string(&response)?)?;
+    session.expect_exit_after("No profiles saved", 0)?;
+    assert!(!session.parser.screen().alternate_screen());
+    Ok(())
+}
+
+#[test]
+fn profile_viewer_ignores_hidden_recording_controls_in_small_terminals() -> Result<()> {
+    let (_directory, paths, project) = acme_project("php: 8.5\n")?;
+    let id = write_profile(&paths, &project)?;
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_pv"));
+    command.args(["profile:show", id]);
+    let mut session = Session::with_size(command, &project, paths.home(), 63, 17)?;
+    session.wait_for("Resize to 64 × 18")?;
+    session.press("8\ryq")?;
+    session.expect_exit(0)?;
+    assert!(!session.parser.screen().alternate_screen());
+    Ok(())
+}
+
+#[test]
+fn profile_viewer_requires_three_terminal_streams_and_human_output() -> Result<()> {
+    let (_directory, paths, project) = acme_project("php: 8.5\n")?;
+    let id = write_profile(&paths, &project)?;
+    for mode in ["</dev/null", ">out.log", "2>out.log", "--json"] {
+        let mut command = CommandBuilder::new("/bin/sh");
+        let script = format!(r#": >out.log; "$0" profile:show "$1" {mode} && cat out.log"#);
+        command.args(["-c", &script, env!("CARGO_BIN_EXE_pv"), id]);
+        let mut session = Session::spawn_command(command, &project, paths.home())?;
+        session.expect_exit(0)?;
+        let output = session.raw();
+        assert!(!output.contains("\x1b[?1049h"), "{mode}");
+        assert!(!output.contains("secret"), "{mode}");
+        if mode == "--json" {
+            assert_eq!(serde_json::from_str::<Value>(&output)?["id"], id);
+        } else {
+            assert!(output.contains("Cart::checkout"), "{mode}");
+        }
+    }
+    let plain = run_pv_in(&["profile:show", id], &project, paths.home())?;
+    assert!(plain.status.success());
+    assert!(plain.stderr.is_empty());
+    assert_snapshot!("profile_pipe", String::from_utf8(plain.stdout)?);
+    Ok(())
+}
+
 /// A `pv` process attached to a pseudo-terminal, with its screen emulated.
 struct Session {
     child: Box<dyn Child + Send + Sync>,
@@ -412,13 +620,23 @@ impl Session {
     }
 
     fn spawn_command(
-        mut command: CommandBuilder,
+        command: CommandBuilder,
         current_dir: &Utf8Path,
         home: &Utf8Path,
     ) -> Result<Self> {
+        Self::with_size(command, current_dir, home, COLUMNS, ROWS)
+    }
+
+    fn with_size(
+        mut command: CommandBuilder,
+        current_dir: &Utf8Path,
+        home: &Utf8Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self> {
         let pair = native_pty_system().openpty(PtySize {
-            rows: ROWS,
-            cols: COLUMNS,
+            rows,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })?;
@@ -437,7 +655,7 @@ impl Session {
             slave: cfg!(target_os = "macos").then_some(pair.slave),
             writer,
             output: spawn_reader(reader),
-            parser: vt100::Parser::new(ROWS, COLUMNS, 0),
+            parser: vt100::Parser::new(rows, cols, 0),
             raw: Vec::new(),
         })
     }

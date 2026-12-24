@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::PROTOCOL_VERSION;
 use crate::update_check::ManagedResourceUpdateCheck;
+use crate::{PROTOCOL_VERSION, ProfileStatus};
 
 const RESPONSE_LINE_TYPE: &str = "response";
 
@@ -18,6 +18,9 @@ pub struct DaemonResponse {
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_check: Option<ManagedResourceUpdateCheck>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileStatus>,
 }
 
 impl DaemonResponse {
@@ -53,6 +56,7 @@ impl DaemonResponse {
             message: message.into(),
             job_id,
             update_check,
+            profile: None,
         }
     }
 }

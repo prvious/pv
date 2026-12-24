@@ -28,6 +28,7 @@ const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaddyAdminOperation {
     Load,
+    Profile,
     Readiness,
     Rollback,
 }
@@ -36,6 +37,7 @@ impl fmt::Display for CaddyAdminOperation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Load => formatter.write_str("load"),
+            Self::Profile => formatter.write_str("profile"),
             Self::Readiness => formatter.write_str("readiness"),
             Self::Rollback => formatter.write_str("rollback"),
         }
@@ -259,6 +261,35 @@ async fn send(
         operation,
         reason: error.to_string(),
     })?;
+    send_request(endpoint, request, operation).await
+}
+
+pub(crate) async fn profile_request(
+    endpoint: &Utf8Path,
+    method: Method,
+    uri: &str,
+    body: Vec<u8>,
+) -> Result<(u16, Vec<u8>), CaddyAdminError> {
+    let operation = CaddyAdminOperation::Profile;
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(HOST, "localhost")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|error| CaddyAdminError::TaskFailed {
+            operation,
+            reason: error.to_string(),
+        })?;
+    let response = send_request(endpoint, request, operation).await?;
+    Ok((response.status, response.body))
+}
+
+async fn send_request(
+    endpoint: &Utf8Path,
+    request: Request<Full<Bytes>>,
+    operation: CaddyAdminOperation,
+) -> Result<AdminResponse, CaddyAdminError> {
     let deadline = Deadline::after(&CADDY_ADMIN_REQUEST_TIMEOUT);
     let stream = match deadline
         .timeout(
@@ -292,7 +323,14 @@ async fn send(
     };
 
     let timeout_ms = CADDY_ADMIN_REQUEST_TIMEOUT.duration().as_millis();
-    match exchange_request(request, stream, caddyfile.is_some(), &deadline).await {
+    match exchange_request(
+        request,
+        stream,
+        operation != CaddyAdminOperation::Readiness,
+        &deadline,
+    )
+    .await
+    {
         Ok(response) => Ok(response),
         Err(ExchangeError::Transport(error)) => Err(map_exchange_error(endpoint, operation, error)),
         Err(ExchangeError::TimedOut) if operation == CaddyAdminOperation::Load => {

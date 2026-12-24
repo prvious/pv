@@ -478,7 +478,7 @@ The default loaded PHP extension set is Laravel-first and shared across supporte
 
 The initial bundled optional extension catalog is `redis`, `xdebug`, `apcu`, `pcov`, `imagick`, `mongodb`, `yaml`, and `rar`, plus `sqlsrv` and `pdo_sqlsrv` on macOS. Future optional extensions should be added only when users ask for them and PV can build, smoke-test, license, and support them across the intended PHP track and platform matrix.
 
-For a given PHP runtime identity, standalone PHP and FrankenPHP must expose the same loaded PHP extension set so CLI and browser execution do not drift.
+For a given PHP runtime identity, standalone PHP and FrankenPHP must expose the same application extensions. PV's own SPX instrumentation is the exception. It is loaded when a capable FrankenPHP worker starts and only on explicitly profiled CLI invocations.
 
 For a given PHP track, standalone PHP and FrankenPHP must use the exact same PHP patch version. Installs, updates, and update checks select the newest patch available for both. For example, if the `8.4` track resolves to PHP `8.4.8`, both the standalone PHP artifact and the FrankenPHP artifact for that track use PHP `8.4.8`.
 
@@ -517,6 +517,20 @@ Setup records the machine's global PHP track once a matching PHP and FrankenPHP 
 Both Project and global `php:use` install the missing standalone PHP and FrankenPHP artifacts before recording the selection. If installation fails, the selection is not changed. `pv php:install [track]` installs the standalone PHP and FrankenPHP pair without changing any Project or global selection.
 
 The `php` shim does not auto-download missing tracks. If the resolved Project or global track is not installed, it exits non-zero with a repair command such as `pv php:install <track>`.
+
+## PHP profiling
+
+From a linked Project, `pv profile` starts a five-minute web recording. The terminal shows completed requests as they arrive. Ctrl-C or `pv profile:stop` ends admission and lets admitted requests finish. A non-interactive start, including `--json`, returns a recording ID as soon as the worker accepts the rule. A second start on the same Project fails while the first rule is accepting requests.
+
+`--route 'POST /checkout'` matches the original method and escaped path exactly, ignoring the query string. `--next N` counts matching PHP requests from any client, including background requests. Each request reserves one slot before execution. Static responses, other Projects on the same worker and ordinary CLI commands consume none. Concurrent requests cannot exceed the limit. A failed capture consumes its slot and PV reports the failure. A report write failure must leave the application's response intact.
+
+PV controls the Project's FrankenPHP worker through its private admin socket. The worker keeps admission rules in memory. Starting or stopping a recording requires no worker restart, Gateway changes, application code, additional filesystem check or daemon call per request. Client-supplied headers, cookies and URL parameters cannot activate profiling or open SPX's web UI on a Project.
+
+`pv profile -- php …` profiles a single invocation of the Project's managed PHP. PV preserves the command's input, output, signals and exit status. Profiling leaves the Project's PHP configuration unchanged.
+
+`pv profile:show` lists the current Project's web and CLI recordings. `pv profile:show <id> --wait --json` waits for completion and returns structured report summaries and function costs. The interactive viewer keeps the selected function and call in view across the profile, timeline, flame graph, metrics and raw events. Revealing private metadata, stopping a web recording or repeating its settings requires an explicit confirmation in the viewer. Leaving the viewer never changes a recording. Large recordings can fall back to aggregate analysis with a visible explanation. Wall time and Zend memory are the default metrics. `--metrics all` adds available counters and built-in calls. Profiled times are estimates and should be checked against an unprofiled run.
+
+PV keeps reports in private user storage separate from application files. Managed PHP sites must not expose profile storage as static content. PV requires an update before a worker that lacks this protection can serve sites alongside saved profiles. Existing sites can run without that update while the store is empty. Summaries and JSON redact query strings, command arguments and private metadata. Raw traces can contain sensitive data. When retention runs, PV evicts the oldest completed recordings as a unit, preserving the latest result and recordings being written or inspected.
 
 ## Desired State and Daemon Availability
 
@@ -1873,7 +1887,7 @@ If the daemon is intentionally disabled while DNS, ports, or CA integrations rem
 
 ## Terminal Presentation
 
-PV is a persistent, composable command-line application. Output stays in shell history: PV never switches to an alternate screen or a full-screen renderer. The terminal designs in `design.pen` ("Terminal 1…7") are the reference for hierarchy, spacing, symbols, prompt states, and human-facing wording. PV reports actual application state; sample values in a mockup never create a new behavior or imply data PV cannot observe. Literal pixel and hex identity is not a goal because the terminal controls fonts, glyph metrics, and palette.
+PV is a persistent, composable command-line application. Ordinary output stays in terminal scrollback. The sole full-screen exception is interactive `pv profile:show`. When all three streams are terminals it can open an alternate screen and must restore the terminal on exit. Redirecting any stream or using `--json` keeps the viewer out of full-screen mode. The terminal designs in `design.pen` ("Terminal 1…7") are the reference for hierarchy, spacing, symbols, prompt states, and human-facing wording. PV reports actual application state. Sample values in a mockup never create a new behavior or imply data PV cannot observe. Literal pixel and hex identity is not a goal because the terminal controls fonts, glyph metrics, and palette.
 
 ### Streams
 
@@ -1894,11 +1908,13 @@ Plain output keeps each command's documented words and facts in its documented p
 - `pv doctor` lists its checks grouped as System, Routing, and Daemon & jobs, in plain and JSON output alike.
 - A flow's plain output starts with its title (`PV setup`, `PV update`, `PV init`) and reports its outcome last. `pv init` prints its detection summary before `Wrote Project config: <path>`.
 
-Decorated output uses color only when neither `NO_COLOR` nor the global `--no-color` flag is set; without color it keeps its layout and glyphs. Color never carries meaning alone: every glyph accompanies a status word or outcome text. PV uses the terminal's default foreground for ordinary text plus a small ANSI palette (success green, warning yellow, error red, values cyan, active/prompt magenta, labels dim). PV does not detect the terminal background and does not offer user themes.
+Decorated output uses color only when neither `NO_COLOR` nor the global `--no-color` flag is set; without color it keeps its layout and glyphs. Color never carries meaning alone: every glyph accompanies a status word or outcome text. Ordinary output uses the terminal's default foreground for ordinary text plus a small ANSI palette (success green, warning yellow, error red, values cyan, active/prompt magenta, labels dim). PV does not detect the terminal background and does not offer user themes.
 
 Glyph vocabulary: `✓` success, `✗` failure, `⚠` warning, `○` no-op or idle, `●` running or default, `↑` update available, `◇` completed flow step or answered prompt, `◆` active step or prompt, `│` gutter (`┌` opens, `└` closes a flow), `↳` hint or repair command, `◐` spinner. When a command's outcome depends on the states it reports, such as `pv status` and `pv doctor` exiting non-zero, each row's glyph agrees with that outcome: `✗` marks exactly what fails the command, and `⚠` marks something worth attention that does not.
 
-Decorated output reflows to the terminal width (80 columns when the width is unknown) and is designed to avoid horizontal scrolling. A table that does not fit reflows each record into a stacked block, the first field as its title and then one `label  value` line per remaining field, without dropping fields. Secondary prose wraps at word boundaries; paths, hostnames, URLs, versions, and identifiers are never split, so a single indivisible value may extend past the target width when it cannot be shortened. Plain output does not depend on width.
+The profiler uses a dedicated RGB palette, responsive panels and in-view confirmations. With color disabled, selection and meaning remain visible through text, symbols, emphasis and reverse video. If the terminal is too small to show the controls, the viewer accepts only quit or cancellation until it fits again.
+
+Ordinary decorated output reflows to the terminal width (80 columns when the width is unknown) and is designed to avoid horizontal scrolling. A table that does not fit reflows each record into a stacked block, the first field as its title and then one `label  value` line per remaining field, without dropping fields. Secondary prose wraps at word boundaries; paths, hostnames, URLs, versions, and identifiers are never split, so a single indivisible value may extend past the target width when it cannot be shortened. Plain output does not depend on width.
 
 ### Flows
 
@@ -1931,7 +1947,7 @@ PV prompts only when the command contract permits it, stdin and stderr are both 
 - **Cancellation:** Escape or Ctrl-C cancels the prompt, restores the terminal, shows the prompt as cancelled, and exits with status 130 without a panic or backtrace. Steps that completed before the prompt stay completed.
 - **Completed prompt:** once answered, a prompt collapses to its question and the chosen value instead of leaving the full list behind.
 
-Prompts are implemented with Cliclack behind a PV prompt adapter. Ordinary output, tables, and progress do not use Cliclack.
+Outside the full-screen profiler, prompts are implemented with Cliclack behind a PV prompt adapter. Ordinary output, tables, and progress do not use Cliclack.
 
 ### Progress
 

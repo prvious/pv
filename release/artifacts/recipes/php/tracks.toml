@@ -1,7 +1,7 @@
 [recipe]
 resources = ["php", "frankenphp"]
 minimum_pv_version = "0.1.0"
-pv_build_revision = "pv9"
+pv_build_revision = "pv10"
 license_files = ["LICENSE"]
 notice_files = ["NOTICE"]
 

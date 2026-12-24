@@ -28,6 +28,8 @@ use crate::support::{ExecCall, TestEnvironment, prompts::Step};
 use crate::support::{register_project, run_pv, tempdir_settings};
 use crate::support::{start_offline_daemon, test_host};
 
+mod profile;
+
 fn linked_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
     let (directory, paths, root) = acme_project(config)?;
     let project = register_project(paths.home(), &root, Some("acme.test"))?;

@@ -33,6 +33,7 @@ use pv_fake::{
     FakeSettings, GatewayListeners, GatewayRequest, Persona, gateway_requests, write_fixture,
 };
 use pv_fs::{file_mode, set_mode};
+use resources::php_extensions::SPX_EXTENSION_PATH;
 use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::json;
@@ -307,7 +308,8 @@ impl TestGateway {
             (
                 worker,
                 worker_hostname.map(|hostname| {
-                    render_php_worker_project_config(hostname, &project.path.join("public"), port)
+                    let root = fs::canonicalize(&project.path.join("public"))?;
+                    render_php_worker_project_config(hostname, &root, port)
                 }),
             ),
         ];
@@ -600,6 +602,23 @@ async fn php_restart_refuses_or_skips_a_pair_pending_removal() -> Result<()> {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn existing_profiles_require_protected_static_serving_before_a_worker_starts() -> Result<()> {
+    let (mut projects, paths, mut gateway) = TestGateway::home()?;
+    projects.seed_php_project(Some("8.4"))?;
+    write_fixture(&paths.profiles().join("saved/recording.json"), "{}")?;
+    let refusal = gateway.reconcile().await.unwrap_err();
+    assert_debug_snapshot!(refusal.to_string(), @r#""PHP worker 8.4 cannot protect saved profiles. Run `pv php:update` and check `pv status`""#);
+    assert!(!paths.worker_runtime_metadata("8.4").exists());
+
+    let worker = projects.install_worker("8.4", "with-profile-guard")?;
+    let release = worker.parent().unwrap().parent().unwrap();
+    write_fixture(&release.join(SPX_EXTENSION_PATH), "")?;
+    gateway.reconcile().await?;
+    assert!(process_is_alive(gateway.worker_pid("8.4")?)?);
+    gateway.guard.cleanup().await
 }
 
 #[tokio::test]

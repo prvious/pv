@@ -1,0 +1,15 @@
+---
+source: it/terminal.rs
+expression: "String::from_utf8(plain.stdout)?"
+---
+1970-01-01 00:01:40 UTC  ·  complete  ·  1 saved:
+  Scope  PHP requests
+  ID     0000000000000000000000000000000a
+  Profiled time is an estimate. Memory is measured at shutdown.
+  #1  POST /checkout  ·  0.10 ms  ·  0.00 MiB
+Profile   100.00 us   81 calls   2 functions:
+  Recorded  wt, zm
+Functions by self cost   wt (ns)   page 1/1:
+#  Function  Calls  Inclusive  Self  Self wt
+1  Cart::checkout  80  80.00 us  80.00 us  80.0%
+0  [path]/index.php  1  100.00 us  20.00 us  20.0%

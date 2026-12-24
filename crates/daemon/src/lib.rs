@@ -13,6 +13,7 @@ mod ipc;
 mod jobs;
 mod managed_resources;
 mod monitor;
+pub mod profile;
 mod project_env;
 mod reconciliation;
 mod runtime_stop;

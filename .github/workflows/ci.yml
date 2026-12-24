@@ -77,6 +77,25 @@ jobs:
             release/artifacts/recipes/common.sh release/artifacts/recipes/*/*.sh \
             release/artifacts/recipes/php/darwin/nm
 
+  profile-worker:
+    name: PHP profiling worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: release/artifacts/recipes/php/pvprofile/go.mod
+          cache: false
+      - name: Test request matching and concurrent recording limits
+        working-directory: release/artifacts/recipes/php/pvprofile
+        run: |
+          test -z "$(gofmt -l .)"
+          cp go.mod "$RUNNER_TEMP/profile.mod"
+          go test -mod=mod -modfile="$RUNNER_TEMP/profile.mod" -race ./...
+
   rust:
     name: Rust (${{ matrix.lane.name }})
     strategy:
