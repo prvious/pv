@@ -807,12 +807,15 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                         require_collation(&name);
                     }
                     plan.creates_function_or_trigger |= kind == RoutineKind::Function;
-                    if kind == RoutineKind::Function && !conditional {
-                        created_functions.insert((
-                            kind,
-                            name.database.clone(),
-                            name.name.to_lowercase(),
-                        ));
+                    if kind == RoutineKind::Function {
+                        let key = (kind, name.database.clone(), name.name.to_lowercase());
+                        if !conditional {
+                            created_functions.insert(key);
+                        } else if !paired.is_empty() {
+                            // The drop is retained, but an older track can
+                            // skip the replacement and leave no function.
+                            created_functions.remove(&key);
+                        }
                     }
                     callers
                         .extend(routine_caller.map(|caller| (routine_database.to_owned(), caller)));

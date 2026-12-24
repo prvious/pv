@@ -1051,20 +1051,29 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
     let create = "CREATE FUNCTION Secret() RETURNS INT DETERMINISTIC RETURN 42;";
     let drop = "DROP FUNCTION IF EXISTS admin.secret;";
     let view = "CREATE VIEW labels AS SELECT secret() AS n;";
-    for (sql, available) in [
-        (format!("{drop}{create}{view}"), true),
-        (format!("{view}{drop}{create}"), false),
-        (format!("{create}{drop}{view}"), false),
+    let gated = "/*!80400 CREATE FUNCTION Secret() RETURNS INT DETERMINISTIC RETURN 43 */;";
+    let omitted = "\nDELIMITER ;;\nCREATE FUNCTION Secret() RETURNS INT DETERMINISTIC \
+                   BEGIN SELECT 1 INTO @answer; RETURN 1; END ;;\nDELIMITER ;\n";
+    for (sql, expected_skips) in [
+        (format!("{drop}{create}{view}"), Some(1)),
+        (format!("{view}{drop}{create}"), None),
+        (format!("{create}{drop}{view}"), None),
+        (format!("{create}{drop}{gated}{view}"), None),
+        (
+            format!("{create}{drop}{gated}{drop}{create}{view}"),
+            Some(1),
+        ),
+        (format!("{create}{drop}{omitted}{view}"), Some(2)),
     ] {
         let source = format!("{skipped}{sql}");
         let result = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None);
-        if available {
-            assert_eq!(result?.skipped_routines.len(), 1);
+        if let Some(expected_skips) = expected_skips {
+            assert_eq!(result?.skipped_routines.len(), expected_skips, "{sql}");
         } else {
-            assert!(matches!(
-                result,
-                Err(PreflightError::ViewCallsSkippedRoutine { .. })
-            ));
+            assert!(
+                matches!(result, Err(PreflightError::ViewCallsSkippedRoutine { .. })),
+                "{sql}"
+            );
         }
     }
     let skipped = "USE admin;\nDELIMITER ;;\nCREATE FUNCTION pi() RETURNS INT DETERMINISTIC \

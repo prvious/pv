@@ -336,6 +336,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             "Existing targets contain objects: {}. The dump can drop tables or replace rows.",
             nonempty.join(", ")
         ))?;
+        context.out.line("Existing triggers run with their definers' privileges and can write outside the plan. Use empty targets to avoid firing them.")?;
     }
     context.out.line("Pause application writes and migrations until the import finishes. PV cannot block other MySQL connections.")?;
     let prompt_interrupt = runtime.spawn(platform::interrupt_prompt_on_cancel(cancel.clone()));
