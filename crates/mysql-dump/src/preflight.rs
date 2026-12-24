@@ -68,18 +68,42 @@ pub struct ImportPlan {
 }
 
 impl ImportPlan {
-    /// Whether a trigger or routine in an existing target can invalidate
+    /// Whether stored code in an existing target can invalidate
     /// the session settings used to check this dump.
     pub fn needs_stored_body_check(&self) -> bool {
         !self.read_after_write.is_empty()
     }
 
-    /// Check an existing trigger action or stored routine body before replay.
-    pub fn check_stored_body(&self, body: &str) -> Result<(), SessionError> {
+    /// Check an existing trigger, routine or view before replay.
+    pub fn check_stored_body(&self, body: &str, targets: &[String]) -> Result<(), SessionError> {
         let tokens = tokenize_with_builtin(body, BuiltinDialect::MySql)
             .map_err(|_| SessionError::AmbiguousRestore)?;
         if !stored_session_changes(body, &tokens).is_disjoint(&self.read_after_write) {
             return Err(SessionError::AmbiguousRestore);
+        }
+        // A qualified name followed by parentheses might also be a table
+        // and column list. Let the same parser used for the dump decide.
+        // CALL can omit the parentheses when there are no arguments.
+        let text = |token: &Token| &body[token.span.start() as usize..token.span.end() as usize];
+        let qualified_call = tokens.windows(4).any(|words| {
+            (text(&words[1]) == "." && text(&words[3]) == "(")
+                || (text(&words[0]).eq_ignore_ascii_case("CALL") && text(&words[2]) == ".")
+        });
+        if qualified_call {
+            // INFORMATION_SCHEMA supplies only the body. A procedure can
+            // contain a single statement, a view's SELECT or a compound block.
+            let source = format!("CREATE PROCEDURE pv_check() {body}");
+            let Ok((_, Some(caller), _)) = analyze_statement(&source) else {
+                return Err(SessionError::AmbiguousRestore);
+            };
+            if caller
+                .calls
+                .iter()
+                .filter_map(|call| call.database.as_ref())
+                .any(|database| !targets.contains(database))
+            {
+                return Err(SessionError::ExternalRoutine);
+            }
         }
         Ok(())
     }
@@ -265,12 +289,15 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         let Frame::Sql { range, delimiter } = frame else {
             return Ok(());
         };
-        if let Some(offset) = session.release {
-            return Err(unsupported(
-                offset,
-                "RELEASE would disconnect the MySQL client before the end of the dump",
-            ));
-        }
+        let require_connection = || {
+            if let Some(offset) = session.release {
+                return Err(unsupported(
+                    offset,
+                    "RELEASE would disconnect the MySQL client before the end of the dump",
+                ));
+            }
+            Ok(())
+        };
         let length = range.end - range.start;
         let first_edit = plan.edits.len();
         // SQL frames are consecutive except across trivia and DELIMITER
@@ -293,6 +320,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 Err(error) => return Err(unsupported(range.start, error)),
             };
         if let Some((prefix, references)) = literal_insert {
+            require_connection()?;
             let (_, trivia) =
                 tokenize_with_builtin_trivia(prefix, BuiltinDialect::MySql).map_err(|error| {
                     PreflightError::Tokenize {
@@ -394,7 +422,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 "executable comment for a MySQL version newer than 8.4",
             ));
         }
-        // Only comments, such as MariaDB's `/*M!100616 … */`, which MySQL ignores.
+        // Empty delimiters and comments MySQL ignores need no connection.
         if tokens
             .iter()
             .all(|token| token.kind == TokenKind::Punctuation(Punctuation::Semicolon))
@@ -402,6 +430,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.edits.push(Edit::Skip(range));
             return Ok(());
         }
+        require_connection()?;
         let version_gated = comments.iter().any(|comment| comment.starts_with("/*!"));
         let word = |index: usize, expected: &str| {
             tokens

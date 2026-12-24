@@ -723,24 +723,27 @@ async fn inspect_targets<'a>(
         .map_err(fail)?;
     let nonempty = nonempty_targets(&mut connection, targets).await?;
     if plan.needs_stored_body_check() {
-        // A write can fire a trigger that was already on the target. The
-        // trigger can in turn call a procedure or a stored function.
+        // A write can fire a trigger or read a view. Their definers can
+        // call other routines, even outside the import account's grants.
         for target in &nonempty {
             let bodies: Vec<(String, String)> = sqlx::query_as(
-                "SELECT CONCAT('TRIGGER ', TRIGGER_NAME), ACTION_STATEMENT \
-                 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? \
-                   AND (LOCATE('@', ACTION_STATEMENT) OR LOCATE('completion_type', LOWER(ACTION_STATEMENT))) \
-                 UNION ALL SELECT CONCAT(ROUTINE_TYPE, ' ', ROUTINE_NAME), ROUTINE_DEFINITION \
-                 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=? \
-                   AND (LOCATE('@', ROUTINE_DEFINITION) OR LOCATE('completion_type', LOWER(ROUTINE_DEFINITION)))",
+                "SELECT object_name, body FROM ( \
+                    SELECT CONCAT('TRIGGER ', TRIGGER_NAME) object_name, ACTION_STATEMENT body \
+                    FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=? \
+                    UNION ALL SELECT CONCAT(ROUTINE_TYPE, ' ', ROUTINE_NAME), ROUTINE_DEFINITION \
+                    FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=? \
+                    UNION ALL SELECT CONCAT('VIEW ', TABLE_NAME), VIEW_DEFINITION \
+                    FROM information_schema.VIEWS WHERE TABLE_SCHEMA=? \
+                 ) definitions WHERE LOCATE('@', body) OR LOCATE('.', body) OR LOCATE('completion_type', LOWER(body))",
             )
+            .bind(target)
             .bind(target)
             .bind(target)
             .fetch_all(&mut connection)
             .await
-            .map_err(|error| fail(format!("reading triggers and routines in {target}: {error}")))?;
+            .map_err(|error| fail(format!("reading triggers, routines and views in {target}: {error}")))?;
             for (object, body) in bodies {
-                plan.check_stored_body(&body)
+                plan.check_stored_body(&body, targets)
                     .map_err(|error| fail(format!("{target} ({object}): {error}")))?;
             }
         }

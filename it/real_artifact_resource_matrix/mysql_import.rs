@@ -178,6 +178,10 @@ mysql:
     error: MySQL import: the MySQL track's sql_mode is incompatible with import. Check for ANSI_QUOTES or NO_BACKSLASH_ESCAPES before retrying
     # existing trigger changes a saved setting
     error: MySQL import: acme_app_admin (TRIGGER change_setting): a trigger or stored routine could change a session value used after a write. Export with explicit settings and transaction boundaries
+    # existing trigger calls a procedure outside the import
+    error: MySQL import: acme_app_admin (TRIGGER change_setting): cannot check the session effects of a routine outside the planned databases. Use a fresh allocation or export with explicit settings and transaction boundaries
+    # existing view calls a function outside the import
+    error: MySQL import: acme_app_admin (VIEW next_row): cannot check the session effects of a routine outside the planned databases. Use a fresh allocation or export with explicit settings and transaction boundaries
     # failed
     warning: Import may be partial in: acme_app_admin. Check these targets before retrying.
     error: MySQL import: mysql client exited with exit status: 1: ERROR 1062 (23000) at line 4 (duplicate key; check for existing rows or conflicting values)
@@ -339,6 +343,32 @@ impl Import {
         let refused = finish_link(self.start(restore, force)?)?;
         transcript.extend([
             "# existing trigger changes a saved setting".to_owned(),
+            failure(&refused)?,
+        ]);
+        ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.restored")? == "0");
+
+        // An existing definer can call a routine the import account cannot.
+        self.query(
+            "USE acme_app_admin; DROP TRIGGER change_setting; \
+             CREATE PROCEDURE acme_app_analytics.reset_auto() SET @old_auto=0; \
+             CREATE TRIGGER change_setting BEFORE INSERT ON restored FOR EACH ROW \
+             CALL `acme_app_analytics`.`reset_auto`",
+        )?;
+        let refused = finish_link(self.start(restore, force)?)?;
+        transcript.extend([
+            "# existing trigger calls a procedure outside the import".to_owned(),
+            failure(&refused)?,
+        ]);
+        self.query(
+            "USE acme_app_admin; DROP TRIGGER change_setting; \
+             CREATE FUNCTION acme_app_analytics.next_id() RETURNS INT DETERMINISTIC \
+             RETURN 1 + (@old_auto:=0); \
+             CREATE VIEW next_row AS SELECT acme_app_analytics.next_id() AS id",
+        )?;
+        let from_view = restore.replace("VALUES (1)", "SELECT id FROM next_row");
+        let refused = finish_link(self.start(&from_view, force)?)?;
+        transcript.extend([
+            "# existing view calls a function outside the import".to_owned(),
             failure(&refused)?,
         ]);
         ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.restored")? == "0");

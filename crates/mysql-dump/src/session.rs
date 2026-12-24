@@ -38,6 +38,10 @@ pub enum SessionError {
         "a trigger or stored routine could change a session value used after a write. Export with explicit settings and transaction boundaries"
     )]
     AmbiguousRestore,
+    #[error(
+        "cannot check the session effects of a routine outside the planned databases. Use a fresh allocation or export with explicit settings and transaction boundaries"
+    )]
+    ExternalRoutine,
 }
 
 /// Connection setup seen so far in one dump.

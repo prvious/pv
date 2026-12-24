@@ -429,9 +429,12 @@ fn refuse_unfinished_transactions_and_table_locks() {
             true,
         ),
         (
-            "START TRANSACTION; INSERT INTO t VALUES (1); COMMIT RELEASE; INSERT INTO t VALUES (2);",
+            "START TRANSACTION; INSERT INTO t VALUES (1); COMMIT RELEASE;; INSERT INTO t VALUES (2);",
             false,
         ),
+        ("START TRANSACTION; COMMIT RELEASE;;", true),
+        ("ROLLBACK RELEASE; /* a trailing comment */ ;", true),
+        ("ROLLBACK RELEASE;; SET @old_auto=1;", false),
         (
             "START TRANSACTION; INSERT INTO t VALUES (1); ROLLBACK RELEASE; -- done\n",
             true,
