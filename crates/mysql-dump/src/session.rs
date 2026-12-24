@@ -522,9 +522,8 @@ fn omitted_setup(source: &str) -> Option<SessionSetup> {
     let equals = tokens
         .iter()
         .position(|token| token.kind == TokenKind::Operator(Operator::Eq))?;
-    let (target, assignment) = tokens.split_at(equals);
-    let value = &assignment[1..];
-    let target = target.iter().map(text).collect::<Vec<_>>();
+    let target = tokens[..equals].iter().map(text).collect::<Vec<_>>();
+    let value = &tokens[equals + 1..];
     let variable = match target
         .iter()
         .map(String::as_str)
@@ -551,7 +550,7 @@ fn omitted_setup(source: &str) -> Option<SessionSetup> {
     {
         return Some(SessionSetup::Skip);
     }
-    (matches!(
+    let replication = matches!(
         variable.as_str(),
         "@@GLOBAL.GTID_PURGED" | "@@SESSION.SQL_LOG_BIN" | "@@SQL_LOG_BIN" | "SQL_LOG_BIN"
     ) && !value.is_empty()
@@ -560,8 +559,8 @@ fn omitted_setup(source: &str) -> Option<SessionSetup> {
                 token.kind,
                 TokenKind::String | TokenKind::Number | TokenKind::Variable
             )
-        }))
-    .then_some(SessionSetup::Replication)
+        });
+    replication.then_some(SessionSetup::Replication)
 }
 
 /// SQLyog writes `SET GLOBAL event_scheduler = 1` before a dump's events. The

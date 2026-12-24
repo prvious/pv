@@ -638,18 +638,15 @@ fn open_required(path: &Utf8Path) -> Result<std::fs::File, ExecuteError> {
 }
 
 async fn connect(options: &MySqlConnectOptions) -> Result<MySqlConnection, ExecuteError> {
+    fn failure(error: impl std::fmt::Display) -> ExecuteError {
+        fail(format!(
+            "connecting to the MySQL track: {error}. Check `pv status`"
+        ))
+    }
     clock::timeout(&MYSQL_CONNECT_LIMIT, MySqlConnection::connect_with(options))
         .await
-        .map_err(|error| {
-            fail(format!(
-                "connecting to the MySQL track: {error}. Check `pv status`"
-            ))
-        })?
-        .map_err(|error| {
-            fail(format!(
-                "connecting to the MySQL track: {error}. Check `pv status`"
-            ))
-        })
+        .map_err(failure)?
+        .map_err(failure)
 }
 
 /// Run an admin step until it finishes, the user cancels or the limit passes.

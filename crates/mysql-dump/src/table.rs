@@ -63,8 +63,11 @@ pub fn table_database_references(source: &str) -> Result<Vec<DatabaseReference>,
             SqlOption::KeyValue { key, value }
                 if matches!(key.value.as_str(), "COLLATE" | "DEFAULT COLLATE") =>
             {
-                matches!(value, Expr::Identifier(_))
-                    || matches!(value, Expr::Value(literal) if literal.clone().into_string().is_some())
+                match value {
+                    Expr::Identifier(_) => true,
+                    Expr::Value(literal) => literal.clone().into_string().is_some(),
+                    _ => false,
+                }
             }
             SqlOption::KeyValue { key, .. } => safe_table_option_name(&key.value),
             SqlOption::NamedParenthesizedList(engine) => {
