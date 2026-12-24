@@ -8,7 +8,9 @@ use resources::{
     ResourceAdapter, ResourceName, TrackName, TrackSelector,
 };
 use serde::Serialize;
-use state::{Database, PortAssignment, PvPaths, RuntimeObservedStatus, RuntimeSubject};
+use state::{
+    Database, PortAssignment, ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+};
 
 use super::{
     PhpAction, daemon_is_unavailable, download_resource, php, pv_paths, resource_commands,
@@ -175,22 +177,28 @@ impl Service {
         };
         // `--force` stands in for the usual confirmation, but not when linked Projects lose their data.
         let dependents = if prune && force {
-            self.dependent_projects(&paths, track.as_str())?.join(", ")
+            self.dependent_projects(&paths, track.as_str())?
         } else {
-            String::new()
+            Vec::new()
         };
         if prune && (!force || !dependents.is_empty()) {
+            let projects = dependents
+                .iter()
+                .map(super::project_display_name)
+                .collect::<Vec<_>>()
+                .join(", ");
             let (refusal, message) = match self {
-                _ if !dependents.is_empty() => (
-                    CliError::ResourcePruneInUseRequiresTerminal {
+                _ if !dependents.is_empty() => {
+                    let message = format!(
+                        "Linked Projects still use {label} track {track}: {projects}. Prune its data?"
+                    );
+                    let refusal = CliError::ResourcePruneInUseRequiresTerminal {
                         label: label.to_owned(),
                         track: track.to_string(),
-                        projects: dependents.clone(),
-                    },
-                    format!(
-                        "Linked Projects still use {label} track {track}: {dependents}. Prune its data?"
-                    ),
-                ),
+                        projects,
+                    };
+                    (refusal, message)
+                }
                 Self::Composer => (
                     CliError::ComposerPruneRequiresTerminal,
                     "Prune PV-owned Composer home and cache?".to_owned(),
@@ -209,7 +217,11 @@ impl Service {
                 return Ok(());
             }
         }
-        let options = ManagedResourceUninstallOptions { prune, force };
+        let options = ManagedResourceUninstallOptions {
+            prune,
+            force,
+            confirmed_projects: dependents.into_iter().map(|project| project.id).collect(),
+        };
         let output = &mut context.out;
         let decorated = output.surface.decorated;
         let summary = if decorated {
@@ -251,18 +263,14 @@ impl Service {
         Ok(())
     }
 
-    fn dependent_projects(self, paths: &PvPaths, track: &str) -> ExecuteResult<Vec<String>> {
+    fn dependent_projects(self, paths: &PvPaths, track: &str) -> ExecuteResult<Vec<ProjectRecord>> {
         let database = Database::open(paths)?;
-        let projects = match self {
+        Ok(match self {
             Self::Php => php::projects_on_track(paths, &database, track)?,
             Self::Composer | Self::Backing(..) => {
                 database.projects_demanding_managed_resource_track(self.name(), track)?
             }
-        };
-        Ok(projects
-            .iter()
-            .map(|project| super::project_display_name(project).to_owned())
-            .collect())
+        })
     }
 
     fn list(self, args: ListArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {

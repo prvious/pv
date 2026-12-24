@@ -1,6 +1,6 @@
 //! Deletes the tracks that an uninstall command marked removed.
 
-use pv_fs::{finish_dir_removal, remove_dir_atomically};
+use pv_fs::{finish_dir_removal, start_dir_removal};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PvPaths, ResourceTrack, fs,
 };
@@ -12,11 +12,18 @@ use crate::{DaemonError, Result};
 
 /// Stops and deletes every track marked removed that is unused or was forced. Every step can be
 /// repeated, so the next system reconciliation finishes what a failure or crash interrupted. One
-/// track's failure doesn't stop the others.
-pub(crate) async fn remove_uninstalled_tracks(paths: &PvPaths) -> Result<()> {
+/// track's failure doesn't stop the others. PHP tracks also wait until `gateway_applied`: a Gateway
+/// that kept its old configuration may still route to their workers.
+pub(crate) async fn remove_uninstalled_tracks(
+    paths: &PvPaths,
+    gateway_applied: bool,
+) -> Result<()> {
     let mut database = Database::open(paths)?;
     let mut failures = Vec::new();
     for record in database.managed_resource_tracks()? {
+        if !gateway_applied && is_php(&record.resource_name) {
+            continue;
+        }
         if let Err(error) = remove_track(paths, &mut database, &record).await {
             let (name, track) = record.key();
             failures.push((format!("{name} {track}"), error));
@@ -55,23 +62,27 @@ async fn remove_track(
         let paths = paths.clone();
         let resource = ResourceTrack::new(name, track);
         move || -> Result<()> {
-            finish_interrupted_removal(&paths, &resource)?;
             if remove {
                 resources::remove_track_releases(&paths, &resource.resource_name, &resource.track)?;
             }
             if prune {
                 prune_track(&paths, &resource)?;
+                // Recorded here because a shutdown can drop the job that awaits this. Repeating a
+                // finished prune would delete what others put at its paths since.
+                Database::open(&paths)?.finish_managed_resource_track_prune(
+                    &resource.resource_name,
+                    &resource.track,
+                )?;
             }
-            Ok(())
+            finish_dir_removals(&paths, &resource)
         }
     };
     // A large data directory must not hold up the daemon's other tasks.
-    tokio::task::spawn_blocking(delete_files).await??;
+    tokio::task::spawn_blocking(delete_files).await?
+}
 
-    if prune {
-        database.finish_managed_resource_track_prune(name, track)?;
-    }
-    Ok(())
+fn is_php(resource_name: &str) -> bool {
+    matches!(resource_name, "php" | "frankenphp")
 }
 
 /// Whether anything still needs a track. PHP tracks have no usage count.
@@ -81,7 +92,7 @@ fn is_in_use(
     record: &ManagedResourceTrackRecord,
 ) -> Result<bool> {
     let (name, track) = record.key();
-    if !matches!(name, "php" | "frankenphp") {
+    if !is_php(name) {
         return Ok(record.usage_count > 0);
     }
     Ok(
@@ -95,8 +106,9 @@ fn is_in_use(
     )
 }
 
-/// Deletes what a crash left half deleted, even if the track has been reinstalled since.
-fn finish_interrupted_removal(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
+/// Deletes the directories that this pass or an interrupted one moved away, even if the track has
+/// been reinstalled since.
+fn finish_dir_removals(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
     let track_dir = paths.resource_track_dir(&resource.resource_name, &resource.track);
     finish_dir_removal(&track_dir)?;
     finish_dir_removal(&track_dir.join("releases"))?;
@@ -106,23 +118,18 @@ fn finish_interrupted_removal(paths: &PvPaths, resource: &ResourceTrack) -> Resu
     Ok(())
 }
 
-/// Deletes a track's data and settings, its logs, and the other files PV keeps for it.
+/// Deletes a track's logs and the other files PV keeps for it, and moves its data and settings away
+/// for [`finish_dir_removals`].
 fn prune_track(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
     let (name, track) = resource.key();
     match name {
-        "composer" => remove_dir_atomically(paths.composer())?,
+        "composer" => start_dir_removal(paths.composer())?,
         // One worker runs per extension set, and the pair always goes together.
         "php" => {
             let on_track = |runtime_key: &str| worker_php_track(runtime_key) == track;
-            for path in fs::read_dir_paths(&paths.logs().join("workers"))? {
-                if path
-                    .file_name()
-                    .and_then(|name| name.strip_prefix("php-")?.strip_suffix(".log"))
-                    .is_some_and(on_track)
-                {
-                    rotation::remove_log(&path)?;
-                }
-            }
+            rotation::remove_logs(&paths.logs().join("workers"), |log| {
+                log.strip_prefix("php-").is_some_and(on_track)
+            })?;
             for path in fs::read_dir_paths(&paths.config().join("php-runtimes"))? {
                 if path.file_name().is_some_and(on_track) {
                     fs::remove_dir_all_if_exists(&path)?;
@@ -131,7 +138,9 @@ fn prune_track(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
         }
         "frankenphp" => {}
         _ => {
-            rotation::remove_log(&paths.resource_log(name, track))?;
+            rotation::remove_logs(&paths.logs().join("resources").join(name), |log| {
+                log == track
+            })?;
             if name == "mysql" {
                 for path in mysql::run_files(paths, track) {
                     fs::remove_file_if_exists(&path)?;
@@ -140,6 +149,6 @@ fn prune_track(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
         }
     }
     // The data goes last. If anything above fails, it stays with the credentials that open it.
-    remove_dir_atomically(&paths.resource_track_dir(name, track))?;
+    start_dir_removal(&paths.resource_track_dir(name, track))?;
     Ok(())
 }

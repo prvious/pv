@@ -861,6 +861,39 @@ fn managed_resource_install_and_removal_batches_are_atomic() -> Result<()> {
 }
 
 #[test]
+fn forced_prune_refuses_projects_that_the_user_did_not_confirm() -> Result<()> {
+    let (tempdir, _, mut database) = test_database()?;
+    let redis = ResourceTrack::new("redis", "7.2");
+    let [confirmed, late] = ["confirmed", "late"].map(|name| {
+        let path = tempdir.path().join(name);
+        database.link_project(project_input(&path, &format!("{name}.test"), Some("8.4")))
+    });
+    let (confirmed, late) = (confirmed?.project.id, late?.project.id);
+    for project_id in [&confirmed, &late] {
+        database.replace_project_managed_resources(project_id, [&redis])?;
+    }
+    let before = database.managed_resource_tracks()?;
+
+    for track in [redis, ResourceTrack::new("php", "8.4")] {
+        let refused = database
+            .record_forced_prune_intent(slice::from_ref(&track), slice::from_ref(&confirmed));
+        assert!(
+            matches!(refused, Err(StateError::UnconfirmedTrackUse { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(database.managed_resource_tracks()?, before);
+    }
+    database
+        .record_forced_prune_intent(&[ResourceTrack::new("redis", "7.2")], &[confirmed, late])?;
+    assert!(
+        database
+            .managed_resource_track("redis", "7.2")?
+            .removal_prune
+    );
+    Ok(())
+}
+
+#[test]
 fn project_demand_and_artifact_rollback_preserve_an_explicit_removal() -> Result<()> {
     let (_tempdir, _, mut database) = test_database()?;
     let tracks = [ResourceTrack::new("redis", "7.2")];

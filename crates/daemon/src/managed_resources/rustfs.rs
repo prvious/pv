@@ -11,7 +11,7 @@ use aws_sdk_s3::{Client, Config};
 use aws_smithy_http_client::Builder as HttpClientBuilder;
 use state::{
     Database, EnvContextValues, PvPaths, ResourceAllocationRecord, ResourceAllocationStatus,
-    fs::ensure_user_dir,
+    fs::{ensure_user_dir, path_entry_exists},
 };
 
 use crate::managed_resources::{
@@ -180,7 +180,10 @@ fn missing_bucket<Error: ProvideErrorMetadata, Response>(
 fn rustfs_resource_env(context: &ManagedResourceRuntimeContext) -> Result<EnvContextValues> {
     let api_port = context.required_port("api")?;
     let endpoint = format!("http://{RESOURCE_HOST}:{api_port}");
-    let (access_key, secret_key) = if context.env.is_empty() {
+    // Saved keys belong to the saved data. An interrupted prune can leave them without it, and new
+    // data must not accept the keys that Projects had for the old data.
+    let new_data = !path_entry_exists(&context.data_dir)?;
+    let (access_key, secret_key) = if context.env.is_empty() || new_data {
         (ACCESS_KEY.to_string(), generated_secret_key()?)
     } else {
         (

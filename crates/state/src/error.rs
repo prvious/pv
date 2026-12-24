@@ -141,6 +141,14 @@ pub enum StateError {
     #[error("invalid managed resource {kind} `{value}`")]
     InvalidManagedResourceIdentity { kind: &'static str, value: String },
 
+    #[error(
+        "Projects started using `{resource_name}` track `{track}` in the meantime. Nothing was removed. Run the command again to see and confirm them."
+    )]
+    UnconfirmedTrackUse {
+        resource_name: String,
+        track: String,
+    },
+
     #[error("reserved concrete track `{track}` must be resolved before state storage")]
     ReservedConcreteTrack { track: String },
 

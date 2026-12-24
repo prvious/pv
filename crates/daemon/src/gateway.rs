@@ -1305,6 +1305,7 @@ fn plan_gateway_projects(
         }
         let root = resolve_project_root(&project.path, &config)?;
         append_runtime_project(
+            paths,
             &mut database,
             &mut workers,
             runtime.selection.track,
@@ -1398,7 +1399,8 @@ fn complete_targeted_runtime_plan(
         let Some((track, runtime_key)) = persisted_project_runtime(&project)? else {
             return Ok(false);
         };
-        if !fs::path_entry_exists(&gateway_path)? && php_track_is_removed(&database, &track)? {
+        if !fs::path_entry_exists(&gateway_path)? && php_track_is_retired(paths, &database, &track)?
+        {
             continue;
         }
         // Peers must already have a worker port. This pass only reuses assignments.
@@ -1432,6 +1434,7 @@ fn complete_targeted_runtime_plan(
             return Ok(false);
         }
         append_runtime_project(
+            paths,
             &mut database,
             &mut targeted.workers,
             track,
@@ -1752,6 +1755,7 @@ fn append_persisted_runtime_project(
         (track, runtime_key)
     };
     append_runtime_project(
+        paths,
         database,
         projects_by_runtime_key,
         track,
@@ -1841,16 +1845,20 @@ fn generated_gateway_upstream(gateway_fragment: &str) -> Option<GatewayUpstream>
     })
 }
 
-/// An uninstalled PHP track serves no Project, even before its files are deleted.
-fn php_track_is_removed(database: &Database, track: &str) -> Result<bool> {
+/// Whether an uninstalled PHP track serves no Project any more, even before its files are deleted.
+/// Without `--force` it still serves the Projects that couldn't leave its workers yet.
+fn php_track_is_retired(paths: &PvPaths, database: &Database, track: &str) -> Result<bool> {
     let records = database.managed_resource_tracks()?;
-    Ok(
-        ManagedResourceTrackRecord::find(&records, "frankenphp", track)
-            .is_some_and(|record| record.desired_state == ManagedResourceDesiredState::Removed),
-    )
+    let Some(record) = ManagedResourceTrackRecord::find(&records, "frankenphp", track)
+        .filter(|record| record.desired_state == ManagedResourceDesiredState::Removed)
+    else {
+        return Ok(false);
+    };
+    Ok(record.removal_force || php_track_worker_keys(paths, track)?.is_empty())
 }
 
 fn append_runtime_project(
+    paths: &PvPaths,
     database: &mut Database,
     projects_by_runtime_key: &mut BTreeMap<String, PhpWorkerRuntimePlan>,
     track: String,
@@ -1863,7 +1871,7 @@ fn append_runtime_project(
         }
         btree_map::Entry::Vacant(entry) => {
             // Its Projects report the removed track. The others still need the rest of the plan.
-            if php_track_is_removed(database, &track)? {
+            if php_track_is_retired(paths, database, &track)? {
                 return Ok(());
             }
             let port_assignment =
@@ -2861,7 +2869,10 @@ fn installed_gateway_spec(paths: &PvPaths) -> Result<Option<ProcessSpec>> {
 
 fn installed_worker_release(database: &Database, track: &str) -> Result<Option<Utf8PathBuf>> {
     let tracks = database.managed_resource_tracks()?;
-    let Some(release) = installed_release(&tracks, "frankenphp", track) else {
+    // An uninstalled track keeps its release until its last worker may stop.
+    let Some(release) = ManagedResourceTrackRecord::find(&tracks, "frankenphp", track)
+        .and_then(|record| record.current_artifact_path.as_deref())
+    else {
         return Ok(None);
     };
     frankenphp_adapter()?.validate_installation(release)?;
