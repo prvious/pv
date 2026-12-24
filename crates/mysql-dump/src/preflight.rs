@@ -22,7 +22,7 @@ use crate::reference::{
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, RoutingError, after_semicolons, routing_reference};
-use crate::session::{SessionSetup, SessionState, replication_position, unquote};
+use crate::session::{ImplicitCommit, SessionSetup, SessionState, replication_position, unquote};
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
 use crate::table::{alter_table_database_references, table_database_references};
 use crate::view::analyze_view;
@@ -99,8 +99,15 @@ struct RoutineDrop {
     edits: Range<usize>,
     sources: BTreeSet<String>,
     skip: bool,
-    must_commit: bool,
     conditional: bool,
+    commit: Option<ImplicitCommit>,
+    rollback: Option<Rollback>,
+}
+
+struct Rollback {
+    // Only statements after this point could commit a write we would undo.
+    after: u64,
+    skipped: Option<ImplicitCommit>,
 }
 
 /// A routine the import leaves out, and why preflight cannot accept it.
@@ -378,7 +385,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 })
         });
         if word(0, "CHANGE") && replication_position(statement, &tokens) {
-            skipped_commit = Some(range.start);
+            skipped_commit = session.implicit_commit(range.start);
             plan.skipped_replication = true;
             plan.edits.push(Edit::Skip(range));
             return Ok(());
@@ -416,7 +423,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             if routing.action == RoutingAction::Use {
                 active_database = Some(routing.name.clone());
             } else if system || routing.action != RoutingAction::Alter {
-                skipped_commit = Some(range.start);
+                skipped_commit = session.implicit_commit(range.start);
             }
             if system {
                 plan.skipped_system_databases.insert(routing.name);
@@ -463,9 +470,14 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             && !word(0, "SET")
             && !transaction
         {
-            // We don't fully parse skipped system SQL. Even an administrative
-            // statement like FLUSH PRIVILEGES can commit user writes.
-            skipped_commit = Some(range.start);
+            // A single read cannot commit. Other skipped system statements
+            // may do so, including administrative commands like FLUSH.
+            if conditional
+                || !(word(0, "SELECT") || word(0, "SHOW"))
+                || after_semicolons(&tokens).next().is_some()
+            {
+                skipped_commit = session.implicit_commit(range.start);
+            }
             // A skipped routine may contain semicolons, but never a USE
             // statement. Dropping a database switch would lose later rows.
             if after_semicolons(&tokens)
@@ -547,16 +559,14 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             match parsed.statements() {
                 [Statement::Transaction { transaction, .. }] => {
                     if let Some(after) = session.transaction(transaction, range.start) {
-                        if let Some(offset) = skipped_commit.filter(|offset| *offset > after) {
-                            return Err(unsupported(offset, SKIPPED_COMMIT));
-                        }
-                        // A later CREATE can still remove an earlier routine DROP.
-                        for drop in drops
-                            .iter_mut()
-                            .rev()
-                            .take_while(|drop| drop.range.start > after && !drop.must_commit)
+                        let skipped = skipped_commit.filter(|commit| commit.offset > after);
+                        if let Some(drop) = drops.last_mut().filter(|drop| drop.range.start > after)
                         {
-                            drop.must_commit = true;
+                            // A later CREATE can still remove a DROP. Check the
+                            // rollback once all definitions are known.
+                            drop.rollback = Some(Rollback { after, skipped });
+                        } else if let Some(commit) = skipped {
+                            return Err(unsupported(commit.offset, SKIPPED_COMMIT));
                         }
                     }
                 }
@@ -683,7 +693,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     patches
                 }
                 Err(reason) => {
-                    skipped_commit = Some(range.start);
+                    skipped_commit = session.implicit_commit(range.start);
                     for index in paired {
                         drops[index].skip = true;
                     }
@@ -826,12 +836,13 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             pending_drops.entry(key).or_default().push(drops.len());
             drops.push(RoutineDrop {
                 object,
+                commit: session.implicit_commit(range.start),
                 range,
                 edits,
                 sources: deferred.used,
                 skip: false,
-                must_commit: false,
                 conditional,
+                rollback: None,
             });
         } else {
             // Only retained statements affect the connection. Ordinary DDL
@@ -854,19 +865,32 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         }
         Ok(())
     })?;
+    // A retained DROP commits every preceding write. Only the latest
+    // omitted commit of each kind could cover additional rows.
+    let mut last_retained_drop = None;
+    let mut last_skipped_drop = None;
+    for drop in &drops {
+        if drop.skip {
+            last_skipped_drop = drop.commit;
+        } else if !drop.conditional {
+            last_retained_drop = Some(drop.range.start);
+        }
+        if let Some(rollback) = &drop.rollback {
+            for commit in [last_skipped_drop, rollback.skipped].into_iter().flatten() {
+                if commit.offset > rollback.after
+                    && last_retained_drop.is_none_or(|offset| offset <= commit.commit_after)
+                {
+                    return Err(unsupported(commit.offset, SKIPPED_COMMIT));
+                }
+            }
+        }
+    }
     // Work backwards so replacing a drop's patches never moves earlier edits.
-    let mut last_drop = None;
     for drop in drops.into_iter().rev() {
         if drop.skip {
-            if drop.must_commit {
-                return Err(unsupported(drop.range.start, SKIPPED_COMMIT));
-            }
             plan.edits.splice(drop.edits, [Edit::Skip(drop.range)]);
         } else {
             plan.dropped_objects.extend(drop.object);
-            if !drop.conditional {
-                last_drop.get_or_insert(drop.range.start);
-            }
             lookup.used.extend(drop.sources);
             plan.finish_statement(drop.range.end - drop.range.start, drop.edits);
         }
@@ -881,7 +905,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             databases: unmapped,
         });
     }
-    if let Some(offset) = session.uncommitted_write(last_drop) {
+    if let Some(offset) = session.uncommitted_write(last_retained_drop) {
         return Err(unsupported(
             offset,
             "dump ends with uncommitted changes. Check that the export is complete before importing",

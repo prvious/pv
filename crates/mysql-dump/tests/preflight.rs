@@ -196,6 +196,34 @@ fn refuse_unfinished_transactions_and_table_locks() {
             "START TRANSACTION; INSERT INTO t VALUES (1); DROP PROCEDURE IF EXISTS refresh; ROLLBACK;",
             true,
         ),
+        // A retained DROP can cover the same writes as an omitted commit.
+        // With autocommit off, a later insert starts a new transaction.
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); DROP PROCEDURE IF EXISTS refresh; CREATE DATABASE IF NOT EXISTS admin; ROLLBACK;",
+            true,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); CREATE DATABASE IF NOT EXISTS admin; DROP PROCEDURE IF EXISTS refresh; ROLLBACK;",
+            true,
+        ),
+        (
+            "SET autocommit=0; INSERT INTO t VALUES (1); DROP PROCEDURE IF EXISTS refresh; CREATE DATABASE IF NOT EXISTS admin; INSERT INTO t VALUES (2); ROLLBACK;",
+            true,
+        ),
+        (
+            "SET autocommit=0; INSERT INTO t VALUES (1); DROP PROCEDURE IF EXISTS refresh; INSERT INTO t VALUES (2); CREATE DATABASE IF NOT EXISTS admin; ROLLBACK;",
+            false,
+        ),
+        // A version-gated DROP stays conditional. It can be replayed as-is,
+        // but cannot replace a commit that every supported server would run.
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); /*!80400 DROP PROCEDURE IF EXISTS refresh */; ROLLBACK;",
+            true,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); CREATE DATABASE IF NOT EXISTS admin; /*!80400 DROP PROCEDURE IF EXISTS refresh */; ROLLBACK;",
+            false,
+        ),
         (
             "START TRANSACTION; INSERT INTO t VALUES (1); USE mysql; CREATE TABLE x (id INT); USE admin; ROLLBACK;",
             false,
@@ -210,6 +238,10 @@ fn refuse_unfinished_transactions_and_table_locks() {
         ),
         (
             "START TRANSACTION; INSERT INTO t VALUES (1); USE mysql; /* comment */; USE admin; ROLLBACK;",
+            true,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); USE mysql; SELECT COUNT(*) FROM time_zone; USE admin; ROLLBACK;",
             true,
         ),
         (

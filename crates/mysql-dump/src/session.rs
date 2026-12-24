@@ -61,6 +61,14 @@ struct PendingWrite {
     rollback_after: u64,
 }
 
+/// Omitting the statement at `offset` is safe before a rollback if another
+/// commit covers the same writes. See [`PendingWrite`] for the boundary.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImplicitCommit {
+    pub offset: u64,
+    pub commit_after: u64,
+}
+
 #[derive(Clone, Debug)]
 enum SavedVariable {
     Autocommit(bool),
@@ -124,6 +132,17 @@ impl SessionState {
                 .as_ref()
                 .map_or(commit_after, |write| write.rollback_after),
         });
+    }
+
+    pub(crate) fn implicit_commit(&self, offset: u64) -> Option<ImplicitCommit> {
+        self.pending_write
+            .as_ref()
+            .map(|write| write.commit_after)
+            .or(self.transaction_start)
+            .map(|commit_after| ImplicitCommit {
+                offset,
+                commit_after,
+            })
     }
 
     pub(crate) fn uncommitted_write(&self, last_drop: Option<u64>) -> Option<u64> {
