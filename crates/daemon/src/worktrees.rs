@@ -172,11 +172,7 @@ pub(crate) fn plan_worktree_changes(
     }
     for source in projects.iter().filter(|project| project.worktree.is_none()) {
         let missing = folder_is_gone(&source.path) && database.drive_is_mounted(&source.id)?;
-        if missing
-            && source
-                .removal_at
-                .is_some_and(|removal_at| removal_at <= clock::system_time())
-        {
+        if missing && removal_is_due(source) {
             plan.changes.push(WorktreeChange::Unlink {
                 project_id: source.id.clone(),
             });
@@ -382,6 +378,13 @@ fn folder_is_gone(path: &Utf8Path) -> bool {
         })
 }
 
+/// Whether a Project's folder has been missing for as long as PV waits.
+fn removal_is_due(project: &ProjectRecord) -> bool {
+    project
+        .removal_at
+        .is_some_and(|removal_at| removal_at <= clock::system_time())
+}
+
 fn plan_source_changes(
     database: &Database,
     source_id: &str,
@@ -393,7 +396,6 @@ fn plan_source_changes(
 ) -> Result<()> {
     // An unreadable entry may belong to any Project or opt-out. Only remove after a complete scan.
     let complete = scan.status().is_none();
-    let now = clock::system_time();
     let mut registered = BTreeSet::new();
     // Applied after the removals, so a re-created worktree can take the name its predecessor had.
     let mut worktree_changes = Vec::new();
@@ -406,17 +408,21 @@ fn plan_source_changes(
                 .find(|(_, child)| child.path == worktree.path),
         };
         if let Some((&id, child)) = child {
-            let removal_at = child.removal_at;
             let missing = worktree.checkout_missing;
-            // While the drive isn't mounted, the checkout may still be on it.
-            let unknown = missing && !database.drive_is_mounted(&child.id)?;
+            // While the drive isn't mounted, the checkout may still be on it. Once the main checkout
+            // moved, a relative registration names another folder, but the checkout may be where it
+            // was.
+            let unknown = missing
+                && (!database.drive_is_mounted(&child.id)?
+                    || (child.path != worktree.path
+                        && !matches!(state::fs::path_entry_exists(&child.path), Ok(false))));
             // A worktree whose checkout stayed missing too long counts as one Git removed.
-            if !missing || unknown || removal_at.is_none_or(|removal_at| removal_at > now) {
+            if !missing || unknown || !removal_is_due(child) {
                 registered.insert(id);
             }
             // A checkout that exists again always stops the wait, but only a complete scan starts
             // one.
-            if !unknown && missing != removal_at.is_some() && (complete || !missing) {
+            if !unknown && missing != child.removal_at.is_some() && (complete || !missing) {
                 worktree_changes.push(WorktreeChange::Missing {
                     project_id: child.id.clone(),
                     missing,
@@ -731,6 +737,10 @@ fn apply_change(
             database.record_missing_since(project_id, since)?;
         }
         WorktreeChange::Unlink { project_id } => {
+            // `pv link` may have followed the folder since the change was planned.
+            if !removal_is_due(&database.require_project(project_id)?) {
+                return Ok(());
+            }
             for (UnlinkedProject { project, .. }, env_error) in
                 unlink_project(paths, database, project_id)?
             {

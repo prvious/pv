@@ -543,7 +543,7 @@ fn a_checkout_missing_for_fifteen_minutes_is_removed_until_it_comes_back() -> Re
 #[test]
 fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
     type Doubt = fn(&Fixture, &Utf8Path) -> Result<()>;
-    let doubts: [(&str, Doubt); 6] = [
+    let doubts: [(&str, Doubt); 7] = [
         // Its mount folder is still there, but nothing is mounted on it.
         ("drive not mounted", |fixture, _| {
             fixture.record_mount_point(&fixture.root.join("worktrees"))
@@ -554,6 +554,12 @@ fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
         }),
         ("locked", |_, entry| {
             Ok(fs::write_sensitive_file(&entry.join("locked"), "usb\n")?)
+        }),
+        // A relative registration resolves to another folder once the main checkout moved.
+        ("registration names another folder", |fixture, entry| {
+            fs::ensure_user_dir(&fixture.root.join("worktrees/feat"))?;
+            let gitdir = format!("{}\n", fixture.root.join("elsewhere/feat/.git"));
+            Ok(fs::write_sensitive_file(&entry.join("gitdir"), &gitdir)?)
         }),
         ("another entry skipped", |fixture, _| {
             let entry = fixture.repo.join(".git/worktrees/incomplete");
@@ -610,13 +616,20 @@ fn a_project_whose_folder_is_gone_for_two_hours_is_unlinked_with_its_worktrees()
     let kept = fixture.link("kept", "kept.test")?;
     let elsewhere = fixture.root.join("elsewhere");
 
-    fs::rename(&fixture.repo, &elsewhere)?;
-    fixture.discover_only(&[missing(&source.id, true)])?;
-    wait(2 * HOUR - MINUTE);
-    assert_eq!(fixture.pending_changes()?, []);
-    // The folder comes back just in time, and when it goes again a new period starts.
-    fs::rename(&elsewhere, &fixture.repo)?;
-    fixture.discover_only(&[missing(&source.id, false)])?;
+    // The folder comes back just in time, and when it goes again a new period starts. `pv link` can
+    // find it before discovery does.
+    for relinked in [false, true] {
+        fs::rename(&fixture.repo, &elsewhere)?;
+        fixture.discover_only(&[missing(&source.id, true)])?;
+        wait(2 * HOUR - MINUTE);
+        assert_eq!(fixture.pending_changes()?, []);
+        fs::rename(&elsewhere, &fixture.repo)?;
+        if relinked {
+            fixture.link("repo", "repo.test")?;
+        } else {
+            fixture.discover_only(&[missing(&source.id, false)])?;
+        }
+    }
     fs::rename(&fixture.repo, &elsewhere)?;
     fixture.discover_only(&[missing(&source.id, true)])?;
     wait(2 * HOUR - MINUTE);
@@ -682,7 +695,12 @@ fn a_missing_project_stays_linked_while_pv_cannot_be_sure() -> Result<()> {
             fs::write_sensitive_file(&deleted, "")?;
         }
         if let Some(drive) = unmounted {
-            fixture.record_mount_point(&fixture.root.join(drive))?;
+            let drive = fixture.root.join(drive);
+            fixture.record_mount_point(&drive)?;
+            // An empty mount folder may stay behind for a while.
+            fs::ensure_user_dir(&drive)?;
+            fixture.discover()?;
+            fs::remove_dir_all_if_exists(&deleted)?;
         }
 
         fixture.discover_only(&[]).context(name)?;

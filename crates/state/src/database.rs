@@ -1186,6 +1186,7 @@ impl Database {
         let transaction = self.begin_write()?;
         renew_hook_approvals(&transaction, &input.path)?;
         let mut existing = project_by_path_in_connection(&transaction, &input.path)?;
+        let path = input.path.clone();
         let mut moved_from = None;
         if existing.is_none() {
             existing = moved_project_in_connection(&transaction, &input.path)?;
@@ -1212,8 +1213,12 @@ impl Database {
             });
             (id, LinkProjectStatus::Created, restored)
         };
+        // The folder is there now, whichever drive held it before.
+        transaction.execute(
+            "UPDATE projects SET mount_point = ?1, missing_since = NULL WHERE id = ?2",
+            params![fs::mount_point(&path).map(Utf8Path::as_str), project_id],
+        )?;
         let project = require_project(&transaction, &project_id)?;
-        record_mount_point(&transaction, &project)?;
         transaction.commit()?;
 
         Ok(LinkProjectResult {
@@ -1383,10 +1388,20 @@ impl Database {
         require_project_match(project_id, recorded != 0)
     }
 
-    /// Remembers where the drive holding a Project's folder is mounted. While the folder is missing,
-    /// the last known place stays.
+    /// Remembers where the drive holding a Project's folder is mounted. While the folder is missing
+    /// or that drive isn't mounted, the last known place stays: a Project at the top of a drive may
+    /// leave an empty mount folder at its path.
     pub fn record_mount_point(&mut self, project: &ProjectRecord) -> Result<()> {
-        record_mount_point(&self.connection, project)
+        if let Some(mount_point) = fs::mount_point(&project.path) {
+            let mounted = drive_is_mounted_in_connection(&self.connection, &project.id)?;
+            self.connection.execute(
+                "UPDATE projects SET mount_point = ?1
+                WHERE id = ?2 AND mount_point IS NOT ?1 AND (mount_point IS NULL OR ?3)",
+                params![mount_point.as_str(), project.id, mounted],
+            )?;
+        }
+
+        Ok(())
     }
 
     /// Whether the drive that held a Project's folder is mounted, so a missing folder was deleted or
@@ -3249,7 +3264,7 @@ fn follow_moved_project(
     path: &Utf8Path,
 ) -> Result<()> {
     transaction.execute(
-        "UPDATE projects SET path = ?1, missing_since = NULL WHERE id = ?2",
+        "UPDATE projects SET path = ?1 WHERE id = ?2",
         [path.as_str(), &project.id],
     )?;
     // A repository put at the old path later must be approved again.
@@ -3743,17 +3758,6 @@ fn queue_cleanups(
             timestamp()?,
         ],
     )?)
-}
-
-fn record_mount_point(connection: &Connection, project: &ProjectRecord) -> Result<()> {
-    if let Some(mount_point) = fs::mount_point(&project.path) {
-        connection.execute(
-            "UPDATE projects SET mount_point = ?1 WHERE id = ?2 AND mount_point IS NOT ?1",
-            [mount_point.as_str(), &project.id],
-        )?;
-    }
-
-    Ok(())
 }
 
 /// Projects with data PV can still give back, the last one first. PV never gives back an object once
