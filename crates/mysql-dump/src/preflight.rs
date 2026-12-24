@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 
 use squonk::ast::{DropObjectKind, ObjectName, Statement};
@@ -19,7 +19,7 @@ use crate::reference::{
     DatabaseReference, ReferenceError, StatementReferences, analyze_statement, token_identifier,
     verified_identifier,
 };
-use crate::rewrite::{Edit, Patch};
+use crate::rewrite::{Edit, Patch, spool_insert_patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, RoutingError, after_semicolons, routing_reference};
 use crate::session::{
@@ -116,19 +116,23 @@ impl ImportPlan {
             let Edit::Patch(patch) = edit else {
                 return;
             };
-            // An account or identifier can span lines. Keep the line number
-            // of the next statement even when its replacement is shorter.
-            if patch.expected.contains(&b'\n') {
-                let lines = |bytes: &[u8]| bytes.iter().filter(|byte| **byte == b'\n').count();
-                let missing = lines(&patch.expected).saturating_sub(lines(&patch.replacement));
-                patch
-                    .replacement
-                    .extend(std::iter::repeat_n(b'\n', missing));
-            }
-            length = length - patch.expected.len() as u64 + patch.replacement.len() as u64;
+            length = patched_length(length, patch);
         }
         self.largest_statement = self.largest_statement.max(length);
     }
+}
+
+fn patched_length(length: u64, patch: &mut Patch) -> u64 {
+    // Keep the next statement on its source line when replacing a multiline
+    // account or identifier.
+    if patch.expected.contains(&b'\n') {
+        let lines = |bytes: &[u8]| bytes.iter().filter(|byte| **byte == b'\n').count();
+        let missing = lines(&patch.expected).saturating_sub(lines(&patch.replacement));
+        patch
+            .replacement
+            .extend(std::iter::repeat_n(b'\n', missing));
+    }
+    length - patch.expected.len() as u64 + patch.replacement.len() as u64
 }
 
 /// MySQL protects views, events and routines owned by system accounts.
@@ -243,6 +247,37 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     inspect_source: &mut S,
     targets: &BTreeMap<String, String>,
     header_database: Option<&str>,
+) -> Result<ImportPlan, PreflightError> {
+    check_dump(scan_source, inspect_source, targets, header_database, None)
+}
+
+/// Preflight a snapshot while recording literal insert patches in a separate
+/// stream. Flush it before replay and use
+/// [`crate::write_transformed_with_insert_patches`] with the remaining edits.
+pub fn preflight_dump_with_insert_patches<R: Read, S: Read + Seek>(
+    scan_source: R,
+    inspect_source: &mut S,
+    targets: &BTreeMap<String, String>,
+    header_database: Option<&str>,
+    insert_patches: &mut impl Write,
+) -> Result<ImportPlan, PreflightError> {
+    let plan = check_dump(
+        scan_source,
+        inspect_source,
+        targets,
+        header_database,
+        Some(insert_patches),
+    )?;
+    spool_insert_patch(insert_patches, None)?;
+    Ok(plan)
+}
+
+fn check_dump<R: Read, S: Read + Seek>(
+    scan_source: R,
+    inspect_source: &mut S,
+    targets: &BTreeMap<String, String>,
+    header_database: Option<&str>,
+    mut insert_patches: Option<&mut dyn Write>,
 ) -> Result<ImportPlan, PreflightError> {
     for target in targets.values() {
         let valid = !target.is_empty()
@@ -361,8 +396,16 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 Some,
             )?;
             session.write(range.start);
-            plan.edits.extend(patches);
-            plan.finish_statement(length, first_edit..plan.edits.len());
+            let mut length = length;
+            for mut patch in patches {
+                length = patched_length(length, &mut patch);
+                if let Some(output) = insert_patches.as_deref_mut() {
+                    spool_insert_patch(output, Some(&patch))?;
+                } else {
+                    plan.edits.push(Edit::Patch(patch));
+                }
+            }
+            plan.largest_statement = plan.largest_statement.max(length);
             return Ok(());
         }
         let (source, replaced) = analysis_text(&bytes);
@@ -748,13 +791,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                             offset: range.start,
                         },
                     )?;
-                    function_drop = drop_targets.get(database).map(|target| {
-                        Edit::Patch(Patch {
-                            range: range.start + routine.name_span.start as u64
-                                ..range.start + routine.name_span.end as u64,
-                            expected: expected.as_bytes().to_vec(),
-                            replacement: format!("`{target}`.{expected}").into_bytes(),
-                        })
+                    function_drop = drop_targets.get(database).map(|target| Patch {
+                        range: range.start + routine.name_span.start as u64
+                            ..range.start + routine.name_span.end as u64,
+                        expected: expected.as_bytes().to_vec(),
+                        replacement: format!("`{target}`.{expected}").into_bytes(),
                     });
                 }
                 let object = targets.get(database).map(|target| StoredObjectDrop {
@@ -1002,11 +1043,8 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             reference_patches(&bytes, range.start, references, active, lookup, Some)?
         };
         patches.extend(function_drop);
-        patches.sort_by_key(|edit| match edit {
-            Edit::Patch(patch) => patch.range.start,
-            Edit::Skip(range) => range.start,
-        });
-        plan.edits.extend(patches);
+        patches.sort_by_key(|patch| patch.range.start);
+        plan.edits.extend(patches.into_iter().map(Edit::Patch));
         let edits = first_edit..plan.edits.len();
         if let Some((key, deferred, object)) = deferred {
             pending_drops.entry(key).or_default().push(drops.len());
@@ -1323,7 +1361,7 @@ fn reference_patches(
     active: Option<&str>,
     lookup: &mut Targets<'_>,
     source_span: impl Fn(Range<usize>) -> Option<Range<usize>>,
-) -> Result<Vec<Edit>, PreflightError> {
+) -> Result<Vec<Patch>, PreflightError> {
     let mut spans = Vec::new();
     for reference in &references.databases {
         if is_system_database(&reference.name) {
@@ -1345,7 +1383,7 @@ fn reference_patches(
     let mut edits = Vec::new();
     for (reference, span) in references.databases.iter().zip(spans) {
         if let Some(target) = lookup.get(&reference.name) {
-            edits.push(Edit::Patch(name_patch(source, offset, span, target)?));
+            edits.push(name_patch(source, offset, span, target)?);
         }
     }
     for definer in references.definers {
@@ -1359,11 +1397,11 @@ fn reference_patches(
         {
             return Err(PreflightError::InvalidSpan { offset });
         }
-        edits.push(Edit::Patch(Patch {
+        edits.push(Patch {
             range: offset + span.start as u64..offset + span.end as u64,
             expected: expected.to_vec(),
             replacement: DEFINER_REPLACEMENT.to_vec(),
-        }));
+        });
     }
     Ok(edits)
 }
@@ -1377,16 +1415,10 @@ fn name_patch(
     let expected = source
         .get(span.clone())
         .ok_or(PreflightError::InvalidSpan { offset })?;
-    let replacement =
-        if expected.starts_with(b"`") || target.starts_with(|c: char| c.is_ascii_digit()) {
-            format!("`{target}`")
-        } else {
-            target.to_owned()
-        };
     Ok(Patch {
         range: offset + span.start as u64..offset + span.end as u64,
         expected: expected.to_vec(),
-        replacement: replacement.into_bytes(),
+        replacement: format!("`{target}`").into_bytes(),
     })
 }
 

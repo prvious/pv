@@ -23,14 +23,17 @@ pub use policy::{
 };
 pub use preflight::{
     BrokenCaller, ImportPlan, PreflightError, SkippedRoutine, StoredObjectDrop, is_system_database,
-    preflight_dump,
+    preflight_dump, preflight_dump_with_insert_patches,
 };
 pub use reader::{Frame, ReaderError, scan, scan_with};
 pub use reference::{
     DatabaseReference, ReferenceError, StatementReferences, database_references,
     statement_references,
 };
-pub use rewrite::{Edit, Patch, RewriteError, write_patched, write_transformed};
+pub use rewrite::{
+    Edit, Patch, RewriteError, write_patched, write_transformed,
+    write_transformed_with_insert_patches,
+};
 pub use routine::{
     RoutineAction, RoutineError, RoutineKind, RoutineName, RoutineReference, routine_reference,
 };

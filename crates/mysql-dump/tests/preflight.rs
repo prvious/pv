@@ -3,8 +3,81 @@ use std::io::Cursor;
 
 use mysql_dump::{
     BrokenCaller, PreflightError, ReaderError, RoutineKind, RoutineName, SkippedRoutine,
-    preflight_dump, source_database_header, write_transformed,
+    preflight_dump, preflight_dump_with_insert_patches, source_database_header, write_transformed,
+    write_transformed_with_insert_patches,
 };
+
+#[test]
+fn generated_database_names_are_quoted() -> Result<(), Box<dyn std::error::Error>> {
+    let source = b"USE admin; INSERT INTO admin.items VALUES (1);";
+    let targets = BTreeMap::from([("admin".to_owned(), "current_user".to_owned())]);
+    let plan = preflight_dump(source.as_slice(), &mut Cursor::new(source), &targets, None)?;
+    let mut output = Vec::new();
+    write_transformed(source.as_slice(), &mut output, plan.edits)?;
+    assert_eq!(
+        output,
+        b"USE `current_user`; INSERT INTO `current_user`.items VALUES (1);"
+    );
+    Ok(())
+}
+
+#[test]
+fn literal_insert_patches_replay_in_source_order() -> Result<(), Box<dyn std::error::Error>> {
+    let source = b"USE admin; CREATE TABLE admin.items (id INT);
+INSERT INTO admin.items VALUES (1);
+DROP PROCEDURE IF EXISTS admin.old_refresh;
+INSERT INTO admin.items VALUES (2);
+INSERT INTO items VALUES (3);
+";
+    let targets = BTreeMap::from([("admin".to_owned(), "current_user".to_owned())]);
+    let mut inserts = Vec::new();
+    let plan = preflight_dump_with_insert_patches(
+        source.as_slice(),
+        &mut Cursor::new(source),
+        &targets,
+        None,
+        &mut inserts,
+    )?;
+    // USE, CREATE TABLE and the retained procedure drop are still planned
+    // in memory. Each qualified INSERT's patch went to the separate stream.
+    assert_eq!(plan.edits.len(), 3);
+    let mut output = Vec::new();
+    write_transformed_with_insert_patches(
+        source.as_slice(),
+        &mut output,
+        inserts.as_slice(),
+        plan.edits.clone(),
+    )?;
+    assert_eq!(
+        output,
+        b"USE `current_user`; CREATE TABLE `current_user`.items (id INT);
+INSERT INTO `current_user`.items VALUES (1);
+DROP PROCEDURE IF EXISTS `current_user`.old_refresh;
+INSERT INTO `current_user`.items VALUES (2);
+INSERT INTO items VALUES (3);
+"
+    );
+    // A partial record or a missing completion marker cannot fall through
+    // to copying the rest of the source without its patches.
+    let boundary = inserts[..inserts.len() - 1]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .unwrap()
+        + 1;
+    for length in [inserts.len() - 2, boundary] {
+        let mut incomplete = Vec::new();
+        let result = write_transformed_with_insert_patches(
+            source.as_slice(),
+            &mut incomplete,
+            &inserts[..length],
+            plan.edits.clone(),
+        );
+        assert!(result.is_err());
+        assert!(output.starts_with(&incomplete));
+        assert!(incomplete.len() < output.len());
+    }
+    Ok(())
+}
 
 #[test]
 fn generated_multi_database_dump_is_fully_checked_before_rewrite()
@@ -597,7 +670,7 @@ DELIMITER $$
 
 
 
-USE project_admin;$$
+USE `project_admin`;$$
 DELIMITER ;
 DROP TABLE IF EXISTS users;
 CREATE TABLE users (id INT);
@@ -645,10 +718,10 @@ DELIMITER ;\n";
     let mut output = Vec::new();
     write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let contains = |needle: &[u8]| output.windows(needle.len()).any(|window| window == needle);
-    assert!(contains(b"USE project_admin;"));
+    assert!(contains(b"USE `project_admin`;"));
     assert!(contains(b"_binary '\xff\xfe\\''"));
     assert!(contains(b"_binary '\xc3'"));
-    assert!(contains(b"INTO count FROM project_admin.t"));
+    assert!(contains(b"INTO count FROM `project_admin`.t"));
     assert!(contains(b"/*!50017 DEFINER=CURRENT_USER*/"));
     assert!(!contains(b"NOTE_VERBOSITY"));
     assert!(!contains(b"GTID_PURGED") && !contains(b"CHANGE MASTER"));
@@ -742,7 +815,7 @@ CREATE FUNCTION archive.total() RETURNS VARCHAR(64) READS SQL DATA RETURN DATABA
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" "),
-        "USE project_admin; DROP VIEW IF EXISTS summary, project_admin.totals; DROP EVENT IF EXISTS project_admin.rollup; DROP PROCEDURE IF EXISTS project_admin.Total; DROP FUNCTION IF EXISTS project_admin.total;"
+        "USE `project_admin`; DROP VIEW IF EXISTS summary, `project_admin`.totals; DROP EVENT IF EXISTS `project_admin`.rollup; DROP PROCEDURE IF EXISTS `project_admin`.Total; DROP FUNCTION IF EXISTS `project_admin`.total;"
     );
     Ok(())
 }
@@ -930,7 +1003,7 @@ fn a_multiline_definer_keeps_the_following_statement_on_its_line()
     write_transformed(source.as_bytes(), &mut output, plan.edits)?;
     let output = String::from_utf8(output)?;
     assert_eq!(output.lines().count(), source.lines().count());
-    assert!(output.starts_with("USE project_admin; CREATE DEFINER=CURRENT_USER\n"));
+    assert!(output.starts_with("USE `project_admin`; CREATE DEFINER=CURRENT_USER\n"));
     assert!(output.contains("SQL SECURITY INVOKER VIEW v"));
     assert!(!plan.creates_function_or_trigger);
     assert_eq!(output.lines().last(), Some("INSERT INTO t VALUES (1);"));
@@ -944,7 +1017,7 @@ fn packet_check_counts_only_retained_sql() -> Result<(), Box<dyn std::error::Err
     let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
     assert_eq!(
         plan.largest_statement,
-        b"INSERT INTO project_admin.t VALUES (1);".len() as u64
+        b"INSERT INTO `project_admin`.t VALUES (1);".len() as u64
     );
     Ok(())
 }

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -9,7 +9,8 @@ use config::ProjectConfigFile;
 use daemon::MysqlImportAccount;
 use mysql_dump::{
     Edit, ImportPlan, PreflightError, RewriteError, RoutineKind, StoredObjectDrop,
-    compatible_sql_mode, preflight_dump, source_database_header, write_transformed,
+    compatible_sql_mode, preflight_dump_with_insert_patches, source_database_header,
+    write_transformed_with_insert_patches,
 };
 use platform::clock::{self, Limit};
 use resources::TrackSelector;
@@ -29,6 +30,7 @@ use super::{current_dir, project, pv_paths};
 
 const MYSQL_CONNECT_LIMIT: Limit = Limit::new("MySQL import connection", Duration::from_secs(30));
 const MYSQL_QUERY_LIMIT: Limit = Limit::new("MySQL import admin step", Duration::from_secs(60));
+const INSERT_PATCHES_FILE: &str = "insert-patches.jsonl";
 
 pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let paths = pv_paths(context.environment)?;
@@ -184,11 +186,16 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             targets.remove(source);
         }
     }
-    let plan = preflight_dump(
+    let insert_patches_path = temporary.path().join(INSERT_PATCHES_FILE);
+    let insert_patches = state::fs::create_new_file(&insert_patches_path)?;
+    state::fs::secure_sensitive_file(&insert_patches_path)?;
+    let mut insert_patches = BufWriter::new(insert_patches);
+    let plan = preflight_dump_with_insert_patches(
         open_cancellable(&snapshot, &cancel)?,
         &mut open_cancellable(&snapshot, &cancel)?,
         &targets,
         initial.as_deref(),
+        &mut insert_patches,
     )
     .map_err(|error| match error {
         PreflightError::UnmappedDatabases { databases } => {
@@ -196,6 +203,10 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         }
         error => preflight_failure(error, &snapshot, &cancel),
     })?;
+    insert_patches
+        .flush()
+        .map_err(|error| fail(format!("saving import insert patches: {error}")))?;
+    drop(insert_patches);
     check_cancelled(&cancel)?;
     if plan.used_source_databases.is_empty() {
         return Err(fail("dump has no user database statements to import"));
@@ -891,6 +902,7 @@ async fn execute_import(
     state::fs::secure_sensitive_file(&stderr_path)?;
     // The rewritten dump streams to the client instead of into a second copy.
     let source = open_cancellable(snapshot, &cancel)?;
+    let insert_patches = open_cancellable(&temporary.join(INSERT_PATCHES_FILE), &cancel)?;
     let (input, mut output) = io::pipe()?;
     let mut child = tokio::process::Command::new(client.as_std_path())
         .arg(format!("--defaults-file={option_file}"))
@@ -916,7 +928,8 @@ async fn execute_import(
         .map_err(|error| fail(format!("starting the MySQL client at {client}: {error}")))?;
     *replay_started = true;
     let mut writing = tokio::task::spawn_blocking(move || {
-        let written = write_transformed(source, &mut output, edits);
+        let written =
+            write_transformed_with_insert_patches(source, &mut output, insert_patches, edits);
         // Hand the pipe back open: closing it would let the client run the
         // cut-off statement at the end of its input.
         (written, output)

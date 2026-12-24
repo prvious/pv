@@ -299,7 +299,7 @@ DELIMITER ;
     write_transformed(source.as_bytes(), &mut output, plan.edits)?;
     assert_eq!(
         String::from_utf8(output)?,
-        source.replace("sakila", "project_films")
+        source.replace("sakila", "`project_films`")
     );
     Ok(())
 }

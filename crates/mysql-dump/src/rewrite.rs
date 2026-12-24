@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::ops::Range;
 
 use thiserror::Error;
@@ -16,6 +16,15 @@ pub struct Patch {
 pub enum Edit {
     Patch(Patch),
     Skip(Range<u64>),
+}
+
+impl Edit {
+    fn range(&self) -> &Range<u64> {
+        match self {
+            Self::Patch(patch) => &patch.range,
+            Self::Skip(range) => range,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -46,23 +55,86 @@ where
 /// Stream verified patches and whole-frame omissions from a private snapshot.
 /// Keep line breaks in omitted frames so client errors still name source lines.
 /// Edits must be ordered and non-overlapping, after complete preflight.
-pub fn write_transformed<R, W, I>(
-    mut source: R,
-    mut output: W,
-    edits: I,
-) -> Result<(), RewriteError>
+pub fn write_transformed<R, W, I>(source: R, output: W, edits: I) -> Result<(), RewriteError>
 where
     R: Read,
     W: Write,
     I: IntoIterator<Item = Edit>,
 {
+    write_checked_edits(source, output, edits.into_iter().map(Ok))
+}
+
+/// Store one verified insert patch, or mark the completed stream at EOF.
+/// The insert prefix was checked as UTF-8 before collecting references.
+pub(crate) fn spool_insert_patch(output: &mut dyn Write, patch: Option<&Patch>) -> io::Result<()> {
+    let record = if let Some(patch) = patch {
+        let expected = std::str::from_utf8(&patch.expected).map_err(io::Error::other)?;
+        let replacement = std::str::from_utf8(&patch.replacement).map_err(io::Error::other)?;
+        Some((patch.range.start, expected, replacement))
+    } else {
+        None
+    };
+    serde_json::to_writer(&mut *output, &record)?;
+    output.write_all(b"\n")
+}
+
+/// Replay edits from preflight in source order. The insert patch file is read
+/// incrementally and must belong to the same private snapshot as the plan.
+pub fn write_transformed_with_insert_patches(
+    source: impl Read,
+    output: impl Write,
+    insert_patches: impl Read,
+    edits: impl IntoIterator<Item = Edit>,
+) -> Result<(), RewriteError> {
+    let mut records = serde_json::Deserializer::from_reader(BufReader::new(insert_patches))
+        .into_iter::<Option<(u64, String, String)>>();
+    let mut inserts = std::iter::from_fn(move || match records.next() {
+        Some(Ok(record)) => record.map(Ok),
+        Some(Err(error)) => Some(Err(io::Error::from(error))),
+        None => Some(Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "import insert patches ended before the completion marker",
+        ))),
+    })
+    .fuse()
+    .peekable();
+    let mut edits = edits.into_iter().peekable();
+    let merged = std::iter::from_fn(move || {
+        let insert_first = match inserts.peek() {
+            Some(Ok((offset, _, _))) => {
+                edits.peek().is_none_or(|edit| *offset < edit.range().start)
+            }
+            Some(Err(_)) => true,
+            None => false,
+        };
+        if !insert_first {
+            return edits.next().map(Ok);
+        }
+        inserts.next().map(|record| {
+            let (start, expected, replacement) = record?;
+            let end = start
+                .checked_add(expected.len() as u64)
+                .ok_or(RewriteError::InvalidRange { start })?;
+            Ok(Edit::Patch(Patch {
+                range: start..end,
+                expected: expected.into_bytes(),
+                replacement: replacement.into_bytes(),
+            }))
+        })
+    });
+    write_checked_edits(source, output, merged)
+}
+
+fn write_checked_edits(
+    mut source: impl Read,
+    mut output: impl Write,
+    edits: impl IntoIterator<Item = Result<Edit, RewriteError>>,
+) -> Result<(), RewriteError> {
     let mut offset = 0_u64;
     let mut buffer = [0; 8192];
     for edit in edits {
-        let range = match &edit {
-            Edit::Patch(patch) => &patch.range,
-            Edit::Skip(range) => range,
-        };
+        let edit = edit?;
+        let range = edit.range();
         let start = range.start;
         let end = range.end;
         let Some(length) = end.checked_sub(start) else {
