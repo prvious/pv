@@ -1361,9 +1361,12 @@ impl Reconciliation<'_> {
         .await;
         // Runs once the Gateway has moved Projects off their old PHP workers, and before the cleanup
         // below, which drops the entries whose data directory was pruned.
-        let removal_result =
-            crate::managed_resources::remove_uninstalled_tracks(paths, gateway_result.is_ok())
-                .await;
+        let removal_result = {
+            // Dropping this job wouldn't stop a deletion, only release the lock that keeps an
+            // install from putting files where it deletes.
+            let _deleting = self.catalog.initializers.read().await;
+            crate::managed_resources::remove_uninstalled_tracks(paths, gateway_result.is_ok()).await
+        };
         // The Gateway now runs without removed worktrees' routes, so their data can go. Cleanup keeps
         // its failures on the cleanup list instead of failing this job.
         if gateway_result.is_ok() {

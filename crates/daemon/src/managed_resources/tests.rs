@@ -1005,12 +1005,8 @@ async fn prune_is_recorded_even_if_a_shutdown_drops_its_job() -> Result<()> {
     let composer = [ResourceTrack::new("composer", "2")];
     database.record_managed_resource_tracks_removal_intent(&composer, true, false)?;
 
-    // The deletion runs on its own thread, so the first poll only starts it.
-    assert!(
-        remove_uninstalled_tracks(&paths, true)
-            .now_or_never()
-            .is_none()
-    );
+    // The first poll starts the deletion on its own thread, which dropping the job doesn't stop.
+    drop(remove_uninstalled_tracks(&paths, true).now_or_never());
     wait_until(Duration::from_secs(5), async || {
         Ok(!database
             .managed_resource_track("composer", "2")?

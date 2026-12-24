@@ -209,7 +209,8 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
 
 pub struct RuntimeCatalog {
     adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>>,
-    // Initializers can run together, but the server must drain them before cancelling jobs.
+    // Initializers can run together, but the server must drain them, and the deletion of
+    // uninstalled tracks, before cancelling jobs.
     pub(crate) initializers: RwLock<()>,
     manifest_url: Option<String>,
     pub(crate) target_platform: resources::TargetPlatform,
