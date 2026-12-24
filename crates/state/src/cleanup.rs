@@ -125,6 +125,7 @@ impl PendingCleanupRecord {
     }
 
     pub fn is_due(&self, delay: CleanupDelay, now: OffsetDateTime) -> bool {
-        self.due_at(delay).is_some_and(|due_at| due_at <= now)
+        // The clock may have gone back since the object was queued.
+        self.requested || self.due_at(delay).is_some_and(|due_at| due_at <= now)
     }
 }
