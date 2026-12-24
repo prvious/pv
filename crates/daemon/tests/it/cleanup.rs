@@ -12,7 +12,7 @@ use crate::daemon_fixture::{
 };
 use crate::host::{install_postgres_fakes, link_project, write_project_config};
 
-const PERIOD: Limit = Limit::new("cleanup period", Duration::from_secs(12 * 60 * 60));
+const PERIOD: Limit = Limit::new("cleanup period", Duration::from_secs(5 * 60));
 
 /// Lists allocations of a worktree that Git removed, on a track that has a data directory.
 fn seed_cleanups(
