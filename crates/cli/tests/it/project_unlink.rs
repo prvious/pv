@@ -122,10 +122,14 @@ fn unlink_says_when_the_data_is_deleted_and_link_takes_it_back() -> anyhow::Resu
     state::fs::ensure_user_dir(&root.path().join("moved"))?;
     state::fs::rename(&source.path, &moved_path)?;
     let moved = run_pv(&["link", moved_path.as_str()], &environment)?;
+    let renamed = ["link", moved_path.as_str(), "--hostname", "shop.test"];
+    run_pv(&renamed, &environment)?;
+    let custom_hostname = run_pv(&["unlink", "acme"], &environment)?;
 
     tempdir_settings(root.path()).bind(|| {
         assert_debug_snapshot!(
-            [unlinked, relinked, kept, moved].map(|output| (output.exit_code, output.stdout))
+            [unlinked, relinked, kept, moved, custom_hostname]
+                .map(|output| (output.exit_code, output.stdout))
         );
     });
     Ok(())
