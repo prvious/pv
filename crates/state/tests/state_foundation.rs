@@ -1595,7 +1595,7 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
     database.replace_project_resource_allocations(&other.id, "mysql", "9.0", &app_db)?;
     connection.execute_batch("INSERT INTO pending_cleanups SELECT * FROM saved;")?;
     database.forget_reclaimed_cleanups()?;
-    assert_eq!(database.pending_cleanups()?, after_progress[..1]);
+    assert_eq!(database.pending_cleanups()?, after_progress[1..]);
 
     Ok(())
 }
