@@ -3,14 +3,17 @@ use mysql_dump::{Patch, ViewError, view_statement_references, write_patched};
 #[test]
 fn fallback_finds_only_verified_database_names_and_explicit_definer()
 -> Result<(), Box<dyn std::error::Error>> {
-    let source = "CREATE ALGORITHM=UNDEFINED DEFINER=`prod`@`%` SQL SECURITY DEFINER VIEW `admin`.`v` AS SELECT `analytics`.`t`.`id`, t.id, 'admin.t' AS label FROM `analytics`.`t` t WHERE t.id IN (SELECT id FROM `other`.`records`);";
+    let source = "CREATE ALGORITHM=UNDEFINED DEFINER=`prod`@`%` SQL SECURITY DEFINER VIEW `admin`.`v` AS SELECT `analytics`.`t`.*, `analytics`.`t`.`id`, t.*, 'admin.t' AS label FROM `analytics`.`t` WHERE t.id IN (SELECT id FROM `other`.`records`);";
     let references = view_statement_references(source)?;
     let names: Vec<_> = references
         .databases
         .iter()
         .map(|reference| reference.name.as_str())
         .collect();
-    assert_eq!(names, ["admin", "analytics", "analytics", "other"]);
+    assert_eq!(
+        names,
+        ["admin", "analytics", "analytics", "analytics", "other"]
+    );
     assert_eq!(references.definers.len(), 1);
     assert_eq!(
         source.get(references.definers[0].clone()),
@@ -24,9 +27,10 @@ fn fallback_finds_only_verified_database_names_and_explicit_definer()
     let mut output = Vec::new();
     write_patched(source.as_bytes(), &mut output, patches)?;
     let output = String::from_utf8(output)?;
-    assert!(output.contains("VIEW `project_admin`.`v`"));
-    assert!(output.contains("FROM `project_analytics`.`t`"));
-    assert!(output.contains("'admin.t'"));
+    assert_eq!(
+        output,
+        "CREATE ALGORITHM=UNDEFINED DEFINER=`prod`@`%` SQL SECURITY DEFINER VIEW `project_admin`.`v` AS SELECT `project_analytics`.`t`.*, `project_analytics`.`t`.`id`, t.*, 'admin.t' AS label FROM `project_analytics`.`t` WHERE t.id IN (SELECT id FROM `project_other`.`records`);"
+    );
     Ok(())
 }
 
@@ -35,6 +39,7 @@ fn unsupported_view_effects_and_unverified_definers_fail() {
     for source in [
         "CREATE VIEW v AS SELECT LOAD_FILE('/etc/passwd');",
         "CREATE VIEW v AS SELECT id INTO OUTFILE '/tmp/x' FROM admin.t;",
+        "CREATE VIEW v AS SELECT id FROM t UNION ALL TABLE other.t;",
         "CREATE DEFINER=CURRENT_USER VIEW v AS SELECT 1;",
         "CREATE MATERIALIZED VIEW v AS SELECT 1;",
         "CREATE VIEW v AS SELECT 1; DROP DATABASE other;",

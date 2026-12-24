@@ -1,7 +1,8 @@
 use std::ops::{ControlFlow, Range};
 
 use sqlparser::ast::{
-    Expr, GranteeName, Ident, ObjectName, ObjectNamePart, Select, Statement, Visit, Visitor,
+    Expr, GranteeName, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, Statement, Visit, Visitor,
 };
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
@@ -144,16 +145,42 @@ impl ViewCollector<'_, '_> {
     }
 }
 
+// SQLParser keeps only strings for TABLE db.t, with no source spans to
+// verify and patch. The primary parser handles ordinary TABLE queries.
+fn has_unmapped_table(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Table(table) => table.schema_name.is_some(),
+        SetExpr::SetOperation { left, right, .. } => {
+            has_unmapped_table(left) || has_unmapped_table(right)
+        }
+        _ => false,
+    }
+}
+
 impl Visitor for ViewCollector<'_, '_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if has_unmapped_table(&query.body) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
         if select.into.is_some() {
-            self.error = Some(ViewError::UnsupportedForm);
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
+            return ControlFlow::Break(());
         }
+        for item in &select.projection {
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                self.add_name(name);
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_relation(&mut self, name: &ObjectName) -> ControlFlow<Self::Break> {
