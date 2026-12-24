@@ -399,6 +399,12 @@ gone, it keeps that Project's data for 12 hours. Then it deletes the PV-owned
 databases and their numbered parallel-test copies, Redis keys, and RustFS
 buckets and their contents. `pv status` shows what is waiting and when it goes.
 
+If you delete a worktree's folder without telling Git, PV treats the worktree as
+removed after 7 days. `pv status` shows when. If the folder is on a drive that
+isn't always mounted, run `git worktree lock '/path/to/checkout'` to keep it. If
+the folder comes back later, PV links it again and gives back the data it hasn't
+deleted yet.
+
 ```shell
 pv cleanup:delay        # show the period
 pv cleanup:delay 7d     # set it: 30m, 12h, 7d, 0 to delete at once, or never

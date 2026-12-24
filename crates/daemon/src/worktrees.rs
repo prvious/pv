@@ -7,12 +7,13 @@ use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{ProjectConfigFile, RenderedProjectEnv};
+use platform::clock;
 use state::WorktreeDiscoveryIssueKind::{
     CheckoutUnreadable, EntryUnreadable, GitdirMissing, GitdirUnreadable, InvalidPvId,
     RegistrationDirectoryUnreadable, RepeatedPvId,
 };
 use state::{
-    Database, LinkDiscoveredProjectInput, ProjectRecord, PvPaths, StateError,
+    Database, DiscoveredWorktree, LinkDiscoveredProjectInput, ProjectRecord, PvPaths, StateError,
     WorktreeDiscoveryIssue, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
 };
 
@@ -41,7 +42,9 @@ pub(crate) enum WorktreeChange {
         project_id: String,
         path: Utf8PathBuf,
     },
-    /// Git no longer registers the worktree.
+    /// The checkout of a worktree Git still registers went missing, or exists again.
+    CheckoutMissing { project_id: String, missing: bool },
+    /// Git no longer registers the worktree, or its checkout stayed missing too long.
     Remove { project_id: String },
     /// Git no longer registers a worktree the user unlinked.
     ForgetOptOut {
@@ -70,6 +73,7 @@ pub(crate) struct Worktree {
     worktree_id: Option<String>,
     worktree_name: String,
     path: Utf8PathBuf,
+    checkout_missing: bool,
 }
 
 impl Worktree {
@@ -78,6 +82,19 @@ impl Worktree {
             Some(registered) => registered == id,
             None => self.path == path,
         }
+    }
+
+    /// Whether the folder at the worktree's path is another worktree's checkout. After a checkout
+    /// is moved by hand to a missing one's path and repaired, Git keeps both entries, and only the
+    /// folder's `.git` file tells which one owns it.
+    fn is_another_checkout(&self) -> bool {
+        let Some((_, entry_dir)) = state::linked_worktree(&self.path) else {
+            return false;
+        };
+        matches!(
+            (state::fs::canonicalize(&entry_dir), state::fs::canonicalize(&self.entry_dir)),
+            (Ok(owner), Ok(entry_dir)) if owner != entry_dir
+        )
     }
 }
 
@@ -278,6 +295,9 @@ fn plan_source_changes(
     hooks: Option<&DaemonHooks>,
     changes: &mut Vec<WorktreeChange>,
 ) -> Result<()> {
+    // An unreadable entry may belong to any Project or opt-out. Only remove after a complete scan.
+    let complete = scan.status().is_none();
+    let now = clock::system_time();
     let mut registered = BTreeSet::new();
     // Applied after the removals, so a re-created worktree can take the name its predecessor had.
     let mut worktree_changes = Vec::new();
@@ -290,7 +310,24 @@ fn plan_source_changes(
                 .find(|(_, child)| child.path == worktree.path),
         };
         if let Some((&id, child)) = child {
-            registered.insert(id);
+            let removal_at = child
+                .worktree
+                .as_ref()
+                .and_then(DiscoveredWorktree::removal_at);
+            // A worktree whose checkout stayed missing too long counts as one Git removed.
+            if !worktree.checkout_missing || removal_at.is_none_or(|removal_at| removal_at > now) {
+                registered.insert(id);
+            }
+            // A checkout that exists again always stops the wait, but only a complete scan starts
+            // one.
+            if worktree.checkout_missing != removal_at.is_some()
+                && (complete || !worktree.checkout_missing)
+            {
+                worktree_changes.push(WorktreeChange::CheckoutMissing {
+                    project_id: child.id.clone(),
+                    missing: worktree.checkout_missing,
+                });
+            }
             if worktree.worktree_id.is_none() {
                 worktree_changes.push(WorktreeChange::RestoreId {
                     entry_dir: worktree.entry_dir,
@@ -310,7 +347,7 @@ fn plan_source_changes(
             registered.insert(ignored.as_str());
             continue;
         }
-        if !path_is_free(database, &worktree.path)? {
+        if !path_is_free(database, &worktree.path)? || worktree.is_another_checkout() {
             continue;
         }
         if let (Some(hooks), Some(id)) = (hooks, &worktree.worktree_id)
@@ -324,8 +361,7 @@ fn plan_source_changes(
         });
     }
 
-    // An unreadable entry may belong to any Project or opt-out. Only remove after a complete scan.
-    if scan.status().is_none() {
+    if complete {
         for (&id, child) in children {
             if !registered.contains(id) {
                 changes.push(WorktreeChange::Remove {
@@ -461,6 +497,14 @@ fn read_entry(
         path
     };
 
+    // Only a definite "not found" counts, for the whole checkout: its branch may lack the source's
+    // subfolder. Git users lock a worktree whose drive isn't always mounted.
+    let checkout_missing = matches!(state::fs::path_entry_exists(checkout), Ok(false))
+        && matches!(
+            state::fs::path_entry_exists(&entry_dir.join("locked")),
+            Ok(false)
+        );
+
     let worktree_id = read_worktree_id(entry_dir).map_err(|_| WorktreeDiscoveryIssue {
         worktree_path: Some(path.clone()),
         ..InvalidPvId.at(entry_dir)
@@ -470,6 +514,7 @@ fn read_entry(
         worktree_name: worktree_name.to_string(),
         entry_dir: entry_dir.to_owned(),
         path,
+        checkout_missing,
     }))
 }
 
@@ -584,6 +629,13 @@ fn apply_change(
             };
             database.move_discovered_project(project_id, path, &config_path)?;
         }
+        WorktreeChange::CheckoutMissing {
+            project_id,
+            missing,
+        } => {
+            let since = missing.then(|| clock::system_time().into());
+            database.record_checkout_missing_since(project_id, since)?;
+        }
         WorktreeChange::Remove { project_id } => {
             if let Some(discovered) = database
                 .project_by_id(project_id)?
@@ -664,9 +716,9 @@ fn change_subject(change: &WorktreeChange) -> &str {
     match change {
         WorktreeChange::Link { worktree, .. } => worktree.entry_dir.as_str(),
         WorktreeChange::RestoreId { entry_dir, .. } => entry_dir.as_str(),
-        WorktreeChange::Move { project_id, .. } | WorktreeChange::Remove { project_id } => {
-            project_id
-        }
+        WorktreeChange::Move { project_id, .. }
+        | WorktreeChange::CheckoutMissing { project_id, .. }
+        | WorktreeChange::Remove { project_id } => project_id,
         WorktreeChange::ForgetOptOut {
             source_project_id, ..
         } => source_project_id,

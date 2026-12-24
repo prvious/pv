@@ -4134,20 +4134,23 @@ pub(crate) mod tests {
     fn background_error_deduplication_resets_after_successful_coverage() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
         let error = crate::DaemonError::Io(io::Error::other("background task failed"));
-
-        record_background_reconciliation_error(&paths, "project:project_1", &error)?;
-        record_background_reconciliation_error(&paths, "project:project_1", &error)?;
         let mut database = Database::open(&paths)?;
+        let input = project_input(&paths.home().join("acme"), "acme.test", None);
+        let project = database.link_project(input)?.project;
+        let scope = format!("project:{}", project.id);
+
+        record_background_reconciliation_error(&paths, &scope, &error)?;
+        record_background_reconciliation_error(&paths, &scope, &error)?;
         assert_eq!(database.recent_jobs()?.len(), 1);
-        let success = database.start_job("reconcile", "project:project_1")?;
+        let success = database.start_job("reconcile", &scope)?;
         database.finish_job(
             &success.id,
             Ok("Project reconciled"),
-            &[JobDiagnosticSubject::Project("project_1".to_owned())],
+            &[JobDiagnosticSubject::Project(project.id)],
         )?;
         drop(database);
 
-        record_background_reconciliation_error(&paths, "project:project_1", &error)?;
+        record_background_reconciliation_error(&paths, &scope, &error)?;
 
         let database = Database::open(&paths)?;
         let failed = database

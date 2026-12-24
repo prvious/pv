@@ -269,7 +269,9 @@ fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<
         Ok("hooks completed"),
         &[JobDiagnosticSubject::hooks(&project_scope)],
     )?;
-    assert_eq!(database.unresolved_job_failures()?.len(), 1);
+    let reconcile = database.start_job("reconcile", &project_scope)?;
+    database.fail_job(&reconcile.id, "folder is missing")?;
+    assert_eq!(database.unresolved_job_failures()?.len(), 2);
     database.unlink_project(&source.id)?;
     assert!(database.unresolved_job_failures()?.is_empty());
     assert!(database.job(&project.id)?.is_some());
@@ -2037,6 +2039,14 @@ fn a_moved_project_takes_back_its_data_only_when_the_match_is_certain() -> Resul
         for folder in case.still_on_disk {
             state::fs::ensure_user_dir(&tempdir.path().join(folder))?;
         }
+        // A removed worktree's folder name never makes the match uncertain.
+        let repo = link_test_project(&mut database, tempdir.path(), "repo")?;
+        let path = tempdir.path().join("worktrees/acme");
+        let worktree =
+            database.link_discovered_project(worktree_input(&repo, "w1", &path, Served))?;
+        let cache = [("cache", "repo-acme.cache.")];
+        database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+        database.remove_discovered_project(&worktree.id)?;
 
         let linked =
             database.link_project(resource_only_input(&tempdir.path().join(case.linked), None))?;
@@ -2087,13 +2097,67 @@ fn worktree_projects_take_back_their_data_after_their_source_is_linked_again() -
         discover("w1", "moved")?,
         ("acme-feat".into(), vec!["acme-feat.cache.".into()])
     );
-    // Neither another worktree at the same path nor a worktree Git removed gets any data.
+    // Another worktree at the same path gets nothing, whatever the reason the data waits.
     assert_eq!(discover("w4", "fix")?, ("acme-fix-1".into(), vec![]));
-    assert_eq!(discover("w3", "gone")?, ("acme-gone-1".into(), vec![]));
+    assert_eq!(discover("w5", "gone")?, ("acme-gone-1".into(), vec![]));
     assert_eq!(
         waiting_names(&database)?,
         ["acme-fix.cache.", "acme-gone.cache."]
     );
+    Ok(())
+}
+
+#[test]
+fn a_removed_worktree_takes_back_its_data_only_by_its_id() -> Result<()> {
+    let caches = [("cache", "acme-feat.cache."), ("queue", "acme-feat.queue.")];
+    // What happens to the waiting data, the worktree ID discovery finds at the path, or `None` when
+    // the user links the path by hand, and the Project that comes out of it.
+    for (name, change, linked_as, slug, objects) in [
+        ("the same worktree", "", Some("w1"), "acme-feat", 2),
+        ("another worktree", "", Some("w2"), "acme-feat-1", 0),
+        ("linked by hand", "", None, "feat", 0),
+        (
+            "one deletion began",
+            "UPDATE pending_cleanups SET started = 1 WHERE allocation_name = 'cache'",
+            Some("w1"),
+            "acme-feat-1",
+            1,
+        ),
+        (
+            "listed before PV recorded the worktree",
+            "UPDATE pending_cleanups SET worktree_id = NULL, project_path = NULL",
+            Some("w1"),
+            "acme-feat-1",
+            0,
+        ),
+    ] {
+        let (tempdir, _, mut database) = test_database()?;
+        let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+        let path = tempdir.path().join("worktrees/feat");
+        let feat =
+            database.link_discovered_project(worktree_input(&source, "w1", &path, Served))?;
+        database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &caches)?;
+        database.remove_discovered_project(&feat.id)?;
+        execute_batch(&mut database, change)?;
+
+        let project = match linked_as {
+            Some(id) => {
+                database.link_discovered_project(worktree_input(&source, id, &path, Served))?
+            }
+            None => {
+                let linked = database.link_project(resource_only_input(&path, None))?;
+                assert_eq!(linked.restored, None, "{name}");
+                linked.project
+            }
+        };
+        assert_eq!(project.slug, slug, "{name}");
+        assert_eq!(
+            database.resource_allocations(&project.id, "redis")?.len(),
+            objects,
+            "{name}"
+        );
+        assert_eq!(waiting_names(&database)?.len(), 2 - objects, "{name}");
+    }
     Ok(())
 }
 
@@ -2711,9 +2775,10 @@ fn only_matching_coverage_resolves_failures_and_preserves_history() -> Result<()
 
 #[test]
 fn project_failures_follow_completion_order_and_can_recur() -> Result<()> {
-    let (_tempdir, _, mut database) = test_database()?;
-    let scope = "project:project_1";
-    let project = Project("project_1".into());
+    let (tempdir, _, mut database) = test_database()?;
+    let id = link_test_project(&mut database, tempdir.path(), "acme")?.id;
+    let scope = &format!("project:{id}");
+    let project = Project(id);
     let failure = database.start_job("reconcile", scope)?;
     database.fail_job(&failure.id, "failed")?;
     reconcile(&mut database, scope, &[project.clone(), GatewayRuntime])?;
@@ -2735,10 +2800,10 @@ fn project_failures_follow_completion_order_and_can_recur() -> Result<()> {
 
 #[test]
 fn a_late_success_outside_recent_jobs_resolves_only_its_own_subject() -> Result<()> {
-    let (_tempdir, _, mut database) = test_database()?;
+    let (tempdir, _, mut database) = test_database()?;
     let slow = database.start_job("reconcile", "system")?;
     let failure = database.start_job("reconcile", "system")?;
-    let project = Project("project_1".into());
+    let project = Project(link_test_project(&mut database, tempdir.path(), "acme")?.id);
     database.finish_job(
         &failure.id,
         Err("failed"),

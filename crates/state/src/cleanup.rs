@@ -8,6 +8,10 @@ use time::{Duration, OffsetDateTime};
 /// because nobody confirms `pv unlink`, and linking the Project again takes the data back.
 pub const UNLINKED_CLEANUP_DELAY: Duration = Duration::days(7);
 
+/// How long a worktree's checkout stays missing, while Git still registers it, before PV treats the
+/// worktree as removed. It is long because the checkout may be on a drive that isn't mounted.
+pub(crate) const MISSING_CHECKOUT_PERIOD: Duration = Duration::days(7);
+
 const MINUTES_PER_HOUR: u32 = 60;
 const MINUTES_PER_DAY: u32 = 24 * MINUTES_PER_HOUR;
 
@@ -15,7 +19,7 @@ const MINUTES_PER_DAY: u32 = 24 * MINUTES_PER_HOUR;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupReason {
-    /// Git removed the worktree of a discovered Project.
+    /// Git removed the worktree of a discovered Project, or its checkout stayed missing too long.
     WorktreeRemoved,
     /// The user unlinked the Project.
     Unlinked,

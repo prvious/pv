@@ -268,6 +268,7 @@ Each row becomes a test that runs `pv link` with no terminal, the way an agent d
 - PV already records the moment it noticed a worktree was gone. An item is due when that moment plus the period has passed, worked out each time PV checks. So changing the period also applies to data already waiting.
 - Nothing is deleted while PV is not running. If the machine was asleep past the deadline, deletion happens after it wakes.
 - The data of a project you unlink goes the same way, but always after 7 days: nobody confirms `pv unlink`, and linking the project again within that time takes the data back. `never` stops this deletion too.
+- A worktree whose folder is missing for 7 days counts as removed, even if Git still registers it, unless it is locked with `git worktree lock`. PV never unlinks an ordinary project because its folder is missing.
 - There is one machine-wide value and no per-project override. An override would be extra machinery for one user; `never` plus `pv cleanup:run` covers "keep this longer".
 
 **What the window does and does not give you.** If the same worktree path is created again within the window, PV treats it as a new project with new, empty databases (Checked). The old data is still there under its old name and can be dumped by hand, but PV does not reattach it. The window is time to rescue data, not an undo.
@@ -728,7 +729,7 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 | 2.2 | #548 | merged 2026-12-12; manifest floor capped at 0.3.2, the first PV with per-artifact minimums |
 | 2.3 | #550 | merged 2026-12-12 |
 | 2.4–2.6 | — | designed; owner answers in (decisions 23 to 26); prerequisites merged; not started |
-| 2.10 | — | built, waiting for review, in two pull requests: the period and its commands, then the data of unlinked projects |
+| 2.10 | #650, #651 | built, waiting for review, in three pull requests: the period and its commands, the data of unlinked projects, then missing folders |
 | 2.11 | #547, #569 | merged; pgvector shipped through #569 (#544 closed as its duplicate); preload table kept until no rollback target reads it |
 | 2.14 (PHP part) | #581, #582 | merged 2026-12-12 with the PHP stack; Intel PHP 8.3, 8.4 and 8.5 build and pass their smoke tests; non-release build inputs pinned. A full Intel build of every resource is still to do |
 | 2.12 | #545, #549, #551 | merged 2026-12-12 |

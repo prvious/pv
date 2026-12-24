@@ -31,6 +31,7 @@ expression: "(before, after)"
                 "020:release_channel",
                 "021:cleanup_schedule",
                 "022:unlinked_projects",
+                "023:missing_worktrees",
             ],
             tables: [
                 "cleanup_delay",

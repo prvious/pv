@@ -10,14 +10,19 @@ pub fn hook_approval_folder(path: &Utf8Path) -> Utf8PathBuf {
     linked_worktree_main_folder(path).unwrap_or_else(|| path.to_owned())
 }
 
-fn linked_worktree_main_folder(path: &Utf8Path) -> Option<Utf8PathBuf> {
+/// The linked worktree checkout holding `path`, and the Git entry directory its `.git` file names.
+pub fn linked_worktree(path: &Utf8Path) -> Option<(&Utf8Path, Utf8PathBuf)> {
     let checkout = path
         .ancestors()
         .find(|ancestor| fs::path_entry_exists(&ancestor.join(".git")).unwrap_or(false))?;
-    let git_file = checkout.join(".git");
     // A main checkout's `.git` is a directory, which reads as an error here.
-    let gitdir = fs::read_to_string(&git_file).ok()?;
+    let gitdir = fs::read_to_string(&checkout.join(".git")).ok()?;
     let entry_dir = fs::normalize(&checkout.join(gitdir.trim().strip_prefix("gitdir:")?.trim()));
+    Some((checkout, entry_dir))
+}
+
+fn linked_worktree_main_folder(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    let (checkout, entry_dir) = linked_worktree(path)?;
     // Git's entry names the checkout it registered. Comparing checkout folders, not `.git` files,
     // rejects a hand-made `.git` file and a `.git` symlinked to a registered worktree's.
     let registered = fs::read_to_string(&entry_dir.join("gitdir")).ok()?;

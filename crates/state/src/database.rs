@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use self::ManagedResourceDesiredState::{Installed, Removed};
+use crate::cleanup::MISSING_CHECKOUT_PERIOD;
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
 use crate::{
     CleanupDelay, CleanupReason, PendingCleanupRecord, PvPaths, Result, StateError,
@@ -401,7 +402,20 @@ pub struct LinkDiscoveredProjectInput {
 pub struct DiscoveredWorktree {
     pub source_project_id: String,
     pub worktree_id: String,
+    /// When PV first saw the checkout missing, until it exists again.
+    pub checkout_missing_since: Option<OffsetDateTime>,
     first_reconciliation_pending: bool,
+}
+
+impl DiscoveredWorktree {
+    /// When PV treats the worktree as removed if its checkout stays missing.
+    pub fn removal_at(&self) -> Option<OffsetDateTime> {
+        missing_checkout_removal_at(self.checkout_missing_since)
+    }
+}
+
+fn missing_checkout_removal_at(missing_since: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
+    missing_since?.checked_add(MISSING_CHECKOUT_PERIOD)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -426,12 +440,14 @@ pub struct UnlinkedProject {
     pub objects: usize,
 }
 
-/// An unlinked Project whose data PV can still give back. Its slug stays reserved, so the slug
-/// identifies it.
+/// A Project that is no longer linked and whose data PV can still give back. Its slug stays
+/// reserved, so the slug identifies it.
 struct WaitingProject {
     slug: String,
     path: Utf8PathBuf,
     worktree_id: Option<String>,
+    /// The user unlinked it, rather than PV removing its worktree.
+    unlinked: bool,
 }
 
 struct WaitingObject {
@@ -665,6 +681,9 @@ pub struct ProjectEnvIssue {
     pub mode: ProjectMode,
     pub slug: String,
     pub primary_hostname: Option<String>,
+    pub path: Utf8PathBuf,
+    /// When PV treats a worktree whose checkout is missing as removed.
+    pub worktree_removal_at: Option<OffsetDateTime>,
     pub observed: Option<ProjectEnvObservedStateRecord>,
 }
 
@@ -740,7 +759,8 @@ macro_rules! select_projects {
                 projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port,
                 projects.desired_php_requested_extensions_json, projects.desired_php_loaded_extensions_json,
                 projects.desired_php_ignored_extensions_json,
-                projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL
+                projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL,
+                projects.checkout_missing_since
              FROM projects ",
             $clause
         )
@@ -1080,7 +1100,7 @@ impl Database {
             let (kind, id) = subject.database_identity();
             if !success.exists(params![kind, id, sequence.unwrap_or(0)])?
                 && !self.has_newer_healthy_observation(&job, &subject, &runtime_states)?
-                && self.hook_failure_is_linked(&subject)?
+                && self.failed_project_is_linked(&subject)?
             {
                 unresolved.push(UnresolvedJobFailure { job, subject });
             }
@@ -1088,7 +1108,12 @@ impl Database {
         Ok(unresolved)
     }
 
-    fn hook_failure_is_linked(&self, subject: &JobDiagnosticSubject) -> Result<bool> {
+    /// Whether the Project a failure is about is still linked. After it is unlinked, no later job
+    /// could resolve the failure.
+    fn failed_project_is_linked(&self, subject: &JobDiagnosticSubject) -> Result<bool> {
+        if let JobDiagnosticSubject::Project(project_id) = subject {
+            return Ok(self.project_by_id(project_id)?.is_some());
+        }
         if let JobDiagnosticSubject::Other { kind, scope } = subject
             && kind == "hooks"
         {
@@ -1162,7 +1187,9 @@ impl Database {
         } else {
             let id = generate_project_id(&transaction)?;
             let base = project_slug_base(&input.path)?;
-            let waiting = waiting_projects(&transaction)?;
+            let mut waiting = waiting_projects(&transaction)?;
+            // Only discovery can tell that a folder is a removed worktree's.
+            waiting.retain(|previous| previous.unlinked);
             let previous = waiting
                 .iter()
                 .find(|previous| previous.path == input.path)
@@ -1240,7 +1267,8 @@ impl Database {
     /// Links a Git worktree of a source Project as its own Project. The slug is
     /// `<source-slug>-<worktree-name>` with the first numeric suffix that leaves both the slug and
     /// `<slug>.test` free, and a served Project's hostname is that `<slug>.test`. A worktree whose
-    /// Project was unlinked with its source takes back its slug and data instead.
+    /// Project was unlinked with its source, or removed while its checkout was missing, takes back
+    /// its slug and data instead.
     pub fn link_discovered_project(
         &mut self,
         input: LinkDiscoveredProjectInput,
@@ -1253,7 +1281,8 @@ impl Database {
         let project_id = generate_project_id(&transaction)?;
         let base = discovered_project_slug_base(&source, &input.worktree_name);
         let waiting = waiting_projects(&transaction)?;
-        // Git can register another worktree at a removed one's path, but never with its ID.
+        // Git can register another worktree at a removed one's path, but never with its ID: Git
+        // deletes the ID with the entry.
         let previous = waiting.iter().find(|previous| match &previous.worktree_id {
             Some(worktree_id) => *worktree_id == input.worktree_id,
             None => previous.path == input.path,
@@ -1306,6 +1335,20 @@ impl Database {
             ],
         )?;
         require_project_match(project_id, moved != 0)
+    }
+
+    /// Records when a discovered worktree's checkout went missing, or `None` once it exists again.
+    pub fn record_checkout_missing_since(
+        &mut self,
+        project_id: &str,
+        since: Option<OffsetDateTime>,
+    ) -> Result<()> {
+        let recorded = self.connection.execute(
+            "UPDATE projects SET checkout_missing_since = ?1
+            WHERE id = ?2 AND source_project_id IS NOT NULL",
+            params![since.map(format_timestamp).transpose()?, project_id],
+        )?;
+        require_project_match(project_id, recorded != 0)
     }
 
     pub fn discovered_projects(&self, source_project_id: &str) -> Result<Vec<ProjectRecord>> {
@@ -2338,7 +2381,8 @@ impl Database {
     pub fn project_env_issues(&self) -> Result<Vec<ProjectEnvIssue>> {
         let mut statement = self.connection.prepare(
             "SELECT env.subject_id, env.status, env.message, env.observed_at,
-                    projects.serves_http, projects.project_slug, projects.primary_hostname
+                    projects.serves_http, projects.project_slug, projects.primary_hostname,
+                    projects.path, projects.checkout_missing_since
              FROM projects LEFT JOIN observed_states AS env
                 ON env.subject_kind = ?1 AND env.subject_id = projects.id
              WHERE env.status IS NULL OR env.status != ?2
@@ -2358,6 +2402,8 @@ impl Database {
                 mode: ProjectMode::from_database(row.get(4)?)?,
                 slug: row.get(5)?,
                 primary_hostname: public_project_hostname(row.get(6)?),
+                path: Utf8PathBuf::from(row.get::<_, String>(7)?),
+                worktree_removal_at: missing_checkout_removal_at(missing_since_from_row(row, 8)?),
                 observed,
             });
         }
@@ -3556,15 +3602,15 @@ fn queue_cleanups(
     )?)
 }
 
-/// Unlinked Projects with data PV can still give back, the last unlinked first. PV never gives back
-/// an object once its deletion began, nor the data of a worktree Git removed.
+/// Projects with data PV can still give back, the last one first. PV never gives back an object once
+/// its deletion began, nor a removed worktree's data listed before PV recorded worktree IDs.
 fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
     connection
         .prepare(
-            "SELECT project_slug, project_path, worktree_id
+            "SELECT project_slug, project_path, worktree_id, reason = ?1
             FROM pending_cleanups
-            WHERE reason = ?1 AND started = 0
-            GROUP BY project_slug
+            WHERE (reason = ?1 OR worktree_id IS NOT NULL) AND started = 0
+            GROUP BY project_slug, worktree_id
             ORDER BY MAX(created_at) DESC, MAX(rowid) DESC",
         )?
         .query_and_then([CleanupReason::Unlinked.as_str()], |row| {
@@ -3572,6 +3618,7 @@ fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
                 slug: row.get(0)?,
                 path: Utf8PathBuf::from(row.get::<_, String>(1)?),
                 worktree_id: row.get(2)?,
+                unlinked: row.get(3)?,
             })
         })?
         .collect()
@@ -3593,8 +3640,8 @@ fn moved_waiting_project<'a>(
     (same_name.next().is_none() && !exists).then_some(previous)
 }
 
-/// Takes what an unlinked Project left off the cleanup list, and picks the new Project's slug: the
-/// unlinked Project's own, or else the first free one from `base`.
+/// Takes what a previous Project left off the cleanup list, and picks the new Project's slug: the
+/// previous Project's own, or else the first free one from `base`.
 fn take_back(
     transaction: &Transaction<'_>,
     previous: Option<&WaitingProject>,
@@ -3608,20 +3655,17 @@ fn take_back(
     let objects = transaction
         .prepare(
             "DELETE FROM pending_cleanups
-            WHERE project_slug = ?1 AND reason = ?2 AND started = 0
+            WHERE project_slug = ?1 AND worktree_id IS ?2 AND started = 0
             RETURNING resource_name, track, generated_name, allocation_name",
         )?
-        .query_and_then(
-            params![previous.slug, CleanupReason::Unlinked.as_str()],
-            |row| {
-                Ok(WaitingObject {
-                    resource_name: row.get(0)?,
-                    track: row.get(1)?,
-                    generated_name: row.get(2)?,
-                    allocation_name: row.get(3)?,
-                })
-            },
-        )?
+        .query_and_then(params![previous.slug, previous.worktree_id], |row| {
+            Ok(WaitingObject {
+                resource_name: row.get(0)?,
+                track: row.get(1)?,
+                generated_name: row.get(2)?,
+                allocation_name: row.get(3)?,
+            })
+        })?
         .collect::<Result<_>>()?;
     // An object whose deletion began still holds the slug and its generated name, so the Project
     // gets the next slug instead of waiting for that name.
@@ -4176,12 +4220,20 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord> {
                 source_project_id,
                 worktree_id: row.get(15)?,
                 first_reconciliation_pending: row.get(16)?,
+                checkout_missing_since: missing_since_from_row(row, 17)?,
             }),
             None => None,
         },
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
     })
+}
+
+fn missing_since_from_row(row: &Row<'_>, column: usize) -> Result<Option<OffsetDateTime>> {
+    Ok(row
+        .get::<_, Option<String>>(column)?
+        .map(|since| parse_timestamp(&since))
+        .transpose()?)
 }
 
 fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result<()> {
