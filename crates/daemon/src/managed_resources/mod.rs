@@ -744,8 +744,6 @@ pub(crate) async fn clean_up_removed_allocations(
         return Ok(());
     }
 
-    // Objects that failed before go last, so they can't use up every job.
-    due.sort_by_key(|cleanup| cleanup.last_error.is_some());
     due.truncate(CLEANUPS_PER_JOB);
     let mut cleanups_by_track = BTreeMap::<ResourceTrack, Vec<PendingCleanupRecord>>::new();
     for cleanup in due {
@@ -789,11 +787,8 @@ async fn clean_up_track(
         .expect("only resources without a runtime adapter skip preparation");
 
     for cleanup in cleanups {
-        // Starting the track and earlier deletions take time. Meanwhile the user may have linked the
-        // Project again or turned automatic deletion off.
-        if !cleanup_is_due(cleanup, database.cleanup_delay()?)
-            || !database.begin_cleanup(cleanup)?
-        {
+        // Starting the track and earlier deletions take time, so check again.
+        if !database.begin_cleanup(cleanup, clock::system_time().into())? {
             continue;
         }
         // Read for each cleanup: the previous one may have just given up its name.

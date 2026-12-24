@@ -8,7 +8,7 @@ use crate::support::resource_cli::{REPORT_TRACKS, seed_installed_tracks};
 use crate::support::{diagnostic_settings, seed_worktree_discovery};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_fake::write_fixture;
-use state::testing::{project_input, worktree_input};
+use state::testing::{execute_batch, project_input, worktree_input};
 use state::{
     Database, JobDiagnosticSubject, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
     ProjectMode, PvPaths, RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryStatus,
@@ -32,6 +32,22 @@ fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
         "status_reports_disabled_daemon_without_setup_on_a_terminal",
         terminal_output.stdout
     );
+
+    Ok(())
+}
+
+/// As after an update while the daemon is disabled.
+#[test]
+fn status_reads_a_database_the_daemon_has_yet_to_migrate() -> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = diagnostic_home()?;
+    let mut database = Database::open(&paths)?;
+    let current = environment.run_read_only(&["status"])?;
+
+    execute_batch(
+        &mut database,
+        "DROP TABLE cleanup_delay; DELETE FROM pv_migrations WHERE version >= 21;",
+    )?;
+    assert_eq!(environment.run_read_only(&["status"])?, current);
 
     Ok(())
 }

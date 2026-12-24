@@ -66,7 +66,10 @@ impl StatusSnapshot {
             database.map_or(Ok(Default::default()), runtime_statuses)?;
         let projects = database.map_or(Ok(Vec::new()), project_statuses)?;
         let worktree_discovery = WorktreeDiscoveryDiagnostic::read(database)?;
-        let pending_cleanups = database.map_or(Ok(Vec::new()), cleanup_statuses)?;
+        // A database the daemon has yet to migrate has no cleanup schedule.
+        let pending_cleanups = Database::open_current_read_only(&paths)?
+            .as_ref()
+            .map_or(Ok(Vec::new()), cleanup_statuses)?;
         let recent_errors = database
             .map_or(Ok(Vec::new()), Database::unresolved_job_failures)?
             .into_iter()

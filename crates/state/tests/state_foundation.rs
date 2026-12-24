@@ -34,7 +34,8 @@ use state::{
     MonitorReservation, PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
     ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationRecord, ResourceTrack, RestoredData, RuntimeLifecycleLock, RuntimeSubject,
-    StateError, UnlinkedProject, UpdateLock, app_release, php_runtime_input,
+    StateError, UNLINKED_CLEANUP_DELAY, UnlinkedProject, UpdateLock, app_release,
+    php_runtime_input,
 };
 use time::Duration;
 
@@ -1649,7 +1650,7 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
     database.replace_project_resource_allocations(&other.id, "mysql", "9.0", &app_db)?;
     connection.execute_batch("INSERT INTO pending_cleanups SELECT * FROM saved;")?;
     database.forget_reclaimed_cleanups()?;
-    assert_eq!(database.pending_cleanups()?, after_progress[..1]);
+    assert_eq!(database.pending_cleanups()?, after_progress[1..]);
 
     Ok(())
 }
@@ -1751,7 +1752,7 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
 }
 
 #[test]
-fn a_cleanup_is_claimed_only_while_it_is_the_entry_that_was_read() -> Result<()> {
+fn a_cleanup_is_claimed_only_while_it_is_still_due() -> Result<()> {
     let (tempdir, paths, mut database) = test_database()?;
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     let path = tempdir.path().join("worktrees/feat");
@@ -1763,17 +1764,23 @@ fn a_cleanup_is_claimed_only_while_it_is_the_entry_that_was_read() -> Result<()>
         .pending_cleanups()?
         .try_into()
         .expect("one cleanup");
-    assert!(database.begin_cleanup(&read)?);
+    let due = read.queued_at + Duration::hours(12);
+    assert!(database.begin_cleanup(&read, due)?);
     // A failed deletion is claimed again by the next attempt.
-    assert!(database.begin_cleanup(&read)?);
+    assert!(database.begin_cleanup(&read, due)?);
 
+    // What was read is still due by the period it was read with.
+    database.record_cleanup_delay(CleanupDelay::Never)?;
+    assert!(!database.begin_cleanup(&read, due)?);
+    database.record_cleanup_delay(CleanupDelay::default())?;
+    // Queued again since it was read.
     Connection::open(paths.db())?.execute(
         "UPDATE pending_cleanups SET created_at = '2099-01-01T00:00:00Z'",
         [],
     )?;
-    assert!(!database.begin_cleanup(&read)?);
+    assert!(!database.begin_cleanup(&read, due)?);
     database.complete_cleanup(&read)?;
-    assert!(!database.begin_cleanup(&read)?);
+    assert!(!database.begin_cleanup(&read, due)?);
     Ok(())
 }
 
@@ -1944,8 +1951,16 @@ fn linking_an_unlinked_project_again_takes_back_its_slug_and_data() -> Result<()
         owned(&database, "mysql")?,
         allocation("8.0", "app", "acme_1_app", Desired)
     );
-    assert_eq!(database.link_project(input)?.restored, None);
+    assert_eq!(database.link_project(input.clone())?.restored, None);
     assert_eq!(database.unlink_project(&id)?[0].objects, 3);
+
+    // The object left on a previous track comes back even when the current one is deleted already.
+    let waiting = database.pending_cleanups()?;
+    let current = waiting.iter().find(|cleanup| cleanup.track == "8.0");
+    database.complete_cleanup(current.expect("the database on 8.0 waits"))?;
+    let relinked = database.link_project(input)?.project;
+    database.replace_project_resource_allocations(&relinked.id, "mysql", "8.4", &app)?;
+    assert_eq!(database.unlink_project(&relinked.id)?[0].objects, 2);
     Ok(())
 }
 
@@ -1959,7 +1974,8 @@ fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
     database.replace_project_resource_allocations(&project.id, "redis", "8.8", &caches)?;
     database.unlink_project(&project.id)?;
     let begun = database.pending_cleanups()?[0].clone();
-    assert!(database.begin_cleanup(&begun)?);
+    let due = begun.queued_at + UNLINKED_CLEANUP_DELAY;
+    assert!(database.begin_cleanup(&begun, due)?);
     // An object that only waits for its deletion still comes back.
     database.request_cleanups(&database.pending_cleanups()?)?;
 
@@ -1972,7 +1988,7 @@ fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
     // Once everything is deleted there is nothing to take back.
     database.unlink_project(&relinked.project.id)?;
     for cleanup in database.pending_cleanups()? {
-        assert!(database.begin_cleanup(&cleanup)?);
+        assert!(database.begin_cleanup(&cleanup, cleanup.queued_at + UNLINKED_CLEANUP_DELAY)?);
         database.complete_cleanup(&cleanup)?;
     }
     let fresh = database.link_project(input)?;
@@ -2085,21 +2101,33 @@ fn worktree_projects_take_back_their_data_after_their_source_is_linked_again() -
     );
 
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;
-    let mut discover = |id: &str, folder: &str| -> Result<(String, Vec<String>)> {
-        let input = worktree_input(&source, id, &worktrees.join(folder), Served);
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
+    let mut discover = |source, id, folder: &str| -> Result<(String, Vec<String>)> {
+        let input = worktree_input(source, id, &worktrees.join(folder), Served);
         let project = database.link_discovered_project(input)?;
         let owned = database.resource_allocations(&project.id, "redis")?;
         let names = owned.into_iter().map(|owned| owned.generated_name);
         Ok((project.slug, names.collect()))
     };
+    // A Project in another folder of the repository shares the worktree, but not its data.
+    assert_eq!(
+        discover(&other, "w1", "feat/other")?,
+        ("other-other".into(), vec![])
+    );
     // Git's registration identifies a worktree, even one that moved while it was unlinked.
     assert_eq!(
-        discover("w1", "moved")?,
+        discover(&source, "w1", "moved")?,
         ("acme-feat".into(), vec!["acme-feat.cache.".into()])
     );
     // Another worktree at the same path gets nothing, whatever the reason the data waits.
-    assert_eq!(discover("w4", "fix")?, ("acme-fix-1".into(), vec![]));
-    assert_eq!(discover("w5", "gone")?, ("acme-gone-1".into(), vec![]));
+    assert_eq!(
+        discover(&source, "w4", "fix")?,
+        ("acme-fix-1".into(), vec![])
+    );
+    assert_eq!(
+        discover(&source, "w5", "gone")?,
+        ("acme-gone-1".into(), vec![])
+    );
     assert_eq!(
         waiting_names(&database)?,
         ["acme-fix.cache.", "acme-gone.cache."]

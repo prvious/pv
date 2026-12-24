@@ -432,7 +432,8 @@ pub struct UnlinkedProject {
 struct WaitingProject {
     slug: String,
     path: Utf8PathBuf,
-    worktree_id: Option<String>,
+    /// The Git worktree and source slug of a discovered Project.
+    worktree: Option<(String, String)>,
     /// The user unlinked it, rather than PV removing its worktree.
     unlinked: bool,
 }
@@ -765,6 +766,18 @@ macro_rules! select_allocations {
             "SELECT id, project_id, resource_name, track, allocation_name, generated_name,
                     env_json, status, created_at, updated_at
              FROM resource_allocations WHERE project_id = ?1 AND resource_name = ?2 ",
+            $clause
+        )
+    };
+}
+
+// Keep the projection paired with pending_cleanup_from_row.
+macro_rules! select_pending_cleanups {
+    ($clause:literal) => {
+        concat!(
+            "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
+                requested, last_error
+            FROM pending_cleanups ",
             $clause
         )
     };
@@ -1273,8 +1286,10 @@ impl Database {
         let waiting = waiting_projects(&transaction)?;
         // Git can register another worktree at a removed one's path, but never with its ID: Git
         // deletes the ID with the entry.
-        let previous = waiting.iter().find(|previous| match &previous.worktree_id {
-            Some(worktree_id) => *worktree_id == input.worktree_id,
+        let previous = waiting.iter().find(|previous| match &previous.worktree {
+            Some((worktree_id, source_slug)) => {
+                *worktree_id == input.worktree_id && *source_slug == source.slug
+            }
             None => previous.path == input.path,
         });
         let (project_slug, objects) = take_back(&transaction, previous, &base, true)?;
@@ -1298,6 +1313,23 @@ impl Database {
         transaction.commit()?;
 
         Ok(project)
+    }
+
+    /// Starts the waiting time of a worktree's data over, so it isn't deleted right before the
+    /// worktree is linked again and takes it back.
+    pub fn restart_cleanup_period(
+        &mut self,
+        source_project_id: &str,
+        worktree_id: &str,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE pending_cleanups SET created_at = ?1
+            WHERE worktree_id = ?2
+                AND source_slug = (SELECT project_slug FROM projects WHERE id = ?3)",
+            [timestamp()?.as_str(), worktree_id, source_project_id],
+        )?;
+
+        Ok(())
     }
 
     /// Follows `git worktree move`: the discovered Project keeps its ID, slug, hostname, and
@@ -1417,47 +1449,19 @@ impl Database {
         Ok(())
     }
 
-    /// Allocation objects no linked Project owns that PV still has to delete, due or not.
+    /// Allocation objects no linked Project owns that PV still has to delete, due or not. The latest
+    /// failure is last, so objects PV can't delete don't use up every job.
     pub fn pending_cleanups(&self) -> Result<Vec<PendingCleanupRecord>> {
         self.query_all(
-            "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
-                requested, last_error
-            FROM pending_cleanups
-            ORDER BY resource_name, track, generated_name",
-            |row| {
-                Ok(PendingCleanupRecord {
-                    resource_name: row.get(0)?,
-                    track: row.get(1)?,
-                    generated_name: row.get(2)?,
-                    project_slug: row.get(3)?,
-                    // The table allows only the two reasons.
-                    reason: if row.get::<_, String>(4)? == CleanupReason::Unlinked.as_str() {
-                        CleanupReason::Unlinked
-                    } else {
-                        CleanupReason::WorktreeRemoved
-                    },
-                    queued_at: parse_timestamp(&row.get::<_, String>(5)?)?,
-                    requested: row.get(6)?,
-                    last_error: row.get(7)?,
-                })
-            },
+            select_pending_cleanups!(
+                "ORDER BY last_failed_at, resource_name, track, generated_name"
+            ),
+            pending_cleanup_from_row,
         )
     }
 
     pub fn cleanup_delay(&self) -> Result<CleanupDelay> {
-        let minutes: Option<Option<u32>> = self
-            .connection
-            .query_row(
-                "SELECT minutes FROM cleanup_delay WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(match minutes {
-            None => CleanupDelay::default(),
-            Some(None) => CleanupDelay::Never,
-            Some(Some(minutes)) => CleanupDelay::Minutes(minutes),
-        })
+        cleanup_delay_in_connection(&self.connection)
     }
 
     pub fn record_cleanup_delay(&mut self, delay: CleanupDelay) -> Result<()> {
@@ -1483,7 +1487,7 @@ impl Database {
             requested += transaction
                 .prepare_cached(
                     "UPDATE pending_cleanups
-                    SET requested = 1, last_error = NULL
+                    SET requested = 1, last_error = NULL, last_failed_at = NULL
                     WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3
                         AND created_at = ?4",
                 )?
@@ -1499,21 +1503,38 @@ impl Database {
     }
 
     /// Claims a listed object right before PV deletes it. From then on nothing may hand the object
-    /// back to a Project, even if the deletion fails partway. Returns false when the entry is gone
-    /// or was queued again since it was read, and then PV must not delete the object.
-    pub fn begin_cleanup(&mut self, cleanup: &PendingCleanupRecord) -> Result<bool> {
-        let claimed = self.connection.execute(
-            "UPDATE pending_cleanups
-            SET started = 1
-            WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3 AND created_at = ?4",
-            params![
-                cleanup.resource_name,
-                cleanup.track,
-                cleanup.generated_name,
-                format_timestamp(cleanup.queued_at)?,
-            ],
-        )?;
-        Ok(claimed != 0)
+    /// back to a Project, even if the deletion fails partway. Returns false, and then PV must not
+    /// delete the object, when the entry is gone or no longer due: the user may have linked the
+    /// Project again or turned automatic deletion off since the entry was read.
+    pub fn begin_cleanup(
+        &mut self,
+        cleanup: &PendingCleanupRecord,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let key = [
+            &cleanup.resource_name,
+            &cleanup.track,
+            &cleanup.generated_name,
+        ];
+        let transaction = self.begin_write()?;
+        let delay = cleanup_delay_in_connection(&transaction)?;
+        let due = transaction
+            .prepare_cached(select_pending_cleanups!(
+                "WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3"
+            ))?
+            .query_and_then(key, pending_cleanup_from_row)?
+            .next()
+            .transpose()?
+            .is_some_and(|current| current.is_due(delay, now));
+        if due {
+            transaction.execute(
+                "UPDATE pending_cleanups SET started = 1
+                WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3",
+                key,
+            )?;
+            transaction.commit()?;
+        }
+        Ok(due)
     }
 
     /// Forgets cleanups whose names a linked Project owns again, on its current track or as a
@@ -1576,13 +1597,14 @@ impl Database {
     ) -> Result<()> {
         self.connection.execute(
             "UPDATE pending_cleanups
-            SET last_error = ?4
+            SET last_error = ?4, last_failed_at = ?5
             WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3",
             params![
                 cleanup.resource_name,
                 cleanup.track,
                 cleanup.generated_name,
-                error
+                error,
+                timestamp()?,
             ],
         )?;
 
@@ -2072,8 +2094,20 @@ impl Database {
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
-        let check_name =
-            |name: &str| ensure_name_available(&transaction, resource_name, track, name);
+        // A name this Project left on the track earlier reconnects to its own object there. Any
+        // other owner of the name, active or retired, is a collision: two Project slugs and
+        // allocation names can generate the same name.
+        let claim_name = |name: &str| {
+            transaction.execute(
+                "DELETE FROM retired_resource_allocations
+                WHERE project_id = ?1
+                AND resource_name = ?2
+                AND track = ?3
+                AND generated_name = ?4",
+                params![project_id, resource_name, track, name],
+            )?;
+            ensure_name_available(&transaction, resource_name, track, name)
+        };
         let existing = project_allocations(&transaction, project_id, resource_name)?;
         let mut remaining = existing
             .iter()
@@ -2083,18 +2117,7 @@ impl Database {
         for &(name, generated) in allocations {
             if let Some(existing) = remaining.remove(name) {
                 if existing.track != track {
-                    // Moving back to a track reconnects to this Project's own object there. Any
-                    // other owner of the name on the new track, active or retired, is a collision:
-                    // two Project slugs and allocation names can generate the same name.
-                    transaction.execute(
-                        "DELETE FROM retired_resource_allocations
-                        WHERE project_id = ?1
-                        AND resource_name = ?2
-                        AND track = ?3
-                        AND generated_name = ?4",
-                        params![project_id, resource_name, track, existing.generated_name],
-                    )?;
-                    check_name(&existing.generated_name)?;
+                    claim_name(&existing.generated_name)?;
                     // The object on the previous track stays in place, so keep a record of it
                     // for cleanup.
                     transaction.execute(
@@ -2125,7 +2148,7 @@ impl Database {
                     params![track, status.as_str(), updated_at, existing.id],
                 )?;
             } else {
-                check_name(generated)?;
+                claim_name(generated)?;
 
                 let id = next_resource_allocation_id(&transaction)?;
                 transaction.execute(
@@ -3161,6 +3184,39 @@ fn discovered_projects_in_connection(
         .collect()
 }
 
+fn cleanup_delay_in_connection(connection: &Connection) -> Result<CleanupDelay> {
+    let minutes: Option<Option<u32>> = connection
+        .query_row(
+            "SELECT minutes FROM cleanup_delay WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match minutes {
+        None => CleanupDelay::default(),
+        Some(None) => CleanupDelay::Never,
+        Some(Some(minutes)) => CleanupDelay::Minutes(minutes),
+    })
+}
+
+fn pending_cleanup_from_row(row: &Row<'_>) -> Result<PendingCleanupRecord> {
+    Ok(PendingCleanupRecord {
+        resource_name: row.get(0)?,
+        track: row.get(1)?,
+        generated_name: row.get(2)?,
+        project_slug: row.get(3)?,
+        // The table allows only the two reasons.
+        reason: if row.get::<_, String>(4)? == CleanupReason::Unlinked.as_str() {
+            CleanupReason::Unlinked
+        } else {
+            CleanupReason::WorktreeRemoved
+        },
+        queued_at: parse_timestamp(&row.get::<_, String>(5)?)?,
+        requested: row.get(6)?,
+        last_error: row.get(7)?,
+    })
+}
+
 fn project_by_id_in_connection(
     connection: &Connection,
     project_id: &str,
@@ -3571,14 +3627,17 @@ fn queue_cleanups(
             project_slug,
             project_path,
             worktree_id,
+            source_slug,
             reason,
             created_at
         )
-        SELECT resource_name, track, generated_name, allocation_name, ?2, ?3, ?4, ?5, ?6
+        SELECT resource_name, track, generated_name, allocation_name, ?2, ?3, ?4,
+            (SELECT project_slug FROM projects WHERE id = ?5), ?6, ?7
         FROM resource_allocations
         WHERE project_id = ?1
         UNION ALL
-        SELECT resource_name, track, generated_name, NULL, ?2, ?3, ?4, ?5, ?6
+        SELECT resource_name, track, generated_name, NULL, ?2, ?3, ?4,
+            (SELECT project_slug FROM projects WHERE id = ?5), ?6, ?7
         FROM retired_resource_allocations
         WHERE project_id = ?1",
         params![
@@ -3586,6 +3645,7 @@ fn queue_cleanups(
             project.slug,
             project.path.as_str(),
             worktree.map(|worktree| worktree.worktree_id.as_str()),
+            worktree.map(|worktree| worktree.source_project_id.as_str()),
             reason.as_str(),
             timestamp()?,
         ],
@@ -3597,7 +3657,7 @@ fn queue_cleanups(
 fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
     connection
         .prepare(
-            "SELECT project_slug, project_path, worktree_id, reason = ?1
+            "SELECT project_slug, project_path, worktree_id, source_slug, reason = ?1
             FROM pending_cleanups
             WHERE (reason = ?1 OR worktree_id IS NOT NULL) AND started = 0
             GROUP BY project_slug, worktree_id
@@ -3607,8 +3667,8 @@ fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
             Ok(WaitingProject {
                 slug: row.get(0)?,
                 path: Utf8PathBuf::from(row.get::<_, String>(1)?),
-                worktree_id: row.get(2)?,
-                unlinked: row.get(3)?,
+                worktree: row.get::<_, Option<_>>(2)?.zip(row.get(3)?),
+                unlinked: row.get(4)?,
             })
         })?
         .collect()
@@ -3642,13 +3702,17 @@ fn take_back(
         let slug = generate_project_slug(transaction, base, hostname_free)?;
         return Ok((slug, Vec::new()));
     };
+    let worktree_id = previous
+        .worktree
+        .as_ref()
+        .map(|(worktree_id, _)| worktree_id);
     let objects = transaction
         .prepare(
             "DELETE FROM pending_cleanups
             WHERE project_slug = ?1 AND worktree_id IS ?2 AND started = 0
             RETURNING resource_name, track, generated_name, allocation_name",
         )?
-        .query_and_then(params![previous.slug, previous.worktree_id], |row| {
+        .query_and_then(params![previous.slug, worktree_id], |row| {
             Ok(WaitingObject {
                 resource_name: row.get(0)?,
                 track: row.get(1)?,
