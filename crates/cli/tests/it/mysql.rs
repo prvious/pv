@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+use std::process::Command;
+
 use crate::support::daemon_fixture;
 use crate::support::resource_cli::{
     ClosedStderr, cli_artifact, prepare_existing_release, resource_environment, resource_records,
@@ -150,6 +153,25 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
     )?;
     let environment = TestEnvironment::new(paths.home(), &record.path);
     let mut outputs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        // Finder's Locked flag must not survive on PV's private snapshot.
+        let dump = project.join("locked.sql");
+        fs_err::write(&dump, "USE app; LOCK TABLES t WRITE;")?;
+        let command = ["mysql:import", "locked.sql", "--yes"];
+        let original = run_pv(&command, &environment)?;
+        let flags = |value: &str| {
+            Command::new("/usr/bin/chflags")
+                .arg(value)
+                .arg(&dump)
+                .status()
+        };
+        assert!(flags("uchg")?.success());
+        let locked = run_pv(&command, &environment);
+        assert!(flags("nouchg")?.success());
+        assert_eq!(locked?, original);
+        assert!(!paths.run().join(MYSQL_IMPORT_DIR).exists());
+    }
     for (case, dump, options) in [
         (
             "SQL only a newer server would run",

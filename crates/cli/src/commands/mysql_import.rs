@@ -112,6 +112,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         let _entered = runtime.enter();
         for kind in [
             SignalKind::interrupt(),
+            SignalKind::quit(),
             SignalKind::terminate(),
             SignalKind::hangup(),
         ] {
@@ -651,7 +652,8 @@ async fn connect(options: &MySqlConnectOptions) -> Result<MySqlConnection, Execu
         })
 }
 
-/// Bound one admin step, including time spent waiting for database locks.
+/// Run an admin step until it finishes, the user cancels or the limit passes.
+/// The limit includes time spent waiting for database locks.
 async fn bounded<T>(
     cancel: &watch::Receiver<bool>,
     step: impl Future<Output = ExecuteResult<T>>,
