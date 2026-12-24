@@ -6,6 +6,7 @@ ALTER TABLE pending_cleanups ADD COLUMN reason TEXT NOT NULL DEFAULT 'worktree_r
 ALTER TABLE pending_cleanups ADD COLUMN requested INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE pending_cleanups ADD COLUMN started INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE pending_cleanups ADD COLUMN last_failed_at TEXT;
+UPDATE pending_cleanups SET last_failed_at = created_at WHERE last_error IS NOT NULL;
 
 -- No row means the default period, and NULL minutes means never.
 CREATE TABLE cleanup_delay (
