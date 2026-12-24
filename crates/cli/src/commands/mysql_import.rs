@@ -332,6 +332,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         ))?;
     }
     context.out.line("Pause application writes and migrations until the import finishes. PV cannot block other MySQL connections.")?;
+    let prompt_interrupt = runtime.spawn(platform::interrupt_prompt_on_cancel(cancel.clone()));
     check_cancelled(&cancel)?;
     if !args.yes && !prompt::confirm(context, "Import the planned databases?", false)? {
         context.out.line("Import cancelled. No dump SQL was run.")?;
@@ -352,6 +353,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         context.out.line("Import cancelled. No dump SQL was run.")?;
         return Ok(());
     }
+    prompt_interrupt.abort();
     check_cancelled(&cancel)?;
     let accepted_nonempty = (!args.force).then_some(nonempty.as_slice());
     let (account, mut admin) = runtime.block_on(bounded(

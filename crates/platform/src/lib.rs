@@ -63,7 +63,7 @@ pub use process::{
     BootSessionId, ProcessEvents, ProcessExitWatch, ProcessIdentity, ProcessStartIdentity,
     current_boot_session_id, current_boot_time_secs, exec_replace, exec_replace_with_env,
     ignores_hangup, inspect_process_identity, inspect_process_start_identity,
-    process_group_has_live_members, process_is_zombie,
+    interrupt_prompt_on_cancel, process_group_has_live_members, process_is_zombie,
 };
 #[cfg(target_os = "macos")]
 pub use resolver::inspect_resolver_file;
