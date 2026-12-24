@@ -1358,13 +1358,12 @@ fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> 
     let track = TrackName::new("7.2")?;
 
     commands.install(&adapter, TrackSelector::Latest, &client)?;
+    // Projects started using the track before the daemon got to an accepted uninstall.
+    let unforced = ManagedResourceUninstallOptions::default;
+    commands.uninstall(&resource_name, &track, unforced())?;
     set_usage_count(&paths, "redis", "7.2", 2)?;
 
-    let rejected = commands.uninstall(
-        &resource_name,
-        &track,
-        ManagedResourceUninstallOptions::default(),
-    );
+    let rejected = commands.uninstall(&resource_name, &track, unforced());
     commands.uninstall(
         &resource_name,
         &track,
