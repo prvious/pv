@@ -979,6 +979,11 @@ fn hook_approvals_use_the_folder_in_the_main_checkout() -> Result<()> {
         hook_approval_folder(&worktree_web),
         fs::canonicalize(&fixture.repo)?.join("apps/web")
     );
+    // Approvals match the folder's text, so a trailing slash would make it another folder.
+    assert_eq!(
+        hook_approval_folder(&fixture.root.join("elsewhere/feat")).as_str(),
+        fs::canonicalize(&fixture.repo)?.as_str()
+    );
     // A hand-made `.git` file that Git's entry doesn't point back at keeps its own folder.
     let impostor = fixture.root.join("impostor");
     fs::write_sensitive_file(&impostor.join(".git"), &format!("gitdir: {entry}\n"))?;
