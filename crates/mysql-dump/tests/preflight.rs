@@ -145,6 +145,26 @@ fn refuse_unfinished_transactions_and_table_locks() {
             false,
         ),
         (
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET completion_type=2; START TRANSACTION; INSERT INTO t VALUES (1); COMMIT AND NO CHAIN; INSERT INTO t VALUES (2);",
+            false,
+        ),
+        (
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET completion_type=1; START TRANSACTION; INSERT INTO t VALUES (1); COMMIT AND NO CHAIN; INSERT INTO t VALUES (2);",
+            true,
+        ),
+        (
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET completion_type=1; START TRANSACTION; INSERT INTO t VALUES (1); ROLLBACK NO RELEASE; INSERT INTO t VALUES (2);",
+            false,
+        ),
+        (
+            "CREATE PROCEDURE read_mode() SELECT @OLD_SQL_MODE; SET @old_sql_mode=@@sql_mode; INSERT INTO t VALUES (1); SET sql_mode=@old_sql_mode;",
+            true,
+        ),
+        (
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW CALL change_setting(@old_auto); SET @old_auto=1; INSERT INTO t VALUES (1); SET autocommit=@old_auto;",
+            false,
+        ),
+        (
             "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SET @other=0; SET @old_auto=@@autocommit, autocommit=0; INSERT INTO t VALUES (1); SET autocommit=@old_auto;",
             true,
         ),
@@ -406,6 +426,14 @@ fn refuse_unfinished_transactions_and_table_locks() {
         ),
         (
             "START TRANSACTION; COMMIT AND CHAIN; INSERT INTO t VALUES (1); COMMIT;",
+            true,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); COMMIT RELEASE; INSERT INTO t VALUES (2);",
+            false,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); ROLLBACK RELEASE; -- done\n",
             true,
         ),
     ] {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use squonk::ast::{
@@ -50,6 +50,7 @@ pub struct SessionState {
     saved: BTreeMap<String, Save>,
     last_write: Option<u64>,
     pub(crate) read_after_write: BTreeMap<SessionInput, u64>,
+    pub(crate) release: Option<u64>,
     manual_commit: bool,
     transaction_start: Option<u64>,
     tables_locked: bool,
@@ -67,33 +68,74 @@ struct Save {
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum SessionInput {
     User(String),
-    CompletionType,
+    Chain,
+    Release,
 }
 
-pub(crate) fn stored_session_inputs<'a>(
-    source: &'a str,
-    tokens: &'a [Token],
-) -> impl Iterator<Item = SessionInput> + 'a {
+/// Identify writes in imported definitions and in the bodies MySQL returns
+/// for existing objects. A plain read of an exporter variable is harmless.
+pub(crate) fn stored_session_changes(source: &str, tokens: &[Token]) -> BTreeSet<SessionInput> {
     let text = |token: &Token| &source[token.span.start() as usize..token.span.end() as usize];
-    tokens.iter().enumerate().filter_map(move |(index, token)| {
-        let raw = text(token);
-        let next = || tokens.get(index + 1).map(text);
-        // Count references too: an OUT argument can assign a user variable
-        // without an adjacent '='. A quoted name follows a separate '@'.
-        if let Some(user) = raw.strip_prefix('@').filter(|name| !name.starts_with('@')) {
-            let name = if user.is_empty() {
-                unquote(next()?)
-            } else {
-                user
-            };
-            return Some(SessionInput::User(name.to_ascii_lowercase()));
+    let mut changes = BTreeSet::new();
+    for statement in
+        tokens.split(|token| token.kind == TokenKind::Punctuation(Punctuation::Semicolon))
+    {
+        let mut words = statement.iter().map(text).peekable();
+        let mut in_call = false;
+        let mut into_list = false;
+        let mut assignment = false;
+        while let Some(word) = words.next() {
+            if word.eq_ignore_ascii_case("INTO") {
+                into_list = true;
+                continue;
+            }
+            if word == "," {
+                continue;
+            }
+            in_call |= word.eq_ignore_ascii_case("CALL");
+            assignment |=
+                word.eq_ignore_ascii_case("SET") || word.eq_ignore_ascii_case("DIAGNOSTICS");
+            if let Some(user) = word.strip_prefix('@').filter(|name| !name.starts_with('@')) {
+                // Squonk splits quoted names into '@' and the following token.
+                let name = if user.is_empty() {
+                    unquote(words.next().unwrap_or_default())
+                } else {
+                    user
+                };
+                // A CALL argument can be OUT or INOUT. SELECT INTO can
+                // assign a list of local variables and user variables.
+                if in_call
+                    || into_list
+                    || words.peek() == Some(&":=")
+                    || (assignment && words.peek() == Some(&"="))
+                {
+                    changes.insert(SessionInput::User(name.to_ascii_lowercase()));
+                }
+            }
+            into_list &= words.peek() == Some(&",");
+            // Squonk emits @@session.name as one token. Only a complete
+            // numeric literal tells us which default can change.
+            let setting = word.strip_prefix("@@").unwrap_or(word);
+            let setting = setting.rsplit_once('.').map_or(setting, |(_, name)| name);
+            if assignment
+                && unquote(setting).eq_ignore_ascii_case("completion_type")
+                && matches!(words.peek(), Some(&"=" | &":="))
+            {
+                let mut rhs = words.clone().skip(1);
+                match (rhs.next(), rhs.next()) {
+                    (Some("0"), None | Some(",")) => {}
+                    (Some("1"), None | Some(",")) => {
+                        changes.insert(SessionInput::Chain);
+                    }
+                    (Some("2"), None | Some(",")) => {
+                        changes.insert(SessionInput::Release);
+                    }
+                    _ => changes.extend([SessionInput::Chain, SessionInput::Release]),
+                }
+            }
         }
-        // Squonk emits @@session.name as one token.
-        let setting = raw.rsplit_once('.').map_or(raw, |(_, name)| name);
-        (unquote(setting.trim_start_matches('@')).eq_ignore_ascii_case("completion_type")
-            && matches!(next(), Some("=" | ":=")))
-        .then_some(SessionInput::CompletionType)
-    })
+    }
+    changes
 }
 
 #[derive(Debug)]
@@ -224,17 +266,24 @@ impl SessionState {
                 self.transaction_start = Some(offset);
                 self.tables_locked = false;
             }
-            TransactionStatement::Commit { chain, .. }
+            TransactionStatement::Commit { chain, release, .. }
             | TransactionStatement::Rollback {
                 chain,
+                release,
                 to_savepoint: None,
                 ..
             } => {
-                if chain.is_none()
-                    && let Some(write) = self.last_write
-                {
-                    self.read_after_write
-                        .insert(SessionInput::CompletionType, write);
+                if *release == Some(true) {
+                    self.release = Some(offset);
+                }
+                // AND NO CHAIN and NO RELEASE override independent defaults.
+                if let Some(write) = self.last_write {
+                    if chain.is_none() {
+                        self.read_after_write.insert(SessionInput::Chain, write);
+                    }
+                    if release.is_none() {
+                        self.read_after_write.insert(SessionInput::Release, write);
+                    }
                 }
                 self.end_transaction();
                 self.transaction_start = (*chain == Some(true)).then_some(offset);

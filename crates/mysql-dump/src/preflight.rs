@@ -25,7 +25,7 @@ use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference}
 use crate::routing::{RoutingAction, RoutingError, after_semicolons, routing_reference};
 use crate::session::{
     ImplicitCommit, SessionError, SessionInput, SessionSetup, SessionState, replication_position,
-    stored_session_inputs, unquote,
+    stored_session_changes, unquote,
 };
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
 use crate::table::{alter_table_database_references, table_database_references};
@@ -78,8 +78,7 @@ impl ImportPlan {
     pub fn check_stored_body(&self, body: &str) -> Result<(), SessionError> {
         let tokens = tokenize_with_builtin(body, BuiltinDialect::MySql)
             .map_err(|_| SessionError::AmbiguousRestore)?;
-        if stored_session_inputs(body, &tokens).any(|input| self.read_after_write.contains(&input))
-        {
+        if !stored_session_changes(body, &tokens).is_disjoint(&self.read_after_write) {
             return Err(SessionError::AmbiguousRestore);
         }
         Ok(())
@@ -266,6 +265,12 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         let Frame::Sql { range, delimiter } = frame else {
             return Ok(());
         };
+        if let Some(offset) = session.release {
+            return Err(unsupported(
+                offset,
+                "RELEASE would disconnect the MySQL client before the end of the dump",
+            ));
+        }
         let length = range.end - range.start;
         let first_edit = plan.edits.len();
         // SQL frames are consecutive except across trivia and DELIMITER
@@ -377,7 +382,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         let text =
             |token: &Token| statement.get(token.span.start() as usize..token.span.end() as usize);
         let mut record_stored_inputs = || {
-            for input in stored_session_inputs(statement, &tokens) {
+            for input in stored_session_changes(statement, &tokens) {
                 stored_inputs.entry(input).or_insert(range.start);
             }
         };
