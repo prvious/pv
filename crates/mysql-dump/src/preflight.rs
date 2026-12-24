@@ -21,7 +21,7 @@ use crate::reference::{
 };
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
-use crate::routing::{RoutingAction, routing_reference};
+use crate::routing::{RoutingAction, RoutingError, after_semicolons, routing_reference};
 use crate::session::{SessionSetup, SessionState, replication_position, unquote};
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
 use crate::table::{alter_table_database_references, table_database_references};
@@ -29,6 +29,7 @@ use crate::view::analyze_view;
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
 const VALUE_BUFFER_BYTES: usize = 256 * 1024;
+const SKIPPED_COMMIT: &str = "skipping this statement could let ROLLBACK undo committed rows. Export with explicit transaction boundaries";
 // Use the replay connection's own identity, just as if the dump omitted
 // DEFINER. Preserve SQL SECURITY INVOKER and SQL SECURITY DEFINER as written.
 const DEFINER_REPLACEMENT: &[u8] = b"DEFINER=CURRENT_USER";
@@ -98,6 +99,7 @@ struct RoutineDrop {
     edits: Range<usize>,
     sources: BTreeSet<String>,
     skip: bool,
+    must_commit: bool,
     conditional: bool,
 }
 
@@ -202,6 +204,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     let mapped_databases = targets.keys().cloned().collect::<BTreeSet<_>>();
     let mut lookup = Targets::new(targets);
     let mut session = SessionState::default();
+    let mut skipped_commit = None;
     let mut source_lock = None;
     let mut callers = Vec::new();
     let mut drops: Vec<RoutineDrop> = Vec::new();
@@ -394,10 +397,13 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             if unchecked_body || (routing.action == RoutingAction::Use && version_gated) {
                 return Err(unsupported(range.start, "version-gated database routing"));
             }
+            let system = is_system_database(&routing.name);
             if routing.action == RoutingAction::Use {
                 active_database = Some(routing.name.clone());
+            } else if system || routing.action != RoutingAction::Alter {
+                skipped_commit = Some(range.start);
             }
-            if is_system_database(&routing.name) {
+            if system {
                 plan.skipped_system_databases.insert(routing.name);
                 plan.edits.push(Edit::Skip(range));
             } else if routing.action == RoutingAction::Drop {
@@ -438,10 +444,23 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         // A dump can name mysql first. Connection setup and transaction
         // boundaries still apply to later user databases.
         let transaction = begin || unlock || word(0, "COMMIT") || word(0, "ROLLBACK");
+        let implicit_commit =
+            word(0, "ALTER") || ((word(0, "CREATE") || word(0, "DROP")) && !word(1, "TEMPORARY"));
         if active_database.as_deref().is_some_and(is_system_database)
             && !word(0, "SET")
             && !transaction
         {
+            if implicit_commit || word(0, "LOCK") || word(0, "TRUNCATE") || word(0, "RENAME") {
+                skipped_commit = Some(range.start);
+            }
+            // A skipped routine may contain semicolons, but never a USE
+            // statement. Dropping a database switch would lose later rows.
+            if after_semicolons(&tokens)
+                .filter_map(text)
+                .any(|word| word.eq_ignore_ascii_case("USE"))
+            {
+                return Err(unsupported(range.start, RoutingError::MultipleStatements));
+            }
             // Inspect actual qualifiers, including unknown databases, without
             // mistaking a table alias in alias.column for a database.
             if tokens.iter().any(|token| text(token) == Some(".")) {
@@ -528,7 +547,19 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 checked_statement(statement).map_err(|error| unsupported(range.start, error))?;
             match parsed.statements() {
                 [Statement::Transaction { transaction, .. }] => {
-                    session.transaction(transaction, range.start)
+                    if let Some(after) = session.transaction(transaction, range.start) {
+                        if let Some(offset) = skipped_commit.filter(|offset| *offset > after) {
+                            return Err(unsupported(offset, SKIPPED_COMMIT));
+                        }
+                        // A later CREATE can still remove an earlier routine DROP.
+                        for drop in drops
+                            .iter_mut()
+                            .rev()
+                            .take_while(|drop| drop.range.start > after && !drop.must_commit)
+                        {
+                            drop.must_commit = true;
+                        }
+                    }
                 }
                 [Statement::UnlockTables { .. }] => session.lock_tables(false),
                 _ => {
@@ -653,6 +684,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     patches
                 }
                 Err(reason) => {
+                    skipped_commit = Some(range.start);
                     for index in paired {
                         drops[index].skip = true;
                     }
@@ -799,6 +831,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 edits,
                 sources: deferred.used,
                 skip: false,
+                must_commit: false,
                 conditional,
             });
         } else {
@@ -807,10 +840,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             // does not. A routine DROP can still be omitted with its CREATE.
             if word(0, "LOCK") {
                 session.lock_tables(true);
-            } else if !conditional
-                && (word(0, "ALTER")
-                    || ((word(0, "CREATE") || word(0, "DROP")) && !word(1, "TEMPORARY")))
-            {
+            } else if !conditional && implicit_commit {
                 session.end_transaction();
             } else if ["INSERT", "REPLACE", "UPDATE", "DELETE", "WITH"]
                 .iter()
@@ -826,6 +856,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
     let mut last_drop = None;
     for drop in drops.into_iter().rev() {
         if drop.skip {
+            if drop.must_commit {
+                return Err(unsupported(drop.range.start, SKIPPED_COMMIT));
+            }
             plan.edits.splice(drop.edits, [Edit::Skip(drop.range)]);
         } else {
             plan.dropped_objects.extend(drop.object);

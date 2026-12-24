@@ -56,6 +56,9 @@ struct PendingWrite {
     // An implicit commit after this point also covers this write. With
     // autocommit on, ending the explicit transaction before the write suffices.
     commit_after: u64,
+    // The same boundary for the first write. Removing a commit after it
+    // can make ROLLBACK undo rows that the original dump would retain.
+    rollback_after: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +90,7 @@ impl CheckedLiteral {
             collation: safe_collation(value).then(|| value.to_owned()),
             charset: safe_charset(value),
             storage_engine: safe_table_engine(value),
-            sql_mode: matches!(sql_mode(value), Mode::Safe),
+            sql_mode: compatible_sql_mode(value),
         }
     }
 
@@ -116,6 +119,10 @@ impl SessionState {
         self.pending_write = Some(PendingWrite {
             offset,
             commit_after,
+            rollback_after: self
+                .pending_write
+                .as_ref()
+                .map_or(commit_after, |write| write.rollback_after),
         });
     }
 
@@ -131,7 +138,20 @@ impl SessionState {
         self.transaction_start = None;
     }
 
-    pub(crate) fn transaction(&mut self, transaction: &TransactionStatement, offset: u64) {
+    /// For a rollback, return the point after which an omitted implicit
+    /// commit would change which rows survive.
+    pub(crate) fn transaction(
+        &mut self,
+        transaction: &TransactionStatement,
+        offset: u64,
+    ) -> Option<u64> {
+        let rollback_after = match transaction {
+            TransactionStatement::Rollback { .. } => self
+                .pending_write
+                .as_ref()
+                .map(|write| write.rollback_after),
+            _ => None,
+        };
         match transaction {
             TransactionStatement::Begin { .. } => {
                 self.end_transaction();
@@ -150,6 +170,7 @@ impl SessionState {
             // Rolling back to a savepoint leaves the transaction open.
             _ => {}
         }
+        rollback_after
     }
 
     pub(crate) fn lock_tables(&mut self, lock: bool) {
@@ -677,6 +698,11 @@ enum Mode {
     /// Safe once these modes MySQL 8 removed are dropped.
     Without(String),
     Unsafe,
+}
+
+/// Whether a MySQL session can use this mode unchanged during replay.
+pub fn compatible_sql_mode(value: &str) -> bool {
+    matches!(sql_mode(value), Mode::Safe)
 }
 
 /// Check a `sql_mode` value. `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`, and the

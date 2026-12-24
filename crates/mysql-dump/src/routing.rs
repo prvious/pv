@@ -3,7 +3,7 @@ use std::ops::Range;
 use squonk::ast::Resolver;
 use squonk::ast::{Ident, ObjectName, Statement};
 use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
-use squonk::tokenizer::{Punctuation, TokenKind};
+use squonk::tokenizer::{Punctuation, Token, TokenKind};
 use thiserror::Error;
 
 use crate::reference::{token_identifier, verified_identifier};
@@ -29,7 +29,7 @@ pub struct RoutingReference {
 pub enum RoutingError {
     #[error("unsupported MySQL statement: {message}")]
     UnsupportedSyntax { message: String },
-    #[error("expected exactly one SQL statement in the supplied frame")]
+    #[error("expected one SQL statement per delimiter. Check the DELIMITER setting")]
     MultipleStatements,
     #[error("database identifier has no verified source span")]
     InvalidSpan,
@@ -87,6 +87,15 @@ pub fn routing_reference(source: &str) -> Result<Option<RoutingReference>, Routi
     }))
 }
 
+/// Tokens immediately following semicolons, ignoring empty statements.
+/// A final semicolon before a custom delimiter adds no statement.
+pub(crate) fn after_semicolons(tokens: &[Token]) -> impl Iterator<Item = &Token> {
+    let semicolon = TokenKind::Punctuation(Punctuation::Semicolon);
+    tokens.windows(2).filter_map(move |pair| {
+        (pair[0].kind == semicolon && pair[1].kind != semicolon).then_some(&pair[1])
+    })
+}
+
 /// The database a `CREATE` or `DROP DATABASE` names, read from its tokens.
 /// Preflight omits both statements, so options the parser cannot read, such as
 /// `CHAR SET`, never run.
@@ -109,12 +118,7 @@ fn omitted_statement_reference(source: &str) -> Result<Option<RoutingReference>,
     };
     // A custom delimiter can frame a second statement after the marker.
     // Omitting a trailing USE would silently redirect subsequent writes.
-    if tokens
-        .iter()
-        .rev()
-        .skip(1)
-        .any(|token| token.kind == TokenKind::Punctuation(Punctuation::Semicolon))
-    {
+    if after_semicolons(&tokens).next().is_some() {
         return Err(RoutingError::MultipleStatements);
     }
     let mut index = 2;

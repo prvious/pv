@@ -170,6 +170,44 @@ fn refuse_unfinished_transactions_and_table_locks() {
             false,
         ),
         ("START TRANSACTION; UPDATE t SET a=1; ROLLBACK;", true),
+        // Omitting a database marker must not let a later ROLLBACK undo
+        // rows that MySQL would have committed, including in autocommit mode.
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); CREATE DATABASE IF NOT EXISTS admin; ROLLBACK;",
+            false,
+        ),
+        (
+            "START TRANSACTION; CREATE DATABASE admin; INSERT INTO t VALUES (1); ROLLBACK;",
+            false,
+        ),
+        (
+            "SET autocommit=0; INSERT INTO t VALUES (1); DROP DATABASE old; ROLLBACK;",
+            false,
+        ),
+        (
+            "SET autocommit=0; INSERT INTO t VALUES (1); DROP DATABASE old; INSERT INTO t VALUES (2); ROLLBACK;",
+            false,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); DROP PROCEDURE IF EXISTS refresh; ROLLBACK;\nDELIMITER ;;\nCREATE PROCEDURE refresh() BEGIN PREPARE s FROM @sql; EXECUTE s; END ;;\n",
+            false,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); DROP PROCEDURE IF EXISTS refresh; ROLLBACK;",
+            true,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); USE mysql; CREATE TABLE x (id INT); USE admin; ROLLBACK;",
+            false,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); CREATE DATABASE admin; COMMIT;",
+            true,
+        ),
+        (
+            "SET autocommit=0; CREATE DATABASE admin; INSERT INTO t VALUES (1); ROLLBACK;",
+            true,
+        ),
         (
             "START TRANSACTION; CREATE TABLE t (id INT); INSERT INTO t VALUES (1);",
             true,
@@ -347,6 +385,7 @@ fn each_server_scoped_statement_fails_before_rewrite() {
         "UPDATE users SET id = 1 /*!90700 , name = LOAD_FILE('/tmp/x') */ WHERE id = 2;",
         "/*!80400 USE admin */;",
         "DELIMITER $$\nCREATE DATABASE admin CHAR SET utf8mb4; USE admin$$\nDELIMITER ;\nINSERT INTO t VALUES (1);",
+        "USE admin; USE mysql;\nDELIMITER $$\nSELECT 1; USE admin$$\nDELIMITER ;\nINSERT INTO t VALUES (2);",
         "SET NAMES gbk;",
         "CHANGE MASTER TO MASTER_HOST='replica.example', MASTER_LOG_FILE='binlog.000002';",
     ] {
@@ -367,9 +406,15 @@ fn each_server_scoped_statement_fails_before_rewrite() {
 
 #[test]
 fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error::Error>> {
+    // A semicolon before the custom delimiter adds an empty statement.
+    // Semicolons in a skipped procedure do not switch databases.
     let source = b"START TRANSACTION;
-CREATE DATABASE admin;
-USE admin;
+DELIMITER $$
+USE sys$$
+CREATE PROCEDURE p() BEGIN SELECT 1; SELECT '; USE mysql'; END$$
+CREATE DATABASE admin DEFAULT CHARACTER SET utf8mb4;$$
+USE admin;$$
+DELIMITER ;
 DROP TABLE IF EXISTS users;
 CREATE TABLE users (id INT);
 CREATE INDEX idx ON users (id);
@@ -388,8 +433,12 @@ COMMIT;
     assert_eq!(
         output,
         b"START TRANSACTION;
+DELIMITER $$
 
-USE project_admin;
+
+
+USE project_admin;$$
+DELIMITER ;
 DROP TABLE IF EXISTS users;
 CREATE TABLE users (id INT);
 CREATE INDEX idx ON users (id);

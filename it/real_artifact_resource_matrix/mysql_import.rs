@@ -151,6 +151,8 @@ mysql:
     error: MySQL import: existing targets contain objects; pass --force to continue
     # unsupported collation after an insert
     error: MySQL import: line 3: unsupported SQL: MySQL [track] does not provide collation utf8mb4_uca1400_ai_ci. Export with a compatible collation before importing
+    # incompatible server quoting
+    error: MySQL import: the MySQL track's sql_mode is incompatible with import. Check for ANSI_QUOTES or NO_BACKSLASH_ESCAPES before retrying
     # failed
     warning: Import may be partial in: acme_app_admin. Check these targets before retrying.
     error: MySQL import: mysql client exited with exit status: 1: ERROR 1062 (23000) at line 4 (duplicate key; check for existing rows or conflicting values)
@@ -263,6 +265,22 @@ impl Import {
             "# unsupported collation after an insert".to_owned(),
             failure(&refused)?,
         ]);
+        // The same row literal would store a backslash and an n instead of a newline.
+        self.query("SET GLOBAL sql_mode='NO_BACKSLASH_ESCAPES'")?;
+        let escaped =
+            r"USE admin; CREATE TABLE notes (note TEXT); INSERT INTO notes VALUES ('a\nb');";
+        let refused = finish_link(self.start(escaped, force)?)?;
+        transcript.extend([
+            "# incompatible server quoting".to_owned(),
+            failure(&refused)?,
+        ]);
+        ensure!(self.query("SELECT @@GLOBAL.sql_mode")? == "NO_BACKSLASH_ESCAPES");
+        self.query("SET GLOBAL sql_mode=DEFAULT")?;
+        ensure!(
+            self.query("SHOW TABLES FROM acme_app_admin LIKE 'notes'")?
+                .is_empty()
+        );
+
         // The catalog lists utf8mb3_unicode_ci under its new name. The
         // insert following COMMIT must persist even with nonstandard defaults.
         self.query("SET GLOBAL autocommit=0, GLOBAL completion_type=1")?;

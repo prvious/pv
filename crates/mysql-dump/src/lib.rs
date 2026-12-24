@@ -35,7 +35,7 @@ pub use routine::{
     RoutineAction, RoutineError, RoutineKind, RoutineName, RoutineReference, routine_reference,
 };
 pub use routing::{RoutingAction, RoutingError, RoutingReference, routing_reference};
-pub use session::{SessionError, SessionSetup, SessionState};
+pub use session::{SessionError, SessionSetup, SessionState, compatible_sql_mode};
 pub use stored_routine::{StoredRoutineAnalysis, StoredRoutineError, analyze_stored_routine};
 pub use table::{TableError, alter_table_database_references, table_database_references};
 pub use view::{ViewError, view_statement_references};

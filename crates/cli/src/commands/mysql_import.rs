@@ -8,8 +8,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectConfigFile;
 use daemon::MysqlImportAccount;
 use mysql_dump::{
-    Edit, ImportPlan, PreflightError, RewriteError, RoutineKind, StoredObjectDrop, preflight_dump,
-    source_database_header, write_transformed,
+    Edit, ImportPlan, PreflightError, RewriteError, RoutineKind, StoredObjectDrop,
+    compatible_sql_mode, preflight_dump, source_database_header, write_transformed,
 };
 use platform::clock::{self, Limit};
 use resources::TrackSelector;
@@ -225,6 +225,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     let TargetInfo {
         nonempty,
         packet_limit,
+        sql_mode,
         collations,
         protected_drops,
     } = runtime.block_on(bounded(
@@ -367,7 +368,12 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .filter(|name| plan.used_source_databases.contains(*name))
         .and_then(|name| targets.get(name));
     let mut option_contents = account.client_options();
-    option_contents.push_str(&format!("host=127.0.0.1\nport={port}\nprotocol=tcp\n"));
+    // Pin the checked mode across the confirmation prompt. MySQL returns
+    // a comma-separated list of mode names, all checked by preflight.
+    option_contents.push_str(&format!(
+        "host=127.0.0.1\nport={port}\nprotocol=tcp\n\
+         init-command=\"SET SESSION sql_mode='{sql_mode}', SESSION autocommit=1, SESSION completion_type=0\"\n"
+    ));
     if let Some(default_database) = default_database {
         option_contents.push_str(&format!("database={default_database}\n"));
     }
@@ -671,6 +677,7 @@ async fn bounded<T>(
 struct TargetInfo<'a> {
     nonempty: Vec<String>,
     packet_limit: u64,
+    sql_mode: String,
     collations: BTreeSet<String>,
     protected_drops: Vec<&'a StoredObjectDrop>,
 }
@@ -686,12 +693,19 @@ async fn inspect_targets<'a>(
         .await
         .map_err(fail)?;
     let nonempty = nonempty_targets(&mut connection, targets).await?;
-    let (packet_limit, requires_admin, fold_views): (u64, bool, bool) = sqlx::query_as(
-        "SELECT @@max_allowed_packet, @@GLOBAL.log_bin AND NOT @@GLOBAL.log_bin_trust_function_creators, @@lower_case_table_names <> 0"
-    )
+    let (packet_limit, requires_admin, fold_views, sql_mode): (u64, bool, bool, String) =
+        sqlx::query_as(
+            "SELECT @@max_allowed_packet, @@GLOBAL.log_bin AND NOT @@GLOBAL.log_bin_trust_function_creators, \
+             @@lower_case_table_names <> 0, @@GLOBAL.sql_mode",
+        )
         .fetch_one(&mut connection)
         .await
         .map_err(|error| fail(format!("reading MySQL import limits: {error}")))?;
+    if !compatible_sql_mode(&sql_mode) {
+        return Err(fail(
+            "the MySQL track's sql_mode is incompatible with import. Check for ANSI_QUOTES or NO_BACKSLASH_ESCAPES before retrying",
+        ));
+    }
     if plan.creates_function_or_trigger && requires_admin {
         return Err(fail(format!(
             "this MySQL track's binary logging settings require administrator privileges to create functions or triggers. Run `pv mysql:restart {track}` to apply PV's managed settings before importing"
@@ -718,6 +732,7 @@ async fn inspect_targets<'a>(
     Ok(TargetInfo {
         nonempty,
         packet_limit,
+        sql_mode,
         collations,
         protected_drops,
     })
@@ -829,9 +844,6 @@ async fn execute_import(
         // A client running in the C locale can default to latin1. Start with
         // the encoding preflight reads, then honor SET NAMES in the dump.
         .arg("--default-character-set=utf8mb4")
-        // Start in the transaction state preflight models even if an app
-        // changed the server defaults. The dump can still set autocommit.
-        .arg("--init-command=SET SESSION autocommit=1, SESSION completion_type=0")
         .arg("--binary-mode")
         .arg("--skip-reconnect")
         .arg("--local-infile=0")
