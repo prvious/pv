@@ -28,7 +28,7 @@ expression: outputs
         },
     ),
     (
-        "databases without a created allocation",
+        "databases without a recorded allocation",
         RunOutput {
             exit_code: ExitCode(
                 unix_exit_status(
@@ -36,7 +36,7 @@ expression: outputs
                 ),
             ),
             stdout: "",
-            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Use --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has created them:\n  \n  mysql:\n    allocations:\n      orders: {}\n  \n  `Mixed-Name` cannot be an allocation name; pass --map 'Mixed-Name=<allocation>' and declare that allocation.\n  `reports` is declared, but PV has not created it yet; check `pv status` and run the import again once it is ready.\n",
+            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Use --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has recorded them:\n  \n  mysql:\n    allocations:\n      orders: {}\n  \n  `Mixed-Name` cannot be an allocation name; pass --map 'Mixed-Name=<allocation>' and declare that allocation.\n  `reports` is declared, but PV has not recorded it on this track yet. Check `pv status` and run the import again once it is ready.\n",
         },
     ),
     (
@@ -72,7 +72,7 @@ expression: outputs
                 ),
             ),
             stdout: "",
-            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  `reports` is declared, but PV has not created it yet; check `pv status` and run the import again once it is ready.\n",
+            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  `reports` is declared, but PV has not recorded it on this track yet. Check `pv status` and run the import again once it is ready.\n",
         },
     ),
     (
@@ -84,7 +84,7 @@ expression: outputs
                 ),
             ),
             stdout: "",
-            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Use --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has created them:\n  \n  mysql:\n    allocations:\n      backpu: {}  # for `app`\n",
+            stderr: "error: MySQL import: the dump uses databases that have no allocation, so nothing was imported.\n  Use --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has recorded them:\n  \n  mysql:\n    allocations:\n      backpu: {}  # for `app`\n",
         },
     ),
     (
@@ -109,6 +109,30 @@ expression: outputs
             ),
             stdout: "",
             stderr: "error: MySQL import: line 4: unsupported SQL: dump ends with uncommitted changes. Check that the export is complete before importing\n",
+        },
+    ),
+    (
+        "dump interrupted after a complete insert",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 2: unsupported SQL: dump ends with tables still locked. The export may be incomplete. Check the source or export it again\n",
+        },
+    ),
+    (
+        "user table references a system schema",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: MySQL import: line 2: user SQL references system database mysql\n",
         },
     ),
     (

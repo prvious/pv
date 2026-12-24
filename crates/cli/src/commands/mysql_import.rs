@@ -96,7 +96,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     let mappings = parse_mappings(&args.mappings)?;
     let input = absolute_input_path(&args.path, context.environment)?;
     if !state::fs::path_is_file(&input)? {
-        return Err(fail("dump must be a regular file"));
+        return Err(fail(format!("expected a regular SQL dump file at {input}")));
     }
     if let Some(format) = compressed_format(&input)? {
         return Err(fail(format!(
@@ -146,22 +146,23 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
                 cancel: cancel.clone(),
             },
             &mut snapshot_file,
-        )?;
+        )
+        .map_err(|error| fail(format!("copying the dump to {snapshot}: {error}")))?;
     }
     drop(source);
     check_cancelled(&cancel)?;
 
     let header = source_database_header(open_cancellable(&snapshot, &cancel)?).map_err(fail)?;
     check_cancelled(&cancel)?;
-    // A dump of one database without a header takes its database from --map.
+    // A single mapping can supply the initial database before the first USE.
     let initial = header.or_else(|| {
         (mappings.len() == 1)
             .then(|| mappings.keys().next().cloned())
             .flatten()
     });
-    // Every database the dump uses must be a declared allocation PV has
-    // created, so its name is recorded and its data is cleaned up with it.
-    let created = database
+    // Only recorded allocations still declared on this track belong to
+    // this plan. Preparation can recreate missing physical databases.
+    let recorded = database
         .resource_allocations(&project.id, "mysql")?
         .into_iter()
         .filter(|record| {
@@ -174,9 +175,9 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .collect::<BTreeMap<_, _>>();
     // Resolve every override against the original allocations. Even a missing
     // destination must shadow the source's same-name default.
-    let mut targets = created.clone();
+    let mut targets = recorded.clone();
     for (source, allocation) in &mappings {
-        if let Some(target) = created.get(allocation) {
+        if let Some(target) = recorded.get(allocation) {
             targets.insert(source.clone(), target.clone());
         } else {
             targets.remove(source);
@@ -330,10 +331,13 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             nonempty.join(", ")
         ))?;
     }
+    context.out.line("Pause application writes and migrations until the import finishes. PV cannot block other MySQL connections.")?;
+    check_cancelled(&cancel)?;
     if !args.yes && !prompt::confirm(context, "Import the planned databases?", false)? {
-        context.out.line("Import cancelled; no SQL was run.")?;
+        context.out.line("Import cancelled. No dump SQL was run.")?;
         return Ok(());
     }
+    check_cancelled(&cancel)?;
     if !nonempty.is_empty()
         && !args.force
         && !prompt::confirm_or(
@@ -345,7 +349,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             false,
         )?
     {
-        context.out.line("Import cancelled; no SQL was run.")?;
+        context.out.line("Import cancelled. No dump SQL was run.")?;
         return Ok(());
     }
     check_cancelled(&cancel)?;
@@ -377,7 +381,6 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
         .await?;
         drop(admin);
         check_cancelled(&cancel)?;
-        replay_started = true;
         execute_import(
             &client,
             &option_file,
@@ -385,6 +388,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
             plan.edits,
             temporary.path(),
             cancel,
+            &mut replay_started,
         )
         .await
     });
@@ -498,7 +502,7 @@ fn statement_line(snapshot: &Utf8Path, offset: u64, cancel: &watch::Receiver<boo
 
 fn check_cancelled(cancel: &watch::Receiver<bool>) -> Result<(), ExecuteError> {
     if *cancel.borrow() {
-        Err(fail("import cancelled; no SQL was run"))
+        Err(fail("import cancelled. No dump SQL was run"))
     } else {
         Ok(())
     }
@@ -533,7 +537,7 @@ fn parse_mappings(values: &[String]) -> Result<BTreeMap<String, String>, Execute
     Ok(mappings)
 }
 
-/// One report of every database the dump uses without a created allocation,
+/// One report of every database the dump uses without a recorded allocation,
 /// with the pv.yml lines to add, before anything is imported.
 fn missing_allocations(
     databases: &[String],
@@ -550,7 +554,7 @@ fn missing_allocations(
             ));
         } else if declared.contains_key(allocation) {
             notes.push(format!(
-                "`{allocation}` is declared, but PV has not created it yet; check `pv status` and run the import again once it is ready."
+                "`{allocation}` is declared, but PV has not recorded it on this track yet. Check `pv status` and run the import again once it is ready."
             ));
         } else if allocation == source {
             snippet.push(format!("    {allocation}: {{}}"));
@@ -562,7 +566,7 @@ fn missing_allocations(
         String::from("the dump uses databases that have no allocation, so nothing was imported.");
     if !snippet.is_empty() {
         message.push_str(&format!(
-            "\nUse --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has created them:\n\nmysql:\n  allocations:\n{}\n",
+            "\nUse --map <source>=<allocation> to select an existing allocation, or add these to pv.yml and retry once PV has recorded them:\n\nmysql:\n  allocations:\n{}\n",
             snippet.join("\n")
         ));
     }
@@ -633,11 +637,19 @@ fn open_required(path: &Utf8Path) -> Result<std::fs::File, ExecuteError> {
 async fn connect(options: &MySqlConnectOptions) -> Result<MySqlConnection, ExecuteError> {
     clock::timeout(&MYSQL_CONNECT_LIMIT, MySqlConnection::connect_with(options))
         .await
-        .map_err(|error| fail(format!("connecting to the MySQL track: {error}")))?
-        .map_err(|error| fail(format!("connecting to the MySQL track: {error}")))
+        .map_err(|error| {
+            fail(format!(
+                "connecting to the MySQL track: {error}. Check `pv status`"
+            ))
+        })?
+        .map_err(|error| {
+            fail(format!(
+                "connecting to the MySQL track: {error}. Check `pv status`"
+            ))
+        })
 }
 
-/// Run one admin step, giving up when MySQL stops answering or the user cancels.
+/// Bound one admin step, including time spent waiting for database locks.
 async fn bounded<T>(
     cancel: &watch::Receiver<bool>,
     step: impl Future<Output = ExecuteResult<T>>,
@@ -647,7 +659,10 @@ async fn bounded<T>(
         biased;
         Ok(_) = cancel.wait_for(|cancelled| *cancelled) => Err(fail("import cancelled")),
         result = clock::timeout(&MYSQL_QUERY_LIMIT, step) => {
-            result.map_err(|error| fail(format!("MySQL track stopped answering: {error}")))?
+            result.map_err(|_| fail(format!(
+                "MySQL did not finish this step within {} seconds. Another connection may hold a lock. Finish open transactions or migrations and retry",
+                MYSQL_QUERY_LIMIT.duration().as_secs()
+            )))?
         }
     }
 }
@@ -797,6 +812,7 @@ async fn execute_import(
     edits: Vec<Edit>,
     temporary: &Utf8Path,
     mut cancel: watch::Receiver<bool>,
+    replay_started: &mut bool,
 ) -> Result<(), ExecuteError> {
     let stderr_path = temporary.join("client.stderr");
     let stderr = state::fs::create_new_file(&stderr_path)?;
@@ -821,7 +837,12 @@ async fn execute_import(
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr))
         .kill_on_drop(true)
-        .spawn()?;
+        // mysql installs its own hangup handler, even under nohup. Let PV
+        // handle job signals and stop the client on cancellation.
+        .process_group(0)
+        .spawn()
+        .map_err(|error| fail(format!("starting the MySQL client at {client}: {error}")))?;
+    *replay_started = true;
     let mut writing = tokio::task::spawn_blocking(move || {
         let written = write_transformed(source, &mut output, edits);
         // Hand the pipe back open: closing it would let the client run the
@@ -867,6 +888,11 @@ async fn execute_import(
             .take(512)
             .read_to_end(&mut prefix)?;
         let detail = mysql_error_summary(&prefix);
+        if detail.is_empty() {
+            return Err(fail(format!(
+                "mysql client exited with {status} without a MySQL error code. Check the client at {client}. Raw output is hidden because it can contain row data"
+            )));
+        }
         return Err(fail(format!("mysql client exited with {status}{detail}")));
     }
     Ok(())
@@ -924,12 +950,14 @@ fn mysql_error_summary(stderr: &[u8]) -> String {
         let hint = match code {
             "1050" => " (table already exists; check for a previous partial import)",
             "1062" => " (duplicate key; check for existing rows or conflicting values)",
+            "1114" => " (table full, check available disk space and table limits)",
             "1146" => " (missing table; check that the dump includes the schema)",
             "1227" => " (operation requires privileges the import account does not have)",
             "1273" => " (unknown collation; check the source and target MySQL versions)",
             "1305" => " (missing routine; check the routines listed in the plan)",
             "1366" => " (check the column type and the dump's character set for this value)",
             "1406" => " (value too long for its column)",
+            "2006" | "2013" => " (lost connection to MySQL, check `pv status` and the server log)",
             "6125" => " (foreign key requires a unique parent key on this MySQL track)",
             _ => "",
         };

@@ -144,13 +144,16 @@ pub fn copy_file_atomically(source: &Utf8Path, target: &Utf8Path) -> Result<()> 
 /// cloning, leave the destination absent so the caller can stream the copy.
 pub fn try_clone_sensitive_file(source: impl AsFd, destination: &Utf8Path) -> Result<bool> {
     #[cfg(target_os = "macos")]
-    if fclonefileat(
-        source,
-        CWD,
-        destination.as_std_path(),
-        CloneFlags::NOOWNERCOPY,
-    )
-    .is_err()
+    // A clone inherits file flags, including Finder's Locked flag. Stream a
+    // fresh file instead so PV can always chmod and remove its private copy.
+    if !rustix::fs::fstat(&source).is_ok_and(|stat| stat.st_flags == 0)
+        || fclonefileat(
+            source,
+            CWD,
+            destination.as_std_path(),
+            CloneFlags::NOOWNERCOPY,
+        )
+        .is_err()
     {
         return Ok(false);
     }

@@ -141,7 +141,7 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
         PortRequest::resource("mysql", "8.4", "mysql", pv_fake::port()?),
         |_| true,
     )?;
-    // PV has created `app`, but not yet `reports`.
+    // PV recorded `app` on this track. Only the config mentions `reports`.
     database.replace_project_resource_allocations(
         &record.id,
         "mysql",
@@ -162,7 +162,7 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
             &["--yes"],
         ),
         (
-            "databases without a created allocation",
+            "databases without a recorded allocation",
             b"USE app;\nCREATE TABLE a (id INT);\nUSE orders;\nCREATE TABLE o (id INT);\nUSE `Mixed-Name`;\nCREATE TABLE m (id INT);\nUSE reports;\nCREATE TABLE r (id INT);\n",
             &["--yes"],
         ),
@@ -194,6 +194,16 @@ fn mysql_import_refuses_unsafe_or_ambiguous_dumps_before_running_sql() -> anyhow
         (
             "dump ends before the transaction commits",
             b"USE app;\nCREATE TABLE draft (id INT);\nSTART TRANSACTION;\nINSERT INTO draft VALUES (1);\n",
+            &["--yes"],
+        ),
+        (
+            "dump interrupted after a complete insert",
+            b"USE app;\nLOCK TABLES draft WRITE;\nINSERT INTO draft VALUES (1);\n",
+            &["--yes", "--force"],
+        ),
+        (
+            "user table references a system schema",
+            b"USE app;\nCREATE VIEW v AS SELECT id FROM mysql.accounts;\n",
             &["--yes"],
         ),
         (
