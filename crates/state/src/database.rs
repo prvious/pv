@@ -778,7 +778,7 @@ macro_rules! select_pending_cleanups {
     ($clause:literal) => {
         concat!(
             "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
-                requested, last_error, worktree_id
+                requested, last_error, worktree_id, source_slug
             FROM pending_cleanups ",
             $clause
         )
@@ -3311,7 +3311,7 @@ fn pending_cleanup_from_row(row: &Row<'_>) -> Result<PendingCleanupRecord> {
         queued_at: parse_timestamp(&row.get::<_, String>(5)?)?,
         requested: row.get(6)?,
         last_error: row.get(7)?,
-        worktree_id: row.get(8)?,
+        worktree: row.get::<_, Option<_>>(8)?.zip(row.get(9)?),
     })
 }
 

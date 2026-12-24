@@ -62,6 +62,8 @@ pub(crate) struct WorktreePlan {
     pub(crate) changes: Vec<WorktreeChange>,
     pub(crate) discovery_updates: Vec<DiscoveryUpdate>,
     pub(crate) source_errors: Vec<(String, DaemonError)>,
+    /// The source and, if PV could read it, the worktree ID of each skipped entry.
+    unreadable_entries: Vec<(String, Option<String>)>,
 }
 
 pub(crate) struct DiscoveryUpdate {
@@ -206,6 +208,8 @@ pub(crate) fn plan_worktree_changes(
             &mut plan.changes,
         )?;
         for issue in &mut scan.issues {
+            plan.unreadable_entries
+                .push((source.id.clone(), issue.worktree_id.clone()));
             if issue
                 .worktree_id
                 .as_ref()
@@ -227,17 +231,36 @@ pub(crate) fn plan_worktree_changes(
     Ok(plan)
 }
 
-/// The IDs of the worktrees PV still has to link, such as while their prepare hook runs or their
-/// config can't be read.
-pub(crate) fn worktrees_to_link(database: &Database) -> Result<BTreeSet<String>> {
+/// The worktrees that may still take back their waiting data, with their source's slug: PV has yet to
+/// link them, such as while their prepare hook runs, or can't read their Git entry. Without an ID,
+/// the entry PV can't read may be that of any worktree of the source.
+pub(crate) fn returning_worktrees(
+    database: &Database,
+) -> Result<BTreeSet<(Option<String>, String)>> {
+    let projects = database.projects()?;
     // Without `hooks`, the plan also has the worktrees whose prepare hook runs or failed.
-    let plan = plan_worktree_changes(database, &database.projects()?, None)?;
-    Ok(plan
-        .changes
+    let plan = plan_worktree_changes(database, &projects, None)?;
+    let to_link = plan.changes.into_iter().filter_map(|change| match change {
+        // No data waits for a worktree without an ID, because it is new.
+        WorktreeChange::Link {
+            source_project_id,
+            worktree,
+        } => Some((source_project_id, Some(worktree.worktree_id?))),
+        _ => None,
+    });
+    let unreadable_sources = plan
+        .source_errors
         .into_iter()
-        .filter_map(|change| match change {
-            WorktreeChange::Link { worktree, .. } => worktree.worktree_id,
-            _ => None,
+        .map(|(source_project_id, _)| (source_project_id, None));
+
+    Ok(to_link
+        .chain(plan.unreadable_entries)
+        .chain(unreadable_sources)
+        .filter_map(|(source_project_id, worktree_id)| {
+            let source = projects
+                .iter()
+                .find(|project| project.id == source_project_id)?;
+            Some((worktree_id, source.slug.clone()))
         })
         .collect())
 }

@@ -1748,7 +1748,8 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
     assert_eq!(due(&database, Duration::ZERO)?, [true, false]);
     assert_eq!(database.pending_cleanups()?[0].last_error, None);
     assert_eq!(database.request_cleanups(&listed)?, 2);
-    assert_eq!(due(&database, Duration::ZERO)?, [true, true]);
+    // Not even a clock that went back holds them up.
+    assert_eq!(due(&database, -second)?, [true, true]);
     Ok(())
 }
 

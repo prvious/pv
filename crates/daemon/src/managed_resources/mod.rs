@@ -44,7 +44,7 @@ use crate::supervisor::{
     RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
 };
-use crate::worktrees::worktrees_to_link;
+use crate::worktrees::returning_worktrees;
 use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, supervisor};
 
 const RESOURCE_HOST: &str = "127.0.0.1";
@@ -716,7 +716,7 @@ pub(crate) async fn clean_up_removed_allocations(
     database.forget_reclaimed_cleanups()?;
     let delay = database.cleanup_delay()?;
     let tracks = database.managed_resource_tracks()?;
-    let returning_worktrees = worktrees_to_link(&database)?;
+    let returning_worktrees = returning_worktrees(&database)?;
     let mut due = Vec::new();
     for cleanup in database.pending_cleanups()? {
         let (resource, track) = (&cleanup.resource_name, &cleanup.track);
@@ -732,8 +732,10 @@ pub(crate) async fn clean_up_removed_allocations(
         }
         // The worktree takes its data back once it is linked, however long its prepare hook runs.
         if !cleanup.requested
-            && let Some(worktree_id) = &cleanup.worktree_id
-            && returning_worktrees.contains(worktree_id)
+            && let Some((worktree_id, source_slug)) = &cleanup.worktree
+            && [Some(worktree_id.clone()), None]
+                .into_iter()
+                .any(|id| returning_worktrees.contains(&(id, source_slug.clone())))
         {
             continue;
         }
