@@ -77,12 +77,7 @@ pub(crate) fn validate_parsed_statement(parsed: &Parsed) -> Result<(), Statement
     if !allowed {
         return Err(StatementPolicyError::UnsafeStatement);
     }
-    let mut visitor = FileFunctionVisitor {
-        resolver: parsed.resolver(),
-        found: false,
-    };
-    visitor.visit_statement(statement);
-    if visitor.found {
+    if any_expression(parsed, |expr| calls_load_file(expr, parsed.resolver())) {
         Err(StatementPolicyError::ServerFileFunction)
     } else {
         Ok(())
@@ -308,16 +303,61 @@ impl<'ast> Visit<'ast> for PolicyVisitor<'_> {
     }
 }
 
-struct FileFunctionVisitor<'a> {
-    resolver: &'a dyn Resolver,
+/// A stored function can change the user variables used by later SETs.
+/// Only recognize unqualified, unquoted native calls with an adjacent
+/// parenthesis, independent of IGNORE_SPACE. Still visit every argument.
+pub(crate) fn may_call_stored_function(parsed: &Parsed) -> bool {
+    any_expression(parsed, |expression| {
+        let Expr::Function { call, .. } = expression else {
+            return false;
+        };
+        let [name] = call.name.0.as_slice() else {
+            return true;
+        };
+        let span = name.meta.span;
+        let spelling = parsed
+            .source()
+            .get(span.start() as usize..=span.end() as usize);
+        !spelling.is_some_and(|spelling| {
+            [
+                "COUNT(",
+                "MAX(",
+                "MIN(",
+                "AVG(",
+                "SUM(",
+                "DATABASE(",
+                "VERSION(",
+                "NOW(",
+                "COALESCE(",
+                "IFNULL(",
+            ]
+            .iter()
+            .any(|native| spelling.eq_ignore_ascii_case(native))
+        })
+    })
+}
+
+fn any_expression(parsed: &Parsed, matches: impl Fn(&Expr) -> bool) -> bool {
+    let mut visitor = ExpressionCheck {
+        matches,
+        found: false,
+    };
+    for statement in parsed.statements() {
+        visitor.visit_statement(statement);
+    }
+    visitor.found
+}
+
+struct ExpressionCheck<F> {
+    matches: F,
     found: bool,
 }
 
-impl<'ast> Visit<'ast> for FileFunctionVisitor<'_> {
+impl<'ast, F: Fn(&Expr) -> bool> Visit<'ast> for ExpressionCheck<F> {
     fn visit_expr(&mut self, expression: &'ast Expr) {
-        if calls_load_file(expression, self.resolver) {
+        if (self.matches)(expression) {
             self.found = true;
-        } else {
+        } else if !self.found {
             walk_expr(self, expression);
         }
     }

@@ -11,13 +11,13 @@ use thiserror::Error;
 use crate::calls::{Caller, qualified};
 use crate::insert::{InsertError, MAX_PREFIX_BYTES, literal_insert_references};
 use crate::policy::{
-    StatementPolicyError, checked_statement, validate_parsed_statement,
+    StatementPolicyError, checked_statement, may_call_stored_function, validate_parsed_statement,
     validate_stored_object_effects, validate_stored_routine_effects_for_targets,
 };
 use crate::reader::{Frame, ReaderError, scan_with};
 use crate::reference::{
-    DatabaseReference, ReferenceError, StatementReferences, analyze_statement,
-    statement_references, token_identifier, verified_identifier,
+    DatabaseReference, ReferenceError, StatementReferences, analyze_statement, token_identifier,
+    verified_identifier,
 };
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineKind, RoutineName, routine_reference};
@@ -473,7 +473,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             // A later SET can restore a connection setting from a user
             // variable. A CALL or EXECUTE can assign one inside its body.
             let mut changes_session = word(0, "CALL") || word(0, "EXECUTE");
+            let mut compound = false;
             for next in after_semicolons(&tokens).filter_map(text) {
+                compound = true;
                 // A stored body can contain semicolons, but never a USE.
                 if next.eq_ignore_ascii_case("USE") {
                     return Err(unsupported(range.start, RoutingError::MultipleStatements));
@@ -482,7 +484,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     .iter()
                     .any(|kind| next.eq_ignore_ascii_case(kind));
             }
-            let assigns_variable = tokens.iter().enumerate().any(|(index, token)| {
+            changes_session |= tokens.iter().enumerate().any(|(index, token)| {
                 token.kind == TokenKind::Operator(Operator::ColonEquals)
                     || (word(index, "INTO")
                         && tokens
@@ -490,40 +492,58 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                             .and_then(text)
                             .is_some_and(|name| name.starts_with('@')))
             });
-            if changes_session || assigns_variable {
-                // A stored body runs later. Require a single definition, since
-                // CREATE TABLE ... SELECT and statements after END run now.
-                let definition = word(0, "CREATE")
-                    && (routine_reference(source, &delimiter)
+            // Only expressions that run now can call a stored function.
+            // Include subqueries and CREATE TABLE ... SELECT, but not a
+            // procedure or function definition that preflight will omit.
+            let query = compound
+                || [
+                    "DO", "SHOW", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "VALUES",
+                ]
+                .iter()
+                .any(|kind| word(0, kind))
+                || (0..tokens.len()).any(|index| word(index, "SELECT"));
+            let may_call = query
+                && tokens
+                    .iter()
+                    .any(|token| token.kind == TokenKind::Punctuation(Punctuation::LParen));
+            let check_session = (changes_session || may_call)
+                && !(word(0, "CREATE")
+                    && routine_reference(source, &delimiter)
                         .map_err(|error| unsupported(range.start, error))?
-                        .is_some()
-                        || analyze_statement(statement)
-                            .is_ok_and(|(_, caller, _)| caller.is_some()));
-                if !definition {
-                    return Err(unsupported(
-                        range.start,
-                        "a skipped system statement could change a session variable. Export the application databases separately",
-                    ));
-                }
-            }
-            // A single read cannot commit. Other skipped system statements
+                        .is_some());
+            // A single ordinary read cannot commit. Other skipped statements
             // may do so, including administrative commands like FLUSH.
-            if conditional
-                || !(word(0, "SELECT") || word(0, "SHOW"))
-                || after_semicolons(&tokens).next().is_some()
-            {
+            if conditional || !(word(0, "SELECT") || word(0, "SHOW")) || compound {
                 skipped_commit = session.implicit_commit(range.start);
             }
             // Inspect actual qualifiers, including unknown databases, without
             // mistaking a table alias in alias.column for a database.
-            if tokens.iter().any(|token| text(token) == Some(".")) {
-                let databases = if word(0, "CREATE") && word(1, "TABLE") {
+            if check_session || tokens.iter().any(|token| text(token) == Some(".")) {
+                let databases = if !check_session && word(0, "CREATE") && word(1, "TABLE") {
                     table_database_references(statement)
                         .map_err(|error| unsupported(range.start, error))?
                 } else {
-                    statement_references(statement)
-                        .map_err(|error| unsupported(range.start, error))?
-                        .databases
+                    let session_error = || {
+                        unsupported(
+                            range.start,
+                            "a skipped system statement could change a session variable. Export the application databases separately",
+                        )
+                    };
+                    let (references, definition, parsed) =
+                        analyze_statement(statement).map_err(|error| {
+                            if changes_session {
+                                session_error()
+                            } else {
+                                unsupported(range.start, error)
+                            }
+                        })?;
+                    if check_session
+                        && definition.is_none()
+                        && (changes_session || may_call_stored_function(&parsed))
+                    {
+                        return Err(session_error());
+                    }
+                    references.databases
                 };
                 if let Some(reference) = databases
                     .into_iter()

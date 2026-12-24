@@ -274,6 +274,26 @@ fn refuse_unfinished_transactions_and_table_locks() {
             false,
         ),
         (
+            "SET autocommit=0; SET @saved_autocommit=0; USE sys;\nDELIMITER $$\nCREATE FUNCTION f() RETURNS INT DETERMINISTIC BEGIN SET @saved_autocommit := 1; RETURN 1; END$$\nDELIMITER ;\nSELECT f(); USE admin; INSERT INTO t VALUES (1); SET autocommit=@saved_autocommit; ROLLBACK;",
+            false,
+        ),
+        (
+            "USE sys; SELECT COALESCE(sys.`restore_auto`(), 0); USE admin; INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "USE sys; SELECT sys.`count`(1); USE admin; INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "USE sys; DO restore_auto(); USE admin; INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "USE sys; SELECT COUNT(*), MAX(value), VERSION(), 'restore_auto()' FROM sys.sys_config; USE admin; INSERT INTO t VALUES (1);",
+            true,
+        ),
+        (
             "START TRANSACTION; INSERT INTO t VALUES (1); CREATE DATABASE admin; COMMIT;",
             true,
         ),
