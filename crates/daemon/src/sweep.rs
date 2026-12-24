@@ -143,7 +143,7 @@ fn remove_retired_runtime_logs(paths: &PvPaths) -> Result<()> {
     // PV keeps a runtime's configuration and record until it has proven that the runtime stopped.
     let recorded_workers = runtime_worker_tracks(paths)?;
     let mut workers_with_logs = BTreeSet::new();
-    for log in fs::read_dir_paths(&paths.logs().join("workers"))? {
+    for log in entries(&paths.logs().join("workers"))? {
         let Some(runtime_key) = log_stem(&log).and_then(|stem| stem.strip_prefix("php-")) else {
             continue;
         };
@@ -235,12 +235,16 @@ fn remove_interrupted_work_in(directory: &Utf8Path, descend: bool) -> Result<()>
 }
 
 /// Lists nothing when `parent` is itself a symlink.
+fn entries(parent: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+    if pv_fs::optional(pv_fs::symlink_metadata(parent))?.is_some_and(|entry| entry.is_symlink()) {
+        return Ok(Vec::new());
+    }
+    Ok(fs::read_dir_paths(parent)?)
+}
+
 fn directories(parent: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut directories = Vec::new();
-    if pv_fs::optional(pv_fs::symlink_metadata(parent))?.is_some_and(|entry| entry.is_symlink()) {
-        return Ok(directories);
-    }
-    for path in fs::read_dir_paths(parent)? {
+    for path in entries(parent)? {
         if fs::path_is_directory(&path)? {
             directories.push(path);
         }

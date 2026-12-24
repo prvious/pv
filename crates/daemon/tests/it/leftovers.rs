@@ -153,6 +153,16 @@ async fn daemon_start_removes_expired_logs_of_retired_runtimes() -> Result<()> {
             .collect::<Vec<_>>(),
     );
     assert_debug_snapshot!(remaining);
+
+    // Nothing says that the files behind a symlink are PV's.
+    let workers = paths.logs().join("workers");
+    let outside = tempdir.path().join("outside");
+    fs::rename(&workers, &outside)?;
+    fs::symlink_file(&outside, &workers)?;
+    let log = outside.join("php-8.3+redis.log");
+    expire(&log)?;
+    restart_daemon(&paths).await?;
+    assert!(fs::path_is_file(&log)?);
     Ok(())
 }
 
