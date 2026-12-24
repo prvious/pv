@@ -1,5 +1,6 @@
 use std::io::{self, Read};
 
+use memchr::memmem;
 use thiserror::Error;
 
 use crate::reader::{Frame, scan};
@@ -28,48 +29,64 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
     prefix.truncate(MAX_HEADER_BYTES as usize);
     let source = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
     let mut database: Option<String> = None;
-    let mut offset = 0;
     let mut statement_ends = None;
-    while let Some(line) = source[offset..]
-        .split_inclusive(|&byte| byte == b'\n')
-        .next()
-    {
-        let start = offset;
-        offset += line.len();
-        let trimmed = line.trim_ascii();
-        if trimmed.is_empty() {
+    let mut rest = source;
+    loop {
+        rest = rest.trim_ascii_start();
+        let start = source.len() - rest.len();
+        if let Some(tail) = rest.strip_prefix(b";") {
+            rest = tail;
             continue;
         }
-        let Some(comment) = trimmed.strip_prefix(b"--") else {
-            if trimmed.eq_ignore_ascii_case(br"/*M!999999\- enable the sandbox mode */") {
-                continue;
-            }
-            // phpMyAdmin writes its connection setup before the database comment.
-            if connection_setup(trimmed) {
-                let ends = statement_ends.get_or_insert_with(|| {
-                    let mut ends = Vec::new();
-                    // The bounded prefix can end inside SQL. Only complete
-                    // statements can be skipped when looking for a header.
-                    let _ = scan(source, |frame| {
-                        if let Frame::Sql { range, .. } = frame {
-                            ends.push(range.end as usize);
-                        }
-                        Ok(())
-                    });
-                    ends.into_iter()
+        if let Some(block) = rest
+            .strip_prefix(b"/*")
+            .filter(|block| !block.starts_with(b"!"))
+        {
+            let Some(end) = memmem::find(block, b"*/") else {
+                break;
+            };
+            rest = &block[end + 2..];
+            continue;
+        }
+        // phpMyAdmin writes its connection setup before the database comment.
+        if connection_setup(rest) {
+            let ends = statement_ends.get_or_insert_with(|| {
+                let mut ends = Vec::new();
+                // Only complete statements can be skipped. The bounded
+                // prefix can end inside SQL.
+                let _ = scan(source, |frame| {
+                    if let Frame::Sql { range, .. } = frame {
+                        ends.push(range.end as usize);
+                    }
+                    Ok(())
                 });
-                if let Some(end) = ends.find(|&end| end > start) {
-                    offset = end;
-                    continue;
-                }
-            }
+                ends.into_iter()
+            });
+            let Some(end) = ends.find(|&end| end > start) else {
+                break;
+            };
+            rest = &source[end..];
+            continue;
+        }
+        let Some(line) = rest.split_inclusive(|&byte| byte == b'\n').next() else {
+            break;
+        };
+        rest = &rest[line.len()..];
+        if line.starts_with(b"#") {
+            continue;
+        }
+        let Some(comment) = line.trim_ascii_end().strip_prefix(b"--") else {
             break;
         };
         if !comment.is_empty() && !comment[0].is_ascii_whitespace() {
             break;
         }
         // A trailing comment on a setup statement is not a header line.
-        if start != 0 && source[start - 1] != b'\n' {
+        if source[..start]
+            .rsplit(|&byte| byte == b'\n')
+            .next()
+            .is_some_and(|before| !before.trim_ascii().is_empty())
+        {
             continue;
         }
         let comment = std::str::from_utf8(comment.trim_ascii_start())
@@ -82,7 +99,7 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
         let Some(candidate) = candidate.filter(|name| !name.is_empty()) else {
             continue;
         };
-        if truncated && offset == source.len() && !line.ends_with(b"\n") {
+        if truncated && rest.is_empty() && !line.ends_with(b"\n") {
             return Err(HeaderError::TruncatedDatabase);
         }
         let candidate = candidate
@@ -101,9 +118,16 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
     Ok(database)
 }
 
-fn connection_setup(line: &[u8]) -> bool {
-    let line = line.to_ascii_uppercase();
-    line.starts_with(b"SET ")
-        || line.starts_with(b"START TRANSACTION")
-        || (line.starts_with(b"/*!") && line.windows(5).any(|word| word == b" SET "))
+fn connection_setup(source: &[u8]) -> bool {
+    let (code, versioned) = if let Some(body) = source.strip_prefix(b"/*!") {
+        let version_length = body.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        (body[version_length..].trim_ascii_start(), true)
+    } else {
+        (source, false)
+    };
+    let starts = |prefix: &[u8]| {
+        code.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    starts(b"SET ") || (!versioned && starts(b"START TRANSACTION"))
 }

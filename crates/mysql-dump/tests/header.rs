@@ -85,5 +85,18 @@ fn header_comments_follow_complete_connection_setup() -> Result<(), HeaderError>
     );
     let source = "SET time_zone = '+00:00'; CREATE TABLE t (id INT);\n-- Database: admin\n";
     assert_eq!(source_database_header(source.as_bytes())?, None);
+    for tail in [
+        " /* UTC */",
+        " # UTC",
+        " ;;",
+        " /* export metadata\n-- Database: inventory\n*/",
+    ] {
+        let source = format!("SET time_zone = '+00:00';{tail}\n-- Database: admin\n");
+        assert_eq!(
+            source_database_header(source.as_bytes())?.as_deref(),
+            Some("admin"),
+            "{tail}"
+        );
+    }
     Ok(())
 }
