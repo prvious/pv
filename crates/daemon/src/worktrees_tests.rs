@@ -7,12 +7,14 @@ use state::WorktreeDiscoveryIssueKind::{
 };
 use state::testing::{execute_batch, project_input};
 use state::{
-    Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus, fs, hook_approval_folder,
+    Database, PendingCleanupRecord, ProjectRecord, PvPaths, WorktreeDiscoveryIssue,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, fs, hook_approval_folder,
 };
 
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::{RuntimeCatalog, clean_up_removed_allocations};
+use crate::managed_resources::{
+    RuntimeCatalog, clean_up_removed_allocations, untried_due_cleanups,
+};
 #[cfg(target_os = "macos")]
 use crate::test_host::test_gateway_listeners;
 use crate::worktrees::{WorktreeChange, discover_worktrees, plan_worktree_changes};
@@ -697,15 +699,23 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
             &mut database,
             "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
         )?;
-        // PV tries to delete data that nothing takes back, but fails without the track.
-        let tried = async |database: &mut Database| -> Result<Vec<String>> {
+        // PV tries to delete data that nothing takes back, but fails without the track. The health
+        // scan asks for no more than that.
+        let tried = async || -> Result<Vec<String>> {
+            let slugs = |cleanups: Vec<PendingCleanupRecord>| {
+                let slugs = cleanups.into_iter().map(|cleanup| cleanup.project_slug);
+                slugs.collect::<Vec<_>>()
+            };
+            let database = Database::open(&fixture.paths)?;
+            let untried = slugs(untried_due_cleanups(&database)?);
             clean_up_removed_allocations(&fixture.paths, &catalog).await?;
+            assert!(untried_due_cleanups(&database)?.is_empty());
             let mut tried = database.pending_cleanups()?;
             tried.retain(|cleanup| cleanup.last_error.is_some());
-            Ok(tried
-                .into_iter()
-                .map(|cleanup| cleanup.project_slug)
-                .collect())
+            let tried = slugs(tried);
+            assert!(untried.iter().all(|slug| tried.contains(slug)));
+            assert_eq!(untried.is_empty(), tried.is_empty());
+            Ok(tried)
         };
 
         fixture.link("repo", "repo.test")?;
@@ -715,12 +725,12 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
         discover_worktrees(&fixture.paths, Some(&hooks))?;
         assert!(fixture.discovered()?.is_empty(), "{name}");
         let expected: &[&str] = if holds_other { &[] } else { &["api-feat"] };
-        assert_eq!(tried(&mut database).await?, expected, "{name}");
+        assert_eq!(tried().await?, expected, "{name}");
 
         fs::delete_dir_all(&checkout)?;
         fs::remove_file_if_exists(&fixture.repo.join(".git/worktrees"))
             .or_else(|_| fs::delete_dir_all(&fixture.repo.join(".git/worktrees")))?;
-        let mut all = tried(&mut database).await?;
+        let mut all = tried().await?;
         all.sort();
         assert_eq!(all, ["api-feat", "repo-feat"], "{name}");
     }

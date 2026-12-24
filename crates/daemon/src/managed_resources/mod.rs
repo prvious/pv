@@ -695,12 +695,33 @@ fn cleanup_is_due(cleanup: &PendingCleanupRecord, delay: CleanupDelay) -> bool {
     cleanup.is_due(delay, clock::system_time().into())
 }
 
+/// Whether a worktree takes the object back once PV links it, however long its prepare hook runs.
+/// Only `pv cleanup:run` still deletes the object then.
+fn worktree_may_return(
+    cleanup: &PendingCleanupRecord,
+    returning: &BTreeSet<(Option<String>, String)>,
+) -> bool {
+    !cleanup.requested
+        && cleanup
+            .worktree
+            .as_ref()
+            .is_some_and(|(worktree_id, source_slug)| {
+                [Some(worktree_id.clone()), None]
+                    .into_iter()
+                    .any(|id| returning.contains(&(id, source_slug.clone())))
+            })
+}
+
 /// The cleanups the running daemon still has to try. One that failed waits for the next system
 /// reconciliation, so an object PV can't delete doesn't make it reconcile again and again.
 pub(crate) fn untried_due_cleanups(database: &Database) -> Result<Vec<PendingCleanupRecord>> {
     let delay = database.cleanup_delay()?;
     let mut cleanups = database.pending_cleanups()?;
     cleanups.retain(|cleanup| cleanup.last_error.is_none() && cleanup_is_due(cleanup, delay));
+    if cleanups.iter().any(|cleanup| cleanup.worktree.is_some()) {
+        let returning = returning_worktrees(database)?;
+        cleanups.retain(|cleanup| !worktree_may_return(cleanup, &returning));
+    }
     Ok(cleanups)
 }
 
@@ -716,7 +737,7 @@ pub(crate) async fn clean_up_removed_allocations(
     database.forget_reclaimed_cleanups()?;
     let delay = database.cleanup_delay()?;
     let tracks = database.managed_resource_tracks()?;
-    let returning_worktrees = returning_worktrees(&database)?;
+    let returning = returning_worktrees(&database)?;
     let mut due = Vec::new();
     for cleanup in database.pending_cleanups()? {
         let (resource, track) = (&cleanup.resource_name, &cleanup.track);
@@ -727,16 +748,7 @@ pub(crate) async fn clean_up_removed_allocations(
             database.complete_cleanup(&cleanup)?;
             continue;
         }
-        if !cleanup_is_due(&cleanup, delay) {
-            continue;
-        }
-        // The worktree takes its data back once it is linked, however long its prepare hook runs.
-        if !cleanup.requested
-            && let Some((worktree_id, source_slug)) = &cleanup.worktree
-            && [Some(worktree_id.clone()), None]
-                .into_iter()
-                .any(|id| returning_worktrees.contains(&(id, source_slug.clone())))
-        {
+        if !cleanup_is_due(&cleanup, delay) || worktree_may_return(&cleanup, &returning) {
             continue;
         }
         if ManagedResourceTrackRecord::find(&tracks, resource, track)

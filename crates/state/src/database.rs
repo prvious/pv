@@ -766,7 +766,7 @@ macro_rules! select_pending_cleanups {
     ($clause:literal) => {
         concat!(
             "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
-                requested, last_error, worktree_id, source_slug
+                requested, last_error, iif(started, NULL, worktree_id), source_slug
             FROM pending_cleanups ",
             $clause
         )
@@ -1201,20 +1201,22 @@ impl Database {
     pub fn restart_cleanup_period(&mut self, path: &Utf8Path) -> Result<()> {
         let transaction = self.begin_write()?;
         let waiting = waiting_projects(&transaction)?;
-        if let Some(previous) = waiting_project_at(&waiting, path) {
-            transaction.execute(
-                "UPDATE pending_cleanups SET created_at = ?1
-                WHERE ?2 IN (project_slug, source_slug) AND reason = ?3 AND started = 0",
-                [
-                    timestamp()?.as_str(),
-                    &previous.slug,
-                    CleanupReason::Unlinked.as_str(),
-                ],
-            )?;
-            transaction.commit()?;
-        }
+        let slug = match waiting_project_at(&waiting, path) {
+            Some(previous) => previous.slug.clone(),
+            // Its worktrees may still have left data, which they find by the slug the link picks.
+            None => generate_project_slug(&transaction, &project_slug_base(path)?, false)?,
+        };
+        transaction.execute(
+            "UPDATE pending_cleanups SET created_at = ?1
+            WHERE ?2 IN (project_slug, source_slug) AND reason = ?3 AND started = 0",
+            [
+                timestamp()?.as_str(),
+                &slug,
+                CleanupReason::Unlinked.as_str(),
+            ],
+        )?;
 
-        Ok(())
+        Ok(transaction.commit()?)
     }
 
     /// Unlinks a Project at the user's request, and with a source also its discovered Projects.

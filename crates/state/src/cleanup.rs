@@ -96,7 +96,8 @@ pub struct PendingCleanupRecord {
     pub generated_name: String,
     /// The slug of the Project that owned it.
     pub project_slug: String,
-    /// The Git worktree and source slug of a discovered Project.
+    /// The Git worktree and source slug of a discovered Project that can still take the object back.
+    /// Nothing can once its deletion began.
     pub worktree: Option<(String, String)>,
     pub reason: CleanupReason,
     pub queued_at: OffsetDateTime,
