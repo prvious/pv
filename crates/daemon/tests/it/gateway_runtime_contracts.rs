@@ -98,7 +98,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
     let config = gateway_config(paths, default_http_port, default_https_port)?;
     let config_path = paths.gateway_root_config();
     state::fs::write_sensitive_file(&config_path, &config)?;
-    let spec = gateway_process_spec(paths, executable);
+    let spec = gateway_process_spec(paths, executable)?;
     let endpoint = paths.gateway_admin_socket();
     let identity = gateway_readiness_check(http_port, https_port, &paths.ca_certificate());
 

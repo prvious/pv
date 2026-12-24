@@ -17,7 +17,10 @@ use serde::Serialize;
 use state::fs::remove_file_if_exists;
 use state::{PvPaths, ReleaseChannel, app_release};
 
-use super::{acquire_jobs_lock, coordination_lock_error, env, pv_paths, with_resource_http_client};
+use super::{
+    acquire_jobs_lock, coordination_lock_error, env, pv_paths, run_system_job,
+    with_resource_http_client,
+};
 use crate::args::UpdateArgs;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
@@ -95,10 +98,9 @@ fn run_managed_resource_update_phase(
     paths: &PvPaths,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<ExitCode> {
-    let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
-    let job = block_on(daemon::run_job(paths, "update", "system", &mut progress))
+    super::ca::trust(context, super::ca::TrustReason::Update)?;
+    let job = run_system_job(paths, "update", &mut context.err)
         .map_err(managed_resource_update_daemon_error)?;
-    drop(progress);
     write_managed_resource_update_summary(&mut context.out, &job.summary)?;
 
     Ok(ExitCode::SUCCESS)

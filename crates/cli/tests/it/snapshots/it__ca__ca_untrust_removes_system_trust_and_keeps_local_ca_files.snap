@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/ca.rs
-expression: "(removed, trusted.operations.borrow().clone(), absent)"
+expression: "(removed, environment.operations.take(), absent)"
 ---
 (
     RunOutput {
@@ -9,7 +9,7 @@ expression: "(removed, trusted.operations.borrow().clone(), absent)"
                 0,
             ),
         ),
-        stdout: "Prepared PV local CA trust removal\nLocal CA files: current\n  certificate: <tempdir>/home/.pv/certificates/ca.pem\n  private key: <tempdir>/home/.pv/certificates/ca-key.pem\n  common name: PV Local Development CA\n  fingerprint: <fingerprint>\nSystem keychain trust: current\n  fingerprint: <fingerprint>\nRemoved PV local CA trust from the System keychain.\n",
+        stdout: "Prepared PV local CA trust removal\nLocal CA files: current\n  root certificate: <tempdir>/home/.pv/certificates/ca.pem\n  intermediate: <tempdir>/home/.pv/certificates/intermediate.pem\n  signing key: <tempdir>/home/.pv/certificates/intermediate-key.pem\n  common name: PV Local Development CA\n  fingerprint: <fingerprint>\nSystem keychain trust: current\n  fingerprint: <fingerprint>\nRemoved PV local CA trust from the System keychain.\n",
         stderr: "",
     },
     [
@@ -21,7 +21,7 @@ expression: "(removed, trusted.operations.borrow().clone(), absent)"
                 0,
             ),
         ),
-        stdout: "Prepared PV local CA trust removal\nLocal CA files: current\n  certificate: <tempdir>/home/.pv/certificates/ca.pem\n  private key: <tempdir>/home/.pv/certificates/ca-key.pem\n  common name: PV Local Development CA\n  fingerprint: <fingerprint>\nSystem keychain trust: not trusted\n  fingerprint: <fingerprint>\nSystem keychain trust is already absent.\n",
+        stdout: "Prepared PV local CA trust removal\nLocal CA files: current\n  root certificate: <tempdir>/home/.pv/certificates/ca.pem\n  intermediate: <tempdir>/home/.pv/certificates/intermediate.pem\n  signing key: <tempdir>/home/.pv/certificates/intermediate-key.pem\n  common name: PV Local Development CA\n  fingerprint: <fingerprint>\nSystem keychain trust: not trusted\n  fingerprint: <fingerprint>\nSystem keychain trust is already absent.\n",
         stderr: "",
     },
 )

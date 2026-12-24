@@ -489,7 +489,8 @@ impl IntegrationStatuses {
         let (dns, dns_mark) = resolver_status(dns_port, &system_resolver);
 
         let local_ca = super::ca::local_ca(paths);
-        let local_metadata = local_ca.metadata();
+        let root = local_ca.root_metadata(paths);
+        let local_metadata = root.as_ref();
         let trust = super::ca::trust_state(environment, local_metadata);
         let (mut ca, mut ca_mark) = ca_status(&local_ca, &trust);
         #[cfg(target_os = "macos")]

@@ -74,7 +74,8 @@ impl DoctorReport {
             .transpose()?;
         let ports = ports_check(environment, runtimes.as_deref().unwrap_or_default());
         let local = super::ca::local_ca(&paths);
-        let metadata = local.metadata();
+        let root = local.root_metadata(&paths);
+        let metadata = root.as_ref();
         let trust = super::ca::trust_state(environment, metadata);
         #[cfg(target_os = "macos")]
         let drift = super::ca::openssl_ca_drift(environment, &paths, &trust);
@@ -522,14 +523,14 @@ fn ca_check(
         CaFileState::Current(metadata) => metadata,
         CaFileState::Missing => {
             return files("local CA files are missing").with_detail(format!(
-                "certificate: {}; private key: {}",
+                "root: {}, intermediate: {}, signing key: {}",
                 paths.ca_certificate(),
-                paths.ca_private_key()
+                paths.ca_intermediate_certificate(),
+                paths.ca_intermediate_key()
             ));
         }
         CaFileState::RepairRequired(reason) => {
-            return files("local CA files require repair")
-                .with_detail(format!("reason: {reason:?}"));
+            return files("local CA files require repair").with_detail(format!("reason: {reason}"));
         }
         CaFileState::Unreadable { path, message } => {
             return files("local CA files could not be inspected")

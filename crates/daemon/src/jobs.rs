@@ -37,7 +37,7 @@ use resources::{
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
     ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationStatus, ResourceTrack,
-    RuntimeObservedStatus, RuntimeSubject, StateError,
+    RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -1133,7 +1133,12 @@ impl Reconciliation<'_> {
 
         let blocked_tracks = update.blocked_tracks.join("; ");
         let updated_count = update.installs.len();
-        if updated_count == 0 {
+        // A new CA also needs a system pass, after any available Caddy
+        // replacement has been installed. Keep ordinary no-op updates cheap.
+        if updated_count == 0
+            && (scope != UpdateScope::System
+                || !fs::path_entry_exists(&self.paths.pending_ca_reconciliation())?)
+        {
             if let Some(error) = failure {
                 return Err(with_blocked_tracks(error, blocked_tracks));
             }
@@ -1235,7 +1240,9 @@ impl Reconciliation<'_> {
         *failure_subject = Some(JobDiagnosticSubject::SystemReconciliation);
         // Each retry consumes at least one install. A failed worker may have prevented
         // validation of the new Caddy, or of another worker during planning.
-        while let Some(subject) = failed.gateway_failure.take() {
+        while !update.installs.is_empty()
+            && let Some(subject) = failed.gateway_failure.take()
+        {
             *failure_subject = Some(subject);
             let mut restored = Vec::new();
             let manifest = self
@@ -1390,7 +1397,10 @@ impl Reconciliation<'_> {
                     Err(error) => failures.push(error),
                 }
                 failures.extend(cleanup.err());
-                if gateway.is_err()
+                // Retiring an old signing key can fail after the new Caddy is ready.
+                // Rolling back a working binary cannot repair file permissions.
+                if let Err(error) = &gateway
+                    && !matches!(error, DaemonError::GatewayCertificateCleanup { .. })
                     && let Some(update) = update
                 {
                     update.failed_php_tracks = failed_php_tracks;
@@ -1404,7 +1414,9 @@ impl Reconciliation<'_> {
                 return Err(combined_system_reconciliation_error(failures));
             }
         };
-        project_report.complete_system(paths, gateway)
+        let completed = project_report.complete_system(paths, gateway)?;
+        fs::remove_file_if_exists(&paths.pending_ca_reconciliation())?;
+        Ok(completed)
     }
 
     async fn reconcile_resource(&self, resource: &ResourceTrack) -> Result<JobSuccess> {
@@ -1813,7 +1825,7 @@ pub(crate) mod tests {
     use crate::managed_resources::{MailpitRuntimeAdapter, OFFLINE_MANIFEST_URL};
     use crate::test_host::{
         RuntimeGuard, assert_phase_time_within_execution, daemon_log_events, link_named_project,
-        read_dotenv, reconcile_installed_gateway, reconciliation_phase_events,
+        read_dotenv, reconcile_installed_gateway, reconciliation_phase_events, runtime_pid,
         test_gateway_listeners, write_project_config,
     };
 
@@ -3457,6 +3469,53 @@ pub(crate) mod tests {
         )?);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_keeps_ready_caddy_and_retries_retired_ca_cleanup_without_new_artifacts()
+    -> anyhow::Result<()> {
+        let (tempdir, paths, mut guard) = RuntimeGuard::home()?;
+        seed_installed_caddy(&paths)?;
+        let release = tempdir.path().join("caddy");
+        pv_fake::install(&release.join("bin/caddy"), Persona::Caddy)?;
+        let caddy =
+            TestArtifact::from_directory("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", &release)?;
+        let client =
+            ScriptedClient::serving(manifest(&[caddy.resource]), [(caddy.url, caddy.archive)]);
+        let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client)?;
+
+        let old = platform::LocalCa::read(&paths)?.metadata.fingerprint;
+        let issuer = paths
+            .certificates()
+            .join(format!("caddy-{old}/pki/authorities/local"));
+        let key = issuer.join("intermediate.key");
+        write_fixture(&key, "retired issuer")?;
+        let ca = pv_fake::seed_local_ca(&paths)?;
+        let pending = paths.pending_ca_reconciliation();
+        write_fixture(&pending, &ca.metadata.fingerprint)?;
+        let listeners = test_gateway_listeners()?;
+        set_mode(&issuer, 0o500)?;
+        let result = reconciliation(&paths, &catalog, "upgrade", "system")
+            .apply_update(UpdateScope::System, &listeners, &mut None)
+            .await;
+        set_mode(&issuer, 0o700)?;
+        assert_matches!(
+            result.err(),
+            Some(DaemonError::GatewayCertificateCleanup { .. })
+        );
+        let track = Database::open(&paths)?.managed_resource_track("caddy", CADDY_TEST_TRACK)?;
+        assert_eq!(track.installed_version.as_deref(), Some("2.11.5-pv1"));
+        assert!(key.exists());
+        assert!(pending.exists());
+        let gateway = runtime_pid(&paths.gateway_runtime_metadata())?;
+
+        reconciliation(&paths, &catalog, "retry", "system")
+            .apply_update(UpdateScope::System, &listeners, &mut None)
+            .await?;
+        assert_eq!(gateway, runtime_pid(&paths.gateway_runtime_metadata())?);
+        assert!(!key.exists());
+        assert!(!pending.exists());
+        guard.cleanup().await
     }
 
     #[tokio::test]

@@ -160,8 +160,7 @@ fn seed_resources(paths: &PvPaths) -> Result<()> {
         database.record_managed_resource_track_installed(resource, track, version, &release)?;
     }
     let ca = platform::generate_local_ca()?;
-    fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
-    fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
+    ca.write(paths)?;
     let project = paths.root().join("system-test-project");
     let config = project.join("pv.yml");
     fs::write_sensitive_file(&config, "serve: false\nredis:\n  version: \"7.2\"\n")?;

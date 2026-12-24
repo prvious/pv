@@ -494,6 +494,13 @@ event!(
 );
 
 event!(
+    gateway_certificate_cleanup_failed(error),
+    "warn",
+    "runtime",
+    "failed to remove retired Gateway certificate storage"
+);
+
+event!(
     mysql_time_zones_not_loaded(track, error),
     "warn",
     "resource",
