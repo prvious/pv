@@ -828,7 +828,7 @@ Project config, command namespaces, filesystem paths, and internal state use can
 
 Managed Resource uninstall commands stop the track and delete its installed binaries. Its data, credentials, settings and logs stay, as does the Composer home, unless `--prune` is provided. PV deletes files only after confirming that none of its services or workers run from them. The daemon does this in the next system reconciliation. A failure is reported, retried by the next one, and doesn't hold up other tracks or Projects. Reinstalling a track before its data is deleted keeps that data whole, never partly deleted.
 
-`--prune` asks for an interactive confirmation that defaults to No. `--force` skips it, except when linked Projects still use the track: PV then names them, asks anyway, and refuses without a terminal. If another Project starts using the track before the answer is recorded, PV removes nothing and asks to run the command again. RustFS data created after a prune gets a new secret key.
+`--prune` asks for an interactive confirmation that defaults to No. `--force` skips it, except when linked Projects still use the track: PV then names them, asks anyway, and refuses without a terminal. RustFS data created after a prune gets a new secret key.
 
 PV refuses to uninstall a Managed Resource track currently needed by a linked Project unless `--force` is provided. Without it, PV also keeps a PHP track that still serves a Project whose switch to another track failed. Forced uninstall stops the track, marks affected Projects failed or pending, and leaves other Projects working. Projects on that PHP track are then no longer served. Reconciliation preserves explicit removal intent and reports a removed-track error while Project config still demands the track.
 

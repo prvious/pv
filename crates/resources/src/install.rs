@@ -10,7 +10,6 @@ use crate::{
     Result, TrackName,
 };
 use pv_fs as fs;
-use state::PvPaths;
 
 static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const PUBLICATION_TIME: &str = ".pv-published-at";

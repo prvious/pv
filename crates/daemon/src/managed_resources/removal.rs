@@ -1,6 +1,6 @@
 //! Deletes the tracks that an uninstall command marked removed.
 
-use pv_fs::{finish_dir_removal, start_dir_removal};
+use pv_fs::remove_dir_atomically;
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PvPaths, ResourceTrack, fs,
 };
@@ -42,45 +42,41 @@ async fn remove_track(
     record: &ManagedResourceTrackRecord,
 ) -> Result<()> {
     let (name, track) = record.key();
-    let remove = record.desired_state == ManagedResourceDesiredState::Removed
-        && (record.removal_force || !is_in_use(paths, database, record)?);
-    if remove {
-        // The files may only go once this proves that nothing runs from them.
-        match name {
-            "php" | "frankenphp" => stop_php_track_workers(paths, track).await?,
-            "composer" => {}
-            _ => {
-                let reason = "Managed Resource runtime stopped; the track was uninstalled";
-                stop_resource_runtime(paths, database, record, reason).await?;
-            }
-        }
-        database.forget_managed_resource_track_release(name, track)?;
+    if record.desired_state != ManagedResourceDesiredState::Removed
+        || (!record.removal_force && is_in_use(paths, database, record)?)
+    {
+        return Ok(());
     }
+    // The files may only go once this proves that nothing runs from them.
+    match name {
+        "php" | "frankenphp" => stop_php_track_workers(paths, track).await?,
+        "composer" => {}
+        _ => {
+            let reason = "Managed Resource runtime stopped; the track was uninstalled";
+            stop_resource_runtime(paths, database, record, reason).await?;
+        }
+    }
+    database.forget_managed_resource_track_release(name, track)?;
 
-    let prune = remove && record.removal_prune;
+    let prune = record.removal_prune;
     let delete_files = {
         let paths = paths.clone();
         let resource = ResourceTrack::new(name, track);
         move || -> Result<()> {
-            if remove {
-                resources::remove_track_releases(
-                    &paths.resource_track_dir(&resource.resource_name, &resource.track),
-                )?;
-            }
+            let (name, track) = resource.key();
+            resources::remove_track_releases(&paths.resource_track_dir(name, track))?;
             if prune {
-                prune_track(&paths, &resource)?;
-                // Recorded here because a shutdown can drop the job that awaits this. Repeating a
-                // finished prune would delete what others put at its paths since.
-                Database::open(&paths)?.finish_managed_resource_track_prune(
-                    &resource.resource_name,
-                    &resource.track,
-                )?;
+                prune_track(&paths, name, track)?;
             }
-            finish_dir_removals(&paths, &resource)
+            Ok(())
         }
     };
     // A large data directory must not hold up the daemon's other tasks.
-    tokio::task::spawn_blocking(delete_files).await?
+    tokio::task::spawn_blocking(delete_files).await??;
+    if prune {
+        database.finish_managed_resource_track_prune(name, track)?;
+    }
+    Ok(())
 }
 
 fn is_php(resource_name: &str) -> bool {
@@ -108,24 +104,10 @@ fn is_in_use(
     )
 }
 
-/// Deletes the directories that this pass or an interrupted one moved away, even if the track has
-/// been reinstalled since.
-fn finish_dir_removals(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
-    let track_dir = paths.resource_track_dir(&resource.resource_name, &resource.track);
-    finish_dir_removal(&track_dir)?;
-    finish_dir_removal(&track_dir.join("releases"))?;
-    if resource.resource_name == "composer" {
-        finish_dir_removal(paths.composer())?;
-    }
-    Ok(())
-}
-
-/// Deletes a track's logs and the other files PV keeps for it, and moves its data and settings away
-/// for [`finish_dir_removals`].
-fn prune_track(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
-    let (name, track) = resource.key();
+/// Deletes a track's data, settings and logs, and the other files PV keeps for it.
+fn prune_track(paths: &PvPaths, name: &str, track: &str) -> Result<()> {
     match name {
-        "composer" => start_dir_removal(paths.composer())?,
+        "composer" => remove_dir_atomically(paths.composer())?,
         // One worker runs per extension set, and the pair always goes together.
         "php" => {
             let on_track = |runtime_key: &str| worker_php_track(runtime_key) == track;
@@ -151,6 +133,6 @@ fn prune_track(paths: &PvPaths, resource: &ResourceTrack) -> Result<()> {
         }
     }
     // The data goes last. If anything above fails, it stays with the credentials that open it.
-    start_dir_removal(&paths.resource_track_dir(name, track))?;
+    remove_dir_atomically(&paths.resource_track_dir(name, track))?;
     Ok(())
 }
