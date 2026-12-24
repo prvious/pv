@@ -106,7 +106,7 @@ fn phpmyadmin_dump_with_transactions_is_preflighted() -> Result<(), Box<dyn std:
 }
 
 #[test]
-fn refuse_writes_that_would_roll_back_on_disconnect() {
+fn refuse_unfinished_transactions_and_table_locks() {
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     for (source, accepted) in [
         ("START TRANSACTION; INSERT INTO t VALUES (1);", false),
@@ -174,6 +174,9 @@ fn refuse_writes_that_would_roll_back_on_disconnect() {
             "SET autocommit=0; LOCK TABLES t WRITE; INSERT INTO t VALUES (1); UNLOCK TABLES;",
             true,
         ),
+        // A disconnected mysqldump can end on a syntactically complete INSERT.
+        ("LOCK TABLES t WRITE; INSERT INTO t VALUES (1);", false),
+        ("LOCK TABLES t WRITE; START TRANSACTION; COMMIT;", true),
         (
             "START TRANSACTION; COMMIT AND CHAIN; INSERT INTO t VALUES (1);",
             false,
@@ -351,7 +354,7 @@ DELIMITER $\n\
 /*!50003 SET @saved_sql_mode = @@sql_mode */ $\n\
 DELIMITER ;\n\
 DELIMITER ;;\n\
-/*!50003 CREATE*/ /*!50017 DEFINER=`app`@`localhost`*/ /*!50003 TRIGGER `t_bi` BEFORE INSERT ON `t` FOR EACH ROW \
+/*!50003 CREATE*/ /*!50017 DEFINER='caf\xe9'@'localhost'*/ /*!50003 TRIGGER `t_bi` BEFORE INSERT ON `t` FOR EACH ROW \
 guard: BEGIN DECLARE count INT; SELECT COUNT(*) INTO count FROM admin.t WHERE id = NEW.id FOR UPDATE; \
 IF count > 0 THEN LEAVE guard; END IF; END */;;\n\
 DELIMITER ;\n";

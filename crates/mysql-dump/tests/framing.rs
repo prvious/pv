@@ -165,27 +165,6 @@ fn ambiguous_delimiters_fail_preflight() {
 }
 
 #[test]
-fn lexer_changing_sql_modes_fail_preflight() {
-    for sql_mode in ["NO_BACKSLASH_ESCAPES", "ANSI_QUOTES"] {
-        let source = format!("SET sql_mode='{sql_mode}'; SELECT '\\'; DROP DATABASE other;");
-        let result = scan(source.as_bytes(), |frame| {
-            if let Frame::Sql { range, .. } = frame
-                && source[range.start as usize..range.end as usize].contains(sql_mode)
-            {
-                return Err(ReaderError::UnsupportedSqlMode {
-                    offset: range.start,
-                });
-            }
-            Ok(())
-        });
-        assert!(matches!(
-            result,
-            Err(ReaderError::UnsupportedSqlMode { offset: 0 })
-        ));
-    }
-}
-
-#[test]
 fn sql_mode_words_in_application_data_are_framed_normally() -> Result<(), Box<dyn std::error::Error>>
 {
     let source = b"INSERT INTO messages(body) VALUES ('NO_BACKSLASH_ESCAPES');\n-- ANSI_QUOTES\n";

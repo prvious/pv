@@ -47,7 +47,7 @@ pub struct SessionState {
     saved: BTreeMap<String, SavedVariable>,
     manual_commit: bool,
     transaction_start: Option<u64>,
-    tables_locked: bool,
+    table_lock: Option<u64>,
     pending_write: Option<PendingWrite>,
 }
 
@@ -95,7 +95,7 @@ impl SessionState {
             TransactionStatement::Begin { .. } => {
                 self.end_transaction();
                 self.transaction_start = Some(offset);
-                self.tables_locked = false;
+                self.table_lock = None;
             }
             TransactionStatement::Commit { chain, .. }
             | TransactionStatement::Rollback {
@@ -111,12 +111,16 @@ impl SessionState {
         }
     }
 
-    pub(crate) fn lock_tables(&mut self, lock: bool) {
+    pub(crate) fn lock_tables(&mut self, offset: Option<u64>) {
         // UNLOCK TABLES commits only when releasing actual table locks.
-        if lock || self.tables_locked {
+        if offset.is_some() || self.table_lock.is_some() {
             self.end_transaction();
         }
-        self.tables_locked = lock;
+        self.table_lock = offset;
+    }
+
+    pub(crate) fn table_lock(&self) -> Option<u64> {
+        self.table_lock
     }
 
     /// Classify one framed statement's connection setup using the MySQL AST.

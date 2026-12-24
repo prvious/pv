@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -139,7 +140,7 @@ pub enum PreflightError {
     #[error("multiple source databases map to physical target {database}")]
     TargetCollision { database: String },
     #[error("user SQL references system database {database}")]
-    SystemDatabaseReference { database: String },
+    SystemDatabaseReference { offset: u64, database: String },
     #[error("statement references user database {database} inside a skipped system section")]
     MixedSystemSection { offset: u64, database: String },
     #[error("source identifier has no verified span")]
@@ -164,6 +165,7 @@ impl PreflightError {
             Self::InvalidUtf8 { offset }
             | Self::Tokenize { offset, .. }
             | Self::MissingDatabase { offset }
+            | Self::SystemDatabaseReference { offset, .. }
             | Self::MixedSystemSection { offset, .. }
             | Self::InvalidSpan { offset }
             | Self::Unsupported { offset, .. } => Some(*offset),
@@ -240,11 +242,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         // streaming tail, and those must be literal INSERTs.
         let large = length > MAX_STATEMENT_BYTES;
         let buffered = if large { MAX_PREFIX_BYTES } else { length };
-        let mut source = vec![0; buffered as usize];
-        input.read_exact(&mut source)?;
+        let mut bytes = vec![0; buffered as usize];
+        input.read_exact(&mut bytes)?;
         let tail = large.then(|| input.by_ref().take(length - buffered));
         let literal_insert =
-            match literal_insert_references(&source, tail, &delimiter, &mut last_prefix) {
+            match literal_insert_references(&bytes, tail, &delimiter, &mut last_prefix) {
                 Ok(checked) => Some(checked),
                 Err(InsertError::Unsupported) if !large => None,
                 Err(error) => return Err(unsupported(range.start, error)),
@@ -278,7 +280,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 return Ok(());
             }
             let patches = reference_patches(
-                prefix,
+                prefix.as_bytes(),
                 range.start,
                 references,
                 active_database.as_deref(),
@@ -290,8 +292,8 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.finish_statement(length, first_edit..plan.edits.len());
             return Ok(());
         }
-        let (source, replaced) = analysis_text(source);
-        let source = source.as_str();
+        let (source, replaced) = analysis_text(&bytes);
+        let source = source.as_ref();
         // Analyze with `;` in place of a custom delimiter such as `$`, which
         // the parser cannot read, keeping every offset.
         let normalized;
@@ -413,7 +415,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                         }
                     }
                     plan.edits.push(Edit::Patch(name_patch(
-                        source,
+                        &bytes,
                         range.start,
                         routing.span,
                         target,
@@ -501,14 +503,12 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 Some(SessionSetup::Rewrite(rewrites)) => {
                     for (span, replacement) in rewrites {
                         let expected =
-                            statement
-                                .get(span.clone())
-                                .ok_or(PreflightError::InvalidSpan {
-                                    offset: range.start,
-                                })?;
+                            bytes.get(span.clone()).ok_or(PreflightError::InvalidSpan {
+                                offset: range.start,
+                            })?;
                         plan.edits.push(Edit::Patch(Patch {
                             range: range.start + span.start as u64..range.start + span.end as u64,
-                            expected: expected.as_bytes().to_vec(),
+                            expected: expected.to_vec(),
                             replacement: replacement.into_bytes(),
                         }));
                     }
@@ -534,7 +534,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 [Statement::Transaction { transaction, .. }] => {
                     session.transaction(transaction, range.start)
                 }
-                [Statement::UnlockTables { .. }] => session.lock_tables(false),
+                [Statement::UnlockTables { .. }] => session.lock_tables(None),
                 _ => {
                     return Err(unsupported(
                         range.start,
@@ -626,7 +626,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 // MySQL resolves a routine body's unqualified names in the
                 // routine's own database.
                 let patches = reference_patches(
-                    source,
+                    &bytes,
                     range.start,
                     references,
                     Some(routine_database),
@@ -781,7 +781,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 }
                 references
             };
-            reference_patches(source, range.start, references, active, lookup, Some)?
+            reference_patches(&bytes, range.start, references, active, lookup, Some)?
         };
         patches.extend(function_drop);
         patches.sort_by_key(|edit| match edit {
@@ -805,7 +805,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             // commits implicitly, but creating or dropping a temporary table
             // does not. A routine DROP can still be omitted with its CREATE.
             if word(0, "LOCK") {
-                session.lock_tables(true);
+                session.lock_tables(Some(range.start));
             } else if !conditional
                 && (word(0, "ALTER")
                     || ((word(0, "CREATE") || word(0, "DROP")) && !word(1, "TEMPORARY")))
@@ -849,6 +849,12 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         return Err(unsupported(
             offset,
             "dump ends with uncommitted changes. Check that the export is complete before importing",
+        ));
+    }
+    if let Some(offset) = session.table_lock() {
+        return Err(unsupported(
+            offset,
+            "dump ends with tables still locked. The export may be incomplete. Check the source or export it again",
         ));
     }
     // An explicit mapping and a same-name default can both name the same
@@ -939,11 +945,13 @@ fn broken_callers(
 /// sets preflight allows, a byte above 0x7F never joins a quote or backslash,
 /// so this cannot change where MySQL ends a string. The import still sends the
 /// original bytes.
-fn analysis_text(bytes: Vec<u8>) -> (String, Vec<usize>) {
-    match String::from_utf8(bytes) {
-        Ok(text) => (text, Vec::new()),
-        Err(error) => {
-            let mut bytes = error.into_bytes();
+fn analysis_text(bytes: &[u8]) -> (Cow<'_, str>, Vec<usize>) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (Cow::Borrowed(text), Vec::new()),
+        Err(_) => {
+            // Keep the original bytes for patch verification, including
+            // single-quoted accounts in dumps with a legacy encoding.
+            let mut bytes = bytes.to_vec();
             let mut replaced = Vec::new();
             let mut start = 0;
             while let Err(error) = std::str::from_utf8(&bytes[start..]) {
@@ -957,7 +965,7 @@ fn analysis_text(bytes: Vec<u8>) -> (String, Vec<usize>) {
             }
             // Every invalid byte is now ASCII, so the text is UTF-8.
             let text = String::from_utf8(bytes).unwrap_or_default();
-            (text, replaced)
+            (Cow::Owned(text), replaced)
         }
     }
 }
@@ -994,7 +1002,7 @@ fn require_source(
 }
 
 fn reference_patches(
-    source: &str,
+    source: &[u8],
     offset: u64,
     references: StatementReferences,
     active: Option<&str>,
@@ -1005,6 +1013,7 @@ fn reference_patches(
     for reference in &references.databases {
         if is_system_database(&reference.name) {
             return Err(PreflightError::SystemDatabaseReference {
+                offset,
                 database: reference.name.clone(),
             });
         }
@@ -1029,12 +1038,15 @@ fn reference_patches(
         let expected = source
             .get(span.clone())
             .ok_or(PreflightError::InvalidSpan { offset })?;
-        if !expected.to_ascii_uppercase().starts_with("DEFINER") {
+        if !expected
+            .get(..7)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"DEFINER"))
+        {
             return Err(PreflightError::InvalidSpan { offset });
         }
         edits.push(Edit::Patch(Patch {
             range: offset + span.start as u64..offset + span.end as u64,
-            expected: expected.as_bytes().to_vec(),
+            expected: expected.to_vec(),
             replacement: DEFINER_REPLACEMENT.to_vec(),
         }));
     }
@@ -1042,7 +1054,7 @@ fn reference_patches(
 }
 
 fn name_patch(
-    source: &str,
+    source: &[u8],
     offset: u64,
     span: Range<usize>,
     target: &str,
@@ -1051,14 +1063,14 @@ fn name_patch(
         .get(span.clone())
         .ok_or(PreflightError::InvalidSpan { offset })?;
     let replacement =
-        if expected.starts_with('`') || target.starts_with(|c: char| c.is_ascii_digit()) {
+        if expected.starts_with(b"`") || target.starts_with(|c: char| c.is_ascii_digit()) {
             format!("`{target}`")
         } else {
             target.to_owned()
         };
     Ok(Patch {
         range: offset + span.start as u64..offset + span.end as u64,
-        expected: expected.as_bytes().to_vec(),
+        expected: expected.to_vec(),
         replacement: replacement.into_bytes(),
     })
 }

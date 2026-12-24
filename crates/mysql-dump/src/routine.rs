@@ -29,8 +29,8 @@ pub struct RoutineReference {
     pub name_span: Range<usize>,
 }
 
-/// Decoded source database and routine name. Routine names match without
-/// regard to case, as in MySQL; database names match exactly.
+/// Decoded source names with their original spelling. For MySQL lookups,
+/// lowercase the routine name and keep the database name unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RoutineName {
     pub database: String,
@@ -52,7 +52,7 @@ pub enum RoutineError {
 }
 
 /// Identify a routine in one framed statement without authorizing its body.
-/// This lets preflight omit an explicitly skipped routine even when its body uses
+/// This lets preflight omit a routine even when its body uses
 /// syntax the SQL parser cannot inspect. The caller must skip the entire frame.
 /// Other statements return `None`; the complete frame is still tokenized.
 pub fn routine_reference(

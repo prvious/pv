@@ -32,8 +32,6 @@ pub enum ReaderError {
     InvalidDelimiter { offset: u64 },
     #[error("unterminated quoted string or comment at end of dump")]
     Unterminated,
-    #[error("SQL mode changing dump lexer rules is unsupported at byte {offset}")]
-    UnsupportedSqlMode { offset: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

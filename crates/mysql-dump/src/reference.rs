@@ -122,8 +122,16 @@ impl ReferenceCollector<'_> {
     }
 }
 
-pub(crate) fn verified_identifier(source: &str, span: Range<usize>, name: &str) -> bool {
-    let Some(raw) = source.get(span) else {
+pub(crate) fn verified_identifier(
+    source: impl AsRef<[u8]>,
+    span: Range<usize>,
+    name: &str,
+) -> bool {
+    let Some(raw) = source
+        .as_ref()
+        .get(span)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    else {
         return false;
     };
     if raw.is_empty() {
