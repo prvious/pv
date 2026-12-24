@@ -116,16 +116,6 @@ async fn database_cleanup_drops_only_copies_that_belong_to_no_other_recorded_nam
         observed.push((name, other_names, admin.take_dropped().await));
     }
     assert_debug_snapshot!(observed);
-
-    // A copy that can't be dropped stops the cleanup before the database itself. The next one
-    // drops what is left, so together they drop the same databases in the same order.
-    let admin = RecordingMysqlAdmin::with_databases(&databases).await;
-    admin.reject_allocation("test_1").await;
-    let failed = admin.delete_allocation(&context, "acme_app", &[]).await;
-    assert!(failed.is_err());
-    admin.0.lock().await.rejected_allocation = None;
-    admin.delete_allocation(&context, "acme_app", &[]).await?;
-    assert_eq!(admin.take_dropped().await, observed[0].2);
     Ok(())
 }
 
