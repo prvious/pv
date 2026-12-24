@@ -730,7 +730,7 @@ async fn startup_replaces_a_gateway_started_without_inherited_listeners() -> Res
             paths.gateway_admin_socket()
         ),
     )?;
-    let mut old_spec = daemon::gateway::gateway_process_spec(&paths, caddy.executable());
+    let mut old_spec = daemon::gateway::gateway_process_spec(&paths, caddy.executable())?;
     old_spec.private_environment.remove("PV_GATEWAY_LISTENERS");
     with_gateway(&paths, async |gateway| {
         daemon::supervisor::start(&paths, &old_spec).await?;

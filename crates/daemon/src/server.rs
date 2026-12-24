@@ -498,9 +498,7 @@ struct OpenSslCaHealth {
 impl OpenSslCaHealth {
     fn repair_if_needed(&mut self, paths: &PvPaths) -> platform::Result<bool> {
         let certificate = paths.ca_certificate();
-        let CaFileState::Current(metadata) =
-            inspect_local_ca_files(&certificate, &paths.ca_private_key())
-        else {
+        let CaFileState::Current(metadata) = inspect_local_ca_files(paths) else {
             return Ok(false);
         };
         let hash = match self.hashes.entry(metadata.fingerprint.clone()) {
@@ -573,8 +571,7 @@ mod tests {
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
+        pv_fake::seed_local_ca(&paths)?;
         let project_input = project_input(&project_path, "health-queue.test", Some("8.4"));
         let mut database = Database::open(&paths)?;
         let project = database.link_project(project_input)?.project;

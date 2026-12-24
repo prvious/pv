@@ -16,7 +16,7 @@ use super::{
     stage_helper_file, validate_fingerprint, validate_helper_identity,
     validate_regular_file_owned_by, validate_root_owned_regular_file, validate_staged_executable,
 };
-use crate::ca::{certificate_der_from_pem, certificate_pem, is_pv_ca_metadata};
+use crate::ca::{certificate_der_from_pem, certificate_pem, local_root_metadata};
 use crate::clock::{self, Deadline, Limit};
 use crate::trust::openssl;
 use crate::{
@@ -614,8 +614,8 @@ pub(super) fn publish_staged_ca(
     let certificate_path = owner_ca_certificate_path(owner_uid)?;
     let pem = state::fs::read_to_string(&certificate_path)?;
     let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
-    let local = LocalCaMetadata::from_certificate_der(&der)?;
-    if local.fingerprint != fingerprint || !is_pv_ca_metadata(&local) {
+    let local = local_root_metadata(&der)?;
+    if local.fingerprint != fingerprint {
         return Err(PlatformError::PrivilegedHelperRejected {
             message: "local CA does not match the requested PV fingerprint".to_string(),
         });

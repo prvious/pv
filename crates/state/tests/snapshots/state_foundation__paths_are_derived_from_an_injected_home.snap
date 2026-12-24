@@ -18,7 +18,8 @@ expression: "(paths, derived)"
     },
     [
         "/tmp/pv-test-home/.pv/certificates/ca.pem",
-        "/tmp/pv-test-home/.pv/certificates/ca-key.pem",
+        "/tmp/pv-test-home/.pv/certificates/intermediate.pem",
+        "/tmp/pv-test-home/.pv/certificates/intermediate-key.pem",
         "/tmp/pv-test-home/.pv/certificates/projects/project123",
         "/tmp/pv-test-home/.pv/certificates/projects/project123/tls.crt",
         "/tmp/pv-test-home/.pv/certificates/projects/project123/tls.key",

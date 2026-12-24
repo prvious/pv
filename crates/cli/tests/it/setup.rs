@@ -733,10 +733,10 @@ fn setup_installs_missing_helper_before_system_integrations() -> anyhow::Result<
     let operations = fixture.operations();
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("Installed privileged helper 5.0.0"));
+    assert!(output.stdout.contains("Installed privileged helper 5.0.1"));
     assert!(operations.first().is_some_and(|operation| {
         operation == &format!(
-            "install helper {}/bin/pv-helper prepared {}/home/.pv/config/helper version 5.0.0 protocol 5 sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "install helper {}/bin/pv-helper prepared {}/home/.pv/config/helper version 5.0.1 protocol 5 sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             fixture.tempdir.path(),
             fixture.tempdir.path()
         )
@@ -895,7 +895,8 @@ fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Res
     let fixture = Fixture::new()?;
     check_rotated_ca_cleanup(&fixture.openssl_ca_directory, &fixture.paths, || {
         state::fs::remove_file(&fixture.paths.ca_certificate())?;
-        state::fs::remove_file(&fixture.paths.ca_private_key())?;
+        state::fs::remove_file(&fixture.paths.ca_intermediate_key())?;
+        state::fs::remove_file(&fixture.paths.ca_intermediate_certificate())?;
         run_pv(&["uninstall"], &fixture)
     })?;
     assert_eq!(
@@ -938,7 +939,8 @@ fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow:
         .clone();
 
     state::fs::remove_file_if_exists(&fixture.paths.ca_certificate())?;
-    state::fs::remove_file_if_exists(&fixture.paths.ca_private_key())?;
+    state::fs::remove_file_if_exists(&fixture.paths.ca_intermediate_key())?;
+    state::fs::remove_file_if_exists(&fixture.paths.ca_intermediate_certificate())?;
 
     let uninstall = run_pv(&["uninstall"], &fixture)?;
 
@@ -1262,7 +1264,7 @@ fn seed_bundled_helper_metadata(fixture: &Fixture) -> anyhow::Result<()> {
     let path = fixture.current_exe.with_file_name("pv-helper.json");
     write_fixture(
         &path,
-        "{\n  \"version\": \"5.0.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
+        "{\n  \"version\": \"5.0.1\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
     )
 }
 
