@@ -99,6 +99,8 @@ fn server_scope_and_unsafe_expressions_fail_preflight() {
         "SET CHARACTER SET gbk;",
         "SET character_set_client='gbk';",
         "SET @old_mode=@@time_zone, sql_mode=@old_mode;",
+        "SET @old_mode='ANSI_QUOTES', sql_mode=IFNULL(@old_mode, '');",
+        "SET @old_mode=@@SESSION.sql_log_bin, sql_mode=COALESCE(@old_mode, '');",
         "SET @@GLOBAL.GTID_PURGED='uuid:1-9', foreign_key_checks=0;",
         "SET sql_mode='ORACLE';",
         "SET GLOBAL event_scheduler = OFF;",

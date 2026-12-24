@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
-
 use std::ops::Range;
+use std::sync::Arc;
 
 use squonk::ast::{
-    Expr, Resolver, SessionStatement, SessionVariableKind, SetCharacterSetValue, SetNamesValue,
-    SetParameterValue, SetVariableAssignment, SetVariableValue, Span, Spanned, Statement, Symbol,
-    SystemVariableScope, SystemVariableScopeKind, TransactionStatement,
+    Expr, LiteralKind, Resolver, SessionStatement, SessionVariableKind, SetCharacterSetValue,
+    SetNamesValue, SetParameterValue, SetVariableAssignment, SetVariableValue, Span, Spanned,
+    Statement, Symbol, SystemVariableScope, SystemVariableScopeKind, TransactionStatement,
 };
 use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
 use squonk::tokenizer::{Operator, Punctuation, Token, TokenKind};
@@ -20,7 +20,7 @@ pub enum SessionSetup {
     /// Keep the statement with these byte ranges replaced. A `sql_mode` value
     /// loses modes MySQL 8 removed, which it would otherwise reject.
     Rewrite(Vec<(Range<usize>, String)>),
-    /// Omit a restore of an unsaved variable (MySQL reads it as `NULL`) or
+    /// Omit a restore from an unset or `NULL` user variable or
     /// an exporter adjustment to server statistics or event scheduling.
     Skip,
     /// Replication state from a source server with GTIDs. Only a replica needs
@@ -39,9 +39,9 @@ pub enum SessionError {
 
 /// Connection setup seen so far in one dump.
 ///
-/// A dump saves connection variables into user variables and restores them
-/// later. Tracking which variable each user variable saved lets a restore run
-/// unchanged: it can only bring back a value this check already accepted.
+/// A dump saves connection settings in user variables and restores them later.
+/// Track the source setting or literal so restores get the same checks as
+/// direct assignments. An unset user variable reads as `NULL`.
 #[derive(Debug, Default)]
 pub struct SessionState {
     saved: BTreeMap<String, SavedVariable>,
@@ -63,6 +63,7 @@ struct PendingWrite {
 enum SavedVariable {
     Autocommit(bool),
     Other(String),
+    Literal(Arc<str>),
 }
 
 impl SessionState {
@@ -222,7 +223,7 @@ impl SessionState {
                             let Some(name) = resolver.try_resolve(name.sym) else {
                                 return Err(SessionError::UnsafeSetup);
                             };
-                            self.save(name.to_ascii_lowercase(), value, resolver)?;
+                            self.save(name.to_ascii_lowercase(), value, resolver, text)?;
                         }
                     }
                 }
@@ -282,6 +283,7 @@ impl SessionState {
                     Ok(Assignment::Autocommit(*enabled))
                 }
                 Some(SavedVariable::Other(saved)) if saved == variable => Ok(Assignment::Keep),
+                Some(SavedVariable::Literal(value)) => literal_assignment(value),
                 Some(_) => Err(SessionError::UnsafeSetup),
                 None => Ok(Assignment::Unsaved),
             }
@@ -386,11 +388,12 @@ impl SessionState {
     }
 
     /// Record what a user variable now holds.
-    fn save(
+    fn save<'a>(
         &mut self,
         user: String,
         value: &Expr,
         resolver: &dyn Resolver,
+        text: impl Fn(Span) -> Option<&'a str>,
     ) -> Result<(), SessionError> {
         let saved = match value {
             Expr::SessionVariable {
@@ -400,7 +403,6 @@ impl SessionState {
             } => resolver
                 .try_resolve(*name)
                 .map(str::to_ascii_lowercase)
-                .filter(|name| CONNECTION_VARIABLES.contains(&name.as_str()))
                 .map(|name| {
                     if name == "autocommit" {
                         SavedVariable::Autocommit(!self.manual_commit)
@@ -415,9 +417,16 @@ impl SessionState {
             } => resolver
                 .try_resolve(*name)
                 .and_then(|name| self.saved.get(&name.to_ascii_lowercase()).cloned()),
-            // Exporters only save values under these names; a literal is inert
-            // because restoring an unsaved variable is skipped.
-            Expr::Literal { .. } if user.starts_with("old_") || user.starts_with("saved_") => None,
+            Expr::Literal { literal, .. }
+                if user.starts_with("old_") || user.starts_with("saved_") =>
+            {
+                if literal.kind == LiteralKind::Null {
+                    None
+                } else {
+                    let value = text(literal.meta.span).ok_or(SessionError::UnsafeSetup)?;
+                    Some(SavedVariable::Literal(value.into()))
+                }
+            }
             _ => return Err(SessionError::UnsafeSetup),
         };
         match saved {
@@ -433,7 +442,7 @@ enum Assignment {
     Keep,
     Collation(String),
     Autocommit(bool),
-    /// Restores a user variable the dump never saved.
+    /// Restores an unset or `NULL` user variable.
     Unsaved,
     Rewrite(Range<usize>, String),
 }

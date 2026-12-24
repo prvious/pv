@@ -170,6 +170,31 @@ fn refuse_unfinished_transactions_and_table_locks() {
             "SET @old_auto=@@autocommit, autocommit=0; DELETE FROM t; SET autocommit=@old_auto;",
             true,
         ),
+        // An assigned zero wins over the exporter's fallback to autocommit.
+        (
+            "SET @old_auto=0; SET autocommit=IFNULL(@old_auto,1); INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "SET @old_auto=0; SET autocommit=IFNULL(@old_auto,1); INSERT INTO t VALUES (1); COMMIT;",
+            true,
+        ),
+        (
+            "SET @old_auto=0; SET @copy=@old_auto; SET autocommit=COALESCE(@copy,1); INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "SET @old_auto=0; SET autocommit=IF(@old_auto IS NULL,1,@old_auto); INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "SET @old_auto=0; SET @old_auto=NULL; SET autocommit=IFNULL(@old_auto,1); INSERT INTO t VALUES (1);",
+            true,
+        ),
+        (
+            "SET autocommit=COALESCE(@old_auto,0); INSERT INTO t VALUES (1);",
+            false,
+        ),
         (
             "SET autocommit=0; LOCK TABLES t WRITE; INSERT INTO t VALUES (1); UNLOCK TABLES;",
             true,
