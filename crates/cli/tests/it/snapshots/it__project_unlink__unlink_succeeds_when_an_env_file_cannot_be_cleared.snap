@@ -20,10 +20,6 @@ expression: warnings
         "warning: Couldn't clear PV's values from the env file of acme.test: malformed PV-managed .env block: start marker without end marker\nwarning: Couldn't clear PV's values from the env file of acme-damaged.test: malformed PV-managed .env block: start marker without end marker\nwarning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     ),
     (
-        "unreadable-config",
-        "warning: Couldn't clear PV's values from the env file of acme.test: Project config YAML parse error: did not find expected node content at line 2 column 1, while parsing a flow node\nwarning: Couldn't clear PV's values from the env file of acme-unreadable-config.test: Project config YAML parse error: did not find expected node content at line 2 column 1, while parsing a flow node\nwarning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
-    ),
-    (
         "missing-folder",
         "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     ),

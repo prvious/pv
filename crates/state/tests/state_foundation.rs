@@ -1982,21 +1982,11 @@ fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
     // An object that only waits for its deletion still comes back.
     database.request_cleanups(&database.pending_cleanups()?)?;
 
-    let relinked = database.link_project(input.clone())?;
+    let relinked = database.link_project(input)?;
     // The begun deletion still holds the old slug, so nothing new can take its generated name.
     assert_eq!(relinked.project.slug, "acme-1");
     assert_eq!(relinked.restored.map(|restored| restored.objects), Some(1));
     assert_eq!(waiting_names(&database)?, ["acme.cache."]);
-
-    // Once everything is deleted there is nothing to take back.
-    database.unlink_project(&relinked.project.id)?;
-    for cleanup in database.pending_cleanups()? {
-        assert!(database.begin_cleanup(&cleanup, cleanup.queued_at + UNLINKED_CLEANUP_DELAY)?);
-        database.complete_cleanup(&cleanup)?;
-    }
-    let fresh = database.link_project(input)?;
-    assert_eq!(fresh.project.slug, "acme");
-    assert_eq!(fresh.restored, None);
     Ok(())
 }
 

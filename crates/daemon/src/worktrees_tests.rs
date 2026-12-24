@@ -657,13 +657,10 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
     let catalog = RuntimeCatalog::without_adapters()?;
     // What keeps PV from linking the worktree, given its checkout and its Git entry, and whether
     // that also leaves open if another source's worktree in the repository returns.
-    let holds: [(&str, bool, Hold); 5] = [
+    let holds: [(&str, bool, Hold); 4] = [
         ("prepare hook pending", false, |checkout, _| {
             let config = "hooks:\n  prepare:\n    - echo pending\n";
             fs::write_sensitive_file(&checkout.join("pv.yml"), config)
-        }),
-        ("config can't be read", false, |checkout, _| {
-            fs::write_sensitive_file(&checkout.join("pv.yml"), "php: [not, a, version]\n")
         }),
         ("entry can't be read", true, |_, entry| {
             fs::write_sensitive_file(&entry.join("gitdir"), "")

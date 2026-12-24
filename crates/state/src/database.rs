@@ -1240,16 +1240,12 @@ impl Database {
         Ok(unlinked)
     }
 
-    /// Runs `write` only while the Project is linked, and lets no other process unlink it before
-    /// `write` returns. This holds the database's one write lock, so `write` must be short.
-    pub fn while_linked<T, E: From<StateError>>(
-        &mut self,
-        project_id: &str,
-        write: impl FnOnce() -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
-        let transaction = self.begin_write().map_err(StateError::from)?;
+    /// Keeps a linked Project linked until the guard is dropped. The guard holds the database's one
+    /// write lock, so drop it soon.
+    pub fn hold_linked(&mut self, project_id: &str) -> Result<impl Sized> {
+        let transaction = self.begin_write()?;
         require_project(&transaction, project_id)?;
-        write()
+        Ok(transaction)
     }
 
     /// Unlinks a discovered worktree Project whose Git worktree is gone, and lists every
@@ -3642,23 +3638,17 @@ fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
         .collect()
 }
 
-/// The unlinked Project whose data linking `path` takes back.
+/// The unlinked Project whose data linking `path` takes back: the one unlinked there, or one whose
+/// folder moved there. Only the folder name tells that, so exactly one Project with that name may be
+/// waiting, and its old folder must be gone.
 fn waiting_project_at<'a>(
     waiting: &'a [WaitingProject],
     path: &Utf8Path,
 ) -> Option<&'a WaitingProject> {
-    waiting
-        .iter()
-        .find(|previous| previous.path == path)
-        .or_else(|| moved_waiting_project(waiting, path))
-}
-
-/// The unlinked Project whose folder moved to `path`. Only the folder name tells, so exactly one
-/// Project with that name may be waiting, and its old folder must be gone.
-fn moved_waiting_project<'a>(
-    waiting: &'a [WaitingProject],
-    path: &Utf8Path,
-) -> Option<&'a WaitingProject> {
+    let unlinked_there = waiting.iter().find(|previous| previous.path == path);
+    if unlinked_there.is_some() {
+        return unlinked_there;
+    }
     let mut same_name = waiting
         .iter()
         .filter(|previous| previous.path.file_name() == path.file_name());
