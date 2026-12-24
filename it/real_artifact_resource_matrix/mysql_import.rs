@@ -147,12 +147,16 @@ mysql:
     app: trigger procedure function 3 view 3 event
     # system account conflicts
     error: MySQL import: line 3: cannot drop objects owned by MySQL system accounts: VIEW acme_app_admin.summary, PROCEDURE acme_app_admin.Report, FUNCTION acme_app_admin.total, EVENT acme_app_admin.rollup. Map to empty allocations or review these objects before retrying
+    # populated target without --force
+    error: MySQL import: existing targets contain objects; pass --force to continue
     # failed
+    warning: Import may be partial in: acme_app_admin. Check these targets before retrying.
     error: MySQL import: mysql client exited with exit status: 1: ERROR 1062 (23000) at line 4 (duplicate key; check for existing rows or conflicting values)
     import-1 locked acme\_app\_admin acme\_app\_analytics acme\_app\_mixed USAGE
     import-2 locked acme\_app\_admin acme\_app\_analytics USAGE
     import-3 locked acme\_app\_admin USAGE
     # cancelled while import-3 replayed
+    warning: Import may be partial in: acme_app_admin. Check these targets before retrying.
     error: MySQL import: stopped sending SQL. MySQL may still finish the current statement
     import-1 locked acme\_app\_admin acme\_app\_analytics acme\_app\_mixed USAGE
     import-2 locked acme\_app\_admin acme\_app\_analytics USAGE
@@ -204,13 +208,18 @@ impl Import {
         let omitted = named.replace(" DEFINER=`root`@`localhost`", "");
         ensure!(named != omitted && !omitted.contains("DEFINER="));
         let narrower = state::fs::read_to_string(&dumps.join("plain.sql"))?;
-        let map = ["--map", "Mixed-Name=mixed"];
+        let mixed = "Mixed-Name=mixed";
+        let force = &["--force"];
 
         let mut transcript = Vec::new();
         for (step, dump, options) in [
-            ("named definers", &named, &map[..]),
-            ("same databases, omitted definers", &omitted, &map),
-            ("fewer databases", &narrower, &[]),
+            ("named definers", &named, &["--map", mixed][..]),
+            (
+                "same databases, omitted definers",
+                &omitted,
+                &["--map", mixed, "--force"],
+            ),
+            ("fewer databases", &narrower, force),
         ] {
             let output = finish_link(self.start(dump, options)?)?;
             ensure!(output.code == Some(0), "{step}: {output:?}");
@@ -235,20 +244,25 @@ impl Import {
             "{insert}DROP VIEW IF EXISTS summary;\nDROP PROCEDURE admin.Report;\n\
              DROP FUNCTION total;\nDROP EVENT rollup;\nDROP VIEW IF EXISTS summary;\n"
         );
-        let refused = finish_link(self.start(&conflicts, &[])?)?;
+        let refused = finish_link(self.start(&conflicts, force)?)?;
         transcript.extend(["# system account conflicts".to_owned(), failure(&refused)?]);
-        let output = finish_link(self.start(insert, &[])?)?;
+        let refused = finish_link(self.start(insert, &[])?)?;
+        transcript.extend([
+            "# populated target without --force".to_owned(),
+            failure(&refused)?,
+        ]);
+        let output = finish_link(self.start(insert, force)?)?;
         ensure!(output.code == Some(0), "{output:?}");
         ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.marker")? == "1");
 
         let duplicate = "INSERT INTO half VALUES (1);\n";
         let failed = finish_link(self.start(
             &format!("USE admin;\nCREATE TABLE half (id INT PRIMARY KEY);\n{duplicate}{duplicate}"),
-            &[],
+            force,
         )?)?;
         transcript.extend(["# failed".to_owned(), failure(&failed)?, self.accounts()?]);
 
-        let mut running = self.start("USE admin;\nUPDATE half SET id = SLEEP(300);\n", &[])?;
+        let mut running = self.start("USE admin;\nUPDATE half SET id = SLEEP(300);\n", force)?;
         let session = self.wait_for(
             "SELECT CONCAT(user, '@', account.host) \
              FROM performance_schema.processlist JOIN mysql.user account USING (user) \
@@ -270,7 +284,7 @@ impl Import {
         self.query(&format!(
             "GRANT SELECT ON acme_app_admin.marker TO `{user}`@`{host}`"
         ))?;
-        let refused = finish_link(self.start(insert, &[])?)?;
+        let refused = finish_link(self.start(insert, force)?)?;
         transcript.extend([
             "# unexpected grant".to_owned(),
             failure(&refused)?.replace(user, &label),
@@ -284,7 +298,7 @@ impl Import {
         write_fixture(&self.dump, dump)?;
         Ok(ChildGuard::spawn(
             Command::new(env!("CARGO_BIN_EXE_pv"))
-                .args(["mysql:import", self.dump.as_str(), "--yes", "--force"])
+                .args(["mysql:import", self.dump.as_str(), "--yes"])
                 .args(options)
                 .current_dir(&self.project)
                 .env("HOME", &self.home)
@@ -397,6 +411,5 @@ impl Import {
 
 fn failure(output: &CommandOutput) -> Result<String> {
     ensure!(output.code == Some(1), "{output:?}");
-    let error = output.stderr.lines().last().context("no error output")?;
-    Ok(error.to_owned())
+    Ok(output.stderr.trim_end().to_owned())
 }
