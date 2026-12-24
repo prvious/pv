@@ -532,7 +532,8 @@ async fn seed_due_databases(
 }
 
 #[tokio::test]
-async fn one_job_deletes_a_limited_number_of_objects_and_retries_failures_last() -> Result<()> {
+async fn one_job_deletes_a_limited_number_of_objects_and_retries_the_latest_failure_last()
+-> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let catalog = RuntimeCatalog::production()?;
     let names = (0..CLEANUPS_PER_JOB)
@@ -540,8 +541,19 @@ async fn one_job_deletes_a_limited_number_of_objects_and_retries_failures_last()
         .collect::<Vec<_>>();
     seed_due_databases(&paths, tempdir.path(), &catalog, &names).await?;
     let mut database = Database::open(&paths)?;
-    let failed = database.pending_cleanups()?.remove(0);
-    database.record_cleanup_failure(&failed, "locked")?;
+    let mut waiting = database.pending_cleanups()?;
+    for cleanup in &waiting {
+        database.record_cleanup_failure(cleanup, "locked")?;
+    }
+    let failed = waiting.remove(0);
+    execute_batch(
+        &mut database,
+        &format!(
+            "UPDATE pending_cleanups SET last_failed_at = '2026-01-01T00:00:00Z'
+            WHERE generated_name != '{}'",
+            failed.generated_name
+        ),
+    )?;
 
     clean_up_removed_allocations(&paths, &catalog).await?;
     let left = database

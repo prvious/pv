@@ -1697,7 +1697,7 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
 }
 
 #[test]
-fn a_cleanup_is_claimed_only_while_it_is_the_entry_that_was_read() -> Result<()> {
+fn a_cleanup_is_claimed_only_while_it_is_still_due() -> Result<()> {
     let (tempdir, paths, mut database) = test_database()?;
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     let path = tempdir.path().join("worktrees/feat");
@@ -1709,17 +1709,23 @@ fn a_cleanup_is_claimed_only_while_it_is_the_entry_that_was_read() -> Result<()>
         .pending_cleanups()?
         .try_into()
         .expect("one cleanup");
-    assert!(database.begin_cleanup(&read)?);
+    let due = read.queued_at + Duration::hours(12);
+    assert!(database.begin_cleanup(&read, due)?);
     // A failed deletion is claimed again by the next attempt.
-    assert!(database.begin_cleanup(&read)?);
+    assert!(database.begin_cleanup(&read, due)?);
 
+    // What was read is still due by the period it was read with.
+    database.record_cleanup_delay(CleanupDelay::Never)?;
+    assert!(!database.begin_cleanup(&read, due)?);
+    database.record_cleanup_delay(CleanupDelay::default())?;
+    // Queued again since it was read.
     Connection::open(paths.db())?.execute(
         "UPDATE pending_cleanups SET created_at = '2099-01-01T00:00:00Z'",
         [],
     )?;
-    assert!(!database.begin_cleanup(&read)?);
+    assert!(!database.begin_cleanup(&read, due)?);
     database.complete_cleanup(&read)?;
-    assert!(!database.begin_cleanup(&read)?);
+    assert!(!database.begin_cleanup(&read, due)?);
     Ok(())
 }
 
