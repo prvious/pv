@@ -1067,6 +1067,27 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
             ));
         }
     }
+    let skipped = "USE admin;\nDELIMITER ;;\nCREATE FUNCTION pi() RETURNS INT DETERMINISTIC \
+                   BEGIN SELECT 1 INTO @answer; RETURN 1; END ;;\nDELIMITER ;\n";
+    for (query, expects_native_call) in [
+        ("PI() AS number", true),
+        ("PI() AS number, DATABASE() AS db", true),
+        ("admin.pi() AS number, DATABASE() AS db", false),
+    ] {
+        let source = format!("{skipped}CREATE VIEW labels AS SELECT {query};\n");
+        let result = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None);
+        if expects_native_call {
+            assert_eq!(result?.skipped_routines.len(), 1, "{query}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(PreflightError::ViewCallsSkippedRoutine { routine, .. }) if routine == name("pi")
+                ),
+                "{query}"
+            );
+        }
+    }
     Ok(())
 }
 

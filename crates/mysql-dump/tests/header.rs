@@ -73,3 +73,17 @@ fn conflicting_headers_fail_and_sql_body_headers_are_ignored() {
         Err(HeaderError::TruncatedDatabase)
     ));
 }
+
+#[test]
+fn header_comments_follow_complete_connection_setup() -> Result<(), HeaderError> {
+    let setup = "SET @note = 'monthly report; draft\n-- Database: inventory\n';\n";
+    assert_eq!(source_database_header(setup.as_bytes())?, None);
+    let source = format!("{setup}-- Database: admin\nCREATE TABLE t (id INT);\n");
+    assert_eq!(
+        source_database_header(source.as_bytes())?.as_deref(),
+        Some("admin")
+    );
+    let source = "SET time_zone = '+00:00'; CREATE TABLE t (id INT);\n-- Database: admin\n";
+    assert_eq!(source_database_header(source.as_bytes())?, None);
+    Ok(())
+}

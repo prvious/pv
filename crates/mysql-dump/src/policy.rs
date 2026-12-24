@@ -6,12 +6,13 @@ use squonk::ast::generated::Visit;
 use squonk::ast::generated::visit::{walk_expr, walk_statement};
 use squonk::ast::{
     CreateTableOptionKind, DropObjectKind, Expr, FunctionBody, FunctionOption, SessionStatement,
-    SetVariableAssignment, Span, Statement, SystemVariableScope, SystemVariableScopeKind,
+    SetVariableAssignment, Statement, SystemVariableScope, SystemVariableScopeKind,
     TableOptionValue,
 };
 use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
 use thiserror::Error;
 
+use crate::calls::native_call;
 use crate::table::{safe_table_engine, safe_table_option_name};
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -303,28 +304,6 @@ impl<'ast> Visit<'ast> for PolicyVisitor<'_> {
     }
 }
 
-/// Check only unqualified names. Requiring the unquoted spelling and
-/// adjacent parenthesis keeps resolution independent of IGNORE_SPACE.
-pub(crate) fn native_call(source: &str, name: Span) -> bool {
-    let spelling = source.get(name.start() as usize..=name.end() as usize);
-    spelling.is_some_and(|spelling| {
-        [
-            "COUNT(",
-            "MAX(",
-            "MIN(",
-            "AVG(",
-            "SUM(",
-            "DATABASE(",
-            "VERSION(",
-            "NOW(",
-            "COALESCE(",
-            "IFNULL(",
-        ]
-        .iter()
-        .any(|native| spelling.eq_ignore_ascii_case(native))
-    })
-}
-
 /// A stored function can change the user variables used by later SETs.
 /// Even a native function can have a stored call in its arguments.
 pub(crate) fn may_call_stored_function(parsed: &Parsed) -> bool {
@@ -332,7 +311,10 @@ pub(crate) fn may_call_stored_function(parsed: &Parsed) -> bool {
         let Expr::Function { call, .. } = expression else {
             return false;
         };
-        !matches!(call.name.0.as_slice(), [name] if native_call(parsed.source(), name.meta.span))
+        !matches!(call.name.0.as_slice(), [name] if {
+            let span = name.meta.span;
+            native_call(parsed.source(), span.start() as usize..span.end() as usize)
+        })
     })
 }
 

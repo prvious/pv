@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use squonk::ast::generated::Visit;
 use squonk::ast::generated::visit::{walk_expr, walk_statement};
 use squonk::ast::{Expr, ObjectName, Resolver, Statement};
@@ -24,7 +26,11 @@ pub(crate) struct Caller {
 }
 
 /// Collect calls from the same parsed statement as the database references.
-pub(crate) fn caller(resolver: &dyn Resolver, statement: &Statement) -> Option<Caller> {
+pub(crate) fn caller(
+    source: &str,
+    resolver: &dyn Resolver,
+    statement: &Statement,
+) -> Option<Caller> {
     let (kind, name) = match statement {
         Statement::CreateView { view, .. } => ("view", &view.name),
         Statement::CreateStoredTrigger { create, .. } => ("trigger", &create.name),
@@ -35,6 +41,7 @@ pub(crate) fn caller(resolver: &dyn Resolver, statement: &Statement) -> Option<C
     };
     let (database, name) = qualified(resolver, name)?;
     let mut collector = Collector {
+        source,
         resolver,
         calls: Vec::new(),
     };
@@ -65,6 +72,7 @@ pub(crate) fn qualified(
 }
 
 struct Collector<'a> {
+    source: &'a str,
     resolver: &'a dyn Resolver,
     calls: Vec<RoutineCall>,
 }
@@ -90,9 +98,35 @@ impl<'ast> Visit<'ast> for Collector<'_> {
     }
 
     fn visit_expr(&mut self, expression: &'ast Expr) {
-        if let Expr::Function { call, .. } = expression {
+        if let Expr::Function { call, .. } = expression
+            && !matches!(call.name.0.as_slice(), [name] if {
+                let span = name.meta.span;
+                native_call(self.source, span.start() as usize..span.end() as usize)
+            })
+        {
             self.add(RoutineKind::Function, &call.name);
         }
         walk_expr(self, expression);
     }
+}
+/// A known native function with an unquoted, unqualified name and an
+/// adjacent parenthesis, regardless of the server's IGNORE_SPACE setting.
+pub(crate) fn native_call(source: &str, name: Range<usize>) -> bool {
+    source.get(name.start..=name.end).is_some_and(|spelling| {
+        [
+            "COUNT(",
+            "MAX(",
+            "MIN(",
+            "AVG(",
+            "SUM(",
+            "DATABASE(",
+            "VERSION(",
+            "NOW(",
+            "COALESCE(",
+            "IFNULL(",
+            "PI(",
+        ]
+        .iter()
+        .any(|native| spelling.eq_ignore_ascii_case(native))
+    })
 }

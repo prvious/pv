@@ -1,6 +1,8 @@
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, Read};
 
 use thiserror::Error;
+
+use crate::reader::{Frame, scan};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
@@ -20,34 +22,55 @@ pub enum HeaderError {
 /// comments. Only the first 64 KiB can supply a name. At the boundary, check
 /// for EOF so a longer database name never becomes a truncated one.
 pub fn source_database_header(input: impl Read) -> Result<Option<String>, HeaderError> {
-    let mut reader = BufReader::new(input).take(MAX_HEADER_BYTES);
+    let mut prefix = Vec::new();
+    input.take(MAX_HEADER_BYTES + 1).read_to_end(&mut prefix)?;
+    let truncated = prefix.len() as u64 > MAX_HEADER_BYTES;
+    prefix.truncate(MAX_HEADER_BYTES as usize);
+    let source = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&prefix);
     let mut database: Option<String> = None;
-    let mut line = Vec::new();
-    let mut first_line = true;
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        let content = if first_line {
-            line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line)
-        } else {
-            &line
-        };
-        first_line = false;
-        let trimmed = content.trim_ascii();
+    let mut offset = 0;
+    let mut statement_ends = None;
+    while let Some(line) = source[offset..]
+        .split_inclusive(|&byte| byte == b'\n')
+        .next()
+    {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
         let Some(comment) = trimmed.strip_prefix(b"--") else {
+            if trimmed.eq_ignore_ascii_case(br"/*M!999999\- enable the sandbox mode */") {
+                continue;
+            }
             // phpMyAdmin writes its connection setup before the database comment.
             if connection_setup(trimmed) {
-                continue;
+                let ends = statement_ends.get_or_insert_with(|| {
+                    let mut ends = Vec::new();
+                    // The bounded prefix can end inside SQL. Only complete
+                    // statements can be skipped when looking for a header.
+                    let _ = scan(source, |frame| {
+                        if let Frame::Sql { range, .. } = frame {
+                            ends.push(range.end as usize);
+                        }
+                        Ok(())
+                    });
+                    ends.into_iter()
+                });
+                if let Some(end) = ends.find(|&end| end > start) {
+                    offset = end;
+                    continue;
+                }
             }
             break;
         };
         if !comment.is_empty() && !comment[0].is_ascii_whitespace() {
             break;
+        }
+        // A trailing comment on a setup statement is not a header line.
+        if start != 0 && source[start - 1] != b'\n' {
+            continue;
         }
         let comment = std::str::from_utf8(comment.trim_ascii_start())
             .map_err(|_| HeaderError::InvalidUtf8)?;
@@ -59,8 +82,7 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
         let Some(candidate) = candidate.filter(|name| !name.is_empty()) else {
             continue;
         };
-        if reader.limit() == 0 && !line.ends_with(b"\n") && !reader.get_mut().fill_buf()?.is_empty()
-        {
+        if truncated && offset == source.len() && !line.ends_with(b"\n") {
             return Err(HeaderError::TruncatedDatabase);
         }
         let candidate = candidate
@@ -81,8 +103,7 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
 
 fn connection_setup(line: &[u8]) -> bool {
     let line = line.to_ascii_uppercase();
-    line == br"/*M!999999\- ENABLE THE SANDBOX MODE */"
-        || line.starts_with(b"SET ")
+    line.starts_with(b"SET ")
         || line.starts_with(b"START TRANSACTION")
         || (line.starts_with(b"/*!") && line.windows(5).any(|word| word == b" SET "))
 }

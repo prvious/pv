@@ -8,7 +8,7 @@ use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use thiserror::Error;
 
-use crate::calls::{Caller, RoutineCall};
+use crate::calls::{Caller, RoutineCall, native_call};
 use crate::reference::{DatabaseReference, StatementReferences};
 use crate::routine::RoutineKind;
 use crate::span::SourceLines;
@@ -65,6 +65,7 @@ pub(crate) fn analyze_view(source: &str) -> Result<(StatementReferences, Caller)
     }
     let lines = SourceLines::new(source);
     let mut collector = ViewCollector {
+        source,
         lines: &lines,
         references: StatementReferences::default(),
         calls: Vec::new(),
@@ -110,6 +111,7 @@ pub(crate) fn analyze_view(source: &str) -> Result<(StatementReferences, Caller)
 }
 
 struct ViewCollector<'a, 'b> {
+    source: &'b str,
     lines: &'a SourceLines<'b>,
     references: StatementReferences,
     calls: Vec<RoutineCall>,
@@ -216,7 +218,10 @@ impl Visitor for ViewCollector<'_, '_> {
                 self.error = Some(ViewError::UnsupportedForm);
             }
             Expr::Function(function) => {
-                if let Some((database, name)) = self.add_name(&function.name) {
+                if !matches!(function.name.0.as_slice(), [ObjectNamePart::Identifier(name)]
+                    if self.lines.span(name).is_some_and(|span| native_call(self.source, span)))
+                    && let Some((database, name)) = self.add_name(&function.name)
+                {
                     self.calls.push(RoutineCall {
                         kind: RoutineKind::Function,
                         database,

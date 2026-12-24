@@ -89,7 +89,7 @@ pub(crate) fn analyze_statement(
     collector.references.definers.dedup();
     Ok((
         collector.references,
-        caller(parsed.resolver(), statement),
+        caller(source, parsed.resolver(), statement),
         parsed,
     ))
 }

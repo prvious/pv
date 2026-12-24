@@ -8,12 +8,11 @@ use squonk::dialect::{BuiltinDialect, tokenize_with_builtin, tokenize_with_built
 use squonk::tokenizer::{Operator, Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
-use crate::calls::{Caller, qualified};
+use crate::calls::{Caller, native_call, qualified};
 use crate::insert::{InsertError, MAX_PREFIX_BYTES, literal_insert_references};
 use crate::policy::{
-    StatementPolicyError, checked_statement, may_call_stored_function, native_call,
-    validate_parsed_statement, validate_stored_object_effects,
-    validate_stored_routine_effects_for_targets,
+    StatementPolicyError, checked_statement, may_call_stored_function, validate_parsed_statement,
+    validate_stored_object_effects, validate_stored_routine_effects_for_targets,
 };
 use crate::reader::{Frame, ReaderError, scan_with};
 use crate::reference::{
@@ -578,7 +577,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             let may_call = query
                 && tokens.windows(2).any(|pair| {
                     pair[1].kind == TokenKind::Punctuation(Punctuation::LParen)
-                        && (qualified || !native_call(statement, pair[0].span))
+                        && (qualified
+                            || !native_call(
+                                statement,
+                                pair[0].span.start() as usize..pair[0].span.end() as usize,
+                            ))
                 });
             let check_session = (changes_session || may_call)
                 && !(word(0, "CREATE")
