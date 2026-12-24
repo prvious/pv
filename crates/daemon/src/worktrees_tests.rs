@@ -510,6 +510,13 @@ fn a_checkout_missing_for_seven_days_is_removed_until_it_comes_back() -> Result<
     assert_eq!(cleanup.generated_name, "repo-feat.cache.");
     assert_eq!(cleanup.reason, CleanupReason::WorktreeRemoved);
 
+    // Neither a plain folder nor a clone at its path is the checkout.
+    fs::ensure_user_dir(&checkout)?;
+    assert_eq!(fixture.pending_changes()?, []);
+    fs::ensure_user_dir(&checkout.join(".git"))?;
+    assert_eq!(fixture.pending_changes()?, []);
+    fs::delete_dir_all(&checkout)?;
+
     // Git still registers the worktree, so it is linked again as it was once its folder is back.
     fixture.add_worktree("feat")?;
     assert!(matches!(

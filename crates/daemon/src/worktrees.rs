@@ -88,17 +88,21 @@ impl Worktree {
         }
     }
 
-    /// Whether the folder at the worktree's path is another worktree's checkout. After a checkout
-    /// is moved by hand to a missing one's path and repaired, Git keeps both entries, and only the
-    /// folder's `.git` file tells which one owns it.
-    fn is_another_checkout(&self) -> bool {
-        let Some((_, entry_dir)) = state::linked_worktree(&self.path) else {
-            return false;
-        };
-        matches!(
-            (state::fs::canonicalize(&entry_dir), state::fs::canonicalize(&self.entry_dir)),
-            (Ok(owner), Ok(entry_dir)) if owner != entry_dir
-        )
+    /// Whether the folder at the worktree's path is its checkout. Git keeps the entry of a missing
+    /// checkout, so a plain folder, a clone, or another worktree's checkout may have taken its
+    /// place, and only the folder's `.git` file tells.
+    fn owns_checkout(&self) -> bool {
+        state::linked_worktree(&self.path).is_some_and(|(_, entry_dir)| {
+            match (
+                state::fs::canonicalize(&entry_dir),
+                state::fs::canonicalize(&self.entry_dir),
+            ) {
+                (Ok(owner), Ok(entry_dir)) => owner == entry_dir,
+                // After the main checkout moved, the file names its old path until
+                // `git worktree repair`.
+                _ => true,
+            }
+        })
     }
 }
 
@@ -376,7 +380,7 @@ fn plan_source_changes(
             registered.insert(ignored.as_str());
             continue;
         }
-        if !path_is_free(database, &worktree.path)? || worktree.is_another_checkout() {
+        if !path_is_free(database, &worktree.path)? || !worktree.owns_checkout() {
             continue;
         }
         if let (Some(hooks), Some(id)) = (hooks, &worktree.worktree_id)
