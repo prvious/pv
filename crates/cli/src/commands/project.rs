@@ -46,8 +46,10 @@ pub(crate) fn link(
         Some(TrackSelector::Track(track)) => Some(track.to_string()),
     };
     let mut database = Database::open(&paths)?;
-    let moved_from = database.follow_moved_project(&project_path)?;
-    let existing = database.project_by_path(&project_path)?;
+    let existing = match database.project_by_path(&project_path)? {
+        Some(project) => Some(project),
+        None => database.moved_project(&project_path)?,
+    };
     if let Some(port) = config_file.config.active_proxy_port() {
         let project_id = existing.as_ref().map_or("", |project| project.id.as_str());
         database.validate_project_proxy_port(project_id, port)?;
@@ -154,7 +156,7 @@ pub(crate) fn link(
             Line::field(&format!("{verb} {project_name} -> "), &result.project.path),
         )?;
     }
-    if let Some(moved_from) = &moved_from {
+    if let Some(moved_from) = &result.moved_from {
         output.detail(Line::field(
             "Kept its data and settings from the Project linked at ",
             moved_from,

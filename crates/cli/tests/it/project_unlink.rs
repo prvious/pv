@@ -198,13 +198,26 @@ fn link_follows_a_project_whose_folder_moved_while_it_was_linked() -> anyhow::Re
         let moved = root.path().join("renamed/acme");
         state::fs::ensure_user_dir(&root.path().join("renamed"))?;
         state::fs::rename(&path, &moved)?;
+
+        // A failed prepare hook leaves the Project where it was.
+        let config_path = moved.join("pv.yml");
+        let failing = format!("{config}hooks:\n  prepare:\n    - exit 1\n");
+        state::fs::write_sensitive_file(&config_path, &failing)?;
+        let folder = state::fs::canonicalize(&moved)?;
+        database.approve_hook_commands(&folder, &["exit 1".to_owned()])?;
+        let failed = run_pv(&["link", moved.as_str()], &environment)?;
+        assert_ne!(failed.exit_code, ExitCode::SUCCESS);
+        assert_eq!(database.projects()?[0].path, linked.path);
+        assert!(database.projects()?[0].removal_at.is_some());
+
+        state::fs::write_sensitive_file(&config_path, config)?;
         let output = run_pv(&["link", moved.as_str()], &environment)?;
 
         let [followed] = database.projects()?.try_into().unwrap();
         assert_eq!(followed.id, linked.id);
         assert_eq!(followed.slug, linked.slug);
         assert_eq!(followed.primary_hostname, linked.primary_hostname);
-        assert_eq!(followed.path, state::fs::canonicalize(&moved)?);
+        assert_eq!(followed.path, folder);
         assert_eq!(followed.removal_at, None);
         assert_eq!(database.resource_allocations(&linked.id, "redis")?.len(), 1);
         tempdir_settings(root.path())

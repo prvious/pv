@@ -1636,10 +1636,11 @@ async fn project_config_watcher_follows_projects_linked_before_and_after_startup
         let moved = tempdir.path().join("moved/next");
         state::fs::ensure_user_dir(&tempdir.path().join("moved"))?;
         state::fs::rename(&next.path, &moved)?;
-        assert_eq!(database.follow_moved_project(&moved)?, Some(next.path));
         let input = project_input(&moved, "next.test", None);
         let config_path = input.config_path.clone();
-        assert_eq!(database.link_project(input)?.project.id, next.id);
+        let linked = database.link_project(input)?;
+        assert_eq!(linked.project.id, next.id);
+        assert_eq!(linked.moved_from, Some(next.path));
         let job = daemon::submit_job(&paths, "reconcile", &format!("project:{}", next.id)).await?;
         wait_for_succeeded_job_id(&paths, &job).await?;
         write_fixture(&config_path, "env:\n  APP_NAME: moved\n")?;

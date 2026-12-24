@@ -541,10 +541,14 @@ fn a_checkout_missing_for_fifteen_minutes_is_removed_until_it_comes_back() -> Re
 #[test]
 fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
     type Doubt = fn(&Fixture, &Utf8Path) -> Result<()>;
-    let doubts: [(&str, Doubt); 5] = [
+    let doubts: [(&str, Doubt); 6] = [
         // Its mount folder is still there, but nothing is mounted on it.
         ("drive not mounted", |fixture, _| {
             fixture.record_mount_point(&fixture.root.join("worktrees"))
+        }),
+        ("drive of the whole repository not mounted", |fixture, _| {
+            fs::delete_dir_all(&fixture.repo)?;
+            fixture.record_mount_point(&fixture.root)
         }),
         ("locked", |_, entry| {
             Ok(fs::write_sensitive_file(&entry.join("locked"), "usb\n")?)
@@ -585,7 +589,7 @@ fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
             let project = Database::open(&fixture.paths)?.require_project(&id)?;
             assert_eq!(
                 project.removal_at.is_some(),
-                seen_missing && !["locked", "drive not mounted"].contains(&name),
+                seen_missing && name != "locked" && !name.starts_with("drive"),
                 "{case}"
             );
         }

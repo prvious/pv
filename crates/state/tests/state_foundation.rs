@@ -2001,6 +2001,18 @@ fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
 #[test]
 fn a_linked_project_follows_its_folder_only_when_the_match_is_certain() -> Result<()> {
     type Doubt = fn(&Utf8Path, &mut Database) -> Result<()>;
+    // Links another folder with the name while the first one is there, then deletes both.
+    fn link_other(root: &Utf8Path, database: &mut Database) -> Result<ProjectRecord> {
+        let folders = ["old/acme", "other/acme"].map(|folder| root.join(folder));
+        for folder in &folders {
+            state::fs::ensure_user_dir(folder)?;
+        }
+        let linked = database.link_project(resource_only_input(&folders[1], None))?;
+        for folder in &folders {
+            state::fs::delete_dir_all(folder)?;
+        }
+        Ok(linked.project)
+    }
     let doubts: [(&str, Option<Doubt>); 6] = [
         ("moved", None),
         (
@@ -2022,17 +2034,14 @@ fn a_linked_project_follows_its_folder_only_when_the_match_is_certain() -> Resul
         (
             "another linked Project with the name is gone too",
             Some(|root, database| {
-                let path = root.join("other/acme");
-                state::fs::ensure_user_dir(&path)?;
-                database.link_project(resource_only_input(&path, None))?;
-                Ok(state::fs::delete_dir_all(&path)?)
+                link_other(root, database)?;
+                Ok(())
             }),
         ),
         (
             "an unlinked Project with the name waits",
             Some(|root, database| {
-                let input = resource_only_input(&root.join("other/acme"), None);
-                let project = database.link_project(input)?.project;
+                let project = link_other(root, database)?;
                 let cache = [("cache", "other.")];
                 database.replace_project_resource_allocations(
                     &project.id,
@@ -2063,8 +2072,10 @@ fn a_linked_project_follows_its_folder_only_when_the_match_is_certain() -> Resul
         }
 
         let store = tempdir.path().join("new/store");
-        assert_eq!(database.follow_moved_project(&store)?, None, "{name}");
-        let moved_from = database.follow_moved_project(&new)?;
+        assert_eq!(database.moved_project(&store)?, None, "{name}");
+        let moved_from = database
+            .link_project(resource_only_input(&new, None))?
+            .moved_from;
 
         assert_eq!(moved_from, doubt.is_none().then(|| old.clone()), "{name}");
         let path = database.require_project(&project.id)?.path;

@@ -409,6 +409,8 @@ pub struct DiscoveredWorktree {
 pub struct LinkProjectResult {
     pub status: LinkProjectStatus,
     pub project: ProjectRecord,
+    /// Where the Project was linked, if this link followed its moved folder.
+    pub moved_from: Option<Utf8PathBuf>,
     /// The data an unlinked Project left behind, if this link took it back.
     pub restored: Option<RestoredData>,
 }
@@ -1183,7 +1185,15 @@ impl Database {
         validate_link_project_input(&input)?;
         let transaction = self.begin_write()?;
         renew_hook_approvals(&transaction, &input.path)?;
-        let existing = project_by_path_in_connection(&transaction, &input.path)?;
+        let mut existing = project_by_path_in_connection(&transaction, &input.path)?;
+        let mut moved_from = None;
+        if existing.is_none() {
+            existing = moved_project_in_connection(&transaction, &input.path)?;
+            if let Some(project) = &existing {
+                follow_moved_project(&transaction, project, &input.path)?;
+                moved_from = Some(project.path.clone());
+            }
+        }
         let (project_id, status, restored) = if let Some(project) = existing {
             let status = update_project_link(&transaction, &project, input, None)?;
             (project.id, status, None)
@@ -1208,6 +1218,7 @@ impl Database {
         Ok(LinkProjectResult {
             status,
             project,
+            moved_from,
             restored,
         })
     }
@@ -1359,46 +1370,9 @@ impl Database {
         require_project_match(project_id, moved != 0)
     }
 
-    /// Follows the folder of a linked Project to `path`, and returns where it was. The Project keeps
-    /// its ID, slug, hostname, and Resource allocations. Only the folder name tells, so exactly one
-    /// Project with that name may be gone, whether it is linked or its data waits.
-    pub fn follow_moved_project(&mut self, path: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
-        validate_project_path("path", path)?;
-        if project_by_path_in_connection(&self.connection, path)?.is_some()
-            || waiting_projects(&self.connection)?
-                .iter()
-                .any(|waiting| waiting.unlinked && waiting.path.file_name() == path.file_name())
-        {
-            return Ok(None);
-        }
-        let mut gone = Vec::new();
-        for project in self.projects()? {
-            // A folder PV can't look up may still be there, and another branch may still have one
-            // inside a Git checkout.
-            if project.worktree.is_none()
-                && project.path.file_name() == path.file_name()
-                && matches!(fs::path_entry_exists(&project.path), Ok(false))
-                && matches!(fs::git_checkout_root(&project.path), Ok(None))
-                && self.drive_is_mounted(&project.id)?
-            {
-                gone.push(project);
-            }
-        }
-        let Ok([project]) = <[ProjectRecord; 1]>::try_from(gone) else {
-            return Ok(None);
-        };
-        let moved_from = project.path.clone();
-        let transaction = self.begin_write()?;
-        transaction.execute(
-            "UPDATE projects SET path = ?1, missing_since = NULL WHERE id = ?2",
-            [path.as_str(), &project.id],
-        )?;
-        // A repository put at the old path later must be approved again.
-        let objects = 0;
-        expire_hook_approvals(&transaction, &[UnlinkedProject { project, objects }])?;
-        transaction.commit()?;
-
-        Ok(Some(moved_from))
+    /// The linked Project whose folder moved to `path`, which linking `path` follows.
+    pub fn moved_project(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>> {
+        moved_project_in_connection(&self.connection, path)
     }
 
     /// Records when a Project's folder went missing, or `None` once that no longer holds.
@@ -1423,21 +1397,7 @@ impl Database {
     /// Whether the drive that held a Project's folder is mounted, so a missing folder was deleted or
     /// moved. PV can't tell for a Project whose folder it never saw.
     pub fn drive_is_mounted(&self, project_id: &str) -> Result<bool> {
-        let mount_point = self
-            .connection
-            .query_row(
-                "SELECT mount_point FROM projects WHERE id = ?1",
-                [project_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-
-        Ok(mount_point.is_some_and(|mount_point| {
-            let mount_point = Utf8Path::new(&mount_point);
-            // The folder it was mounted on may still be there, but it is part of another drive then.
-            fs::mount_point(mount_point) == Some(mount_point)
-        }))
+        drive_is_mounted_in_connection(&self.connection, project_id)
     }
 
     pub fn discovered_projects(&self, source_project_id: &str) -> Result<Vec<ProjectRecord>> {
@@ -3250,6 +3210,75 @@ fn discovered_projects_in_connection(
         ))?
         .query_and_then([source_project_id], project_from_row)?
         .collect()
+}
+
+/// The linked Project whose folder moved to `path`. Only the folder name tells, so exactly one
+/// Project with that name may be gone, whether it is linked or its data waits.
+fn moved_project_in_connection(
+    connection: &Connection,
+    path: &Utf8Path,
+) -> Result<Option<ProjectRecord>> {
+    let same_name = |other: &Utf8Path| other.file_name() == path.file_name();
+    if waiting_projects(connection)?
+        .iter()
+        .any(|waiting| waiting.unlinked && same_name(&waiting.path))
+    {
+        return Ok(None);
+    }
+    let projects = connection
+        .prepare(select_projects!("WHERE source_project_id IS NULL"))?
+        .query_and_then([], project_from_row)?
+        .collect::<Result<Vec<_>>>()?;
+    let mut gone = Vec::new();
+    for project in projects {
+        // A folder PV can't look up may still be there, and another branch may still have one inside
+        // a Git checkout.
+        if same_name(&project.path)
+            && matches!(fs::path_entry_exists(&project.path), Ok(false))
+            && matches!(fs::git_checkout_root(&project.path), Ok(None))
+            && drive_is_mounted_in_connection(connection, &project.id)?
+        {
+            gone.push(project);
+        }
+    }
+
+    Ok(<[ProjectRecord; 1]>::try_from(gone)
+        .ok()
+        .map(|[project]| project))
+}
+
+/// Moves a linked Project to `path`. It keeps its ID, slug, hostname, and Resource allocations.
+fn follow_moved_project(
+    transaction: &Transaction<'_>,
+    project: &ProjectRecord,
+    path: &Utf8Path,
+) -> Result<()> {
+    transaction.execute(
+        "UPDATE projects SET path = ?1, missing_since = NULL WHERE id = ?2",
+        [path.as_str(), &project.id],
+    )?;
+    // A repository put at the old path later must be approved again.
+    let moved = UnlinkedProject {
+        project: project.clone(),
+        objects: 0,
+    };
+    expire_hook_approvals(transaction, &[moved])
+}
+
+fn drive_is_mounted_in_connection(connection: &Connection, project_id: &str) -> Result<bool> {
+    let mount_point = query_optional(
+        connection,
+        "SELECT mount_point FROM projects WHERE id = ?1",
+        [project_id],
+        |row| Ok(row.get::<_, Option<String>>(0)?),
+    )?
+    .flatten();
+
+    Ok(mount_point.is_some_and(|mount_point| {
+        let mount_point = Utf8Path::new(&mount_point);
+        // The folder it was mounted on may still be there, but it is part of another drive then.
+        fs::mount_point(mount_point) == Some(mount_point)
+    }))
 }
 
 fn cleanup_delay_in_connection(connection: &Connection) -> Result<CleanupDelay> {

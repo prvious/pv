@@ -158,6 +158,16 @@ pub(crate) fn plan_worktree_changes(
     }
     let mut plan = WorktreePlan::default();
 
+    // A worktree's source may be on the same drive, and PV doesn't scan the worktrees of a source
+    // that isn't there.
+    for child in projects.iter().filter(|project| project.worktree.is_some()) {
+        if child.removal_at.is_some() && !database.drive_is_mounted(&child.id)? {
+            plan.changes.push(WorktreeChange::Missing {
+                project_id: child.id.clone(),
+                missing: false,
+            });
+        }
+    }
     for source in projects.iter().filter(|project| project.worktree.is_none()) {
         let missing = folder_is_gone(&source.path) && database.drive_is_mounted(&source.id)?;
         if missing
@@ -365,14 +375,16 @@ fn plan_source_changes(
         };
         if let Some((&id, child)) = child {
             let removal_at = child.removal_at;
-            let missing = worktree.checkout_missing && database.drive_is_mounted(&child.id)?;
+            let missing = worktree.checkout_missing;
+            // While the drive isn't mounted, the checkout may still be on it.
+            let unknown = missing && !database.drive_is_mounted(&child.id)?;
             // A worktree whose checkout stayed missing too long counts as one Git removed.
-            if !missing || removal_at.is_none_or(|removal_at| removal_at > now) {
+            if !missing || unknown || removal_at.is_none_or(|removal_at| removal_at > now) {
                 registered.insert(id);
             }
-            // A checkout that no longer counts as missing always stops the wait, but only a complete
-            // scan starts one.
-            if missing != removal_at.is_some() && (complete || !missing) {
+            // A checkout that exists again always stops the wait, but only a complete scan starts
+            // one.
+            if !unknown && missing != removal_at.is_some() && (complete || !missing) {
                 worktree_changes.push(WorktreeChange::Missing {
                     project_id: child.id.clone(),
                     missing,
