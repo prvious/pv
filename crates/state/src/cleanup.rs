@@ -6,7 +6,7 @@ use time::{Duration, OffsetDateTime};
 
 /// How long the data of a Project the user unlinked waits. It is longer than the worktree default
 /// because nobody confirms `pv unlink`, and linking the Project again takes the data back.
-pub const UNLINKED_CLEANUP_DELAY: Duration = Duration::days(7);
+pub const UNLINKED_CLEANUP_DELAY: Duration = Duration::minutes(30);
 
 const MINUTES_PER_HOUR: u32 = 60;
 const MINUTES_PER_DAY: u32 = 24 * MINUTES_PER_HOUR;
@@ -40,7 +40,7 @@ pub enum CleanupDelay {
 
 impl Default for CleanupDelay {
     fn default() -> Self {
-        Self::Minutes(12 * MINUTES_PER_HOUR)
+        Self::Minutes(5)
     }
 }
 

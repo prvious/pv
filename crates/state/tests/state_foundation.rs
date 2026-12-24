@@ -1717,11 +1717,11 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
     };
     let second = Duration::SECOND;
     for (delay, waited, expected) in [
-        (None, Duration::hours(12) - second, [false, false]),
-        (None, Duration::hours(12), [true, false]),
-        (None, Duration::days(7) - second, [true, false]),
-        (None, Duration::days(7), [true, true]),
-        (Some("30d"), Duration::days(7), [false, true]),
+        (None, Duration::minutes(5) - second, [false, false]),
+        (None, Duration::minutes(5), [true, false]),
+        (None, Duration::minutes(30) - second, [true, false]),
+        (None, Duration::minutes(30), [true, true]),
+        (Some("1h"), Duration::minutes(30), [false, true]),
         (Some("0"), Duration::ZERO, [true, false]),
         (Some("never"), Duration::days(3650), [false, false]),
     ] {
@@ -1762,7 +1762,7 @@ fn a_cleanup_is_claimed_only_while_it_is_still_due() -> Result<()> {
         .pending_cleanups()?
         .try_into()
         .expect("one cleanup");
-    let due = read.queued_at + Duration::hours(12);
+    let due = read.queued_at + Duration::minutes(5);
     assert!(database.begin_cleanup(&read, due)?);
     // A failed deletion is claimed again by the next attempt.
     assert!(database.begin_cleanup(&read, due)?);

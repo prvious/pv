@@ -243,7 +243,7 @@ Each row becomes a test that runs `pv link` with no terminal, the way an agent d
 
 **Today.** When Git removes a worktree, PV deletes that worktree's databases and storage buckets at the next reconcile.
 
-**Decided: keep the data for 12 hours by default, then delete it, and make the period configurable.** Twelve hours and not seven days, because agents can create worktrees faster than a week-long window would clear them.
+**Decided: keep the data for 5 minutes by default, then delete it, and make the period configurable.** Agents create worktrees faster than a long window would clear them, and a new worktree never gets a removed one's data, so a long wait only fills the disk. It was 12 hours until 2026-12-24.
 
 **Where the setting lives.** A machine-wide setting, changed with a command and stored in PV's state database. This is how `pv php:use --global` already stores the default PHP version. It does not belong in `pv.yml`, for three reasons (Checked):
 
@@ -267,7 +267,7 @@ Each row becomes a test that runs `pv link` with no terminal, the way an agent d
 
 - PV already records the moment it noticed a worktree was gone. An item is due when that moment plus the period has passed, worked out each time PV checks. So changing the period also applies to data already waiting.
 - Nothing is deleted while PV is not running. If the machine was asleep past the deadline, deletion happens after it wakes.
-- The data of a project you unlink goes the same way, but always after 7 days: nobody confirms `pv unlink`, and linking the project again within that time takes the data back. `never` stops this deletion too.
+- The data of a project you unlink goes the same way, but always after 30 minutes: nobody confirms `pv unlink`, and linking the project again within that time takes the data back. `never` stops this deletion too.
 - There is one machine-wide value and no per-project override. An override would be extra machinery for one user; `never` plus `pv cleanup:run` covers "keep this longer".
 
 **What the window does and does not give you.** If the same worktree path is created again within the window, PV treats it as a new project with new, empty databases (Checked). The old data is still there under its old name and can be dumped by hand, but PV does not reattach it. The window is time to rescue data, not an undo.
@@ -481,7 +481,7 @@ You are the only user today, so none of this is urgent in calendar terms. It is 
 | 2.7 | The withdrawal list in the repository; the two unread fields removed | Installed copies will read the withdrawal field for as long as they exist, so its meaning should be settled | Withdraw an artifact on beta and reverse it | M |
 | 2.8 | Scope cut: Windows stubs and job | It is far cheaper to remove before anyone depends on it | The Windows check is gone | M |
 | 2.9 | The helper ships inside each app release under one version; helper-only releases are removed. The helper protocol follows the state database's rule: requests are added first and removed a release later, and a release that removes one raises the app manifest's minimum version so no install can update past it in one jump. An app rolled back after any allowed update can therefore still use the newer helper | It simplifies every later release | An ordinary update needs no password; a helper change prompts once; a rolled-back app can still ask the newer helper to repair DNS | M |
-| 2.10 | Removed worktree data is kept for a configurable period, 12 hours by default (section 3.8) | Deleting data on a weak signal should not reach other users | Remove a worktree: `pv status` shows it waiting with a deletion time; `pv cleanup:run` deletes it now | M |
+| 2.10 | Removed worktree data is kept for a configurable period, 5 minutes by default (section 3.8) | Deleting data on a weak signal should not reach other users | Remove a worktree: `pv status` shows it waiting with a deletion time; `pv cleanup:run` deletes it now | M |
 | 2.11 | Build pgvector into the Postgres artifacts; delete the unused preload code | It is the one third-party extension you have asked for yourself (issue 353) | `CREATE EXTENSION vector` works in the built artifact | M |
 | 2.12 | Reinstall as upgrade (section 3.10): setup respects earlier uninstalls; a failed service takeover restarts the service and never starts a duplicate; a before-and-after check script | It is what makes "change anything and reinstall" true | The script reports identical projects, databases and service counts | S–M |
 | 2.13 | Signing with one key, a trusted first install, and protection against replayed channel files (section 3.13) | Only when the first other person is about to install | A tampered or replayed channel file is rejected; a beta-signed file is rejected by a stable install; the published install command, run on a clean machine, verifies `pv` and `pv-helper` before running either | M |
@@ -631,7 +631,7 @@ All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Three went
 | # | Question | Decision |
 |---|---|---|
 | 1 | Which third-party Postgres extensions to build | pgvector only. The built-in ones, including `pg_trgm`, stay. The other six become a roadmap note |
-| 2 | Commands for removed worktree data | `pv cleanup:delay` and `pv cleanup:run`, with a 12-hour default. Data of an unlinked project always waits 7 days; `never` covers both |
+| 2 | Commands for removed worktree data | `pv cleanup:delay` and `pv cleanup:run`, with a 5-minute default. Data of an unlinked project always waits 30 minutes; `never` covers both |
 | 3 | Release channels | `stable` and `beta`. Nightly later, when automated nightly builds exist |
 | 4 | Root helper | It stays, and ships inside each app release under one version. Helper-only releases are removed |
 | 5 | Helper after a rolled-back app update | Leave the newer helper in place and report the mismatch. Chosen as the simplest: it deletes the helper-rollback code |
@@ -691,7 +691,7 @@ Line counts are the smaller part of the result. What matters is that adding a pl
 | Remove the root helper? | One investigator: yes. Codex: only after trials. You: keep self-repair without prompts | It stays, with a simpler release |
 | Remove the monitors? | One investigator: yes. Codex and I: no | Keep |
 | Link a worktree before preparing it? | One investigator: yes. Codex: it breaks an earlier decision of yours | Keep the order; remove the hidden state |
-| Delete a worktree's data when Git removes it? | One investigator: correct as is. Codex: make it explicit. You: a short window, configurable | Kept for 12 hours by default, set with a command |
+| Delete a worktree's data when Git removes it? | One investigator: correct as is. Codex: make it explicit. You: a short window, configurable | Kept for 5 minutes by default, set with a command |
 | `tracing` or a small in-house logger? | Rust reviewer: `tracing`. Codex: in-house | In-house now, with a clean route to `tracing` later |
 
 ## 9. What I could not verify

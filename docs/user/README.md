@@ -395,7 +395,7 @@ git -C '/path/to/source' worktree prune --dry-run --verbose
 Git can list a surviving checkout if its registration's `gitdir` is missing or
 incomplete. Prune only after confirming that every listed checkout was
 deliberately deleted. Once PV confirms a discovered Project's registration is
-gone, it keeps that Project's data for 12 hours. Then it deletes the PV-owned
+gone, it keeps that Project's data for 5 minutes. Then it deletes the PV-owned
 databases and their numbered parallel-test copies, Redis keys, and RustFS
 buckets and their contents. `pv status` shows what is waiting and when it goes.
 
