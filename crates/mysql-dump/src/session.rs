@@ -123,7 +123,11 @@ impl SessionState {
     ///
     /// Check `SET` statements in dump order. Omit [`SessionSetup::Skip`]
     /// and [`SessionSetup::Replication`] frames from executable output.
-    pub fn setup(&mut self, source: &str) -> Result<Option<SessionSetup>, SessionError> {
+    pub fn setup(
+        &mut self,
+        source: &str,
+        mut require_collation: impl FnMut(&str),
+    ) -> Result<Option<SessionSetup>, SessionError> {
         if let Some(setup) = omitted_setup(source) {
             return Ok(Some(setup));
         }
@@ -153,15 +157,16 @@ impl SessionState {
                 SetNamesValue::Charset {
                     charset, collation, ..
                 } => {
-                    let charset_safe = parameter_text(charset, text).is_some_and(safe_charset);
-                    let collation_safe = collation.as_ref().is_none_or(|collation| {
-                        text(collation.meta.span).is_some_and(safe_collation)
-                    });
-                    if charset_safe && collation_safe {
-                        Ok(Some(SessionSetup::Keep))
-                    } else {
-                        Err(SessionError::UnsafeSetup)
+                    if !parameter_text(charset, text).is_some_and(safe_charset) {
+                        return Err(SessionError::UnsafeSetup);
                     }
+                    if let Some(collation) = collation {
+                        let name = text(collation.meta.span)
+                            .filter(|name| safe_collation(name))
+                            .ok_or(SessionError::UnsafeSetup)?;
+                        require_collation(name);
+                    }
+                    Ok(Some(SessionSetup::Keep))
                 }
             },
             SessionStatement::SetCharacterSet { value, .. } => match value.as_ref() {
@@ -202,6 +207,7 @@ impl SessionState {
                             }
                             match self.assignment(&name, expr, resolver, source)? {
                                 Assignment::Keep => {}
+                                Assignment::Collation(name) => require_collation(&name),
                                 Assignment::Autocommit(enabled) => {
                                     if enabled && self.manual_commit {
                                         self.end_transaction();
@@ -259,10 +265,12 @@ impl SessionState {
                     "1" | "on" | "true" => Ok(Assignment::Autocommit(true)),
                     _ => Err(SessionError::UnsafeSetup),
                 }
-            } else if checked(value) {
-                Ok(Assignment::Keep)
-            } else {
+            } else if !checked(value) {
                 Err(SessionError::UnsafeSetup)
+            } else if variable == "collation_connection" {
+                Ok(Assignment::Collation(value.to_owned()))
+            } else {
+                Ok(Assignment::Keep)
             }
         };
         let restore = |user: Symbol| {
@@ -423,6 +431,7 @@ impl SessionState {
 /// The outcome of checking one connection variable assignment.
 enum Assignment {
     Keep,
+    Collation(String),
     Autocommit(bool),
     /// Restores a user variable the dump never saved.
     Unsaved,
@@ -595,7 +604,7 @@ fn parameter_text<'a>(
     }
 }
 
-fn unquote(raw: &str) -> &str {
+pub(crate) fn unquote(raw: &str) -> &str {
     ['\'', '"', '`']
         .iter()
         .find_map(|quote| {

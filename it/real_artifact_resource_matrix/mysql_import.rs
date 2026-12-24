@@ -110,7 +110,7 @@ mysql:
         ensure!(database.managed_resource_track("mysql", track)?.env == login);
         // Every import kept its account's password in a file here.
         ensure!(sorted_entries(paths.run())? == run_files);
-        Ok(transcript)
+        Ok(transcript.replace(&format!("MySQL {track}"), "MySQL [track]"))
     })();
     let cleanup = async {
         let _lifecycle_lock = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
@@ -149,6 +149,8 @@ mysql:
     error: MySQL import: line 3: cannot drop objects owned by MySQL system accounts: VIEW acme_app_admin.summary, PROCEDURE acme_app_admin.Report, FUNCTION acme_app_admin.total, EVENT acme_app_admin.rollup. Map to empty allocations or review these objects before retrying
     # populated target without --force
     error: MySQL import: existing targets contain objects; pass --force to continue
+    # unsupported collation after an insert
+    error: MySQL import: line 3: unsupported SQL: MySQL [track] does not provide collation utf8mb4_uca1400_ai_ci. Export with a compatible collation before importing
     # failed
     warning: Import may be partial in: acme_app_admin. Check these targets before retrying.
     error: MySQL import: mysql client exited with exit status: 1: ERROR 1062 (23000) at line 4 (duplicate key; check for existing rows or conflicting values)
@@ -251,7 +253,17 @@ impl Import {
             "# populated target without --force".to_owned(),
             failure(&refused)?,
         ]);
-        let output = finish_link(self.start(insert, force)?)?;
+        let alter = format!(
+            "{insert}ALTER TABLE marker ADD COLUMN title TEXT COLLATE utf8mb4_uca1400_ai_ci;"
+        );
+        let refused = finish_link(self.start(&alter, force)?)?;
+        transcript.extend([
+            "# unsupported collation after an insert".to_owned(),
+            failure(&refused)?,
+        ]);
+        // The catalog lists utf8mb3_unicode_ci under its new name.
+        let accepted = format!("SET collation_connection=utf8_unicode_ci;\n{insert}");
+        let output = finish_link(self.start(&accepted, force)?)?;
         ensure!(output.code == Some(0), "{output:?}");
         ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.marker")? == "1");
 

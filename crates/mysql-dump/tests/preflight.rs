@@ -510,8 +510,7 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn explicit_table_collations_are_reported_before_replay() -> Result<(), Box<dyn std::error::Error>>
-{
+fn explicit_collations_are_reported_before_replay() -> Result<(), Box<dyn std::error::Error>> {
     let source = "USE admin;CREATE TABLE t (name TEXT COLLATE utf8mb4_bin) DEFAULT COLLATE='utf8mb4_uca1400_ai_ci';CREATE TABLE t2 (id INT) COLLATE=utf8mb4_bin;";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
@@ -522,6 +521,30 @@ fn explicit_table_collations_are_reported_before_replay() -> Result<(), Box<dyn 
             ("utf8mb4_uca1400_ai_ci".to_owned(), 10),
         ])
     );
+    // Some exporters add columns after loading rows or set the connection
+    // collation just before creating views and routines.
+    for statement in [
+        "ALTER TABLE t ADD COLUMN a TEXT COLLATE utf8mb4_uca1400_ai_ci;",
+        "ALTER TABLE t MODIFY COLUMN a TEXT COLLATE utf8mb4_uca1400_ai_ci;",
+        "ALTER TABLE t CHANGE a b TEXT COLLATE utf8mb4_uca1400_ai_ci;",
+        "ALTER DATABASE admin DEFAULT COLLATE = utf8mb4_uca1400_ai_ci;",
+        "SET NAMES utf8mb4 COLLATE UTF8MB4_uca1400_ai_ci;",
+        "/*!50003 SET collation_connection = 'utf8mb4_uca1400_ai_ci' */;",
+        "SET @@session.collation_connection=utf8mb4_uca1400_ai_ci, SQL_NOTES=0;",
+    ] {
+        let source = format!("USE admin;{statement}");
+        let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
+        assert_eq!(
+            plan.required_collations,
+            BTreeMap::from([("utf8mb4_uca1400_ai_ci".to_owned(), 10)]),
+            "{statement}"
+        );
+    }
+    let source = "USE admin;SET @saved=@@collation_connection;SET collation_connection=@saved;\
+                  ALTER TABLE t ADD COLUMN a TEXT COMMENT 'COLLATE unknown';\
+                  USE mysql;ALTER TABLE t ADD COLUMN a TEXT COLLATE utf8mb4_bin;";
+    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    assert!(plan.required_collations.is_empty());
     Ok(())
 }
 

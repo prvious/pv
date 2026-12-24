@@ -22,7 +22,7 @@ use crate::reference::{
 use crate::rewrite::{Edit, Patch};
 use crate::routine::{RoutineAction, RoutineError, RoutineKind, RoutineName, routine_reference};
 use crate::routing::{RoutingAction, routing_reference};
-use crate::session::{SessionSetup, SessionState, replication_position};
+use crate::session::{SessionSetup, SessionState, replication_position, unquote};
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
 use crate::table::{alter_table_database_references, analyze_table, table_database_references};
 use crate::view::analyze_view;
@@ -39,8 +39,8 @@ const DEFINER_REPLACEMENT: &[u8] = b"DEFINER=CURRENT_USER";
 pub struct ImportPlan {
     pub edits: Vec<Edit>,
     pub used_source_databases: BTreeSet<String>,
-    /// Explicit collations of tables, columns and the values imported functions
-    /// return, and the first CREATE statement using each.
+    /// Explicit database, table, column, return and connection collations
+    /// and the byte offset of the first retained statement requiring each.
     pub required_collations: BTreeMap<String, u64>,
     /// MySQL can require administrative privileges to create either of these
     /// objects when binary logging is enabled. Omitted routines do not count.
@@ -362,6 +362,23 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             plan.edits.push(Edit::Skip(range));
             return Ok(());
         }
+        let mut require_collation = |name: &str| {
+            plan.required_collations
+                .entry(name.to_ascii_lowercase())
+                .or_insert(range.start);
+        };
+        // Both ALTER TABLE parsers and ALTER DATABASE use the same syntax.
+        // Token boundaries keep comments and quoted text out of the search.
+        let mut collect_alter_collations = || {
+            for index in 2..tokens.len() {
+                if word(index, "COLLATE") && !word(index - 1, ".") {
+                    let next = index + 1 + usize::from(word(index + 1, "="));
+                    if let Some(name) = tokens.get(next).and_then(text) {
+                        require_collation(unquote(name));
+                    }
+                }
+            }
+        };
         let is_routing = word(0, "USE")
             || (["CREATE", "ALTER", "DROP"].iter().any(|verb| word(0, verb))
                 && (word(1, "DATABASE") || word(1, "SCHEMA")));
@@ -389,8 +406,11 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     // PV creates the mapped databases with provider defaults before replay.
                     plan.edits.push(Edit::Skip(range));
                 } else if let Some(target) = target {
-                    if routing.action == RoutingAction::Alter && !conditional {
-                        session.end_transaction();
+                    if routing.action == RoutingAction::Alter {
+                        collect_alter_collations();
+                        if !conditional {
+                            session.end_transaction();
+                        }
                     }
                     plan.edits.push(Edit::Patch(name_patch(
                         source,
@@ -469,7 +489,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         }
         if word(0, "SET") {
             match session
-                .setup(statement)
+                .setup(statement, require_collation)
                 .map_err(|error| unsupported(range.start, error))?
             {
                 Some(SessionSetup::Skip) => plan.edits.push(Edit::Skip(range)),
@@ -619,9 +639,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             match checked {
                 Ok((patches, truncates, routine_caller, return_collation)) => {
                     if let Some(name) = return_collation {
-                        plan.required_collations
-                            .entry(name.to_ascii_lowercase())
-                            .or_insert(range.start);
+                        require_collation(&name);
                     }
                     plan.creates_function_or_trigger |= kind == RoutineKind::Function;
                     if kind == RoutineKind::Function && !conditional {
@@ -655,12 +673,8 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             let references = if word(0, "CREATE")
                 && (word(1, "TABLE") || (word(1, "TEMPORARY") && word(2, "TABLE")))
             {
-                let databases = analyze_table(statement, |name| {
-                    plan.required_collations
-                        .entry(name.to_ascii_lowercase())
-                        .or_insert(range.start);
-                })
-                .map_err(|error| unsupported(range.start, error))?;
+                let databases = analyze_table(statement, require_collation)
+                    .map_err(|error| unsupported(range.start, error))?;
                 StatementReferences {
                     databases,
                     definers: Vec::new(),
@@ -749,6 +763,9 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     }
                     Err(error) => return Err(unsupported(range.start, error)),
                 };
+                if word(0, "ALTER") && word(1, "TABLE") {
+                    collect_alter_collations();
+                }
                 if let (Some(database), Some(mut caller)) = (active, caller) {
                     plan.creates_function_or_trigger |= caller.kind == "trigger";
                     // A later, accepted definition can satisfy a view even

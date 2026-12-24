@@ -1,7 +1,7 @@
 use mysql_dump::{Frame, SessionError, SessionSetup, SessionState, scan};
 
 fn session_setup(source: &str) -> Result<Option<SessionSetup>, SessionError> {
-    SessionState::default().setup(source)
+    SessionState::default().setup(source, |_| {})
 }
 
 #[test]
@@ -122,7 +122,11 @@ fn generated_plain_dump_session_setup_is_covered() -> Result<(), Box<dyn std::er
     let mut checked = 0;
     for line in source.lines() {
         if line.starts_with("/*!") && line.contains(" SET ") && line.trim_end().ends_with(';') {
-            assert_eq!(session.setup(line), Ok(Some(SessionSetup::Keep)), "{line}");
+            assert_eq!(
+                session.setup(line, |_| {}),
+                Ok(Some(SessionSetup::Keep)),
+                "{line}"
+            );
             checked += 1;
         }
     }
