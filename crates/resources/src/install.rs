@@ -394,10 +394,11 @@ fn clean_archive_path(archive_path: &Utf8Path, path: &Path) -> Result<Utf8PathBu
     Ok(clean)
 }
 
-/// Deletes the releases of every track on disk. An interrupted first install leaves files that no
-/// record names.
-pub fn remove_all_releases(paths: &PvPaths) -> Result<()> {
-    if !fs::path_entry_exists(paths.resources())? {
+/// Deletes the releases of every track on disk, for an interrupted first install that left files no
+/// record names. It never searches through a symlink, whose target may hold other programs.
+pub fn remove_unrecorded_releases(paths: &PvPaths) -> Result<()> {
+    let root = fs::optional(fs::symlink_metadata(paths.resources()))?;
+    if !root.is_some_and(|root| root.is_dir()) {
         return Ok(());
     }
     for resource_dir in child_directories(paths.resources())? {
