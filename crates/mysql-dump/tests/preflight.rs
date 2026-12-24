@@ -1084,11 +1084,17 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
     }
     let late_drop = "/*!80414 DROP FUNCTION IF EXISTS admin.secret */;";
     let guarded_create = gated.replace("FUNCTION Secret", "FUNCTION IF NOT EXISTS Secret");
+    let later_comment = "/*!80400 CREATE FUNCTION IF NOT EXISTS Secret() RETURNS INT DETERMINISTIC */ \
+                         /*!80414 COMMENT 'replacement' */ /*!80400 RETURN 43 */;";
+    let later_guard = "/*!80400 CREATE FUNCTION */ /*!80414 IF NOT EXISTS */ \
+                       /*!80400 Secret() RETURNS INT DETERMINISTIC RETURN 43 */;";
     let drops = format!("{gated_drop}{late_drop}");
     for (drop, replacement, blocked) in [
         (late_drop, gated, true),
         (late_drop, create, true),
         (late_drop, guarded_create.as_str(), false),
+        (late_drop, later_comment, false),
+        (late_drop, later_guard, true),
         (drops.as_str(), gated, false),
     ] {
         let source = format!("{skipped}{create}{drop}{replacement}{view}");

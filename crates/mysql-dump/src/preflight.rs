@@ -827,11 +827,13 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                             && created_functions.contains(&key)
                         {
                             let earliest_create =
-                                leading_comment_version(statement, &trivia, &tokens[0])
+                                token_comment_version(statement, &trivia, &tokens[0])
                                     .max(MIN_SUPPORTED_MYSQL_VERSION);
-                            let accepts_existing =
-                                if_not_exists && minimum_version <= earliest_create;
-                            if earliest_create < earliest_drop && !accepts_existing {
+                            if earliest_create < earliest_drop
+                                && !(if_not_exists
+                                    && function_guard_version(statement, &trivia, &tokens)
+                                        .is_some_and(|version| version <= earliest_create))
+                            {
                                 return Err(unsupported(
                                     range.start,
                                     format!(
@@ -1016,7 +1018,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 sources: deferred.used,
                 skip: false,
                 conditional,
-                minimum_version: leading_comment_version(statement, &trivia, &tokens[0]),
+                minimum_version: token_comment_version(statement, &trivia, &tokens[0]),
                 rollback: None,
             });
         } else {
@@ -1227,20 +1229,39 @@ fn executable_comment_version(opener: &str) -> Option<u32> {
     opener.strip_prefix("/*!")?.parse().ok()
 }
 
-/// The gate surrounding the command itself. A gate on an optional clause
-/// such as IF EXISTS doesn't prevent a DROP from running.
-fn leading_comment_version(source: &str, trivia: &TriviaIndex, first: &Token) -> u32 {
+/// The gate surrounding one token. A gate on an optional clause such as
+/// IF EXISTS is independent of the gate on the DROP token.
+fn token_comment_version(source: &str, trivia: &TriviaIndex, token: &Token) -> u32 {
     trivia
         .all()
         .iter()
         .rev()
         .filter(|run| {
-            run.kind() == TriviaKind::BlockComment && run.span().end() <= first.span.start()
+            run.kind() == TriviaKind::BlockComment && run.span().end() <= token.span.start()
         })
         .filter_map(|run| source.get(run.span().start() as usize..run.span().end() as usize))
         .find(|comment| *comment == "*/" || comment.starts_with("/*!"))
         .and_then(executable_comment_version)
         .unwrap_or(0)
+}
+
+/// The guard is active once all three of its keywords are visible. Gates
+/// elsewhere in the definition, such as on COMMENT, cannot delay the guard.
+fn function_guard_version(source: &str, trivia: &TriviaIndex, tokens: &[Token]) -> Option<u32> {
+    let clause = tokens.windows(4).find(|window| {
+        window
+            .iter()
+            .zip(["FUNCTION", "IF", "NOT", "EXISTS"])
+            .all(|(token, keyword)| {
+                source
+                    .get(token.span.start() as usize..token.span.end() as usize)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+            })
+    })?;
+    clause[1..]
+        .iter()
+        .map(|token| token_comment_version(source, trivia, token))
+        .max()
 }
 
 /// MySQL runs a `/*!NNNNN ... */` body on servers at least that new. The parser
