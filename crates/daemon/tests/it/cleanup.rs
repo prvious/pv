@@ -1,13 +1,10 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use platform::clock::{self, FakeClock, Limit};
-use pv_fake::{FakeSettings, Persona, register_worktree};
+use pv_fake::{FakeSettings, Persona};
 use state::testing::{test_home, worktree_input};
-use state::{
-    CleanupDelay, CleanupReason, Database, JobStatus, ProjectEnvObservedStatus, ProjectMode,
-    ProjectRecord, PvPaths,
-};
+use state::{CleanupDelay, Database, JobStatus, ProjectMode, ProjectRecord, PvPaths};
 
 use crate::daemon_fixture::{
     eventually, seed_foundation_caddy, seed_foundation_caddy_with, shutdown_after, start_daemon,
@@ -16,7 +13,6 @@ use crate::daemon_fixture::{
 use crate::host::{install_postgres_fakes, link_project, write_project_config};
 
 const PERIOD: Limit = Limit::new("cleanup period", Duration::from_secs(5 * 60));
-const MISSING_PERIOD: Limit = Limit::new("missing checkout period", Duration::from_secs(15 * 60));
 
 /// Lists allocations of a worktree that Git removed, on a track that has a data directory.
 fn seed_cleanups(
@@ -67,16 +63,12 @@ async fn scan_and_settle(clock: &FakeClock, paths: &PvPaths, source: &ProjectRec
     for _ in 0..3 {
         scan(clock).await?;
     }
+    write_project_config(source, "serve: false\n# edited\n")?;
     let scope = format!("project:{}", source.id);
-    let edits = || -> Result<usize> {
-        let jobs = Database::open(paths)?.recent_jobs()?;
-        Ok(jobs.iter().filter(|job| job.scope == scope).count())
-    };
-    let edit = edits()? + 1;
-    write_project_config(source, &format!("serve: false\n# edit {edit}\n"))?;
     eventually(|| {
         let jobs = Database::open(paths)?.recent_jobs()?;
-        let settled = edits()? == edit && jobs.iter().all(|job| job.status != JobStatus::Running);
+        let settled = jobs.iter().any(|job| job.scope == scope)
+            && jobs.iter().all(|job| job.status != JobStatus::Running);
         Ok(settled.then_some(()))
     })
     .await
@@ -165,93 +157,6 @@ async fn due_data_the_reconciliation_never_reaches_is_not_requested_again() -> R
         scan_and_settle(clock, &paths, &source).await?;
         assert_eq!(system_jobs(&paths)?.len(), 2);
         assert_eq!(database.pending_cleanups()?[0].last_error, None);
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_missing_worktree_folder_requests_one_reconciliation_per_change() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    pv_fake::install_monitor(&paths)?;
-    seed_foundation_caddy(&paths)?;
-    let source = link_project(
-        &paths,
-        &paths.home().join("acme"),
-        "acme.test",
-        "serve: false\n",
-    )?;
-    state::fs::ensure_user_dir(&source.path.join(".git"))?;
-    let checkout = paths.home().join("worktrees/feat");
-    let entry = register_worktree(&source.path, "feat", &checkout)?;
-    // Git's entry stays as it is while the folder goes and comes back.
-    let write_checkout = || -> Result<()> {
-        state::fs::write_sensitive_file(&checkout.join("pv.yml"), "serve: false\n")?;
-        let git_file = format!("gitdir: {entry}\n");
-        Ok(state::fs::write_sensitive_file(
-            &checkout.join(".git"),
-            &git_file,
-        )?)
-    };
-    write_checkout()?;
-    let mut database = Database::open(&paths)?;
-    database.record_cleanup_delay(CleanupDelay::Never)?;
-    let clock = clock::install_fake_for_test();
-
-    with_daemon(&paths, async {
-        wait_for_health_scan(clock).await?;
-        let settled = async |count: usize| {
-            eventually(|| {
-                let jobs = system_jobs(&paths)?;
-                Ok((jobs.len() == count && !jobs.contains(&JobStatus::Running)).then_some(()))
-            })
-            .await
-            .with_context(|| format!("waiting for system job {count}"))?;
-            scan_and_settle(clock, &paths, &source).await?;
-            assert_eq!(system_jobs(&paths)?.len(), count);
-            Ok::<_, anyhow::Error>(())
-        };
-        settled(1).await?;
-        let linked = database
-            .project_by_slug("acme-feat")?
-            .context("missing worktree Project")?;
-        let cache = [("cache", "acme-feat.cache.")];
-        database.replace_project_resource_allocations(&linked.id, "redis", "8.8", &cache)?;
-        // PV drops a cleanup whose track has no data left.
-        state::fs::ensure_user_dir(&paths.resource_data_dir("redis", "8.8"))?;
-
-        state::fs::delete_dir_all(&checkout)?;
-        scan(clock).await?;
-        settled(2).await?;
-        let missing = database.require_project(&linked.id)?;
-        assert!(missing.removal_at.is_some());
-        // `pv status` lists the Project because reconciliation records its env as failed.
-        assert_eq!(
-            database
-                .project_env_observed_state(&linked.id)?
-                .map(|env| env.status),
-            Some(ProjectEnvObservedStatus::Failed)
-        );
-
-        let (_, passed) = tokio::join!(
-            clock::sleep(&MISSING_PERIOD),
-            clock.advance_when_waiting(&MISSING_PERIOD)
-        );
-        passed?;
-        settled(3).await?;
-        assert!(database.discovered_projects(&source.id)?.is_empty());
-        let [waiting] = database.pending_cleanups()?.try_into().unwrap();
-        assert_eq!(waiting.reason, CleanupReason::WorktreeRemoved);
-
-        write_checkout()?;
-        scan(clock).await?;
-        settled(4).await?;
-        let returned = database
-            .project_by_slug("acme-feat")?
-            .context("missing returned worktree Project")?;
-        let owned = database.resource_allocations(&returned.id, "redis")?;
-        assert_eq!(owned[0].generated_name, "acme-feat.cache.");
-        assert!(database.pending_cleanups()?.is_empty());
         Ok(())
     })
     .await

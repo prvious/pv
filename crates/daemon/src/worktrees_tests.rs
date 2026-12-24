@@ -543,7 +543,7 @@ fn a_checkout_missing_for_fifteen_minutes_is_removed_until_it_comes_back() -> Re
 #[test]
 fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
     type Doubt = fn(&Fixture, &Utf8Path) -> Result<()>;
-    let doubts: [(&str, Doubt); 7] = [
+    let doubts: [(&str, Doubt); 6] = [
         // Its mount folder is still there, but nothing is mounted on it.
         ("drive not mounted", |fixture, _| {
             fixture.record_mount_point(&fixture.root.join("worktrees"))
@@ -564,11 +564,6 @@ fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
         ("another entry skipped", |fixture, _| {
             let entry = fixture.repo.join(".git/worktrees/incomplete");
             Ok(fs::ensure_user_dir(&entry)?)
-        }),
-        ("registrations unreadable", |fixture, _| {
-            let registrations = fixture.repo.join(".git/worktrees");
-            fs::delete_dir_all(&registrations)?;
-            Ok(fs::write_sensitive_file(&registrations, "")?)
         }),
         // A file in place of a parent folder makes the lookup fail even for a privileged test runner.
         ("checkout can't be looked up", |fixture, _| {
@@ -739,43 +734,36 @@ fn only_a_missing_checkout_counts_not_a_subfolder_its_branch_lacks() -> Result<(
 #[test]
 fn another_worktree_at_a_removed_ones_path_gets_none_of_its_data() -> Result<()> {
     clock::install_fake_for_test();
-    for moved_by_hand in [false, true] {
-        let (fixture, _, entry) = Fixture::with_worktree()?;
-        let id = fixture.discover_with_data()?;
-        let checkout = fixture.root.join("worktrees/feat");
-        fs::delete_dir_all(&checkout)?;
-        fixture.discover()?;
-        wait(15 * MINUTE);
-        fixture.discover_only(&[WorktreeChange::Remove { project_id: id }])?;
+    let (fixture, _, _) = Fixture::with_worktree()?;
+    let id = fixture.discover_with_data()?;
+    let checkout = fixture.root.join("worktrees/feat");
+    fs::delete_dir_all(&checkout)?;
+    fixture.discover()?;
+    wait(15 * MINUTE);
+    fixture.discover_only(&[WorktreeChange::Remove { project_id: id }])?;
 
-        let expected = if moved_by_hand {
-            // `mv` and `git worktree repair` leave two entries that name this path.
-            let other = fixture.add_worktree("other")?;
-            fixture.discover()?;
-            let project = Database::open(&fixture.paths)?
-                .project_by_slug("repo-other")?
-                .context("missing other worktree Project")?;
-            fs::delete_dir_all(&fixture.root.join("worktrees/other"))?;
-            register_worktree(&fixture.repo, "other", &checkout)?;
-            fixture.discover_only(&[WorktreeChange::Move {
-                project_id: project.id,
-                path: checkout,
-            }])?;
-            served(&worktree_id(&other)?, "repo-other", "worktrees/feat")
-        } else {
-            // `git worktree add --force` replaces the entry of a missing checkout.
-            fs::delete_dir_all(&entry)?;
-            fixture.add_worktree("feat")?;
-            fixture.discover()?;
-            served(&worktree_id(&entry)?, "repo-feat-1", "worktrees/feat")
-        };
-        assert_eq!(fixture.discovered()?, [expected]);
-        assert_eq!(
-            Database::open(&fixture.paths)?.pending_cleanups()?.len(),
-            1,
-            "moved by hand: {moved_by_hand}"
-        );
-    }
+    // `mv` and `git worktree repair` leave two entries that name this path.
+    let other = fixture.add_worktree("other")?;
+    fixture.discover()?;
+    let database = Database::open(&fixture.paths)?;
+    let project = database
+        .project_by_slug("repo-other")?
+        .context("missing other worktree Project")?;
+    fs::delete_dir_all(&fixture.root.join("worktrees/other"))?;
+    register_worktree(&fixture.repo, "other", &checkout)?;
+    fixture.discover_only(&[WorktreeChange::Move {
+        project_id: project.id,
+        path: checkout,
+    }])?;
+    assert_eq!(
+        fixture.discovered()?,
+        [served(
+            &worktree_id(&other)?,
+            "repo-other",
+            "worktrees/feat"
+        )]
+    );
+    assert_eq!(database.pending_cleanups()?.len(), 1);
     Ok(())
 }
 

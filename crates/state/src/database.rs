@@ -1189,9 +1189,14 @@ impl Database {
         let path = input.path.clone();
         let mut moved_from = None;
         if existing.is_none() {
-            existing = moved_project_in_connection(&transaction, &input.path)?;
+            existing = moved_project_in_connection(&transaction, &path)?;
             if let Some(project) = &existing {
-                follow_moved_project(&transaction, project, &input.path)?;
+                transaction.execute(
+                    "UPDATE projects SET path = ?1 WHERE id = ?2",
+                    [path.as_str(), &project.id],
+                )?;
+                // A repository put at the old path later must be approved again.
+                expire_hook_approvals(&transaction, [&project.path])?;
                 moved_from = Some(project.path.clone());
             }
         }
@@ -1266,7 +1271,8 @@ impl Database {
             unlinked.push(UnlinkedProject { project, objects });
         }
         delete_project(&transaction, project_id)?;
-        expire_hook_approvals(&transaction, &unlinked)?;
+        let paths = unlinked.iter().map(|unlinked| &unlinked.project.path);
+        expire_hook_approvals(&transaction, paths)?;
         transaction.commit()?;
 
         Ok(unlinked)
@@ -3258,27 +3264,7 @@ fn moved_project_in_connection(
         }
     }
 
-    Ok(<[ProjectRecord; 1]>::try_from(gone)
-        .ok()
-        .map(|[project]| project))
-}
-
-/// Moves a linked Project to `path`. It keeps its ID, slug, hostname, and Resource allocations.
-fn follow_moved_project(
-    transaction: &Transaction<'_>,
-    project: &ProjectRecord,
-    path: &Utf8Path,
-) -> Result<()> {
-    transaction.execute(
-        "UPDATE projects SET path = ?1 WHERE id = ?2",
-        [path.as_str(), &project.id],
-    )?;
-    // A repository put at the old path later must be approved again.
-    let moved = UnlinkedProject {
-        project: project.clone(),
-        objects: 0,
-    };
-    expire_hook_approvals(transaction, &[moved])
+    Ok(gone.pop().filter(|_| gone.is_empty()))
 }
 
 fn drive_is_mounted_in_connection(connection: &Connection, project_id: &str) -> Result<bool> {
@@ -3925,14 +3911,14 @@ fn renew_hook_approvals(transaction: &Transaction<'_>, path: &Utf8Path) -> Resul
     Ok(())
 }
 
-/// Starts the expiry of approvals that only the unlinked Projects used.
-fn expire_hook_approvals(
+/// Starts the expiry of approvals that no Project uses now that these paths have none.
+fn expire_hook_approvals<'a>(
     transaction: &Transaction<'_>,
-    unlinked: &[UnlinkedProject],
+    unlinked: impl IntoIterator<Item = &'a Utf8PathBuf>,
 ) -> Result<()> {
     let mut folders = unlinked
-        .iter()
-        .map(|unlinked| hook_approval_folder(&unlinked.project.path))
+        .into_iter()
+        .map(|path| hook_approval_folder(path))
         .collect::<BTreeSet<_>>();
     let linked = transaction
         .prepare("SELECT path FROM projects")?
