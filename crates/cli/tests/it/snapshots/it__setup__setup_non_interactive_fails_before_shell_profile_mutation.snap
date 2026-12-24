@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/setup.rs
-expression: "(output, profile_after_setup, fixture.environment.operations())"
+expression: "(output, profile_after_setup, fixture.operations())"
 ---
 (
     RunOutput {
@@ -9,7 +9,7 @@ expression: "(output, profile_after_setup, fixture.environment.operations())"
                 1,
             ),
         ),
-        stdout: "PV setup\nEnsured PV state layout: <tempdir>/home/.pv\nPrivileged helper: current 5.0.0 (protocol 5)\n",
+        stdout: "PV setup\nEnsured PV state layout: <tempdir>/home/.pv\nPrivileged helper: current 5.0.1 (protocol 5)\n",
         stderr: "error: Shell profile integration requires update; rerun without --non-interactive or use --no-path: <tempdir>/home/.zprofile\n",
     },
     "export EXISTING=1\n",

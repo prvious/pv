@@ -42,8 +42,9 @@ pub use caddy_admin::{
     MAX_RESPONSE_DETAIL_BYTES, load_caddyfile, wait_until_ready,
 };
 pub use client::{
-    CompletedJob, DAEMON_RESPONSE_TIMEOUT, JobDownloadProgress, JobEventHandler, ProtocolCheck,
-    health, managed_resource_update_check, run_job, submit_job, wait_until_healthy,
+    AcceptedJob, CompletedJob, DAEMON_RESPONSE_TIMEOUT, JobDownloadProgress, JobEventHandler,
+    ProtocolCheck, health, managed_resource_update_check, run_job, start_job, submit_job,
+    wait_until_healthy,
 };
 pub use dns::dns_port_available;
 pub use error::{DaemonError, Result};

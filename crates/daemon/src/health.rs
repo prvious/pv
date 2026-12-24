@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use camino::Utf8Path;
 use config::ProjectConfigFile;
 use futures_util::{StreamExt, stream};
+use platform::LocalCa;
 use platform::clock::{self, Limit};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PortAssignment, ProjectMode,
@@ -404,9 +405,7 @@ pub(crate) fn collect_project_tls_health(
     paths: &PvPaths,
     projects: &[ProjectRecord],
 ) -> Result<RuntimeHealthScan> {
-    let ca_certificate_pem = state::fs::read_to_string(&paths.ca_certificate())?;
-    // Do not enqueue renewal work that cannot read the signing key.
-    state::fs::read_to_string(&paths.ca_private_key())?;
+    let ca = LocalCa::read(paths)?;
     let mut scan = RuntimeHealthScan::default();
     for project in projects {
         if project.mode == ProjectMode::ResourceOnly {
@@ -417,9 +416,9 @@ pub(crate) fn collect_project_tls_health(
             Ok(file) => Ok(file.config.uses_tls_placeholders()),
             Err(_) => project_tls_artifact_exists(paths, project),
         };
-        match uses_tls.and_then(|used| {
-            Ok(used && !project_tls_files_are_current(paths, project, &ca_certificate_pem)?)
-        }) {
+        match uses_tls
+            .and_then(|used| Ok(used && !project_tls_files_are_current(paths, project, &ca)?))
+        {
             Ok(true) => scan.maintenance_scopes.push(scope),
             Ok(false) => {}
             Err(error) => scan.errors.push(RuntimeHealthScanError {
@@ -747,8 +746,7 @@ mod tests {
 
     fn health_database() -> anyhow::Result<(Utf8TempDir, PvPaths, Database)> {
         let (tempdir, paths, database) = test_database()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
+        pv_fake::seed_local_ca(&paths)?;
         Ok((tempdir, paths, database))
     }
 

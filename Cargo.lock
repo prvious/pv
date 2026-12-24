@@ -3159,6 +3159,7 @@ dependencies = [
  "rcgen",
  "rtnetlink",
  "rustix",
+ "rustls 0.23.40",
  "rustls-pemfile",
  "security-framework",
  "security-framework-sys",
@@ -3443,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "pv-privileged-helper"
-version = "5.0.0"
+version = "5.0.1"
 dependencies = [
  "anyhow",
  "clap",

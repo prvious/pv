@@ -30,9 +30,8 @@ pub use process::inspect_process_comm;
 
 pub use browser::open_url;
 pub use ca::{
-    CaFileState, CaRepairReason, GeneratedLocalCa, LocalCaMetadata, ProjectCertificate,
-    generate_local_ca, generate_project_certificate, inspect_local_ca_files,
-    sign_project_certificate,
+    CaFileState, CaRepairReason, LocalCa, LocalCaMetadata, ProjectCertificate, generate_local_ca,
+    inspect_local_ca_files,
 };
 pub use daemon_registration::{
     DAEMON_REGISTRATION_FILE_NAME, DAEMON_REGISTRATION_LABEL, DAEMON_REGISTRATION_NAME,
@@ -86,7 +85,7 @@ pub use trust::openssl::{
 };
 pub use trust::{
     KeychainCertificate, KeychainTrustResult, TrustDomainState, inspect_system_ca_trust,
-    trust_system_ca, trusted_pv_ca_fingerprints, untrust_system_ca,
+    installed_pv_ca_fingerprints, trust_system_ca, untrust_system_ca,
 };
 #[cfg(target_os = "macos")]
 pub use trust::{

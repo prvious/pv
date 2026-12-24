@@ -151,7 +151,7 @@ pub trait Environment {
     }
 
     #[cfg(target_os = "macos")]
-    fn has_custom_macos_ca_trust(&self, _certificate: &Utf8Path) -> platform::Result<bool> {
+    fn has_custom_macos_ca_trust(&self, _fingerprint: &str) -> platform::Result<bool> {
         Ok(false)
     }
 
@@ -248,8 +248,8 @@ impl Environment for ProcessEnvironment {
     }
 
     #[cfg(target_os = "macos")]
-    fn has_custom_macos_ca_trust(&self, certificate: &Utf8Path) -> platform::Result<bool> {
-        platform::has_custom_macos_ca_trust(certificate)
+    fn has_custom_macos_ca_trust(&self, fingerprint: &str) -> platform::Result<bool> {
+        platform::has_custom_macos_ca_trust(fingerprint)
     }
 
     #[cfg(target_os = "linux")]

@@ -25,6 +25,12 @@ pub enum DaemonError {
     #[error("{message}")]
     GatewayListeners { message: String },
 
+    #[error("Gateway is ready but PV could not remove retired Gateway certificates: {source}")]
+    GatewayCertificateCleanup {
+        #[source]
+        source: StateError,
+    },
+
     /// Another program held the assigned DNS port, and the helper couldn't point `.test` lookups
     /// at a new one.
     #[error("{bind_error}; moving PV's DNS resolver to port {port} failed: {source}")]

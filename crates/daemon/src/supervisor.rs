@@ -443,8 +443,9 @@ pub(crate) fn recorded_config_fingerprint(
     let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
         return Ok(None);
     };
-    // A record that names no monitor is incomplete.
-    if metadata.matches(spec) && metadata.monitor_instance.is_some() {
+    // A new CA invalidates the Gateway process, but its last applied routes
+    // can still be verified against the saved config after the process exits.
+    if metadata.matches_launch(spec) && metadata.monitor_instance.is_some() {
         return Ok(metadata.recorded_config_fingerprint());
     }
 
@@ -1261,11 +1262,14 @@ impl RuntimeMetadata {
     }
 
     fn matches(&self, spec: &ProcessSpec) -> bool {
+        self.config_fingerprint == spec.config_fingerprint && self.matches_launch(spec)
+    }
+
+    fn matches_launch(&self, spec: &ProcessSpec) -> bool {
         self.name == spec.name
             && self.command == spec.command.as_str()
             && self.arguments == spec.arguments
             && self.config_path == spec.config_path.as_str()
-            && self.config_fingerprint == spec.config_fingerprint
             && self.resource_name == spec.resource_name
             && self.track == spec.track
             && self.log_path == spec.log_path.as_str()
