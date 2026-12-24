@@ -345,7 +345,21 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         let text =
             |token: &Token| statement.get(token.span.start() as usize..token.span.end() as usize);
         let comments = block_comments(statement, &trivia);
-        let unchecked_body = unchecked_executable_comment(&comments);
+        // An unchecked comment can switch databases even in a system section.
+        if unchecked_executable_comment(&comments) {
+            return Err(unsupported(
+                range.start,
+                "executable comment for a MySQL version newer than 8.4",
+            ));
+        }
+        // Only comments, such as MariaDB's `/*M!100616 … */`, which MySQL ignores.
+        if tokens
+            .iter()
+            .all(|token| token.kind == TokenKind::Punctuation(Punctuation::Semicolon))
+        {
+            plan.edits.push(Edit::Skip(range));
+            return Ok(());
+        }
         let version_gated = comments.iter().any(|comment| comment.starts_with("/*!"));
         let word = |index: usize, expected: &str| {
             tokens
@@ -364,6 +378,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 })
         });
         if word(0, "CHANGE") && replication_position(statement, &tokens) {
+            skipped_commit = Some(range.start);
             plan.skipped_replication = true;
             plan.edits.push(Edit::Skip(range));
             return Ok(());
@@ -394,7 +409,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 .ok_or_else(|| unsupported(range.start, "unrecognized database routing"))?;
             // Whether a version-gated `USE` runs depends on the server, so the
             // database later statements belong to would be a guess.
-            if unchecked_body || (routing.action == RoutingAction::Use && version_gated) {
+            if routing.action == RoutingAction::Use && version_gated {
                 return Err(unsupported(range.start, "version-gated database routing"));
             }
             let system = is_system_database(&routing.name);
@@ -444,15 +459,13 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         // A dump can name mysql first. Connection setup and transaction
         // boundaries still apply to later user databases.
         let transaction = begin || unlock || word(0, "COMMIT") || word(0, "ROLLBACK");
-        let implicit_commit =
-            word(0, "ALTER") || ((word(0, "CREATE") || word(0, "DROP")) && !word(1, "TEMPORARY"));
         if active_database.as_deref().is_some_and(is_system_database)
             && !word(0, "SET")
             && !transaction
         {
-            if implicit_commit || word(0, "LOCK") || word(0, "TRUNCATE") || word(0, "RENAME") {
-                skipped_commit = Some(range.start);
-            }
+            // We don't fully parse skipped system SQL. Even an administrative
+            // statement like FLUSH PRIVILEGES can commit user writes.
+            skipped_commit = Some(range.start);
             // A skipped routine may contain semicolons, but never a USE
             // statement. Dropping a database switch would lose later rows.
             if after_semicolons(&tokens)
@@ -482,20 +495,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     });
                 }
             }
-            plan.edits.push(Edit::Skip(range));
-            return Ok(());
-        }
-        if unchecked_body {
-            return Err(unsupported(
-                range.start,
-                "executable comment for a MySQL version newer than 8.4",
-            ));
-        }
-        // Only comments, such as MariaDB's `/*M!100616 … */`, which MySQL ignores.
-        if tokens
-            .iter()
-            .all(|token| token.kind == TokenKind::Punctuation(Punctuation::Semicolon))
-        {
             plan.edits.push(Edit::Skip(range));
             return Ok(());
         }
@@ -840,7 +839,10 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             // does not. A routine DROP can still be omitted with its CREATE.
             if word(0, "LOCK") {
                 session.lock_tables(true);
-            } else if !conditional && implicit_commit {
+            } else if !conditional
+                && (word(0, "ALTER")
+                    || ((word(0, "CREATE") || word(0, "DROP")) && !word(1, "TEMPORARY")))
+            {
                 session.end_transaction();
             } else if ["INSERT", "REPLACE", "UPDATE", "DELETE", "WITH"]
                 .iter()

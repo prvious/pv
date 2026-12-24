@@ -201,6 +201,18 @@ fn refuse_unfinished_transactions_and_table_locks() {
             false,
         ),
         (
+            "START TRANSACTION; INSERT INTO t VALUES (1); USE mysql; /*! FLUSH PRIVILEGES */; USE admin; ROLLBACK;",
+            false,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); CHANGE REPLICATION SOURCE TO SOURCE_LOG_FILE='binlog.000002', SOURCE_LOG_POS=7; ROLLBACK;",
+            false,
+        ),
+        (
+            "START TRANSACTION; INSERT INTO t VALUES (1); USE mysql; /* comment */; USE admin; ROLLBACK;",
+            true,
+        ),
+        (
             "START TRANSACTION; INSERT INTO t VALUES (1); CREATE DATABASE admin; COMMIT;",
             true,
         ),
@@ -384,6 +396,7 @@ fn each_server_scoped_statement_fails_before_rewrite() {
         "INSERT INTO users VALUES (1) /*!50000 ON DUPLICATE KEY UPDATE id=LOAD_FILE('/tmp/x') */;",
         "UPDATE users SET id = 1 /*!90700 , name = LOAD_FILE('/tmp/x') */ WHERE id = 2;",
         "/*!80400 USE admin */;",
+        "USE admin; USE mysql; /*!90700 USE admin */; INSERT INTO t VALUES (2);",
         "DELIMITER $$\nCREATE DATABASE admin CHAR SET utf8mb4; USE admin$$\nDELIMITER ;\nINSERT INTO t VALUES (1);",
         "USE admin; USE mysql;\nDELIMITER $$\nSELECT 1; USE admin$$\nDELIMITER ;\nINSERT INTO t VALUES (2);",
         "SET NAMES gbk;",
