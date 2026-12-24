@@ -262,6 +262,18 @@ fn refuse_unfinished_transactions_and_table_locks() {
             true,
         ),
         (
+            "USE sys; CREATE TABLE values_copy AS SELECT @saved_autocommit := 1 AS flag; USE admin; INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "USE sys;\nDELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END; SELECT 1 INTO @saved_autocommit$$\nDELIMITER ;\nUSE admin; INSERT INTO t VALUES (1);",
+            false,
+        ),
+        (
+            "SET autocommit=0; SET @saved_autocommit=0; USE sys; CREATE PROCEDURE p() SET @saved_autocommit := 1; CALL p(); USE admin; INSERT INTO t VALUES (1); SET autocommit=@saved_autocommit; ROLLBACK;",
+            false,
+        ),
+        (
             "START TRANSACTION; INSERT INTO t VALUES (1); CREATE DATABASE admin; COMMIT;",
             true,
         ),
@@ -469,11 +481,11 @@ fn each_server_scoped_statement_fails_before_rewrite() {
 #[test]
 fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error::Error>> {
     // A semicolon before the custom delimiter adds an empty statement.
-    // Semicolons in a skipped procedure do not switch databases.
+    // A skipped procedure never runs its assignments or switches databases.
     let source = b"START TRANSACTION;
 DELIMITER $$
 USE sys$$
-CREATE PROCEDURE p() BEGIN SELECT 1; SELECT '; USE mysql'; END$$
+CREATE PROCEDURE p() BEGIN SET @stmt := 'SELECT 1'; SELECT '; USE mysql'; END$$
 CREATE DATABASE admin DEFAULT CHARACTER SET utf8mb4;$$
 USE admin;$$
 DELIMITER ;

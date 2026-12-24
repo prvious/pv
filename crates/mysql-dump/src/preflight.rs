@@ -470,20 +470,41 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             && !word(0, "SET")
             && !transaction
         {
-            // A later SET can restore a connection setting from the result
-            // of this query. Skipping it would restore the previous value.
-            if tokens.iter().enumerate().any(|(index, token)| {
+            // A later SET can restore a connection setting from a user
+            // variable. A CALL or EXECUTE can assign one inside its body.
+            let mut changes_session = word(0, "CALL") || word(0, "EXECUTE");
+            for next in after_semicolons(&tokens).filter_map(text) {
+                // A stored body can contain semicolons, but never a USE.
+                if next.eq_ignore_ascii_case("USE") {
+                    return Err(unsupported(range.start, RoutingError::MultipleStatements));
+                }
+                changes_session |= ["SET", "CALL", "EXECUTE"]
+                    .iter()
+                    .any(|kind| next.eq_ignore_ascii_case(kind));
+            }
+            let assigns_variable = tokens.iter().enumerate().any(|(index, token)| {
                 token.kind == TokenKind::Operator(Operator::ColonEquals)
                     || (word(index, "INTO")
                         && tokens
                             .get(index + 1)
                             .and_then(text)
                             .is_some_and(|name| name.starts_with('@')))
-            }) {
-                return Err(unsupported(
-                    range.start,
-                    "a skipped system query assigns a user variable. Export the application databases separately",
-                ));
+            });
+            if changes_session || assigns_variable {
+                // A stored body runs later. Require a single definition, since
+                // CREATE TABLE ... SELECT and statements after END run now.
+                let definition = word(0, "CREATE")
+                    && (routine_reference(source, &delimiter)
+                        .map_err(|error| unsupported(range.start, error))?
+                        .is_some()
+                        || analyze_statement(statement)
+                            .is_ok_and(|(_, caller, _)| caller.is_some()));
+                if !definition {
+                    return Err(unsupported(
+                        range.start,
+                        "a skipped system statement could change a session variable. Export the application databases separately",
+                    ));
+                }
             }
             // A single read cannot commit. Other skipped system statements
             // may do so, including administrative commands like FLUSH.
@@ -492,14 +513,6 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 || after_semicolons(&tokens).next().is_some()
             {
                 skipped_commit = session.implicit_commit(range.start);
-            }
-            // A skipped routine may contain semicolons, but never a USE
-            // statement. Dropping a database switch would lose later rows.
-            if after_semicolons(&tokens)
-                .filter_map(text)
-                .any(|word| word.eq_ignore_ascii_case("USE"))
-            {
-                return Err(unsupported(range.start, RoutingError::MultipleStatements));
             }
             // Inspect actual qualifiers, including unknown databases, without
             // mistaking a table alias in alias.column for a database.
