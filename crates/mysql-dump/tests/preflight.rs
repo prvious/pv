@@ -1052,6 +1052,9 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
     let drop = "DROP FUNCTION IF EXISTS admin.secret;";
     let view = "CREATE VIEW labels AS SELECT secret() AS n;";
     let gated = "/*!80400 CREATE FUNCTION Secret() RETURNS INT DETERMINISTIC RETURN 43 */;";
+    let gated_drop = "/*!80400 DROP FUNCTION IF EXISTS admin.secret */;";
+    let earlier_drop = "/*!80001 DROP FUNCTION IF EXISTS admin.secret */;";
+    let gated_clause = "DROP FUNCTION /*!80400 IF EXISTS */ admin.secret;";
     let omitted = "\nDELIMITER ;;\nCREATE FUNCTION Secret() RETURNS INT DETERMINISTIC \
                    BEGIN SELECT 1 INTO @answer; RETURN 1; END ;;\nDELIMITER ;\n";
     for (sql, expected_skips) in [
@@ -1059,6 +1062,9 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
         (format!("{view}{drop}{create}"), None),
         (format!("{create}{drop}{view}"), None),
         (format!("{create}{drop}{gated}{view}"), None),
+        (format!("{create}{gated_drop}{gated}{view}"), Some(1)),
+        (format!("{create}{earlier_drop}{gated}{view}"), None),
+        (format!("{create}{gated_clause}{gated}{view}"), None),
         (
             format!("{create}{drop}{gated}{drop}{create}{view}"),
             Some(1),

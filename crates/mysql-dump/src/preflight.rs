@@ -148,6 +148,7 @@ struct RoutineDrop {
     sources: BTreeSet<String>,
     skip: bool,
     conditional: bool,
+    minimum_version: u32,
     commit: Option<ImplicitCommit>,
     rollback: Option<Rollback>,
 }
@@ -442,14 +443,12 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         };
         // Preflight's parser can see a transaction boundary an 8.0 server
         // will ignore. This check isn't given the target track.
-        let conditional = comments.iter().any(|comment| {
-            comment
-                .strip_prefix("/*!")
-                .and_then(|body| body.get(..5))
-                .is_some_and(|version| {
-                    version.bytes().all(|byte| byte.is_ascii_digit()) && version > "80000"
-                })
-        });
+        let minimum_version = comments
+            .iter()
+            .filter_map(|comment| executable_comment_version(comment))
+            .max()
+            .unwrap_or(0);
+        let conditional = minimum_version > 80_000;
         if word(0, "CHANGE") && replication_position(statement, &tokens) {
             skipped_commit = session.implicit_commit(range.start);
             plan.skipped_replication = true;
@@ -811,9 +810,12 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                         let key = (kind, name.database.clone(), name.name.to_lowercase());
                         if !conditional {
                             created_functions.insert(key);
-                        } else if !paired.is_empty() {
-                            // The drop is retained, but an older track can
-                            // skip the replacement and leave no function.
+                        } else if paired
+                            .iter()
+                            .any(|&index| drops[index].minimum_version < minimum_version)
+                        {
+                            // Some tracks can run the retained drop without
+                            // running the replacement.
                             created_functions.remove(&key);
                         }
                     }
@@ -984,6 +986,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 sources: deferred.used,
                 skip: false,
                 conditional,
+                minimum_version: leading_comment_version(statement, &trivia, &tokens[0]),
                 rollback: None,
             });
         } else {
@@ -1188,6 +1191,26 @@ fn block_comments<'a>(source: &'a str, trivia: &TriviaIndex) -> Vec<&'a str> {
         .filter(|run| run.kind() == TriviaKind::BlockComment)
         .filter_map(|run| source.get(run.span().start() as usize..run.span().end() as usize))
         .collect()
+}
+
+fn executable_comment_version(opener: &str) -> Option<u32> {
+    opener.strip_prefix("/*!")?.parse().ok()
+}
+
+/// Only a gate around the first token can prevent a DROP from running. A
+/// gate on an optional clause such as IF EXISTS doesn't protect the object.
+fn leading_comment_version(source: &str, trivia: &TriviaIndex, first: &Token) -> u32 {
+    trivia
+        .all()
+        .iter()
+        .rev()
+        .filter(|run| {
+            run.kind() == TriviaKind::BlockComment && run.span().end() <= first.span.start()
+        })
+        .filter_map(|run| source.get(run.span().start() as usize..run.span().end() as usize))
+        .find(|comment| *comment == "*/" || comment.starts_with("/*!"))
+        .and_then(executable_comment_version)
+        .unwrap_or(0)
 }
 
 /// MySQL runs a `/*!NNNNN ... */` body on servers at least that new. The parser
