@@ -50,10 +50,7 @@ pub async fn run_job(
     scope: &str,
     events: &mut impl JobEventHandler,
 ) -> Result<CompletedJob> {
-    let (id, mut transport) = start_job(paths, kind, scope).await?;
-    events.job_accepted(&id);
-    let summary = read_job_completion(&mut transport, &id, events).await?;
-    Ok(CompletedJob { id, summary })
+    start_job(paths, kind, scope).await?.wait(events).await
 }
 
 pub async fn managed_resource_update_check(paths: &PvPaths) -> Result<ManagedResourceUpdateCheck> {
@@ -70,13 +67,29 @@ pub async fn managed_resource_update_check(paths: &PvPaths) -> Result<ManagedRes
 
 /// Return the accepted job ID without waiting for completion.
 pub async fn submit_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String> {
-    let (id, _) = start_job(paths, kind, scope).await?;
-    Ok(id)
+    Ok(start_job(paths, kind, scope).await?.id)
 }
 
 type Transport = protocol::DaemonTransport<ipc::LocalStream>;
 
-async fn start_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<(String, Transport)> {
+/// A job the daemon has admitted. Dropping the stream leaves the job running.
+pub struct AcceptedJob {
+    pub id: String,
+    transport: Transport,
+}
+
+impl AcceptedJob {
+    pub async fn wait(mut self, events: &mut impl JobEventHandler) -> Result<CompletedJob> {
+        events.job_accepted(&self.id);
+        let summary = read_job_completion(&mut self.transport, &self.id, events).await?;
+        Ok(CompletedJob {
+            id: self.id,
+            summary,
+        })
+    }
+}
+
+pub async fn start_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<AcceptedJob> {
     let command = DaemonCommand::RunJob {
         kind: kind.to_owned(),
         scope: scope.to_owned(),
@@ -85,7 +98,7 @@ async fn start_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<(String, 
     let id = response
         .job_id
         .ok_or(DaemonError::unexpected(response.message))?;
-    Ok((id, transport))
+    Ok(AcceptedJob { id, transport })
 }
 
 #[derive(Clone, Copy)]

@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{NamedUtf8TempFile, Utf8TempDir, tempdir_in};
-use platform::GeneratedLocalCa;
+use platform::LocalCa;
 use platform::clock::{self, real};
 use state::PvPaths;
 use state::testing::{copy_file, test_home};
@@ -78,10 +78,9 @@ pub fn register_worktree(repo: &Utf8Path, entry: &str, checkout: &Utf8Path) -> R
 }
 
 /// Provide the Gateway a local CA without installing trust on the host.
-pub fn seed_local_ca(paths: &PvPaths) -> Result<GeneratedLocalCa> {
+pub fn seed_local_ca(paths: &PvPaths) -> Result<LocalCa> {
     let ca = platform::generate_local_ca()?;
-    write_fixture(&paths.ca_certificate(), &ca.certificate_pem)?;
-    write_fixture(&paths.ca_private_key(), &ca.private_key_pem)?;
+    ca.write(paths)?;
     Ok(ca)
 }
 

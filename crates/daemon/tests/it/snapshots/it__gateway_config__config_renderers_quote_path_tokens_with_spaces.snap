@@ -27,13 +27,17 @@ Gateway:
             root {
                 format pem_file
                 cert "/Users/Alice Smith/.pv/certificates/ca.pem"
-                key "/Users/Alice Smith/.pv/certificates/ca-key.pem"
+            }
+            intermediate {
+                format pem_file
+                cert "/Users/Alice Smith/.pv/certificates/intermediate.pem"
+                key "/Users/Alice Smith/.pv/certificates/intermediate-key.pem"
             }
         }
     }
 }
 
-http://pv-gateway.localhost {
+http://pv.test {
     bind fd/3
     log {
         output file "/Users/Alice Smith/.pv/logs/gateway/access.log" {
@@ -47,7 +51,7 @@ http://pv-gateway.localhost {
     respond /__pv/health "pv-gateway-health-v2" 200
 }
 
-https://pv-gateway.localhost {
+https://pv.test {
     bind fd/4
     log {
         output file "/Users/Alice Smith/.pv/logs/gateway/access.log" {

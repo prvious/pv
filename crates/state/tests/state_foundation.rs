@@ -360,7 +360,8 @@ fn paths_are_derived_from_an_injected_home() -> Result<()> {
     let paths = PvPaths::for_home(Utf8Path::new("/tmp/pv-test-home"));
     let derived = [
         paths.ca_certificate(),
-        paths.ca_private_key(),
+        paths.ca_intermediate_certificate(),
+        paths.ca_intermediate_key(),
         paths.project_tls_dir("project123"),
         paths.project_tls_certificate("project123"),
         paths.project_tls_private_key("project123"),
