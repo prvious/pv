@@ -262,14 +262,13 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
         fixtures.push(RuntimeFixture::start(&paths, spec)?);
     }
     // Real MySQL creates this ancillary socket beside its runtime directory, and a killed one
-    // leaves it. The daemon can also die before it records a runtime that its monitor started.
+    // leaves it.
     let mysql_files = ["sock", "sock.lock", "init.sql"]
         .map(|extension| paths.run().join(format!("resources/mysql-8.4.{extension}")));
     let _mysql_socket = UnixListener::bind(&mysql_files[0])?;
     for file in &mysql_files[1..] {
         state::fs::write_sensitive_file(file, "")?;
     }
-    state::fs::remove_file(&paths.resource_runtime_metadata("mysql", "8.4"))?;
     // A runtime that stopped earlier leaves only its config proofs.
     let retained_proof = resource.metadata_path.clone();
     let stopped = RuntimeFixture::start(&paths, resource)?;

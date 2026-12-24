@@ -8,13 +8,13 @@ use resources::testing::write_php_extensions;
 use resources::{ensure_php_runtime_overlay, resolve_persisted_php_extension_modules};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 use serde_json::json;
-use state::testing::{initialized_home, project_input, rendered_project, resource_only_input};
+use state::testing::{initialized_home, project_input, resource_only_input};
 use state::{
-    Database, JobStatus, ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput,
-    ProjectRecord, PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, fs,
+    Database, JobStatus, PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, fs,
+    php_runtime_input,
 };
 
-use crate::daemon_fixture::{seed_php_cli, wait_for_jobs, with_daemon};
+use crate::daemon_fixture::{wait_for_jobs, with_daemon};
 use crate::host::daemon_log_events;
 
 /// PV deletes leftovers once they are more than a day old.
@@ -42,8 +42,6 @@ async fn daemon_start_removes_expired_leftovers_of_interrupted_work() -> Result<
     let leftover_link = root.join("resources/redis/8.2/.tmpa1B2c3.tmp");
     let kept = [
         "config/gateway/Caddyfile.old.tmp",
-        // The fragments were replaced before the crash, but this configuration was not.
-        "config/gateway/Caddyfile.previous.123.4.tmp",
         "config/gateway/projects/app.Caddyfile",
         // PV points the user to this one after a failed rollback.
         "downloads/pv-helper-rollback-123-0.tmp",
@@ -153,53 +151,40 @@ async fn daemon_start_removes_expired_logs_of_retired_runtimes() -> Result<()> {
             .collect::<Vec<_>>(),
     );
     assert_debug_snapshot!(remaining);
-
-    // Nothing says that the files behind a symlink are PV's.
-    let workers = paths.logs().join("workers");
-    let outside = tempdir.path().join("outside");
-    fs::rename(&workers, &outside)?;
-    fs::symlink_file(&outside, &workers)?;
-    let log = outside.join("php-8.3+redis.log");
-    expire(&log)?;
-    restart_daemon(&paths).await?;
-    assert!(fs::path_is_file(&log)?);
     Ok(())
 }
 
 #[tokio::test]
-async fn php_overlays_stay_while_a_shim_can_select_them() -> Result<()> {
+async fn php_overlays_stay_while_a_project_uses_them() -> Result<()> {
     let (tempdir, paths) = initialized_home()?;
-    for track in ["8.4", "8.5"] {
-        seed_php_cli(&paths, track, &["redis", "xdebug"])?;
-    }
-    let mut database = Database::open(&paths)?;
-    let mut link = |name: &str, config: &str| -> Result<ProjectRecord> {
+    let apply_xdebug = |name: &str, track: &str| -> Result<()> {
+        // An unreadable configuration keeps the Project on what PV last applied.
         let path = tempdir.path().join(name);
-        write_fixture(&path.join("pv.yml"), config)?;
-        Ok(database
+        write_fixture(&path.join("pv.yml"), "php: [\n")?;
+        let mut database = Database::open(&paths)?;
+        let project = database
             .link_project(resource_only_input(&path, None))?
-            .project)
+            .project;
+        database
+            .replace_project_php_runtime(&project.id, &php_runtime_input(track, &["xdebug"]))?;
+        Ok(())
     };
-    // PV applied `xdebug`. The shim follows this edit at once, but PV cannot apply it offline.
-    let edited = link("edited", &php_config("8.4", "redis, xdebug"))?;
-    Database::open(&paths)?.finalize_project_reconciliation(ProjectReconciliationStateInput {
-        php_runtime: Some(ProjectPhpRuntimeInput {
-            track: "8.4".to_owned(),
-            requested_extensions: vec!["xdebug".to_owned()],
-            loaded_extensions: vec!["xdebug".to_owned()],
-            ignored_extensions: Vec::new(),
-        }),
-        ..rendered_project(&edited, ProjectMode::ResourceOnly)
-    })?;
-    let release = |track: &str| paths.home().join(format!("{track}-php-release"));
-    prepare_overlay(&paths, "8.4", &["xdebug"], &release("8.4"))?;
-    prepare_overlay(&paths, "8.4", &["redis", "xdebug"], &release("8.4"))?;
-    prepare_overlay(&paths, "8.5", &["redis"], &release("8.5"))?;
-    prepare_overlay(&paths, "8.5", &["xdebug"], &release("8.5"))?;
+    apply_xdebug("app", "8.4")?;
+    let release = paths.home().join("php-release");
     // The overlay of an artifact that an update has since pruned.
     let pruned = paths.home().join("pruned-php-release");
-    write_php_extensions(&pruned, "lib/php/extensions", &["xdebug"])?;
-    prepare_overlay(&paths, "8.4", &["xdebug"], &pruned)?;
+    for (track, extension, release) in [
+        ("8.4", "xdebug", &release),
+        ("8.4", "xdebug", &pruned),
+        ("8.5", "redis", &release),
+        ("8.5", "xdebug", &release),
+    ] {
+        write_php_extensions(release, "lib/php/extensions", &["redis", "xdebug"])?;
+        let extensions = [extension.to_owned()];
+        let modules = resolve_persisted_php_extension_modules(release, &extensions)?;
+        let runtime_key = state::php_runtime_key(track, &extensions)?;
+        ensure_php_runtime_overlay(&paths, &runtime_key, release, &modules)?;
+    }
     fs::delete_dir_all(&pruned)?;
 
     restart_daemon(&paths).await?;
@@ -213,7 +198,7 @@ async fn php_overlays_stay_while_a_shim_can_select_them() -> Result<()> {
             expire(&marker)?;
         }
     }
-    link("returning", &php_config("8.5", "xdebug"))?;
+    apply_xdebug("returning", "8.5")?;
     restart_daemon(&paths).await?;
 
     let mut settings = Settings::clone_current();
@@ -222,7 +207,7 @@ async fn php_overlays_stay_while_a_shim_can_select_them() -> Result<()> {
     settings.bind(|| assert_debug_snapshot!((marked, remaining)));
     assert_eq!(
         file_names(&paths.config().join("php-runtimes"))?,
-        ["8.4+redis+xdebug", "8.4+xdebug", "8.5+xdebug"]
+        ["8.4+xdebug", "8.5+xdebug"]
     );
     Ok(())
 }
@@ -240,26 +225,6 @@ async fn restart_daemon(paths: &PvPaths) -> Result<()> {
         .map(drop)
     })
     .await
-}
-
-fn php_config(track: &str, extensions: &str) -> String {
-    format!("serve: false\nphp:\n  version: \"{track}\"\n  extensions: [{extensions}]\n")
-}
-
-fn prepare_overlay(
-    paths: &PvPaths,
-    track: &str,
-    extensions: &[&str],
-    release: &Utf8Path,
-) -> Result<()> {
-    let extensions = extensions
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    let modules = resolve_persisted_php_extension_modules(release, &extensions)?;
-    let runtime_key = state::php_runtime_key(track, &extensions)?;
-    ensure_php_runtime_overlay(paths, &runtime_key, release, &modules)?;
-    Ok(())
 }
 
 /// Each overlay's runtime and directives, and whether PV found it unneeded.

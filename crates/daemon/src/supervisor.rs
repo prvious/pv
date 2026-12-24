@@ -48,8 +48,6 @@ const POSTGRES_RECOVERY: &str = "Restart your computer, then run this command ag
 // ponytail: A forward clock step larger than this margin can still misclassify a live lock.
 // Record the boot session ID beside the data directory when PV starts Postgres to remove that limit.
 const POSTGRES_BOOT_TIME_MARGIN_SECS: u64 = 10 * 60;
-/// Followed by the nanosecond timestamp at which [`start`] set the lock aside.
-const SET_ASIDE_POSTGRES_LOCK: &str = "postmaster.pid.";
 pub(crate) const RUNTIME_READINESS_CONCURRENCY_LIMIT: usize = 4;
 
 /// The signal that begins a runtime's graceful shutdown.
@@ -254,11 +252,8 @@ async fn start_with_listeners(
         let data = paths.resource_data_dir("postgres", track);
         match read_postgres_lock(&data)? {
             Some(PostgresLock::EarlierBoot(path)) => {
-                let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-                fs::rename(
-                    &path,
-                    &data.join(format!("{SET_ASIDE_POSTGRES_LOCK}{timestamp}")),
-                )?;
+                // The last one is enough to explain a cluster that doesn't start.
+                fs::rename(&path, &data.join("postmaster.pid.earlier-boot"))?;
             }
             Some(PostgresLock::Live(path)) => {
                 return Err(DaemonError::UnprovenPostgresLock { path });
@@ -1221,23 +1216,6 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
         return Ok(Some(PostgresLock::Live(path)));
     }
     Ok(Some(PostgresLock::Stale))
-}
-
-/// Removes the locks from earlier boots that [`start`] set aside. Only for a cluster that is ready
-/// again: until then such a copy may help explain why it does not start.
-pub(crate) fn remove_set_aside_postgres_locks(data: &Utf8Path) -> Result<()> {
-    for path in fs::read_dir_paths(data)? {
-        let is_set_aside = path
-            .file_name()
-            .and_then(|name| name.strip_prefix(SET_ASIDE_POSTGRES_LOCK))
-            .is_some_and(|timestamp| {
-                !timestamp.is_empty() && timestamp.bytes().all(|byte| byte.is_ascii_digit())
-            });
-        if is_set_aside && fs::path_is_file(&path)? {
-            fs::remove_file_if_exists(&path)?;
-        }
-    }
-    Ok(())
 }
 
 fn process_group_has_exited(pid: u32) -> Result<bool> {

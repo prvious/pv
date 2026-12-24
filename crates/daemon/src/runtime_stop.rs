@@ -169,14 +169,13 @@ pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<()> {
     }
     require_directory(paths.run())?;
     let _jobs_lock = state::JobsLock::acquire(paths)?;
-    let mut records = runtime_records(paths)?;
+    let records = runtime_records(paths)?;
     let mut failures = Vec::new();
     let mut stopped_subjects = BTreeSet::new();
     // A published monitor record is enough even when the runtime metadata was never written.
     for subject in monitor::recorded_monitor_subjects(paths)? {
         match supervisor::stop_monitored_for_shutdown(paths, &subject).await {
             Ok(true) => {
-                records.insert(paths.run().join(format!("{subject}.json")));
                 stopped_subjects.insert(subject);
             }
             Ok(false) => {}

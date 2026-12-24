@@ -382,13 +382,6 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
         let data_dir = paths.resource_data_dir("postgres", POSTGRES_TRACK);
         let lock_path = data_dir.join("postmaster.pid");
         let old_lock = state::fs::read_to_string(&lock_path)?;
-        let unrelated = data_dir.join("postmaster.pid.backup");
-        for copy in [
-            &data_dir.join("postmaster.pid.1700000000000000000"),
-            &unrelated,
-        ] {
-            write_fixture(copy, &old_lock)?;
-        }
         let mut replacement = RuntimeGuard::new(&paths)?;
         let result =
             reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await;
@@ -400,17 +393,27 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
             ["started", "clean exit", "started", "clean exit"]
         );
 
-        // PV sets a lock from an earlier boot aside and drops it, with any that earlier starts
-        // left, once Postgres is ready. The fake never writes or removes a lock itself.
-        assert_eq!(
-            state::fs::read_optional_to_string(&lock_path)?,
-            (!earlier_boot).then_some(old_lock)
-        );
-        let copies = state::fs::read_dir_paths(&data_dir)?
+        let archived = state::fs::read_dir_paths(&data_dir)?
             .into_iter()
-            .filter(|path| path.as_str().contains("/postmaster.pid."))
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.starts_with("postmaster.pid."))
+            })
             .collect::<Vec<_>>();
-        assert_eq!(copies, [unrelated]);
+        if earlier_boot {
+            assert!(!state::fs::path_entry_exists(&lock_path)?);
+            let [archive] = archived.as_slice() else {
+                bail!("expected one archived Postgres lock, got {archived:?}");
+            };
+            assert_eq!(state::fs::read_to_string(archive)?, old_lock);
+        } else {
+            assert!(
+                archived.is_empty(),
+                "lock {seconds_before_boot}s before boot was archived: {archived:?}"
+            );
+            // The fake leaves the lock in place through startup and disable.
+            assert_eq!(state::fs::read_to_string(&lock_path)?, old_lock);
+        }
     }
 
     Ok(())

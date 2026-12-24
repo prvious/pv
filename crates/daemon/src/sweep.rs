@@ -9,15 +9,13 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use config::ProjectConfigFile;
 use platform::clock;
 use regex_lite::Regex;
-use resources::{ArtifactDownloader, PHP_OVERLAY_INI, Sha256Digest};
+use resources::{ArtifactDownloader, PHP_OVERLAY_INI};
 use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
 
 use crate::gateway::runtime_worker_tracks;
 use crate::monitor::rotation::log_stem;
-use crate::project_env::{resolve_project_php_runtime, resolve_project_php_runtime_for_track};
 use crate::{Result, structured_log};
 
 /// How long a leftover stays before PV deletes it.
@@ -65,16 +63,17 @@ pub(crate) async fn remove_leftovers(paths: &PvPaths) {
 }
 
 fn remove_unneeded_php_overlays(paths: &PvPaths) -> Result<()> {
-    let needed = php_runtimes_with_overlays(paths)?;
+    // A shim prepares any other overlay again when it needs one.
+    let mut needed = runtime_worker_tracks(paths)?;
+    for project in Database::open(paths)?.projects()? {
+        let applied = project.php_runtime;
+        if let Some(track) = applied.track {
+            needed.insert(state::php_runtime_key(&track, &applied.loaded_extensions)?);
+        }
+    }
     for runtime in directories(&paths.php_runtime_overlays())? {
         let runtime_is_needed = runtime.file_name().is_some_and(|key| needed.contains(key));
         for overlay in directories(&runtime)? {
-            if !overlay
-                .file_name()
-                .is_some_and(|name| Sha256Digest::new(name).is_ok())
-            {
-                continue;
-            }
             let marker = overlay.join(UNNEEDED_MARKER);
             if runtime_is_needed && loads_installed_modules(&overlay)? {
                 fs::remove_file_if_exists(&marker)?;
@@ -84,47 +83,11 @@ fn remove_unneeded_php_overlays(paths: &PvPaths) -> Result<()> {
                 fs::remove_dir_all_if_exists(&overlay)?;
             }
         }
-        if !runtime_is_needed {
-            pv_fs::remove_dir_if_empty(&runtime)?;
+        if !runtime_is_needed && fs::read_dir_paths(&runtime)?.is_empty() {
+            fs::remove_dir_all_if_exists(&runtime)?;
         }
     }
     Ok(())
-}
-
-/// The PHP runtimes a worker runs or a shim can select. A shim follows `pv.yml` as it stands and
-/// falls back to the applied selection, so a change that no job has applied yet counts too.
-fn php_runtimes_with_overlays(paths: &PvPaths) -> Result<BTreeSet<String>> {
-    let database = Database::open(paths)?;
-    let mut needed = runtime_worker_tracks(paths)?;
-    for project in database.projects()? {
-        let applied = &project.php_runtime;
-        if let Some(track) = &applied.track {
-            needed.insert(state::php_runtime_key(track, &applied.loaded_extensions)?);
-        }
-        let Ok(ProjectConfigFile { config, .. }) = ProjectConfigFile::read_from_root(&project.path)
-        else {
-            continue;
-        };
-        if config.requested_php_extensions().is_empty() {
-            continue;
-        }
-        let selected =
-            resolve_project_php_runtime(paths, &database, &project, &config, &mut BTreeSet::new());
-        // The shim keeps the applied track until a job applies a new one.
-        let on_applied_track = applied
-            .track
-            .clone()
-            .map(|track| resolve_project_php_runtime_for_track(&database, &config, track));
-        // A selection that fails to resolve fails in the shim as well.
-        needed.extend(
-            [Some(selected), on_applied_track]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|runtime| runtime.runtime_key),
-        );
-    }
-    Ok(needed)
 }
 
 /// An update gives a runtime a new overlay. The old one stays usable until its artifact is pruned.
@@ -143,7 +106,7 @@ fn remove_retired_runtime_logs(paths: &PvPaths) -> Result<()> {
     // PV keeps a runtime's configuration and record until it has proven that the runtime stopped.
     let recorded_workers = runtime_worker_tracks(paths)?;
     let mut workers_with_logs = BTreeSet::new();
-    for log in entries(&paths.logs().join("workers"))? {
+    for log in fs::read_dir_paths(&paths.logs().join("workers"))? {
         let Some(runtime_key) = log_stem(&log).and_then(|stem| stem.strip_prefix("php-")) else {
             continue;
         };
@@ -189,13 +152,14 @@ fn remove_retired_runtime_logs(paths: &PvPaths) -> Result<()> {
 /// Looks only where PV alone writes. Data directories, editable settings and Caddy's certificate
 /// storage are left out.
 fn remove_interrupted_work(paths: &PvPaths) -> Result<()> {
-    for tree in [paths.bin(), paths.run(), paths.config()] {
+    let project_certificates = paths.certificates().join("projects");
+    for tree in [
+        paths.bin(),
+        paths.run(),
+        paths.config(),
+        &project_certificates,
+    ] {
         remove_interrupted_work_in(tree, true)?;
-    }
-    for directory in directories(paths.certificates())? {
-        if directory.file_name() == Some("projects") {
-            remove_interrupted_work_in(&directory, true)?;
-        }
     }
     for directory in [paths.root(), paths.certificates(), paths.downloads()] {
         remove_interrupted_work_in(directory, false)?;
@@ -219,13 +183,6 @@ fn remove_interrupted_work_in(directory: &Utf8Path, descend: bool) -> Result<()>
         if let Some(name) = path.file_name()
             && INTERRUPTED_WORK.is_match(name)
         {
-            // Until the configuration it backs up is replaced, a backup is the only copy of what
-            // PV last applied. It also keeps the age of the original.
-            if let Some((replaced, _)) = name.rsplit_once(".previous.")
-                && !fs::path_entry_exists(&directory.join(replaced))?
-            {
-                continue;
-            }
             remove_if_expired(&path)?;
         } else if descend {
             remove_interrupted_work_in(&path, descend)?;
@@ -234,17 +191,9 @@ fn remove_interrupted_work_in(directory: &Utf8Path, descend: bool) -> Result<()>
     Ok(())
 }
 
-/// Lists nothing when `parent` is itself a symlink.
-fn entries(parent: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
-    if pv_fs::optional(pv_fs::symlink_metadata(parent))?.is_some_and(|entry| entry.is_symlink()) {
-        return Ok(Vec::new());
-    }
-    Ok(fs::read_dir_paths(parent)?)
-}
-
 fn directories(parent: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut directories = Vec::new();
-    for path in entries(parent)? {
+    for path in fs::read_dir_paths(parent)? {
         if fs::path_is_directory(&path)? {
             directories.push(path);
         }

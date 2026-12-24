@@ -600,7 +600,7 @@ fn selected_project_php_track(
     resolved
 }
 
-pub(crate) fn resolve_project_php_runtime_for_track(
+fn resolve_project_php_runtime_for_track(
     database: &Database,
     config: &ProjectConfig,
     track: String,

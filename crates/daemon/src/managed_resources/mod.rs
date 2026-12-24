@@ -44,7 +44,7 @@ use crate::supervisor::{
     RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
 };
-use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, structured_log, supervisor};
+use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, supervisor};
 
 const RESOURCE_HOST: &str = "127.0.0.1";
 /// Give a newly started database time to replay its logs before we stop it for failing readiness.
@@ -1224,11 +1224,6 @@ async fn finish_resource_track(
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;
-    if context.resource_name == "postgres"
-        && let Err(error) = supervisor::remove_set_aside_postgres_locks(&context.data_dir)
-    {
-        structured_log::leftover_cleanup_failed(paths, "postgres_locks", &error.to_string());
-    }
     Ok(context)
 }
 
