@@ -164,8 +164,8 @@ pub fn analyze_stored_routine(
     })
 }
 
-/// A trigger or event masked like a routine, or `None` for any other
-/// statement or an unmaskable `INTO` target.
+/// Mask local `INTO` targets and other syntax the parser cannot read in a
+/// stored program. Return `None` if the statement cannot be masked.
 pub(crate) fn stored_object_analysis(statement: &str) -> Option<String> {
     // A longer delimiter leaves padding after the `;`.
     let (masked, _) = mask_for_parser(statement.trim_end(), b";").ok()?;

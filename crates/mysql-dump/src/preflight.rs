@@ -92,8 +92,11 @@ impl ImportPlan {
         if qualified_call {
             // INFORMATION_SCHEMA supplies only the body. A procedure can
             // contain a single statement, a view's SELECT or a compound block.
-            let source = format!("CREATE PROCEDURE pv_check() {body}");
-            let Ok((_, Some(caller), _)) = analyze_statement(&source) else {
+            let body = body.trim_end().trim_end_matches(';');
+            let source = format!("CREATE PROCEDURE pv_check() {body};");
+            let masked = stored_object_analysis(&source);
+            let Ok((_, Some(caller), _)) = analyze_statement(masked.as_deref().unwrap_or(&source))
+            else {
                 return Err(SessionError::AmbiguousRestore);
             };
             if caller

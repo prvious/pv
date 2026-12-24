@@ -373,6 +373,23 @@ impl Import {
         ]);
         ensure!(self.query("SELECT COUNT(*) FROM acme_app_admin.restored")? == "0");
 
+        // A local SELECT INTO does not change the import's saved setting.
+        self.query(
+            "USE acme_app_admin; DROP VIEW next_row; \
+             CREATE TABLE acme_app_analytics.audit_copy (id INT);\n\
+             DELIMITER $$\n\
+             CREATE TRIGGER copy_to_audit AFTER INSERT ON restored FOR EACH ROW \
+             BEGIN \
+               DECLARE copied_id INT; SELECT NEW.id INTO copied_id; \
+               INSERT INTO acme_app_analytics.audit_copy (id) VALUES (copied_id); \
+             END$$\n\
+             DELIMITER ;",
+        )?;
+        let output = finish_link(self.start(restore, force)?)?;
+        ensure!(output.code == Some(0), "{output:?}");
+        ensure!(self.query("SELECT id FROM acme_app_admin.restored ORDER BY id")? == "1\n2");
+        ensure!(self.query("SELECT id FROM acme_app_analytics.audit_copy ORDER BY id")? == "1\n2");
+
         let duplicate = "INSERT INTO half VALUES (1);\n";
         let failed = finish_link(self.start(
             &format!("USE admin;\nCREATE TABLE half (id INT PRIMARY KEY);\n{duplicate}{duplicate}"),
