@@ -865,9 +865,16 @@ fn managed_resource_install_and_removal_batches_are_atomic() -> Result<()> {
 fn forced_prune_refuses_projects_that_the_user_did_not_confirm() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let redis = ResourceTrack::new("redis", "7.2");
-    let [confirmed, late] = ["confirmed", "late"].map(|name| {
+    // The late Project follows the default PHP track.
+    database.record_global_php_default_track("8.4")?;
+    let [confirmed, late, _pinned] = [
+        ("confirmed", Some("8.4")),
+        ("late", None),
+        ("pinned", Some("8.3")),
+    ]
+    .map(|(name, php)| {
         let path = tempdir.path().join(name);
-        database.link_project(project_input(&path, &format!("{name}.test"), Some("8.4")))
+        database.link_project(project_input(&path, &format!("{name}.test"), php))
     });
     let (confirmed, late) = (confirmed?.project.id, late?.project.id);
     for project_id in [&confirmed, &late] {
@@ -875,7 +882,11 @@ fn forced_prune_refuses_projects_that_the_user_did_not_confirm() -> Result<()> {
     }
     let before = database.managed_resource_tracks()?;
 
-    for track in [redis, ResourceTrack::new("php", "8.4")] {
+    for track in [
+        redis,
+        ResourceTrack::new("php", "8.4"),
+        ResourceTrack::new("php", "8.3"),
+    ] {
         let refused = database
             .record_forced_prune_intent(slice::from_ref(&track), slice::from_ref(&confirmed));
         assert!(

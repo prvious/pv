@@ -1766,7 +1766,9 @@ impl Database {
             let mut statement = transaction.prepare(
                 "SELECT project_id FROM project_managed_resources
                 WHERE resource_name = ?1 AND track = ?2
-                UNION SELECT id FROM projects WHERE ?1 = 'php' AND desired_php_track = ?2",
+                UNION SELECT id FROM projects WHERE ?1 = 'php' AND ?2 = COALESCE(
+                    desired_php_track, (SELECT track FROM global_php_default_track)
+                )",
             )?;
             let mut users = statement.query([&track.resource_name, &track.track])?;
             while let Some(user) = users.next()? {
