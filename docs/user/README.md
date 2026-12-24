@@ -145,7 +145,18 @@ pv unlink acme.test
 
 ## HTTPS certificate trust
 
-On macOS, PV-managed PHP and Composer trust `.test` certificates after `pv ca:trust`. Setup runs this step for you. PHP uses Apple's `/etc/ssl/cert.pem` for public roots and does not use authorities added only to the keychain.
+`pv setup` installs a local certificate authority (CA) for HTTPS on `.test` domains. PV keeps the public root at `~/.pv/certificates/ca.pem`. The signing key stored on your machine belongs to an intermediate certificate restricted to `.test`.
+
+- Run `pv ca:status` to inspect your certificates and trust settings.
+- Run `pv ca:trust` to repair trust. It keeps a healthy CA, so you can safely rerun it after an interrupted upgrade or rotation.
+- Run `pv ca:trust --rotate` to replace the CA and signing key immediately, for example if you think the key was exposed.
+- Run `pv ca:untrust` to remove trust and keep the local files.
+
+PV replaces older unrestricted CAs during setup or an update. It also renews the CA when you run `pv setup`, `pv update` or `pv ca:trust` within 30 days of expiry. If an update stops partway through, run `pv update` again to finish with the same replacement CA. An update leaves PV untrusted if you previously removed trust.
+
+After a rotation, PV refreshes the Gateway and Project certificates when the daemon reconciles. Their paths stay the same. If you manually imported the old root into a separate trust store, remove it and import the new `ca.pem`. Restart any app that loads certificates only at startup.
+
+On macOS, PV-managed PHP and Composer trust `.test` certificates after `pv ca:trust`. PHP uses Apple's `/etc/ssl/cert.pem` for public roots and does not use authorities added only to the keychain.
 
 For another authority, such as a corporate proxy or internal CA, set both `openssl.cafile` and `curl.cainfo` in `~/.pv/resources/php/<track>/etc/php.ini` to a PEM bundle that includes that authority and the roots you still need.
 

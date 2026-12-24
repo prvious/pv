@@ -35,7 +35,7 @@ use crate::{LowPortInspection, PlatformError, ResolverConfig, Result};
 use crate::{NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY};
 
 pub const HELPER_PROTOCOL_VERSION: u32 = 5;
-pub const PRIVILEGED_HELPER_VERSION: &str = "5.0.0";
+pub const PRIVILEGED_HELPER_VERSION: &str = "5.0.1";
 
 pub const HELPER_LAUNCH_DAEMON_PATH: &str = "/Library/LaunchDaemons/com.prvious.pv.helper.plist";
 

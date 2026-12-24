@@ -252,7 +252,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
     .await?;
     assert_eq!(project_jobs(&Database::open(&paths)?, &project)?.count(), 1);
     let certificate = read_project_tls_files(&paths, &project)?;
-    assert!(certificate.matches("acme.test", &local_ca.certificate_pem));
+    assert!(certificate.matches("acme.test", &local_ca));
     // A new `.env` holds secrets, so only its owner may read it.
     assert_eq!(file_mode(&project.path.join(".env"))?, 0o600);
 
@@ -307,7 +307,7 @@ async fn tls_placeholders_generate_and_refresh_primary_hostname_certificate() ->
             .count(),
         2
     );
-    assert!(initial.matches("acme.test", &local_ca.certificate_pem));
+    assert!(initial.matches("acme.test", &local_ca));
 
     run_project_reconciliation(&paths, &project).await?;
     assert_eq!(initial, read_project_tls_files(&paths, &project)?);
@@ -316,8 +316,14 @@ async fn tls_placeholders_generate_and_refresh_primary_hostname_certificate() ->
     run_project_reconciliation(&paths, &renamed_project).await?;
     let renamed = read_project_tls_files(&paths, &renamed_project)?;
     assert_ne!(renamed.certificate_pem, initial.certificate_pem);
-    assert!(renamed.matches("renamed.test", &local_ca.certificate_pem));
-    assert!(!renamed.matches("acme.test", &local_ca.certificate_pem));
+    assert!(renamed.matches("renamed.test", &local_ca));
+    assert!(!renamed.matches("acme.test", &local_ca));
+
+    let rotated = pv_fake::seed_local_ca(&paths)?;
+    run_project_reconciliation(&paths, &renamed_project).await?;
+    let refreshed = read_project_tls_files(&paths, &renamed_project)?;
+    assert!(refreshed.matches("renamed.test", &rotated));
+    assert!(!refreshed.matches("renamed.test", &local_ca));
 
     Ok(())
 }
@@ -384,7 +390,7 @@ async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid()
         let expire = || -> Result<String> {
             write_project_certificate(&paths, &project, &local_ca, 7)?;
             let certificate = read_project_tls_files(&paths, &project)?;
-            assert!(!certificate.matches(hostname, &local_ca.certificate_pem));
+            assert!(!certificate.matches(hostname, &local_ca));
             if invalid {
                 state::fs::remove_file(&paths.project_tls_private_key(&project.id))?;
             }
@@ -414,7 +420,7 @@ async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid()
             let job = wait_for_scope(&paths, 1, &scope, expected_status).await?;
             let certificate = read_project_tls_files(&paths, &project)?;
             assert_ne!(certificate.certificate_pem, stale);
-            assert!(certificate.matches(hostname, &local_ca.certificate_pem));
+            assert!(certificate.matches(hostname, &local_ca));
             Ok(job)
         })
         .await?;

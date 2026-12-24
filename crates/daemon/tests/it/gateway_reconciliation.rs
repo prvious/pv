@@ -27,7 +27,7 @@ use daemon::{
     CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, DaemonError, GatewayListenerHolder,
     ReconciliationPhaseLog, supervisor,
 };
-use insta::{Settings, allow_duplicates, assert_debug_snapshot};
+use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::{
     FakeSettings, GatewayListeners, GatewayRequest, Persona, gateway_requests, write_fixture,
@@ -847,7 +847,7 @@ fn certificate_retry(host: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn fresh_gateway_reloads_only_for_failed_issuance_that_cannot_retry_in_time() -> Result<()> {
-    let health = "pv-gateway.localhost";
+    let health = "pv.test";
     let clock = clock::install_fake_for_test();
     let mut replay = certificate_retry(health);
     replay["ts"] = json!(0);
@@ -955,7 +955,7 @@ async fn fresh_gateway_retries_stalled_certificate_issuance_once() -> Result<()>
                 let pid = gateway.pid()?;
                 let config = fs::read_to_string(&root)?;
                 let mut log = fs::open_private_append_file(&paths.gateway_error_log())?;
-                writeln!(log, "{}", certificate_retry("pv-gateway.localhost"))?;
+                writeln!(log, "{}", certificate_retry("pv.test"))?;
                 log.set_modified(clock::system_time())?;
                 clock
                     .advance_when_waiting(&GATEWAY_CERTIFICATE_GRACE)
@@ -1520,15 +1520,17 @@ env:
     assert_reloads(2, 3)?;
     assert!(paths.worker_runtime_metadata("8.5").exists());
 
-    let original_key = fs::read_to_string(&paths.ca_private_key())?;
-    write_fixture(&paths.ca_private_key(), "invalid replacement key\n")?;
+    let original_key = fs::read_to_string(&paths.ca_intermediate_key())?;
+    write_fixture(&paths.ca_intermediate_key(), "invalid replacement key\n")?;
     write_failing_validator(&gateway.caddy)?;
     assert_matches!(
         gateway.reconcile_project(&acme.id).await,
-        Err(DaemonError::UnexpectedProtocolResponse { .. }),
-        "expected changed CA key to reach validation"
+        Err(DaemonError::Platform(
+            platform::PlatformError::LocalCaUnavailable { .. }
+        )),
+        "expected to reject a broken signing key before loading Caddy"
     );
-    write_fixture(&paths.ca_private_key(), &original_key)?;
+    write_fixture(&paths.ca_intermediate_key(), &original_key)?;
     pv_fake::install(&gateway.caddy, Persona::Caddy)?;
     write_fixture(&unrelated.config_path, "php: \"8.3\"\n")?;
 
@@ -1700,6 +1702,54 @@ async fn gateway_reconciliation_reloads_only_if_the_applied_fingerprint_is_missi
 }
 
 #[tokio::test]
+async fn ca_rotation_replaces_only_the_gateway_and_reuses_the_new_chain() -> Result<()> {
+    let (mut projects, paths, mut gateway) = TestGateway::home()?;
+    let (track, _) = projects.install_route_worker("8.4")?;
+    projects.link("app", "app.test", Some(track), "php: \"8.4\"\n")?;
+    gateway.reconcile().await?;
+    let first = gateway.pid()?;
+    let worker = gateway.worker_pid(track)?;
+    let storage = |fingerprint: &str| paths.certificates().join(format!("caddy-{fingerprint}"));
+    let old = storage(&platform::LocalCa::read(&paths)?.metadata.fingerprint);
+    write_fixture(
+        &old.join("pki/authorities/local/intermediate.key"),
+        "retired issuer",
+    )?;
+    let unrelated = storage(&"1".repeat(64)).join("notes");
+    write_fixture(&unrelated, "preserve")?;
+    let link = storage(&"2".repeat(64));
+    fs::symlink_file(&old, &link)?;
+    gateway.reconcile().await?;
+    assert!(old.exists());
+
+    let ca = pv_fake::seed_local_ca(&paths)?;
+    let current = storage(&ca.metadata.fingerprint);
+    fs::ensure_user_dir(&current.join("certificates/local"))?;
+    write_fixture(&current.join("keep"), "current")?;
+    fs::remove_file(&paths.ca_intermediate_key())?;
+    assert!(gateway.reconcile().await.is_err());
+    assert!(old.exists());
+
+    ca.write(&paths)?;
+    gateway.reconcile().await?;
+    assert!(!old.exists());
+    assert_eq!(fs::read_link(&link)?, old);
+    assert!(unrelated.exists());
+    assert!(current.join("keep").exists());
+    let replacement = gateway.pid()?;
+    assert_ne!(first, replacement);
+    assert_eq!(worker, gateway.worker_pid(track)?);
+    assert_eq!(
+        runtime_metadata(&paths.gateway_runtime_metadata())?["config_fingerprint"],
+        ca.metadata.fingerprint
+    );
+    gateway.reconcile().await?;
+    assert_eq!(replacement, gateway.pid()?);
+    assert_eq!(gateway.load_count()?, 0);
+    gateway.guard.cleanup().await
+}
+
+#[tokio::test]
 async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<()> {
     let (projects, paths, mut gateway) = TestGateway::home()?;
     let root = paths.gateway_root_config();
@@ -1731,22 +1781,17 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
 
     for replacement in [Some("invalid replacement key\n"), None] {
         if let Some(replacement) = replacement {
-            write_fixture(&paths.ca_private_key(), replacement)?;
+            write_fixture(&paths.ca_intermediate_key(), replacement)?;
         } else {
-            fs::remove_file(&paths.ca_private_key())?;
+            fs::remove_file(&paths.ca_intermediate_key())?;
         }
         let result = gateway.reconcile().await;
-        let Err(DaemonError::UnexpectedProtocolResponse { reason }) = result else {
-            bail!("expected CA-key change to reach the rejecting validator, got {result:?}");
-        };
-        let mut settings = Settings::clone_current();
-        settings.add_filter(projects.directory.path().as_str(), "<tempdir>");
-        settings.add_filter(r"\.candidate\.\d+\.\d+\.tmp", ".candidate.<id>.tmp");
-        settings.bind(|| {
-            allow_duplicates! {
-                assert_debug_snapshot!(reason, @r#""Caddy config validation failed for <tempdir>/home/.pv/config/gateway/Caddyfile.candidate.<id>.tmp: status=exit status: 42; stdout=validator stdout\n; stderr=validator stderr\n""#);
-            }
-        });
+        assert_matches!(
+            result,
+            Err(DaemonError::Platform(
+                platform::PlatformError::LocalCaUnavailable { .. }
+            ))
+        );
         assert_eq!(
             projects.status(RuntimeSubject::Gateway)?,
             Some(RuntimeObservedStatus::Failed)
@@ -1773,7 +1818,7 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
         &paths.gateway_root_config(),
         &format!("{{\n    admin off\n    http_port {}\n}}\n", http_port),
     )?;
-    let mut legacy_spec = gateway_process_spec(&paths, &legacy_executable);
+    let mut legacy_spec = gateway_process_spec(&paths, &legacy_executable)?;
     legacy_spec.resource_name = "gateway".to_owned();
     legacy_spec.track = "core".to_owned();
     let legacy_process = supervisor::start(&paths, &legacy_spec).await?;
@@ -2560,6 +2605,7 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     gateway.assert_route(&previous, worker, Some("old.test"))?;
 
     stop_recorded_runtime_preserving_files(&paths, &paths.gateway_runtime_metadata()).await?;
+    let replacement = pv_fake::seed_local_ca(&paths)?;
     projects.rename(&previous, "renamed.test")?;
     write_fixture(&previous.config_path, "php: [\n")?;
     let validation_error = project_config_error(&previous.path)?;
@@ -2570,6 +2616,10 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     let restarted_pid = gateway.pid()?;
     assert_ne!(gateway_pid, restarted_pid);
     assert!(process_is_alive(restarted_pid)?);
+    assert_eq!(
+        runtime_metadata(&paths.gateway_runtime_metadata())?["config_fingerprint"],
+        replacement.metadata.fingerprint
+    );
 
     let check_routes = |projects: &TestProjects, hostname| -> Result<()> {
         gateway.assert_route(&previous, worker, None)?;
@@ -2891,7 +2941,8 @@ async fn frankenphp_config_validation_reports_process_failures() -> Result<()> {
 #[test]
 fn caddy_cli_command_and_process_specs_are_stable() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let gateway = gateway_process_spec(&paths, &tempdir.path().join("caddy"));
+    pv_fake::seed_local_ca(&paths)?;
+    let gateway = gateway_process_spec(&paths, &tempdir.path().join("caddy"))?;
     let worker = worker_process_spec(&paths, &php_worker_plan("8.4"), tempdir.path())?;
     // ProcessSpec redacts values. The validation test below observes both XDG and PHP paths.
     assert_eq!(
@@ -2901,6 +2952,7 @@ fn caddy_cli_command_and_process_specs_are_stable() -> Result<()> {
     let mut settings = Settings::clone_current();
     settings.add_filter(tempdir.path().as_str(), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
+    settings.add_filter(r"[a-f0-9]{64}", "<fingerprint>");
     let snapshot = (gateway, worker);
     settings.bind(|| assert_debug_snapshot!(snapshot));
     Ok(())
@@ -2930,9 +2982,10 @@ printf '%s\n' "$@" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "${PHPRC-}" "${PHP_INI_SC
     let paths = PvPaths::for_home(root.join("home"));
     let php = paths.resources().join("php/8.4/etc");
     let scan_dir = php.join("conf.d");
+    pv_fake::seed_local_ca(&paths)?;
     let observed = root.join("observed");
     for (spec, phprc, ini_scan_dir) in [
-        (gateway_process_spec(&paths, &validator), "", ""),
+        (gateway_process_spec(&paths, &validator)?, "", ""),
         (
             worker_process_spec(&paths, &php_worker_plan("8.4"), root)?,
             php.as_str(),

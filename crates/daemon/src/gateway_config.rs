@@ -7,7 +7,7 @@ use state::{PvPaths, fs};
 use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError, Result, structured_log};
 
 static CANDIDATE_CONFIG_COUNTER: AtomicU64 = AtomicU64::new(0);
-pub(crate) const GATEWAY_HEALTH_HOSTNAME: &str = "pv-gateway.localhost";
+pub(crate) const GATEWAY_HEALTH_HOSTNAME: &str = "pv.test";
 pub(crate) const WORKER_HEALTH_HOSTNAME: &str = "pv-worker.localhost";
 pub(crate) const HEALTH_PATH: &str = "/__pv/health";
 const LOG_ROLL_KEEP: u8 = 5;
@@ -45,7 +45,8 @@ pub fn render_gateway_config(
     let error_log = file_log(&paths.gateway_error_log())?;
     let storage = quoted_caddyfile_token(storage_path.as_str())?;
     let certificate = quoted_caddyfile_token(paths.ca_certificate().as_str())?;
-    let key = quoted_caddyfile_token(paths.ca_private_key().as_str())?;
+    let intermediate = quoted_caddyfile_token(paths.ca_intermediate_certificate().as_str())?;
+    let key = quoted_caddyfile_token(paths.ca_intermediate_key().as_str())?;
     let access_log = file_log(&paths.gateway_access_log())?;
     let health = format!(r#"    respond {HEALTH_PATH} "{GATEWAY_HEALTH_RESPONSE}" 200"#);
     let import = project_import(projects_dir)?;
@@ -68,6 +69,10 @@ pub fn render_gateway_config(
             root {{
                 format pem_file
                 cert {certificate}
+            }}
+            intermediate {{
+                format pem_file
+                cert {intermediate}
                 key {key}
             }}
         }}

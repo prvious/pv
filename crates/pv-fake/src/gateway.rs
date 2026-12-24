@@ -29,7 +29,8 @@ use platform::clock;
 use rcgen::{CertificateParams, DistinguishedName, Issuer, KeyPair};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde_json::json;
@@ -780,10 +781,7 @@ fn error_body(message: &str) -> String {
     body
 }
 
-/// Issues leaf certificates for each requested hostname from the configured CA, as Caddy's
-/// internal issuer does. Caddy signs through its own intermediate; PV only verifies up to the CA,
-/// so signing leaves with the CA directly verifies the same way. Tests seed the CA with
-/// `platform::generate_local_ca`, as `pv setup` does.
+/// Issue each SNI leaf with PV's intermediate and send the same chain as Caddy.
 fn tls_acceptor(certificate: &Utf8Path, private_key: &Utf8Path) -> Result<TlsAcceptor> {
     let certificate_pem = state::fs::read_to_string(certificate)?;
     let private_key_pem = state::fs::read_to_string(private_key)?;
@@ -792,6 +790,7 @@ fn tls_acceptor(certificate: &Utf8Path, private_key: &Utf8Path) -> Result<TlsAcc
         .with_safe_default_protocol_versions()?
         .with_no_client_auth();
     let resolver = LeafIssuer {
+        intermediate: CertificateDer::from_pem_slice(certificate_pem.as_bytes())?,
         certificate_authority: Issuer::from_ca_cert_pem(
             &certificate_pem,
             KeyPair::from_pem(&private_key_pem)?,
@@ -820,6 +819,7 @@ async fn certificate_pending_alert(mut stream: TcpStream) -> io::Result<()> {
 }
 
 struct LeafIssuer {
+    intermediate: CertificateDer<'static>,
     certificate_authority: Issuer<'static, KeyPair>,
     provider: Arc<CryptoProvider>,
     leaves: Mutex<HashMap<String, Arc<CertifiedKey>>>,
@@ -845,7 +845,10 @@ impl LeafIssuer {
                 key.serialize_der(),
             )))?;
 
-        Ok(CertifiedKey::new(vec![leaf.der().clone()], signing_key))
+        Ok(CertifiedKey::new(
+            vec![leaf.der().clone(), self.intermediate.clone()],
+            signing_key,
+        ))
     }
 }
 

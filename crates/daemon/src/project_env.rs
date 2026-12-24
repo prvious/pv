@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use config::{
     ProjectConfig, ProjectConfigFile, ProjectEnvContext, RenderedProjectEnv, ResourceEnvContext,
 };
-use platform::ProjectCertificate;
+use platform::{LocalCa, ProjectCertificate};
 use resources::{
     ArtifactManifest, ArtifactManifestCache, PhpExtensionResolution, ResourceName, TrackName,
     TrackSelector, ensure_php_runtime_overlay, generated_allocation_name,
@@ -388,24 +388,16 @@ fn maintain_existing_project_tls_after_config_error(
 
 fn ensure_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
     let primary_hostname = project.served_hostname()?;
-    let ca_certificate_pem = state::fs::read_to_string(&paths.ca_certificate())?;
-    let ca_private_key_pem = state::fs::read_to_string(&paths.ca_private_key())?;
-
-    if project_tls_files_are_current(paths, project, &ca_certificate_pem)? {
+    let ca = LocalCa::read(paths)?;
+    if project_tls_files_are_current(paths, project, &ca)? {
         return Ok(());
     }
 
     let certificate_path = paths.project_tls_certificate(&project.id);
     let private_key_path = paths.project_tls_private_key(&project.id);
 
-    let generated = platform::generate_project_certificate(
-        primary_hostname,
-        &ca_certificate_pem,
-        &ca_private_key_pem,
-    )?;
-    let certificate_chain_pem = format!("{}{}", generated.certificate_pem, ca_certificate_pem);
-
-    state::fs::write_sensitive_file(&certificate_path, &certificate_chain_pem)?;
+    let generated = ca.generate_project_certificate(primary_hostname)?;
+    state::fs::write_sensitive_file(&certificate_path, &generated.certificate_pem)?;
     state::fs::write_sensitive_file(&private_key_path, &generated.private_key_pem)?;
 
     Ok(())
@@ -414,7 +406,7 @@ fn ensure_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<
 pub(crate) fn project_tls_files_are_current(
     paths: &PvPaths,
     project: &ProjectRecord,
-    ca_certificate_pem: &str,
+    ca: &LocalCa,
 ) -> Result<bool> {
     let primary_hostname = project.served_hostname()?;
     let certificate_pem =
@@ -429,7 +421,7 @@ pub(crate) fn project_tls_files_are_current(
         certificate_pem,
         private_key_pem,
     }
-    .matches(primary_hostname, ca_certificate_pem))
+    .matches(primary_hostname, ca))
 }
 
 pub(crate) fn project_tls_artifact_exists(
