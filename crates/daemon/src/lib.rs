@@ -19,6 +19,7 @@ mod runtime_stop;
 mod server;
 mod structured_log;
 pub mod supervisor;
+mod sweep;
 #[cfg(test)]
 #[path = "../tests/it/host.rs"]
 mod test_host;

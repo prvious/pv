@@ -10,6 +10,8 @@ use crate::identity::valid_artifact_path;
 use crate::{ResourcesError, Result, php_track_defaults};
 
 pub const PHP_EXTENSION_METADATA_PATH: &str = "share/pv/php-extensions.json";
+/// Where a PHP runtime overlay keeps the directives that load its extensions.
+pub const PHP_OVERLAY_INI: &str = "conf.d/50-pv-extensions.ini";
 
 /// The extensions every PV PHP build loads: the PHP recipe's `expected_extensions`, which each
 /// release checks. A Project that lists one already has it, so PV neither loads nor ignores it.
@@ -213,13 +215,9 @@ pub fn ensure_php_runtime_overlay(
         })
         .collect::<String>();
     let digest = format!("{:x}", Sha256::digest(ini.as_bytes()));
-    let conf_dir = paths
-        .config()
-        .join("php-runtimes")
-        .join(runtime_key)
-        .join(digest)
-        .join("conf.d");
-    let ini_path = conf_dir.join("50-pv-extensions.ini");
+    let overlay = paths.php_runtime_overlays().join(runtime_key).join(digest);
+    let conf_dir = overlay.join("conf.d");
+    let ini_path = overlay.join(PHP_OVERLAY_INI);
 
     // A shim can reuse a prepared overlay even when its sandbox denies writes to PV's home.
     if fs::read_to_string(&ini_path).ok().as_deref() != Some(ini.as_str()) {

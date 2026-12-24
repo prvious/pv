@@ -144,12 +144,30 @@ fn archives(parent: &Utf8Path, stem: &str) -> Result<Vec<Utf8PathBuf>> {
 fn is_archive(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .and_then(|rest| rest.strip_suffix(".log"))
-        .is_some_and(|stamp| {
-            stamp.len() == STAMP_LENGTH
-                && stamp
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
-        })
+        .is_some_and(is_stamp)
+}
+
+fn is_stamp(stamp: &str) -> bool {
+    stamp.len() == STAMP_LENGTH
+        && stamp
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+}
+
+/// The stem of the active log that `path` is, archives, or was being copied from.
+pub(crate) fn log_stem(path: &Utf8Path) -> Option<&str> {
+    let name = path.file_name()?;
+    if let Some(name) = name.strip_prefix('.') {
+        return name.strip_suffix(".log.rotating");
+    }
+    let stem = name.strip_suffix(".log")?;
+    let archived = stem
+        .len()
+        .checked_sub(STAMP_LENGTH)
+        .and_then(|start| stem.split_at_checked(start))
+        .filter(|(_, stamp)| is_stamp(stamp))
+        .and_then(|(log, _)| log.strip_suffix('-'));
+    Some(archived.unwrap_or(stem))
 }
 
 #[cfg(test)]

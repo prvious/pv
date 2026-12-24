@@ -15,6 +15,7 @@ use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST, RuntimeCatalog,
     mysql::{TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
     sql::{DatabaseAction, SqlAdmin, SqlEndpoint, SqlEngine, sql_env},
+    stop_undemanded_system_resource_runtimes,
     tests::runtime_settings,
 };
 use crate::{
@@ -112,6 +113,38 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     runtimes.cleanup().await?;
     assert!(!state::fs::path_entry_exists(&metadata)?);
     Ok(())
+}
+
+#[tokio::test]
+async fn stopping_mysql_removes_its_socket_and_init_file() -> Result<()> {
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    let project = link_project_with_mysql_database_env(&paths, &tempdir.path().join("project"))?;
+    let catalog =
+        RuntimeCatalog::without_adapters()?.with_adapter(Arc::new(RecordingMysqlAdmin::default()));
+    pv_fake::seed_resource_port(&mut Database::open(&paths)?, "mysql", MYSQL_TRACK, "mysql")?;
+    seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
+    crate::jobs::tests::reconcile_project_env(&paths, &project.id, &catalog).await?;
+    let init_file = paths.run().join("resources/mysql-8.0.init.sql");
+    // The fake creates no socket. A killed MySQL leaves both of these.
+    let socket = paths.run().join("resources/mysql-8.0.sock");
+    let socket_lock = paths.run().join("resources/mysql-8.0.sock.lock");
+    let other_track = paths.run().join("resources/mysql-8.4.sock");
+    for path in [&socket, &socket_lock, &other_track] {
+        pv_fake::write_fixture(path, "")?;
+    }
+
+    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+    for path in [&init_file, &socket, &socket_lock] {
+        assert!(state::fs::path_entry_exists(path)?, "{path}");
+    }
+
+    Database::open(&paths)?.replace_project_managed_resources(&project.id, &[])?;
+    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+    for path in [&init_file, &socket, &socket_lock] {
+        assert!(!state::fs::path_entry_exists(path)?, "{path}");
+    }
+    assert!(state::fs::path_entry_exists(&other_track)?);
+    runtimes.cleanup().await
 }
 
 fn link_project_with_mysql_database_env(

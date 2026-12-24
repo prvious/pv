@@ -2334,6 +2334,15 @@ impl Database {
         write_observation(&self.connection, kind, &id, status.as_str(), message).map(drop)
     }
 
+    pub fn delete_runtime_observation(&mut self, subject: RuntimeSubject) -> Result<()> {
+        let (kind, id) = subject.into_database_key()?;
+        self.connection.execute(
+            "DELETE FROM observed_states WHERE subject_kind = ?1 AND subject_id = ?2",
+            params![kind, id],
+        )?;
+        Ok(())
+    }
+
     pub fn runtime_observed_states(&self) -> Result<Vec<RuntimeObservedStateRecord>> {
         let mut statement = self.connection.prepare(
             "SELECT subject_kind, subject_id, status, message, observed_at

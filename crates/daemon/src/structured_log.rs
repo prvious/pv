@@ -394,6 +394,14 @@ event!(
     "runtime readiness failed diagnostics"
 );
 
+// Records leftovers PV could not remove. It tries again on the next reconciliation.
+event!(
+    leftover_cleanup_failed(subject, error),
+    "warn",
+    "runtime",
+    "leftover cleanup failed"
+);
+
 // Records worktree discovery work that failed and will be retried on the next scan: a source
 // Project whose Git worktrees PV couldn't read, or one change it couldn't make.
 event!(

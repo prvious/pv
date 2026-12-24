@@ -28,7 +28,7 @@ use crate::reconciliation::{
 use crate::structured_log::{
     self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, usize_as_u64,
 };
-use crate::{DaemonError, GatewayListenerHolder, Result};
+use crate::{DaemonError, GatewayListenerHolder, Result, sweep};
 use platform::clock::{self, Limit};
 use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, JobDownloadProgress, write_line};
 use resources::{
@@ -942,6 +942,10 @@ async fn complete_job(
             .await
         }
     };
+    // Whatever the job's outcome: a failing Project must not let leftovers pile up.
+    if let ReconciliationScope::System = scope.effective() {
+        sweep::remove_leftovers(paths).await;
+    }
 
     let coverage_count = result
         .as_ref()

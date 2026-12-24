@@ -1,6 +1,6 @@
 use std::io;
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use sqlx::MySqlConnection;
 use state::PvPaths;
 use tokio::process::Command;
@@ -11,14 +11,37 @@ use crate::{DaemonError, ProcessSpec, Result};
 pub(super) const ZONEINFO: &str = "/usr/share/zoneinfo";
 pub(super) const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
 
+fn socket_path(paths: &PvPaths, track: &str) -> Utf8PathBuf {
+    paths.run().join(format!("resources/mysql-{track}.sock"))
+}
+
+fn init_file_path(paths: &PvPaths, track: &str) -> Utf8PathBuf {
+    paths
+        .run()
+        .join(format!("resources/mysql-{track}.init.sql"))
+}
+
+/// Removes what a stopped track leaves beside its record. MySQL removes its own socket and the
+/// socket's lock only when it shuts down cleanly.
+pub(super) fn remove_runtime_files(paths: &PvPaths, track: &str) -> Result<()> {
+    let socket = socket_path(paths, track);
+    for path in [
+        init_file_path(paths, track),
+        format!("{socket}.lock").into(),
+        socket,
+    ] {
+        state::fs::remove_file_if_exists(&path)?;
+    }
+    Ok(())
+}
+
 pub(super) fn build_process_spec(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
 ) -> Result<ProcessSpec> {
     let mysql_port = context.required_port("mysql")?;
-    let run_dir = paths.run().join("resources");
-    let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
-    let init_file_path = run_dir.join(format!("mysql-{}.init.sql", context.track));
+    let socket_path = socket_path(paths, &context.track);
+    let init_file_path = init_file_path(paths, &context.track);
     write_runtime_config(
         &init_file_path,
         &format!(

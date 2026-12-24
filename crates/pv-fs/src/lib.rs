@@ -169,6 +169,18 @@ pub fn remove_dir_all_if_exists(path: &Utf8Path) -> Result<bool> {
     Ok(optional(delete_dir_all(path))?.is_some())
 }
 
+/// Leaves a directory that still has entries, or gains one while this runs.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PV filesystem helper owns directory removal"
+)]
+pub fn remove_dir_if_empty(path: &Utf8Path) -> Result<()> {
+    match std::fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result.map_err(|source| Error::new(path, source)),
+    }
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns atomic renames"

@@ -22,6 +22,7 @@ mod gateway_config;
 mod gateway_reconciliation;
 mod gateway_runtime_contracts;
 mod host;
+mod leftovers;
 mod loopback_port_probe;
 mod monitor;
 mod project_env_reconciliation;

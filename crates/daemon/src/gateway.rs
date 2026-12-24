@@ -2742,7 +2742,7 @@ fn candidate_config_dir_for(directory: &Utf8Path) -> Utf8PathBuf {
     directory.with_file_name(format!("{file_name}.candidate.{process_id}.{counter}.tmp"))
 }
 
-fn runtime_worker_tracks(paths: &PvPaths) -> Result<BTreeSet<String>> {
+pub(crate) fn runtime_worker_tracks(paths: &PvPaths) -> Result<BTreeSet<String>> {
     let mut tracks = BTreeSet::new();
     let records = read_directory_paths(&paths.run().join("workers"), FileType::is_file)?;
     let configs = read_directory_paths(&paths.config().join("workers"), FileType::is_dir)?;
