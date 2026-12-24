@@ -1812,7 +1812,7 @@ impl Database {
         self.connection.execute(
             "UPDATE managed_resource_tracks
             SET env_json = '{}', removal_prune = 0, updated_at = ?3
-            WHERE resource_name = ?1 AND track = ?2",
+            WHERE resource_name = ?1 AND track = ?2 AND removal_prune = 1",
             params![resource_name, track, timestamp()?],
         )?;
         Ok(())

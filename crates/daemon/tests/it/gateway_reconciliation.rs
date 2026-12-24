@@ -631,6 +631,10 @@ async fn forced_php_uninstall_stops_every_worker_and_keeps_other_projects_servin
             paths.composer().join("auth.json"),
             paths
                 .logs()
+                .join("workers/php-8.4-20260101-000000-000.log"),
+            paths.logs().join("workers/.php-8.4.log.rotating"),
+            paths
+                .logs()
                 .join("workers/php-8.4+redis-20260101-000000-000.log"),
             paths
                 .config()
@@ -638,6 +642,8 @@ async fn forced_php_uninstall_stops_every_worker_and_keeps_other_projects_servin
         ] {
             write_fixture(&file, "")?;
         }
+        // Archives can outlive their log.
+        fs::remove_file(&paths.worker_log("8.4"))?;
         database.record_managed_resource_tracks_removal_intent(
             &[
                 ResourceTrack::new("php", "8.4"),
@@ -647,6 +653,22 @@ async fn forced_php_uninstall_stops_every_worker_and_keeps_other_projects_servin
             true,
             true,
         )?;
+
+        // While another worker's failure keeps the Gateway on its old configuration, that still
+        // routes to the removed track.
+        let executable = database
+            .managed_resource_track("frankenphp", "8.5")?
+            .current_artifact_path
+            .context("missing FrankenPHP release")?
+            .join("bin/frankenphp");
+        let hidden = executable.with_extension("hidden");
+        fs::rename(&executable, &hidden)?;
+        let job = daemon::submit_job(paths, "reconcile", "system").await?;
+        wait_for_finished_job(paths, &job).await?;
+        for &pid in &pids {
+            assert!(process_is_alive(pid)?);
+        }
+        fs::rename(&hidden, &executable)?;
 
         let job = daemon::submit_job(paths, "reconcile", "system").await?;
         let job = wait_for_finished_job(paths, &job).await?;
@@ -2097,13 +2119,22 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
     assert!(process_is_alive(runtime_pid(&sql_metadata)?)?);
     assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
 
+    // The Project's switch to another track failed, so only its saved route uses this one. That
+    // still protects the track, unless the uninstall is forced.
     projects
         .database
-        .record_managed_resource_tracks_removal_intent(
-            &[ResourceTrack::new("frankenphp", "8.4")],
-            false,
-            true,
-        )?;
+        .replace_project_php_runtime(&sql_project.id, &php_runtime_input("8.3", &[]))?;
+    let removed = [ResourceTrack::new("frankenphp", "8.4")];
+    projects
+        .database
+        .record_managed_resource_tracks_removal_intent(&removed, false, false)?;
+    gateway.reconcile().await?;
+    assert!(process_is_alive(runtime_pid(&sql_metadata)?)?);
+    assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
+
+    projects
+        .database
+        .record_managed_resource_tracks_removal_intent(&removed, false, true)?;
     stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
     gateway.reconcile_promoted_project(&peer_project.id).await?;
     let peer_after_removal = runtime_pid(&peer_metadata)?;

@@ -180,12 +180,18 @@ pub fn rename(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
 /// Renames a directory before deleting it, so an interrupted deletion never leaves part of it at
 /// `path`. [`finish_dir_removal`] deletes what such an interruption leaves.
 pub fn remove_dir_atomically(path: &Utf8Path) -> Result<()> {
-    finish_dir_removal(path)?;
-    optional(rename(path, &removing_path(path)))?;
+    start_dir_removal(path)?;
     finish_dir_removal(path)
 }
 
-/// Deletes what an interrupted [`remove_dir_atomically`] left, and nothing at `path` itself.
+/// Moves a directory away from `path`, for [`finish_dir_removal`] to delete.
+pub fn start_dir_removal(path: &Utf8Path) -> Result<()> {
+    finish_dir_removal(path)?;
+    optional(rename(path, &removing_path(path)))?;
+    Ok(())
+}
+
+/// Deletes what [`start_dir_removal`] moved away, and nothing at `path` itself.
 pub fn finish_dir_removal(path: &Utf8Path) -> Result<()> {
     remove_dir_all_if_exists(&removing_path(path))?;
     Ok(())

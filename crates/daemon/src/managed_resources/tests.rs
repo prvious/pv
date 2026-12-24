@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
-use futures_util::{StreamExt, TryFutureExt};
+use futures_util::{FutureExt, StreamExt, TryFutureExt};
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 use protocol::{DaemonResponse, ResponseStatus};
@@ -452,7 +452,7 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
         true,
         false,
     )?;
-    remove_uninstalled_tracks(&paths).await?;
+    remove_uninstalled_tracks(&paths, true).await?;
     clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
 
     assert_debug_snapshot!(waiting);
@@ -904,6 +904,7 @@ async fn forced_uninstall_stops_a_used_track_and_prunes_only_when_asked() -> Res
         reconcile().await?.1?;
 
         let mut database = Database::open(&paths)?;
+        let original_env = database.managed_resource_track("rustfs", RUSTFS_TRACK)?.env;
         let credentials = |database: &Database| -> Result<_> {
             let env = database.managed_resource_track("rustfs", RUSTFS_TRACK)?.env;
             Ok(["access_key", "secret_key"].map(|name| env[name].clone()))
@@ -974,6 +975,12 @@ async fn forced_uninstall_stops_a_used_track_and_prunes_only_when_asked() -> Res
         ] {
             write_fixture(&leftover.join("half-deleted"), "")?;
         }
+        // Or before PV forgot the credentials of the data it had moved.
+        database.record_managed_resource_track_env_context(
+            "rustfs",
+            RUSTFS_TRACK,
+            &original_env,
+        )?;
         seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
         database.request_managed_resource_install("rustfs", RUSTFS_TRACK)?;
         reconcile().await?.1?;
@@ -986,6 +993,31 @@ async fn forced_uninstall_stops_a_used_track_and_prunes_only_when_asked() -> Res
         );
         runtimes.cleanup().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_is_recorded_even_if_a_shutdown_drops_its_job() -> Result<()> {
+    let (_tempdir, paths) = test_home()?;
+    let auth = paths.composer().join("auth.json");
+    write_fixture(&auth, "")?;
+    let mut database = Database::open(&paths)?;
+    let composer = [ResourceTrack::new("composer", "2")];
+    database.record_managed_resource_tracks_removal_intent(&composer, true, false)?;
+
+    // The deletion runs on its own thread, so the first poll only starts it.
+    assert!(
+        remove_uninstalled_tracks(&paths, true)
+            .now_or_never()
+            .is_none()
+    );
+    wait_until(Duration::from_secs(5), async || {
+        Ok(!database
+            .managed_resource_track("composer", "2")?
+            .removal_prune)
+    })
+    .await?;
+    assert!(!state::fs::path_entry_exists(&auth)?);
     Ok(())
 }
 
@@ -1034,14 +1066,14 @@ async fn uninstall_keeps_tracks_that_are_in_use_or_may_still_run() -> Result<()>
         .collect()
     };
 
-    let blocked = remove_uninstalled_tracks(&paths).await;
+    let blocked = remove_uninstalled_tracks(&paths, true).await;
     let kept = files()?;
     state::fs::remove_file(
         &paths
             .resource_data_dir("postgres", POSTGRES_TRACK)
             .join("postmaster.pid"),
     )?;
-    remove_uninstalled_tracks(&paths).await?;
+    remove_uninstalled_tracks(&paths, true).await?;
     let retried = files()?;
 
     runtime_settings(tempdir.path(), &[]).bind(|| {
