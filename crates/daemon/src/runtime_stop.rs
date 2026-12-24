@@ -210,7 +210,8 @@ pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<()> {
         return Err(DaemonError::RuntimeStillStarting);
     }
     for track in fs::read_dir_paths(&paths.resources().join("postgres"))? {
-        if fs::path_is_directory(&track)?
+        // Uninstall also deletes the binaries of a track that the user moved and linked to.
+        if track.is_dir()
             && let Some(PostgresLock::Live(path)) = read_postgres_lock(&track.join("data"))?
         {
             return Err(DaemonError::PostgresDataMayBeInUse { path });
