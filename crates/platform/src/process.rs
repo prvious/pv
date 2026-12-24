@@ -1,11 +1,18 @@
 use std::ffi::OsString;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::ptr;
+use std::time::Duration;
 
 use camino::Utf8PathBuf;
+use rustix::process::{Signal, getpid, kill_process};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::clock;
 
 #[cfg(target_os = "macos")]
 #[path = "process/macos.rs"]
@@ -21,6 +28,37 @@ pub use implementation::{
     ProcessExitWatch, current_boot_session_id, current_boot_time_secs, inspect_process_identity,
     inspect_process_start_identity, process_group_has_live_members, process_is_zombie,
 };
+
+/// A command started by `nohup` inherits an ignored SIGHUP. Registering a
+/// handler for that signal would undo the caller's choice.
+pub fn ignores_hangup() -> io::Result<bool> {
+    let mut action = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: A null second argument only queries the disposition. The third
+    // points to writable storage for one sigaction, initialized on success.
+    if unsafe { libc::sigaction(libc::SIGHUP, ptr::null(), action.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: sigaction succeeded and initialized the returned disposition.
+    Ok(unsafe { action.assume_init() }.sa_sigaction == libc::SIG_IGN)
+}
+
+/// Wake a synchronous terminal read when the caller's signal handler has
+/// requested cancellation. Run only with a SIGINT handler installed, and
+/// abort this task as soon as the prompt ends.
+pub async fn interrupt_prompt_on_cancel(mut cancel: watch::Receiver<bool>) {
+    if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
+        return;
+    }
+    // The original signal may have reached a worker or arrived between
+    // drawing the prompt and entering poll/select. A blocked console read
+    // treats EINTR as Ctrl-C and restores the terminal before returning.
+    loop {
+        clock::poll(Duration::from_millis(50)).await;
+        if kill_process(getpid(), Signal::INT).is_err() {
+            return;
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessIdentity {

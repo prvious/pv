@@ -413,6 +413,14 @@ pub enum DaemonError {
     #[error("SQL admin error: {0}")]
     SqlAdmin(#[from] sqlx::Error),
 
+    #[error("cannot prepare the MySQL import account: {0}")]
+    MysqlImportAccount(String),
+
+    #[error(
+        "a previous MySQL import is still connected to a target database. Wait for it to finish and check the data before retrying"
+    )]
+    MysqlImportActive,
+
     #[error("time formatting failed: {0}")]
     TimeFormat(#[from] time::error::Format),
 }

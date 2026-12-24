@@ -12,7 +12,7 @@ use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use state::testing::initialized_home;
-use state::{PvPaths, fs};
+use state::{Database, PvPaths, fs};
 use tar::{Builder, EntryType, Header};
 
 use crate::{
@@ -37,6 +37,25 @@ pub fn real_artifact_home()
     let (directory, paths) = initialized_home()?;
     let commands = ManagedResourceCommands::new(paths.clone(), url, TargetPlatform::current()?);
     Ok(Some((directory, paths, commands)))
+}
+
+/// Opt into a disposable home with an unpacked build at
+/// `$PV_E2E_MYSQL_ARTIFACTS/<track>/bin/mysqld`, without a manifest download.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "real-artifact tests require an explicit opt-in"
+)]
+pub fn local_mysql_home(
+    track: &str,
+) -> anyhow::Result<Option<(Utf8TempDir, PvPaths, Utf8PathBuf)>> {
+    let Ok(builds) = std::env::var("PV_E2E_MYSQL_ARTIFACTS") else {
+        return Ok(None);
+    };
+    let artifact = state::fs::canonicalize(&Utf8PathBuf::from(builds).join(track))?;
+    let (tempdir, paths) = initialized_home()?;
+    Database::open(&paths)?
+        .record_managed_resource_track_installed("mysql", track, "local", &artifact)?;
+    Ok(Some((tempdir, paths, artifact)))
 }
 
 /// Expected package layout, independent of the production adapters.

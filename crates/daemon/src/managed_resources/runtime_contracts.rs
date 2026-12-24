@@ -10,7 +10,7 @@ use aws_sdk_s3::config::retry::{RetryPartition, TokenBucket};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
 use pv_fake::{FakeSettings, Lifeline, Persona};
-use resources::testing::real_artifact_home;
+use resources::testing::{local_mysql_home, real_artifact_home};
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
 use state::testing::initialized_home;
@@ -19,7 +19,7 @@ use state::{Database, PvPaths};
 use super::sql::{self, DatabaseAction, SqlAdmin, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
 use crate::test_host::{RuntimeGuard, install_latest, runtime_log};
-use crate::{DaemonError, supervisor};
+use crate::{DaemonError, MysqlImportAccount, supervisor};
 
 enum Artifact {
     Fake,
@@ -145,8 +145,11 @@ async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
+#[ignore = "requires PV_E2E_MYSQL_ARTIFACTS or the real artifact manifest"]
 async fn real_mysql_satisfies_the_runtime_contract() -> Result<()> {
+    if let Some((_tempdir, paths, artifact)) = local_mysql_home("8.4")? {
+        return real_mysql_deletes_allocations(&paths, &artifact, "8.4").await;
+    }
     let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
@@ -357,9 +360,42 @@ async fn real_mysql_deletes_allocations(
             .await?;
         let pool = MySqlPool::connect(&context.env["url"]).await?;
         let mut database = Database::open(paths)?;
+        // Leave an interrupted import's two-schema account unlocked. A
+        // reconciliation must lock it without changing either database.
+        let retained = "pv_contract_reports";
+        let mut connection = pool.acquire().await?;
+        let owner = MysqlImportAccount::prepare(
+            &mut connection,
+            "contract",
+            &[deleted.to_owned(), retained.to_owned()],
+        )
+        .await?;
+        owner.unlock(&mut connection).await?;
+        let scratch = paths.run().join(state::fs::MYSQL_IMPORT_DIR);
+        state::fs::write_sensitive_file(&scratch.join("client.cnf"), &owner.client_options())?;
+        let owners = || {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT u.account_locked, d.Db FROM mysql.user u JOIN mysql.db d USING (Host, User) \
+                 WHERE u.User_attributes->'$.metadata.pv_import' IS NOT NULL ORDER BY d.Db",
+            )
+            .fetch_all(&pool)
+        };
+        let before = owners().await?;
+        ensure!(before.len() == 2 && before.iter().all(|(locked, _)| locked == "N"));
         adapter
             .reconcile_allocations(paths, &mut database, context, &[])
             .await?;
+        let grants = owners().await?;
+        ensure!(grants.len() == 2 && grants.iter().all(|(locked, _)| locked == "Y"));
+        ensure!(!state::fs::path_entry_exists(&scratch)?);
+        // A file where the scratch directory belongs prevents its removal.
+        // It must not block allocation provisioning or be overwritten.
+        state::fs::write_sensitive_file(&scratch, "occupied")?;
+        adapter
+            .reconcile_allocations(paths, &mut database, context, &[])
+            .await?;
+        ensure!(state::fs::read_to_string(&scratch)? == "occupied");
+        state::fs::remove_file(&scratch)?;
         sqlx::query("SELECT 1 FROM mysql.time_zone_name LIMIT 1")
             .fetch_one(&pool)
             .await
@@ -396,6 +432,17 @@ async fn real_mysql_deletes_allocations(
                 .fetch_optional(&pool)
                 .await?;
         ensure!(remaining.is_none(), "{deleted} survived cleanup");
+        // Retry the first cleanup as after interruption between MySQL and
+        // pv.db. Dropping one database must retire just its grant.
+        adapter.delete_allocation(context, deleted).await?;
+        ensure!(owners().await? == [("Y".to_owned(), r"pv\_contract\_reports".to_owned())]);
+        adapter.delete_allocation(context, retained).await?;
+        let left = sqlx::query(
+            "SELECT User FROM mysql.user WHERE User_attributes->'$.metadata.pv_import' IS NOT NULL",
+        )
+        .fetch_optional(&pool)
+        .await?;
+        ensure!(left.is_none(), "MySQL import owner survived its last database");
 
         Ok(())
     })

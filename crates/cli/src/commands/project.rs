@@ -535,7 +535,7 @@ fn select_project(
     Ok(projects.swap_remove(index))
 }
 
-fn resolve_project(
+pub(super) fn resolve_project(
     database: &Database,
     selector: Option<&str>,
     context: &mut CommandContext<'_>,

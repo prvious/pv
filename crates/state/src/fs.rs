@@ -1,4 +1,5 @@
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -12,12 +13,27 @@ pub use pv_fs::{
 };
 use pv_fs::{file_mode, metadata, optional, set_mode};
 use rustix::fs::OFlags;
+#[cfg(target_os = "linux")]
+use rustix::fs::ioctl_ficlone;
+#[cfg(target_os = "macos")]
+use rustix::fs::{CWD, CloneFlags, fclonefileat};
 
 use crate::{PvPaths, Result, StateError, backup};
 
 const USER_ONLY_DIR_MODE: u32 = 0o700;
 const SENSITIVE_FILE_MODE: u32 = 0o600;
 const EXECUTABLE_FILE_MODE: u32 = 0o700;
+
+/// The dump snapshot, private client login and diagnostics share one
+/// directory. JobsLock excludes other imports and allocation reconciliation.
+pub const MYSQL_IMPORT_DIR: &str = "mysql-import";
+
+/// Remove files left by an import that exited without running its destructors.
+/// The caller must hold the jobs lock.
+pub fn remove_interrupted_mysql_import(paths: &PvPaths) -> Result<()> {
+    remove_dir_all_if_exists(&paths.run().join(MYSQL_IMPORT_DIR))?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LayoutInspection {
@@ -122,6 +138,35 @@ pub fn copy_file_atomically(source: &Utf8Path, target: &Utf8Path) -> Result<()> 
     Ok(pv_fs::replace_atomically(target, |file| {
         pv_fs::copy_file(source, file.path())
     })?)
+}
+
+/// Try a copy-on-write clone in a private directory. On filesystems without
+/// cloning, leave the destination absent so the caller can stream the copy.
+pub fn try_clone_sensitive_file(source: impl AsFd, destination: &Utf8Path) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    // A clone inherits file flags, including Finder's Locked flag. Stream a
+    // fresh file instead so PV can always chmod and remove its private copy.
+    if !rustix::fs::fstat(&source).is_ok_and(|stat| stat.st_flags == 0)
+        || fclonefileat(
+            source,
+            CWD,
+            destination.as_std_path(),
+            CloneFlags::NOOWNERCOPY,
+        )
+        .is_err()
+    {
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let file = create_new_file(destination)?;
+        if ioctl_ficlone(&file, source).is_err() {
+            remove_file(destination)?;
+            return Ok(false);
+        }
+    }
+    secure_sensitive_file(destination)?;
+    Ok(true)
 }
 
 #[expect(

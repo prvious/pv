@@ -498,6 +498,13 @@ event!(
 );
 
 event!(
+    mysql_import_cleanup_failed(track, error),
+    "warn",
+    "resource",
+    "could not remove temporary files from a previous MySQL import"
+);
+
+event!(
     mysql_time_zones_not_loaded(track, error),
     "warn",
     "resource",
