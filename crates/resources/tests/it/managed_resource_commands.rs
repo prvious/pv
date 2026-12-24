@@ -1050,6 +1050,7 @@ fn php_pair_rollback_preserves_a_pending_uninstall() -> Result<()> {
         ManagedResourceUninstallOptions {
             prune: true,
             force: true,
+            ..Default::default()
         },
     )?;
     assert!(update.rollback_php_pair(&paths, "8.4", &manifest, TARGET)?);
@@ -1110,6 +1111,7 @@ fn php_pair_removal_is_atomic_and_requires_force_when_in_use() -> Result<()> {
         ManagedResourceUninstallOptions {
             prune: true,
             force: true,
+            ..Default::default()
         },
     )?;
     assert_debug_snapshot!((
