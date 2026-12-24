@@ -5,7 +5,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use state::fs;
 
 use super::{KeychainCertificate, KeychainTrustResult, TrustDomainState};
-use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata};
+use crate::ca::{
+    certificate_der_from_pem, certificate_pem, is_pv_ca_metadata, local_root_metadata,
+};
 use crate::command::run_system_command_output_with_timeout;
 use crate::error::integration_error;
 use crate::helper::linux as root_files;
@@ -118,16 +120,23 @@ pub(crate) fn apply_system_ca_privileged(owner_uid: u32, fingerprint: &str) -> R
     validate_fingerprint(fingerprint)?;
     let store = SystemStore::detect()?;
     let pem = fs::read_to_string(&owner_ca_certificate_path(owner_uid)?)?;
-    checked_metadata(&pem, Some(fingerprint))?;
+    let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
+    let metadata = local_root_metadata(&der)?;
+    if metadata.fingerprint != fingerprint {
+        return Err(PlatformError::PrivilegedHelperRejected {
+            message: "local CA does not match the requested PV fingerprint".to_owned(),
+        });
+    }
+    let pem = certificate_pem(der);
     let staged = Utf8Path::new(STAGED_CA);
     fs::remove_file_if_exists(staged)?;
     root_files::write_root_file(staged, pem.as_bytes(), 0o644)?;
     let result = (|| {
         let staged_pem = read_anchor(staged)?;
-        checked_metadata(&staged_pem, Some(fingerprint))?;
+        checked_metadata(&staged_pem, fingerprint)?;
         let anchor = store.anchor(fingerprint);
         if fs::path_entry_exists(&anchor)? {
-            checked_metadata(&read_anchor(&anchor)?, Some(fingerprint))?;
+            checked_metadata(&read_anchor(&anchor)?, fingerprint)?;
         } else {
             root_files::write_root_file(&anchor, staged_pem.as_bytes(), 0o644)?;
         }
@@ -148,7 +157,7 @@ pub(crate) fn untrust_system_ca_privileged(fingerprint: &str) -> Result<()> {
     let store = SystemStore::detect()?;
     let anchor = store.anchor(fingerprint);
     if fs::path_entry_exists(&anchor)? {
-        checked_metadata(&read_anchor(&anchor)?, Some(fingerprint))?;
+        checked_metadata(&read_anchor(&anchor)?, fingerprint)?;
         fs::remove_file(&anchor)?;
     }
     store.update()
@@ -162,11 +171,9 @@ fn read_anchor(path: &Utf8Path) -> Result<String> {
     .map_err(integration_error)
 }
 
-fn checked_metadata(pem: &str, fingerprint: Option<&str>) -> Result<LocalCaMetadata> {
+fn checked_metadata(pem: &str, fingerprint: &str) -> Result<LocalCaMetadata> {
     let metadata = LocalCaMetadata::from_certificate_pem(pem)?;
-    if !is_pv_ca_metadata(&metadata)
-        || fingerprint.is_some_and(|expected| metadata.fingerprint != expected)
-    {
+    if !is_pv_ca_metadata(&metadata) || metadata.fingerprint != fingerprint {
         return Err(PlatformError::PrivilegedHelperRejected {
             message: "certificate does not match the requested PV CA fingerprint".to_owned(),
         });
@@ -290,7 +297,8 @@ pub fn inspect_browser_ca_trust(
 
 pub fn trust_browser_ca(database: &Utf8Path, certificate_path: &Utf8Path) -> Result<()> {
     let pem = fs::read_to_string(certificate_path)?;
-    let metadata = checked_metadata(&pem, None)?;
+    let metadata =
+        local_root_metadata(&certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?)?;
     let name = nickname(&metadata.fingerprint)?;
     if !fs::path_is_file(&database.join("cert9.db"))? {
         fs::ensure_user_dir(database).map_err(integration_error)?;
@@ -306,7 +314,6 @@ pub fn trust_browser_ca(database: &Utf8Path, certificate_path: &Utf8Path) -> Res
             certutil(database, &["-M", "-t", "C,,", "-n", &name])?;
         }
         None => {
-            untrust_browser_ca(database)?;
             certutil(
                 database,
                 &[
@@ -321,10 +328,14 @@ pub fn trust_browser_ca(database: &Utf8Path, certificate_path: &Utf8Path) -> Res
             )?;
         }
     }
-    Ok(())
+    remove_browser_roots(database, Some(&name))
 }
 
 pub fn untrust_browser_ca(database: &Utf8Path) -> Result<()> {
+    remove_browser_roots(database, None)
+}
+
+fn remove_browser_roots(database: &Utf8Path, keep: Option<&str>) -> Result<()> {
     if !fs::path_is_file(&database.join("cert9.db"))? {
         return Ok(());
     }
@@ -340,7 +351,7 @@ pub fn untrust_browser_ca(database: &Utf8Path) -> Result<()> {
         .map(str::to_owned)
         .collect();
     for name in names {
-        if certificate(database, &name, true)?.is_some() {
+        if Some(name.as_str()) != keep && certificate(database, &name, true)?.is_some() {
             certutil(database, &["-D", "-n", &name])?;
         }
     }
