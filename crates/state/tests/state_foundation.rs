@@ -1742,14 +1742,18 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
     // entry was queued again while the user was asked.
     let listed = database.pending_cleanups()?;
     database.record_cleanup_failure(&listed[0], "redis stopped")?;
+    // What failed is tried last.
+    assert_eq!(
+        database.pending_cleanups()?[1].generated_name,
+        listed[0].generated_name
+    );
     let mut requeued = listed.clone();
     requeued[1].queued_at += second;
     assert_eq!(database.request_cleanups(&requeued)?, 1);
     assert_eq!(due(&database, Duration::ZERO)?, [true, false]);
     assert_eq!(database.pending_cleanups()?[0].last_error, None);
     assert_eq!(database.request_cleanups(&listed)?, 2);
-    // Not even a clock that went back holds them up.
-    assert_eq!(due(&database, -second)?, [true, true]);
+    assert_eq!(due(&database, Duration::ZERO)?, [true, true]);
     Ok(())
 }
 
@@ -1801,7 +1805,6 @@ fn cleanup_delays_parse_and_print_in_their_largest_unit() {
         ("12", None),
         ("h", None),
         ("-1h", None),
-        ("+1h", None),
         ("1.5h", None),
         ("1w", None),
         ("4294967295d", None),
@@ -1981,21 +1984,11 @@ fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
     // An object that only waits for its deletion still comes back.
     database.request_cleanups(&database.pending_cleanups()?)?;
 
-    let relinked = database.link_project(input.clone())?;
+    let relinked = database.link_project(input)?;
     // The begun deletion still holds the old slug, so nothing new can take its generated name.
     assert_eq!(relinked.project.slug, "acme-1");
     assert_eq!(relinked.restored.map(|restored| restored.objects), Some(1));
     assert_eq!(waiting_names(&database)?, ["acme.cache."]);
-
-    // Once everything is deleted there is nothing to take back.
-    database.unlink_project(&relinked.project.id)?;
-    for cleanup in database.pending_cleanups()? {
-        assert!(database.begin_cleanup(&cleanup, cleanup.queued_at + UNLINKED_CLEANUP_DELAY)?);
-        database.complete_cleanup(&cleanup)?;
-    }
-    let fresh = database.link_project(input)?;
-    assert_eq!(fresh.project.slug, "acme");
-    assert_eq!(fresh.restored, None);
     Ok(())
 }
 

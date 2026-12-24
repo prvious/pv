@@ -854,11 +854,8 @@ fn render_project_env(
     let changed = if mapped || file.exists {
         let path = config::resolve_project_env_file_path(&project.path, config)?;
         // `pv unlink` clears the block once the Project is unlinked, so never write it back after.
-        database
-            .while_linked(&project.id, || {
-                Ok::<_, DaemonError>(config::write_project_env_file(&path, &rendered)?)
-            })?
-            .changed
+        let _linked = database.hold_linked(&project.id)?;
+        config::write_project_env_file(&path, &rendered)?.changed
     } else {
         false
     };

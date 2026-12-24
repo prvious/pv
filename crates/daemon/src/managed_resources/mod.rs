@@ -30,7 +30,7 @@ use resources::{
 };
 use sqlx::postgres::PgPool;
 use state::{
-    CleanupDelay, Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
+    Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortAssignment, PortRequest, ProjectRecord,
     PvPaths, RUNTIME_PORTS, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
     RuntimeObservedStatus, RuntimeSubject,
@@ -690,11 +690,6 @@ pub(crate) fn verify_system_resource_installations(
     Ok(())
 }
 
-/// Whether the wall clock says a cleanup's period has passed.
-fn cleanup_is_due(cleanup: &PendingCleanupRecord, delay: CleanupDelay) -> bool {
-    cleanup.is_due(delay, clock::system_time().into())
-}
-
 /// Whether a worktree takes the object back once PV links it, however long its prepare hook runs.
 /// Only `pv cleanup:run` still deletes the object then.
 fn worktree_may_return(
@@ -716,8 +711,9 @@ fn worktree_may_return(
 /// reconciliation, so an object PV can't delete doesn't make it reconcile again and again.
 pub(crate) fn untried_due_cleanups(database: &Database) -> Result<Vec<PendingCleanupRecord>> {
     let delay = database.cleanup_delay()?;
+    let now = clock::system_time().into();
     let mut cleanups = database.pending_cleanups()?;
-    cleanups.retain(|cleanup| cleanup.last_error.is_none() && cleanup_is_due(cleanup, delay));
+    cleanups.retain(|cleanup| cleanup.last_error.is_none() && cleanup.is_due(delay, now));
     if cleanups.iter().any(|cleanup| cleanup.worktree.is_some()) {
         let returning = returning_worktrees(database)?;
         cleanups.retain(|cleanup| !worktree_may_return(cleanup, &returning));
@@ -736,6 +732,7 @@ pub(crate) async fn clean_up_removed_allocations(
     let mut database = Database::open(paths)?;
     database.forget_reclaimed_cleanups()?;
     let delay = database.cleanup_delay()?;
+    let now = clock::system_time().into();
     let tracks = database.managed_resource_tracks()?;
     let returning = returning_worktrees(&database)?;
     let mut due = Vec::new();
@@ -748,7 +745,7 @@ pub(crate) async fn clean_up_removed_allocations(
             database.complete_cleanup(&cleanup)?;
             continue;
         }
-        if !cleanup_is_due(&cleanup, delay) || worktree_may_return(&cleanup, &returning) {
+        if !cleanup.is_due(delay, now) || worktree_may_return(&cleanup, &returning) {
             continue;
         }
         if ManagedResourceTrackRecord::find(&tracks, resource, track)

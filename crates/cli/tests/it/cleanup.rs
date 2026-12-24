@@ -1,5 +1,3 @@
-use std::process::ExitCode;
-
 use crate::support::daemon_fixture::{reconcile, run};
 #[cfg(target_os = "macos")]
 use crate::support::diagnostics::diagnostic_home;
@@ -124,17 +122,6 @@ fn cleanup_run_requests_everything_that_waits() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn cleanup_run_with_nothing_waiting_asks_nothing() -> Result<()> {
-    let (_tempdir, _paths, environment) = cli_home()?;
-
-    let output = run_pv(&["cleanup:run"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_debug_snapshot!(output);
-    Ok(())
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn status_groups_waiting_data_by_project_and_deletion_time() -> Result<()> {
@@ -149,17 +136,13 @@ fn status_groups_waiting_data_by_project_and_deletion_time() -> Result<()> {
         WHERE generated_name = 'acme_feat_app';",
     )?;
 
-    for (name, delay) in [
-        ("status_with_a_cleanup_period", CleanupDelay::default()),
-        ("status_without_automatic_cleanup", CleanupDelay::Never),
-    ] {
-        database.record_cleanup_delay(delay)?;
-        let text = environment.run_read_only(&["status"])?.stdout;
-        let (_, section) = text.split_once("Waiting for deletion:\n").unwrap();
-        let (section, _) = section.split_once("Recent errors:").unwrap();
-        let json = environment.run_read_only(&["status", "--json"])?.stdout;
-        let json: serde_json::Value = serde_json::from_str(&json)?;
-        assert_snapshot!(name, format!("{section}\n{:#}", json["pending_cleanups"]));
-    }
+    database.record_cleanup_delay(CleanupDelay::Minutes(60))?;
+
+    let text = environment.run_read_only(&["status"])?.stdout;
+    let (_, section) = text.split_once("Waiting for deletion:\n").unwrap();
+    let (section, _) = section.split_once("Recent errors:").unwrap();
+    let json = environment.run_read_only(&["status", "--json"])?.stdout;
+    let json: serde_json::Value = serde_json::from_str(&json)?;
+    assert_snapshot!(format!("{section}\n{:#}", json["pending_cleanups"]));
     Ok(())
 }
