@@ -1324,7 +1324,7 @@ impl Database {
     ) -> Result<()> {
         self.connection.execute(
             "UPDATE pending_cleanups SET created_at = ?1
-            WHERE worktree_id = ?2
+            WHERE worktree_id = ?2 AND started = 0
                 AND source_slug = (SELECT project_slug FROM projects WHERE id = ?3)",
             [timestamp()?.as_str(), worktree_id, source_project_id],
         )?;
