@@ -1082,6 +1082,27 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
             );
         }
     }
+    let late_drop = "/*!80414 DROP FUNCTION IF EXISTS admin.secret */;";
+    let guarded_create = gated.replace("FUNCTION Secret", "FUNCTION IF NOT EXISTS Secret");
+    let drops = format!("{gated_drop}{late_drop}");
+    for (drop, replacement, blocked) in [
+        (late_drop, gated, true),
+        (late_drop, create, true),
+        (late_drop, guarded_create.as_str(), false),
+        (drops.as_str(), gated, false),
+    ] {
+        let source = format!("{skipped}{create}{drop}{replacement}{view}");
+        let result = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None);
+        if blocked {
+            assert!(
+                matches!(result, Err(PreflightError::Unsupported { offset, .. })
+                    if offset == (skipped.len() + create.len() + drop.len()) as u64),
+                "{replacement}"
+            );
+        } else {
+            assert_eq!(result?.skipped_routines.len(), 1, "{replacement}");
+        }
+    }
     let skipped = "USE admin;\nDELIMITER ;;\nCREATE FUNCTION pi() RETURNS INT DETERMINISTIC \
                    BEGIN SELECT 1 INTO @answer; RETURN 1; END ;;\nDELIMITER ;\n";
     for (query, expects_native_call) in [

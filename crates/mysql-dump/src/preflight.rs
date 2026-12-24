@@ -32,6 +32,7 @@ use crate::view::{analyze_view, view_statement_references};
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
 const VALUE_BUFFER_BYTES: usize = 256 * 1024;
+const MIN_SUPPORTED_MYSQL_VERSION: u32 = 80_000;
 const SKIPPED_COMMIT: &str = "skipping this statement could let ROLLBACK undo committed rows. Export with explicit transaction boundaries";
 // Use the replay connection's own identity, just as if the dump omitted
 // DEFINER. Preserve SQL SECURITY INVOKER and SQL SECURITY DEFINER as written.
@@ -448,7 +449,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             .filter_map(|comment| executable_comment_version(comment))
             .max()
             .unwrap_or(0);
-        let conditional = minimum_version > 80_000;
+        let conditional = minimum_version > MIN_SUPPORTED_MYSQL_VERSION;
         if word(0, "CHANGE") && replication_position(statement, &tokens) {
             skipped_commit = session.implicit_commit(range.start);
             plan.skipped_replication = true;
@@ -784,8 +785,12 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     &mapped_databases,
                 )
                 .map_err(|error| error.to_string())?;
-                let (references, caller, _) =
+                let (references, caller, parsed) =
                     analyze_statement(&analysis.sql).map_err(|error| error.to_string())?;
+                let if_not_exists = matches!(
+                    parsed.statements(),
+                    [Statement::CreateFunction { create, .. }] if create.if_not_exists
+                );
                 // MySQL resolves a routine body's unqualified names in the
                 // routine's own database.
                 let patches = reference_patches(
@@ -797,10 +802,16 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     |span| analysis.source_span(span),
                 )
                 .map_err(|error| error.to_string())?;
-                Ok::<_, String>((patches, truncates, caller, analysis.return_collation))
+                Ok::<_, String>((
+                    patches,
+                    truncates,
+                    caller,
+                    analysis.return_collation,
+                    if_not_exists,
+                ))
             })();
             match checked {
-                Ok((patches, truncates, routine_caller, return_collation)) => {
+                Ok((patches, truncates, routine_caller, return_collation, if_not_exists)) => {
                     record_stored_inputs();
                     if let Some(name) = return_collation {
                         require_collation(&name);
@@ -808,12 +819,31 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                     plan.creates_function_or_trigger |= kind == RoutineKind::Function;
                     if kind == RoutineKind::Function {
                         let key = (kind, name.database.clone(), name.name.to_lowercase());
+                        let earliest_drop = paired
+                            .iter()
+                            .map(|&index| drops[index].minimum_version)
+                            .min();
+                        if let Some(earliest_drop) = earliest_drop
+                            && created_functions.contains(&key)
+                        {
+                            let earliest_create =
+                                leading_comment_version(statement, &trivia, &tokens[0])
+                                    .max(MIN_SUPPORTED_MYSQL_VERSION);
+                            let accepts_existing =
+                                if_not_exists && minimum_version <= earliest_create;
+                            if earliest_create < earliest_drop && !accepts_existing {
+                                return Err(unsupported(
+                                    range.start,
+                                    format!(
+                                        "function {}.{} may already exist when its replacement runs. Align the version gates on DROP and CREATE",
+                                        name.database, name.name
+                                    ),
+                                ));
+                            }
+                        }
                         if !conditional {
                             created_functions.insert(key);
-                        } else if paired
-                            .iter()
-                            .any(|&index| drops[index].minimum_version < minimum_version)
-                        {
+                        } else if earliest_drop.is_some_and(|version| version < minimum_version) {
                             // Some tracks can run the retained drop without
                             // running the replacement.
                             created_functions.remove(&key);
@@ -1197,8 +1227,8 @@ fn executable_comment_version(opener: &str) -> Option<u32> {
     opener.strip_prefix("/*!")?.parse().ok()
 }
 
-/// Only a gate around the first token can prevent a DROP from running. A
-/// gate on an optional clause such as IF EXISTS doesn't protect the object.
+/// The gate surrounding the command itself. A gate on an optional clause
+/// such as IF EXISTS doesn't prevent a DROP from running.
 fn leading_comment_version(source: &str, trivia: &TriviaIndex, first: &Token) -> u32 {
     trivia
         .all()
