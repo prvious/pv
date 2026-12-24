@@ -17,6 +17,19 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  windows:
+    name: Windows state and file publication
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p pv-fs
+      - run: cargo test --locked -p state --lib --test windows
+      - run: cargo clippy --locked -p pv-fs --all-targets -- -D warnings
+      - run: cargo clippy --locked -p state --lib --test windows -- -D warnings
+
   lint:
     name: Lint
     runs-on: macos-26

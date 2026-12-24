@@ -1,10 +1,33 @@
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "state owns the coordination lock handle"
+)]
+type LockFile = std::fs::File;
+#[cfg(windows)]
+use std::fs::TryLockError;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(unix)]
+type LockFile = OwnedFd;
+
+#[cfg(windows)]
+#[derive(PartialEq)]
+enum FlockOperation {
+    NonBlockingLockExclusive,
+    NonBlockingLockShared,
+}
+#[cfg(windows)]
+use FlockOperation::{NonBlockingLockExclusive, NonBlockingLockShared};
 
 use camino::{Utf8Path, Utf8PathBuf};
+#[cfg(unix)]
 use rustix::fs::{
     FlockOperation,
-    FlockOperation::{NonBlockingLockExclusive, NonBlockingLockShared, Unlock},
+    FlockOperation::{NonBlockingLockExclusive, NonBlockingLockShared},
     flock,
 };
 
@@ -12,25 +35,25 @@ use crate::{PvPaths, Result, StateError, fs};
 
 #[derive(Debug)]
 pub struct UpdateLock {
-    _file: OwnedFd,
+    _file: LockFile,
 }
 
 #[derive(Debug)]
 #[must_use = "dropping the guard releases the daemon jobs lock"]
 pub struct JobsLock {
-    _file: OwnedFd,
+    _file: LockFile,
 }
 
 #[derive(Debug)]
 pub struct HelperLifecycleLock {
-    _file: OwnedFd,
+    _file: LockFile,
 }
 
 /// Excludes state deletion from foreground mutations and daemon bootstrap.
 #[derive(Debug)]
 #[must_use = "dropping the guard releases lifecycle admission"]
 pub struct RuntimeLifecycleLock {
-    _file: OwnedFd,
+    _file: LockFile,
 }
 
 /// Reserves one runtime subject for one monitor. A controller acquires it before starting the
@@ -39,7 +62,7 @@ pub struct RuntimeLifecycleLock {
 #[derive(Debug)]
 #[must_use = "dropping the reservation lets another monitor start for this subject"]
 pub struct MonitorReservation {
-    file: OwnedFd,
+    file: LockFile,
     path: Utf8PathBuf,
 }
 
@@ -48,7 +71,10 @@ impl MonitorReservation {
         fs::ensure_user_dir(paths.run())?;
         fs::ensure_user_dir(&paths.monitors())?;
         let path = paths.monitor_lock(subject);
+        #[cfg(unix)]
         let file = acquire_exclusive(&path)?;
+        #[cfg(windows)]
+        let file = reserve(&path, true)?;
 
         Ok(Self { file, path })
     }
@@ -57,14 +83,26 @@ impl MonitorReservation {
     /// so closing it alone can leave the next check seeing our own lock. Never unlock a
     /// reservation passed to a monitor, which needs the lock until it exits.
     pub fn finish_check(self) -> Result<()> {
-        unlock(&self.file, &self.path)
+        #[cfg(unix)]
+        {
+            unlock(&self.file, &self.path)
+        }
+        #[cfg(windows)]
+        {
+            // A sharing reservation ends with the last Windows handle.
+            drop(self);
+            Ok(())
+        }
     }
 
     /// Checks existing reservations without waiting. An unlocked file is harmless.
     pub fn require_none_held(paths: &PvPaths) -> Result<()> {
         for path in fs::read_dir_paths(&paths.monitors())? {
             if path.extension() == Some("lock") && fs::path_is_file(&path)? {
+                #[cfg(unix)]
                 require_lock_not_held(&path)?;
+                #[cfg(windows)]
+                reserve(&path, false)?;
             }
         }
         Ok(())
@@ -81,6 +119,32 @@ impl MonitorReservation {
         Ok(file.into())
     }
 
+    #[cfg(windows)]
+    pub fn adopt(paths: &PvPaths, subject: &str, file: LockFile) -> Result<Self> {
+        let path = paths.monitor_lock(subject);
+        let identity = pv_fs::windows::identity(&file)
+            .map_err(|source| StateError::filesystem(&path, source))?;
+        if fs::file_identity(&path)? != Some(identity) || !pv_fs::windows::inspect(&path)?.private {
+            return Err(StateError::filesystem(
+                path,
+                io::Error::other("invalid inherited monitor reservation"),
+            ));
+        }
+        // A writer cannot coexist with the reservation. FlushFileBuffers requires
+        // write access, so an unrelated reader cannot borrow another handle's exclusion.
+        file.sync_all()
+            .map_err(|source| StateError::filesystem(&path, source))?;
+        match reserve(&path, false) {
+            Err(StateError::CoordinationLockHeld { .. }) => Ok(Self { file, path }),
+            Err(error) => Err(error),
+            Ok(_) => Err(StateError::filesystem(
+                path,
+                io::Error::other("monitor reservation is not held"),
+            )),
+        }
+    }
+
+    #[cfg(unix)]
     /// Adopts a reservation inherited as `descriptor`. It must be `subject`'s lock file, and it
     /// must hold the lock: locking again succeeds on the open file that already holds it.
     pub fn adopt(paths: &PvPaths, subject: &str, descriptor: OwnedFd) -> Result<Self> {
@@ -130,7 +194,14 @@ impl RuntimeLifecycleLock {
         let file = if operation == NonBlockingLockShared
             && let Some(file) = fs::open_read_file(&path)?
         {
-            file.into()
+            #[cfg(unix)]
+            {
+                file.into()
+            }
+            #[cfg(windows)]
+            {
+                file
+            }
         } else {
             open_lock_file(&path, true)?
         };
@@ -175,7 +246,7 @@ impl HelperLifecycleLock {
     }
 }
 
-fn acquire_exclusive(path: &Utf8Path) -> Result<OwnedFd> {
+fn acquire_exclusive(path: &Utf8Path) -> Result<LockFile> {
     let file = open_lock_file(path, true)?;
     fs::secure_sensitive_file(path)?;
     lock(&file, path, NonBlockingLockExclusive)?;
@@ -191,13 +262,62 @@ fn require_lock_not_held(path: &Utf8Path) -> Result<()> {
         Err(error) => return Err(error),
     };
     lock(&file, path, NonBlockingLockShared)?;
-    unlock(&file, path)
+    #[cfg(unix)]
+    unlock(&file, path)?;
+    Ok(())
 }
 
+#[cfg(unix)]
 fn unlock(file: &OwnedFd, path: &Utf8Path) -> Result<()> {
-    flock(file, Unlock).map_err(|error| StateError::filesystem(path.to_owned(), error.into()))
+    flock(file, rustix::fs::FlockOperation::Unlock)
+        .map_err(|error| StateError::filesystem(path.to_owned(), error.into()))
 }
 
+// Unlike byte-range locks, share modes stay in effect across DuplicateHandle and
+// process exit until the last copy of the open file is closed.
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "monitor reservation uses Windows sharing modes"
+)]
+fn reserve(path: &Utf8Path, create: bool) -> Result<LockFile> {
+    const FILE_SHARE_READ: u32 = 1;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .map_err(|source| {
+            if source.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                StateError::CoordinationLockHeld {
+                    path: path.to_owned(),
+                }
+            } else {
+                StateError::filesystem(path, source)
+            }
+        })?;
+    fs::secure_sensitive_file(path)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn lock(file: &LockFile, path: &Utf8Path, operation: FlockOperation) -> Result<()> {
+    match operation {
+        NonBlockingLockShared => file.try_lock_shared(),
+        NonBlockingLockExclusive => file.try_lock(),
+    }
+    .map_err(|error| match error {
+        TryLockError::WouldBlock => StateError::CoordinationLockHeld {
+            path: path.to_owned(),
+        },
+        TryLockError::Error(error) => StateError::filesystem(path, error),
+    })
+}
+
+#[cfg(unix)]
 fn lock(file: &OwnedFd, path: &Utf8Path, operation: FlockOperation) -> Result<()> {
     flock(file, operation).map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock {
@@ -214,16 +334,28 @@ fn lock(file: &OwnedFd, path: &Utf8Path, operation: FlockOperation) -> Result<()
     clippy::disallowed_types,
     reason = "coordination lock helper owns direct file handles for OS locking"
 )]
-fn open_lock_file(path: &Utf8Path, create: bool) -> Result<OwnedFd> {
+fn open_lock_file(path: &Utf8Path, create: bool) -> Result<LockFile> {
     if create && let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    std::fs::OpenOptions::new()
+    // Lifecycle locks live outside the protected PV directory and must be
+    // private from creation, including on elevated accounts with a group owner.
+    #[cfg(windows)]
+    if create {
+        match pv_fs::windows::create_private_file(path) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(StateError::filesystem(path, error)),
+        }
+    }
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .create(create)
+        .create(cfg!(unix) && create)
         .truncate(false)
         .open(path)
-        .map(Into::into)
-        .map_err(|source| StateError::filesystem(path.to_owned(), source))
+        .map_err(|source| StateError::filesystem(path.to_owned(), source))?;
+    #[cfg(unix)]
+    let file = file.into();
+    Ok(file)
 }
