@@ -2092,7 +2092,23 @@ fn worktree_projects_take_back_their_data_after_their_source_is_linked_again() -
         [("acme", 0), ("acme-feat", 1), ("acme-fix", 1)]
     );
 
+    execute_batch(
+        &mut database,
+        "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+    )?;
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    // A worktree has as long as ever to come back, but not one that Git removed.
+    let restarted = database.pending_cleanups()?.into_iter();
+    assert_eq!(
+        restarted
+            .map(|cleanup| (cleanup.generated_name, cleanup.queued_at.year() > 2000))
+            .collect::<Vec<_>>(),
+        [
+            ("acme-feat.cache.".to_owned(), true),
+            ("acme-fix.cache.".to_owned(), true),
+            ("acme-gone.cache.".to_owned(), false),
+        ]
+    );
     let other = link_test_project(&mut database, tempdir.path(), "other")?;
     let mut discover = |source, id, folder: &str| -> Result<(String, Vec<String>)> {
         let input = worktree_input(source, id, &worktrees.join(folder), Served);

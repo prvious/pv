@@ -180,8 +180,8 @@ pub(crate) fn plan_worktree_changes(
 }
 
 /// The worktrees that may still take back their waiting data, with their source's slug: PV has yet to
-/// link them, such as while their prepare hook runs, or can't read their Git entry. Without an ID,
-/// the entry PV can't read may be that of any worktree of the source.
+/// link them, such as while their prepare hook runs, or can't read their Git entry. Without an ID, it
+/// may be any worktree of the source.
 pub(crate) fn returning_worktrees(
     database: &Database,
 ) -> Result<BTreeSet<(Option<String>, String)>> {
@@ -199,11 +199,20 @@ pub(crate) fn returning_worktrees(
     let unreadable_sources = plan
         .source_errors
         .into_iter()
-        .map(|(source_project_id, _)| (source_project_id, None));
+        .map(|(source_project_id, _)| source_project_id);
+    // Discovery skips a source whose folder is missing. Its worktrees may still be there.
+    let missing_sources = projects
+        .iter()
+        .filter(|project| !matches!(state::fs::path_entry_exists(&project.path), Ok(true)))
+        .map(|project| project.id.clone());
 
     Ok(to_link
         .chain(plan.unreadable_entries)
-        .chain(unreadable_sources)
+        .chain(
+            unreadable_sources
+                .chain(missing_sources)
+                .map(|source_project_id| (source_project_id, None)),
+        )
         .filter_map(|(source_project_id, worktree_id)| {
             let source = projects
                 .iter()
