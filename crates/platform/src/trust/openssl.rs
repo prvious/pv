@@ -80,7 +80,10 @@ pub(crate) fn publish(
     }
     let hash = openssl_ca_subject_hash(certificate)?;
     match fs::mkdirat(CWD, directory.as_str(), Mode::from_raw_mode(0o755)) {
-        Ok(()) | Err(Errno::EXIST) => {}
+        Ok(()) => {}
+        // Keychain removal can succeed even when OpenSSL cleanup fails. Retire those
+        // roots before choosing a slot because OpenSSL stops at the first gap.
+        Err(Errno::EXIST) => prune_openssl_ca_files(directory, Some(fingerprint))?,
         Err(error) => return Err(path_error(directory, error)),
     }
     let metadata = fs::lstat(directory.as_str()).map_err(|error| path_error(directory, error))?;
@@ -125,12 +128,19 @@ pub(crate) fn unpublish(
 
 /// Removes regular PV CA certificates from an owner-controlled OpenSSL directory.
 pub fn remove_openssl_ca_files(directory: &Utf8Path) -> Result<()> {
+    prune_openssl_ca_files(directory, None)
+}
+
+fn prune_openssl_ca_files(directory: &Utf8Path, keep: Option<&str>) -> Result<()> {
     let Some(descriptor) = open_ca_directory(directory)? else {
         return Ok(());
     };
     let metadata = fs::fstat(&descriptor).map_err(|error| path_error(directory, error))?;
     check_directory_owner(directory, &metadata)?;
-    for (name, _) in pv_ca_entries(directory, &descriptor)? {
+    for (name, fingerprint) in pv_ca_entries(directory, &descriptor)? {
+        if Some(fingerprint.as_str()) == keep {
+            continue;
+        }
         match fs::unlinkat(&descriptor, &name, fs::AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
             Err(error) => return Err(path_error(directory, error)),
@@ -411,6 +421,12 @@ mod tests {
         let hash = openssl_ca_subject_hash(&certificate)?;
         let foreign_path = directory.join(format!("{hash}.0"));
         state::fs::write_new_file(&foreign_path, &other_ca)?;
+        // A previous attempt removed the old root from the keychain but left its OpenSSL files.
+        let old = generate_local_ca()?;
+        let installed = directory.join(format!("{hash}.1"));
+        let after_gap = directory.join(format!("{hash}.3"));
+        state::fs::write_new_file(&installed, &old.certificate_pem)?;
+        state::fs::write_new_file(&after_gap, &old.certificate_pem)?;
         let fingerprint = &ca.metadata.fingerprint;
         let installed_for_ca = || openssl_ca_is_installed(&directory, &certificate, fingerprint);
         let keychain = FakeKeychain::default();
@@ -429,11 +445,12 @@ mod tests {
             Err(PlatformError::InvalidCaShape)
         ));
         assert!(!keychain.applied.get());
+        assert_eq!(state::fs::read_to_string(&installed)?, old.certificate_pem);
 
         apply(fingerprint)?;
         assert!(keychain.applied.get());
+        assert!(!state::fs::path_entry_exists(&after_gap)?);
         apply(fingerprint)?;
-        let installed = directory.join(format!("{hash}.1"));
         assert_eq!(
             super::certificate_der_from_pem(&state::fs::read_to_string(&installed)?)?,
             super::certificate_der_from_pem(&ca.certificate_pem)?
