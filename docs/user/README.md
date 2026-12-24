@@ -158,8 +158,9 @@ still have it.
 
 If you moved or renamed a folder above the Project, run `pv link` in the new place
 within that time. PV recognizes the Project by its folder name and keeps its data.
-If you rename the Project's own folder, PV can't recognize it, and deletes its data
-after that time unless you rename it back.
+If you rename the Project's own folder, PV can't recognize it. Rename it back within
+the 2 hours and nothing changes. During the 30 minutes after that, rename it back and
+run `pv link` there, or PV deletes its data.
 
 ## HTTPS certificate trust
 
