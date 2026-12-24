@@ -2220,6 +2220,11 @@ fn worktree_projects_take_back_their_data_after_their_source_is_linked_again() -
         ]
     );
     let other = link_test_project(&mut database, tempdir.path(), "other")?;
+    // The user linked the worktree's folder by hand in the meantime.
+    let by_hand = link_test_project(&mut database, &worktrees, "moved")?;
+    let cache = [("cache", "moved.cache.")];
+    database.replace_project_resource_allocations(&by_hand.id, "redis", "8.8", &cache)?;
+    database.unlink_project(&by_hand.id)?;
     let mut discover = |source, id, folder: &str| -> Result<(String, Vec<String>)> {
         let input = worktree_input(source, id, &worktrees.join(folder), Served);
         let project = database.link_discovered_project(input)?;
@@ -2248,7 +2253,7 @@ fn worktree_projects_take_back_their_data_after_their_source_is_linked_again() -
     );
     assert_eq!(
         waiting_names(&database)?,
-        ["acme-fix.cache.", "acme-gone.cache."]
+        ["acme-fix.cache.", "acme-gone.cache.", "moved.cache."]
     );
     Ok(())
 }

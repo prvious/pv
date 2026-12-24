@@ -1314,11 +1314,19 @@ impl Database {
         let waiting = waiting_projects(&transaction)?;
         // Git can register another worktree at a removed one's path, but never with its ID: Git
         // deletes the ID with the entry.
-        let previous = waiting.iter().find(|previous| match &previous.worktree {
-            Some((worktree_id, source_slug)) => {
-                *worktree_id == input.worktree_id && *source_slug == source.slug
-            }
-            None => previous.path == input.path,
+        let registered = |previous: &&WaitingProject| {
+            previous
+                .worktree
+                .as_ref()
+                .is_some_and(|(worktree_id, source_slug)| {
+                    *worktree_id == input.worktree_id && *source_slug == source.slug
+                })
+        };
+        // The same folder may also have been linked by hand and unlinked again.
+        let previous = waiting.iter().find(registered).or_else(|| {
+            waiting
+                .iter()
+                .find(|previous| previous.worktree.is_none() && previous.path == input.path)
         });
         let (project_slug, objects) = take_back(&transaction, previous, &base, true)?;
         renew_hook_approvals(&transaction, &input.path)?;

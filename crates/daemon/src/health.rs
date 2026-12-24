@@ -372,7 +372,15 @@ fn collect_runtime_health_probes(
             }],
             ..Default::default()
         });
-    scan.due_cleanups = untried_due_cleanups(&database)?;
+    // A cleanup must not keep the scan from finding crashed runtimes.
+    match untried_due_cleanups(&database) {
+        Ok(due_cleanups) => scan.due_cleanups = due_cleanups,
+        Err(error) => scan.errors.push(RuntimeHealthScanError {
+            subject: "cleanups".to_owned(),
+            scope: "system".to_owned(),
+            error: error.to_string(),
+        }),
+    }
     // System reconciliation writes discovery observations and applies changes. A change that failed
     // in the last discovery run waits for something it depends on to change, or for another run.
     match crate::worktrees::plan_worktree_changes(&database, &projects, hooks) {
