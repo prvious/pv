@@ -11,8 +11,9 @@ use thiserror::Error;
 use crate::calls::{Caller, qualified};
 use crate::insert::{InsertError, MAX_PREFIX_BYTES, literal_insert_references};
 use crate::policy::{
-    StatementPolicyError, checked_statement, may_call_stored_function, validate_parsed_statement,
-    validate_stored_object_effects, validate_stored_routine_effects_for_targets,
+    StatementPolicyError, checked_statement, may_call_stored_function, native_call,
+    validate_parsed_statement, validate_stored_object_effects,
+    validate_stored_routine_effects_for_targets,
 };
 use crate::reader::{Frame, ReaderError, scan_with};
 use crate::reference::{
@@ -25,7 +26,7 @@ use crate::routing::{RoutingAction, RoutingError, after_semicolons, routing_refe
 use crate::session::{ImplicitCommit, SessionSetup, SessionState, replication_position, unquote};
 use crate::stored_routine::{analyze_stored_routine, stored_object_analysis, with_semicolon};
 use crate::table::{alter_table_database_references, table_database_references};
-use crate::view::analyze_view;
+use crate::view::{analyze_view, view_statement_references};
 
 const MAX_STATEMENT_BYTES: u64 = 8 * 1024 * 1024;
 const VALUE_BUFFER_BYTES: usize = 256 * 1024;
@@ -463,6 +464,8 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
         } else if begin || unlock {
             source_lock = None;
         }
+        let creates_view =
+            || word(0, "CREATE") && (0..tokens.len()).any(|index| word(index, "VIEW"));
         // A dump can name mysql first. Connection setup and transaction
         // boundaries still apply to later user databases.
         let transaction = begin || unlock || word(0, "COMMIT") || word(0, "ROLLBACK");
@@ -502,10 +505,15 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                 .iter()
                 .any(|kind| word(0, kind))
                 || (0..tokens.len()).any(|index| word(index, "SELECT"));
+            // Squonk cannot parse some native reads, including SELECT DATABASE().
+            // A qualified name can denote a stored function even if its last
+            // component is a native name. Inspect those in the AST.
+            let qualified = tokens.iter().any(|token| text(token) == Some("."));
             let may_call = query
-                && tokens
-                    .iter()
-                    .any(|token| token.kind == TokenKind::Punctuation(Punctuation::LParen));
+                && tokens.windows(2).any(|pair| {
+                    pair[1].kind == TokenKind::Punctuation(Punctuation::LParen)
+                        && (qualified || !native_call(statement, pair[0].span))
+                });
             let check_session = (changes_session || may_call)
                 && !(word(0, "CREATE")
                     && routine_reference(source, &delimiter)
@@ -518,7 +526,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             }
             // Inspect actual qualifiers, including unknown databases, without
             // mistaking a table alias in alias.column for a database.
-            if check_session || tokens.iter().any(|token| text(token) == Some(".")) {
+            if check_session || qualified {
                 let databases = if !check_session && word(0, "CREATE") && word(1, "TABLE") {
                     table_database_references(statement)
                         .map_err(|error| unsupported(range.start, error))?
@@ -529,21 +537,24 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                             "a skipped system statement could change a session variable. Export the application databases separately",
                         )
                     };
-                    let (references, definition, parsed) =
-                        analyze_statement(statement).map_err(|error| {
-                            if changes_session {
-                                session_error()
-                            } else {
-                                unsupported(range.start, error)
+                    match analyze_statement(statement) {
+                        Ok((references, definition, parsed)) => {
+                            if check_session
+                                && definition.is_none()
+                                && (changes_session || may_call_stored_function(&parsed))
+                            {
+                                return Err(session_error());
                             }
-                        })?;
-                    if check_session
-                        && definition.is_none()
-                        && (changes_session || may_call_stored_function(&parsed))
-                    {
-                        return Err(session_error());
+                            references.databases
+                        }
+                        Err(ReferenceError::UnsupportedSyntax { .. }) if creates_view() => {
+                            view_statement_references(statement)
+                                .map_err(|error| unsupported(range.start, error))?
+                                .databases
+                        }
+                        Err(_) if changes_session => return Err(session_error()),
+                        Err(error) => return Err(unsupported(range.start, error)),
                     }
-                    references.databases
                 };
                 if let Some(reference) = databases
                     .into_iter()
@@ -834,13 +845,7 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
                             None,
                         )
                     }
-                    Err(ReferenceError::UnsupportedSyntax { .. })
-                        if word(0, "CREATE")
-                            && tokens
-                                .iter()
-                                .filter_map(text)
-                                .any(|word| word.eq_ignore_ascii_case("VIEW")) =>
-                    {
+                    Err(ReferenceError::UnsupportedSyntax { .. }) if creates_view() => {
                         let (references, caller) = analyze_view(statement)
                             .map_err(|error| unsupported(range.start, error))?;
                         (references, Some(caller))

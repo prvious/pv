@@ -290,7 +290,7 @@ fn refuse_unfinished_transactions_and_table_locks() {
             false,
         ),
         (
-            "USE sys; SELECT COUNT(*), MAX(value), VERSION(), 'restore_auto()' FROM sys.sys_config; USE admin; INSERT INTO t VALUES (1);",
+            "USE sys; SELECT DATABASE(); SELECT COUNT(*), MAX(value), VERSION(), 'restore_auto()' FROM sys.sys_config; USE admin; INSERT INTO t VALUES (1);",
             true,
         ),
         (
@@ -506,6 +506,7 @@ fn database_creation_and_drop_are_owned_by_pv() -> Result<(), Box<dyn std::error
 DELIMITER $$
 USE sys$$
 CREATE PROCEDURE p() BEGIN SET @stmt := 'SELECT 1'; SELECT '; USE mysql'; END$$
+/*!50001 CREATE VIEW items AS SELECT 1 AS id FROM JSON_TABLE('[1]', '$[*]' COLUMNS (id INT PATH '$')) jt */$$
 CREATE DATABASE admin DEFAULT CHARACTER SET utf8mb4;$$
 USE admin;$$
 DELIMITER ;
@@ -528,6 +529,7 @@ COMMIT;
         output,
         b"START TRANSACTION;
 DELIMITER $$
+
 
 
 
@@ -989,14 +991,21 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
 
 #[test]
 fn system_section_with_user_statement_fails_preflight() {
-    let source = b"USE mysql; CREATE TABLE `admin`.`users` (id INT);";
-    for targets in [
-        BTreeMap::new(),
-        BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]),
+    for source in [
+        "USE mysql; CREATE TABLE `admin`.`users` (id INT);",
+        "USE sys; CREATE VIEW v AS SELECT admin.users.id FROM admin.users JOIN JSON_TABLE('[1]', '$[*]' COLUMNS (id INT PATH '$')) jt ON jt.id = admin.users.id;",
     ] {
-        assert!(matches!(
-            preflight_dump(Cursor::new(source), &mut Cursor::new(source), &targets, None),
-            Err(PreflightError::MixedSystemSection { database, .. }) if database == "admin"
-        ));
+        for targets in [
+            BTreeMap::new(),
+            BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]),
+        ] {
+            assert!(
+                matches!(
+                    preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None),
+                    Err(PreflightError::MixedSystemSection { database, .. }) if database == "admin"
+                ),
+                "{source}"
+            );
+        }
     }
 }

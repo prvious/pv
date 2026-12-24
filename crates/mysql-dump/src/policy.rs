@@ -6,7 +6,7 @@ use squonk::ast::generated::Visit;
 use squonk::ast::generated::visit::{walk_expr, walk_statement};
 use squonk::ast::{
     CreateTableOptionKind, DropObjectKind, Expr, FunctionBody, FunctionOption, SessionStatement,
-    SetVariableAssignment, Statement, SystemVariableScope, SystemVariableScopeKind,
+    SetVariableAssignment, Span, Statement, SystemVariableScope, SystemVariableScopeKind,
     TableOptionValue,
 };
 use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
@@ -303,37 +303,36 @@ impl<'ast> Visit<'ast> for PolicyVisitor<'_> {
     }
 }
 
+/// Check only unqualified names. Requiring the unquoted spelling and
+/// adjacent parenthesis keeps resolution independent of IGNORE_SPACE.
+pub(crate) fn native_call(source: &str, name: Span) -> bool {
+    let spelling = source.get(name.start() as usize..=name.end() as usize);
+    spelling.is_some_and(|spelling| {
+        [
+            "COUNT(",
+            "MAX(",
+            "MIN(",
+            "AVG(",
+            "SUM(",
+            "DATABASE(",
+            "VERSION(",
+            "NOW(",
+            "COALESCE(",
+            "IFNULL(",
+        ]
+        .iter()
+        .any(|native| spelling.eq_ignore_ascii_case(native))
+    })
+}
+
 /// A stored function can change the user variables used by later SETs.
-/// Only recognize unqualified, unquoted native calls with an adjacent
-/// parenthesis, independent of IGNORE_SPACE. Still visit every argument.
+/// Even a native function can have a stored call in its arguments.
 pub(crate) fn may_call_stored_function(parsed: &Parsed) -> bool {
     any_expression(parsed, |expression| {
         let Expr::Function { call, .. } = expression else {
             return false;
         };
-        let [name] = call.name.0.as_slice() else {
-            return true;
-        };
-        let span = name.meta.span;
-        let spelling = parsed
-            .source()
-            .get(span.start() as usize..=span.end() as usize);
-        !spelling.is_some_and(|spelling| {
-            [
-                "COUNT(",
-                "MAX(",
-                "MIN(",
-                "AVG(",
-                "SUM(",
-                "DATABASE(",
-                "VERSION(",
-                "NOW(",
-                "COALESCE(",
-                "IFNULL(",
-            ]
-            .iter()
-            .any(|native| spelling.eq_ignore_ascii_case(native))
-        })
+        !matches!(call.name.0.as_slice(), [name] if native_call(parsed.source(), name.meta.span))
     })
 }
 
