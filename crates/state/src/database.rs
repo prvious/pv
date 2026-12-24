@@ -1205,6 +1205,7 @@ impl Database {
             let (slug, objects) = take_back(&transaction, previous, &base, false)?;
             insert_project(&transaction, &id, &slug, input, None)?;
             restore_allocations(&transaction, &id, &objects)?;
+            restart_cleanup_period(&transaction, &slug)?;
             let restored = previous.map(|previous| RestoredData {
                 path: previous.path.clone(),
                 objects: objects.len(),
@@ -1233,15 +1234,7 @@ impl Database {
             // Its worktrees may still have left data, which they find by the slug the link picks.
             None => generate_project_slug(&transaction, &project_slug_base(path)?, false)?,
         };
-        transaction.execute(
-            "UPDATE pending_cleanups SET created_at = ?1
-            WHERE ?2 IN (project_slug, source_slug) AND reason = ?3 AND started = 0",
-            [
-                timestamp()?.as_str(),
-                &slug,
-                CleanupReason::Unlinked.as_str(),
-            ],
-        )?;
+        restart_cleanup_period(&transaction, &slug)?;
 
         Ok(transaction.commit()?)
     }
@@ -3811,6 +3804,17 @@ fn moved_waiting_project<'a>(
     let exists = fs::path_entry_exists(&previous.path).unwrap_or(true);
 
     (same_name.next().is_none() && !exists).then_some(previous)
+}
+
+/// Starts the waiting period over for what an unlinked Project and its worktrees left.
+fn restart_cleanup_period(transaction: &Transaction<'_>, slug: &str) -> Result<()> {
+    transaction.execute(
+        "UPDATE pending_cleanups SET created_at = ?1
+        WHERE ?2 IN (project_slug, source_slug) AND reason = ?3 AND started = 0",
+        [&timestamp()?, slug, CleanupReason::Unlinked.as_str()],
+    )?;
+
+    Ok(())
 }
 
 /// Takes what a previous Project left off the cleanup list, and picks the new Project's slug: the

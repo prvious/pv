@@ -972,7 +972,7 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
     let catalog = RuntimeCatalog::without_adapters()?;
     // What keeps PV from linking the worktree, given its checkout and its Git entry, and whether
     // that also leaves open if another source's worktree in the repository returns.
-    let holds: [(&str, bool, Hold); 4] = [
+    let holds: [(&str, bool, Hold); 5] = [
         ("prepare hook pending", false, |checkout, _| {
             let config = "hooks:\n  prepare:\n    - echo pending\n";
             fs::write_sensitive_file(&checkout.join("pv.yml"), config)
@@ -987,6 +987,13 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
             let registrations = entry.parent().expect("an entry has a parent");
             fs::rename(registrations, &registrations.with_extension("moved"))?;
             fs::write_sensitive_file(registrations, "")
+        }),
+        ("source folder missing", true, |_, entry| {
+            let repo = entry
+                .ancestors()
+                .nth(3)
+                .expect("an entry is in its repository");
+            Ok(fs::rename(repo, &repo.with_extension("moved"))?)
         }),
     ];
     for (name, holds_other, hold) in holds {
@@ -1010,10 +1017,6 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
         // PV drops a cleanup whose track has no data left.
         fs::ensure_user_dir(&fixture.paths.resource_data_dir("redis", "8.8"))?;
         database.unlink_project(&source.id)?;
-        execute_batch(
-            &mut database,
-            "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
-        )?;
         // PV tries to delete data that nothing takes back, but fails without the track. The health
         // scan asks for no more than that.
         let tried = async || -> Result<Vec<String>> {
@@ -1034,8 +1037,12 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
         };
 
         fixture.link("repo", "repo.test")?;
-        hold(&checkout, &entry)?;
+        execute_batch(
+            &mut database,
+            "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+        )?;
         database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
+        hold(&checkout, &entry)?;
         let hooks = DaemonHooks::new(fixture.paths.clone());
         discover_worktrees(&fixture.paths, Some(&hooks))?;
         assert!(fixture.discovered()?.is_empty(), "{name}");
@@ -1043,6 +1050,10 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
         assert_eq!(tried().await?, expected, "{name}");
 
         fs::delete_dir_all(&checkout)?;
+        let moved = fixture.repo.with_extension("moved");
+        if fs::path_is_directory(&moved)? {
+            fs::rename(&moved, &fixture.repo)?;
+        }
         fs::remove_file_if_exists(&fixture.repo.join(".git/worktrees"))
             .or_else(|_| fs::delete_dir_all(&fixture.repo.join(".git/worktrees")))?;
         let mut all = tried().await?;
