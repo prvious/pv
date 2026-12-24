@@ -9,7 +9,7 @@ expression: "[unlinked, relinked, kept,\nmoved].map(|output| (output.exit_code, 
                 0,
             ),
         ),
-        "Unlinked acme.test -> <tempdir>/acme\n  Its data (2 objects) will be deleted in 7 days\nUnlinked acme-feat.test -> <tempdir>/worktrees/feat\n  Its data (1 object) will be deleted in 7 days\nUnlinked acme-fix.test -> <tempdir>/worktrees/fix\n  get the data back: pv link '<tempdir>/acme'\n",
+        "Unlinked acme.test -> <tempdir>/acme\n  Its data (2 objects) will be deleted in 30 minutes\nUnlinked acme-feat.test -> <tempdir>/worktrees/feat\n  Its data (1 object) will be deleted in 30 minutes\nUnlinked acme-fix.test -> <tempdir>/worktrees/fix\n  get the data back: pv link '<tempdir>/acme'\n",
     ),
     (
         ExitCode(

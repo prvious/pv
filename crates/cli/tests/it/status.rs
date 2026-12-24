@@ -225,7 +225,7 @@ fn status_says_when_a_missing_project_is_removed() -> anyhow::Result<()> {
     let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
     let message = json["projects"][1]["message"].as_str().unwrap();
     assert!(
-        message.contains(" after 1970-01-08T00:00:00Z "),
+        message.contains(" after 1970-01-01T00:15:00Z "),
         "{message}"
     );
     // The daemon hasn't looked again yet, but the folders are back.

@@ -347,6 +347,16 @@ pub fn git_checkout_root(path: &Utf8Path) -> Result<Option<&Utf8Path>> {
     Ok(None)
 }
 
+/// The folder where the drive holding `path` is mounted, or `None` when PV can't look `path` up.
+pub fn mount_point(path: &Utf8Path) -> Option<&Utf8Path> {
+    let device = |path: &Utf8Path| metadata(path).ok().map(|entry| entry.dev());
+    let own = device(path)?;
+
+    path.ancestors()
+        .take_while(|ancestor| device(ancestor) == Some(own))
+        .last()
+}
+
 /// Resolves `.` and `..` without touching the filesystem, since the path may be gone.
 pub fn normalize(path: &Utf8Path) -> Utf8PathBuf {
     let mut normalized = Utf8PathBuf::new();

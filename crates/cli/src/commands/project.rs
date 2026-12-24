@@ -81,10 +81,13 @@ pub(crate) fn link(
         (None, Some(project)) => project.hostname_or_default(),
         (None, None) => config::hostname_from_project_path(&project_path)?,
     };
+    let prepare = hooks_enabled && !hooks.prepare.is_empty();
+    if prepare && existing.is_none() {
+        database.restart_cleanup_period(&project_path)?;
+    }
     drop(database);
     let mut hook_run =
         LinkHookRun::new(&paths, &project_path, source_path, runtime_lifecycle_lock)?;
-    let prepare = hooks_enabled && !hooks.prepare.is_empty();
     let setup = hooks_enabled && !hooks.setup.is_empty();
     if prepare && let Err(error) = hook_run.run("prepare", &hooks.prepare, context)? {
         return match &existing {
@@ -297,8 +300,8 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
     let deletion = match database.cleanup_delay()? {
         CleanupDelay::Never => "is kept until you run `pv cleanup:run`".to_owned(),
         CleanupDelay::Minutes(_) => format!(
-            "will be deleted in {} days",
-            UNLINKED_CLEANUP_DELAY.whole_days()
+            "will be deleted in {} minutes",
+            UNLINKED_CLEANUP_DELAY.whole_minutes()
         ),
     };
     let output = &mut context.out;

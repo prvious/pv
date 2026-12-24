@@ -159,7 +159,7 @@ pub(crate) fn plan_worktree_changes(
     let mut plan = WorktreePlan::default();
 
     for source in projects.iter().filter(|project| project.worktree.is_none()) {
-        let missing = folder_is_gone(&source.path);
+        let missing = folder_is_gone(&source.path) && database.drive_is_mounted(&source.id)?;
         if missing
             && source
                 .removal_at
@@ -217,6 +217,21 @@ pub(crate) fn plan_worktree_changes(
     Ok(plan)
 }
 
+/// The IDs of the worktrees PV still has to link, such as while their prepare hook runs or their
+/// config can't be read.
+pub(crate) fn worktrees_to_link(database: &Database) -> Result<BTreeSet<String>> {
+    // Without `hooks`, the plan also has the worktrees whose prepare hook runs or failed.
+    let plan = plan_worktree_changes(database, &database.projects()?, None)?;
+    Ok(plan
+        .changes
+        .into_iter()
+        .filter_map(|change| match change {
+            WorktreeChange::Link { worktree, .. } => worktree.worktree_id,
+            _ => None,
+        })
+        .collect())
+}
+
 /// Applies discovery's changes while system reconciliation holds the jobs lock. Commands are
 /// handed to the independent runner; a discovery change that fails is logged, remembered in
 /// `hooks` so the health scan doesn't keep requesting it, and retried by every system
@@ -266,6 +281,9 @@ pub(crate) fn discover_worktrees(paths: &PvPaths, hooks: Option<&DaemonHooks>) -
     if let Some(hooks) = hooks {
         hooks.remember_failed_worktree_changes(failed);
     }
+    for project in database.projects()? {
+        database.record_mount_point(&project)?;
+    }
 
     Ok(())
 }
@@ -312,8 +330,8 @@ impl Registrations {
 }
 
 /// Whether the folder of an ordinary Project was deleted or moved. Only a definite "not found"
-/// counts. Without its parent folder it may be on a drive that isn't mounted, and inside a Git
-/// checkout it may only be absent from the current branch.
+/// counts. Without its parent folder that one may have been renamed, and inside a Git checkout it may
+/// only be absent from the current branch.
 fn folder_is_gone(path: &Utf8Path) -> bool {
     matches!(state::fs::path_entry_exists(path), Ok(false))
         && path.parent().is_some_and(|parent| {
@@ -347,18 +365,17 @@ fn plan_source_changes(
         };
         if let Some((&id, child)) = child {
             let removal_at = child.removal_at;
+            let missing = worktree.checkout_missing && database.drive_is_mounted(&child.id)?;
             // A worktree whose checkout stayed missing too long counts as one Git removed.
-            if !worktree.checkout_missing || removal_at.is_none_or(|removal_at| removal_at > now) {
+            if !missing || removal_at.is_none_or(|removal_at| removal_at > now) {
                 registered.insert(id);
             }
-            // A checkout that exists again always stops the wait, but only a complete scan starts
-            // one.
-            if worktree.checkout_missing != removal_at.is_some()
-                && (complete || !worktree.checkout_missing)
-            {
+            // A checkout that no longer counts as missing always stops the wait, but only a complete
+            // scan starts one.
+            if missing != removal_at.is_some() && (complete || !missing) {
                 worktree_changes.push(WorktreeChange::Missing {
                     project_id: child.id.clone(),
-                    missing: worktree.checkout_missing,
+                    missing,
                 });
             }
             if worktree.worktree_id.is_none() {
@@ -531,7 +548,7 @@ fn read_entry(
     };
 
     // Only a definite "not found" counts, for the whole checkout: its branch may lack the source's
-    // subfolder. Git users lock a worktree whose drive isn't always mounted.
+    // subfolder. Git doesn't prune a locked worktree either.
     let checkout_missing = matches!(state::fs::path_entry_exists(checkout), Ok(false))
         && matches!(
             state::fs::path_entry_exists(&entry_dir.join("locked")),
@@ -615,8 +632,6 @@ fn apply_change(
                 && hooks_approved
                 && !hooks.is_prepared(source_project_id, worktree_id)
             {
-                // The worktree takes back its data only once it is linked.
-                database.restart_cleanup_period(source_project_id, worktree_id)?;
                 hooks.queue_prepare(
                     source_project_id,
                     worktree_id,

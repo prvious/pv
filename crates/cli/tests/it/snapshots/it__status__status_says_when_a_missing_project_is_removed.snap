@@ -9,7 +9,7 @@ expression: "(missing, returned)"
                 1,
             ),
         ),
-        stdout: "PV status\nOverall: failed\nDaemon: disabled\n  LaunchAgent: missing\n  Socket: missing\nIntegrations:\n  DNS: missing\n  CA: missing\nLogs: <tempdir>/home/.pv/logs\nManaged Resources:\n  none\nProjects:\n  acme.test env=failed folder is missing; PV unlinks the Project after <timestamp> unless the folder comes back\n  acme-feat.test env=failed folder is missing; PV treats the worktree as removed after <timestamp> unless the folder comes back. If its drive isn't always mounted, run `git worktree lock` to keep it\nRecent errors:\n  none\n",
+        stdout: "PV status\nOverall: failed\nDaemon: disabled\n  LaunchAgent: missing\n  Socket: missing\nIntegrations:\n  DNS: missing\n  CA: missing\nLogs: <tempdir>/home/.pv/logs\nManaged Resources:\n  none\nProjects:\n  acme.test env=failed folder is missing; PV unlinks the Project after <timestamp> unless the folder comes back\n  acme-feat.test env=failed folder is missing; PV treats the worktree as removed after <timestamp> unless the folder comes back. To keep it, run `git worktree lock`\nRecent errors:\n  none\n",
         stderr: "",
     },
     RunOutput {

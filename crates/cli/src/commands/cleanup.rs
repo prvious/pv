@@ -40,8 +40,8 @@ pub(super) fn delay(args: CleanupDelayArgs, context: &mut CommandContext<'_>) ->
         "PV deletes the data of a removed worktree {worktree_period}"
     ))?;
     output.detail(format!(
-        "An unlinked Project keeps its data for {} days.",
-        UNLINKED_CLEANUP_DELAY.whole_days()
+        "An unlinked Project keeps its data for {} minutes.",
+        UNLINKED_CLEANUP_DELAY.whole_minutes()
     ))?;
     if args.period.is_some() {
         output.detail("This also applies to data that is already waiting.")?;

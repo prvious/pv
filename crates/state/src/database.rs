@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use self::ManagedResourceDesiredState::{Installed, Removed};
-use crate::cleanup::MISSING_PERIOD;
+use crate::cleanup::{MISSING_PROJECT_PERIOD, MISSING_WORKTREE_PERIOD};
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
 use crate::{
     CleanupDelay, CleanupReason, PendingCleanupRecord, PvPaths, Result, StateError,
@@ -776,7 +776,7 @@ macro_rules! select_pending_cleanups {
     ($clause:literal) => {
         concat!(
             "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
-                requested, last_error
+                requested, last_error, worktree_id
             FROM pending_cleanups ",
             $clause
         )
@@ -1190,13 +1190,8 @@ impl Database {
         } else {
             let id = generate_project_id(&transaction)?;
             let base = project_slug_base(&input.path)?;
-            let mut waiting = waiting_projects(&transaction)?;
-            // Only discovery can tell that a folder is a removed worktree's.
-            waiting.retain(|previous| previous.unlinked);
-            let previous = waiting
-                .iter()
-                .find(|previous| previous.path == input.path)
-                .or_else(|| moved_waiting_project(&waiting, &input.path));
+            let waiting = waiting_projects(&transaction)?;
+            let previous = waiting_project_at(&waiting, &input.path);
             let (slug, objects) = take_back(&transaction, previous, &base, false)?;
             insert_project(&transaction, &id, &slug, input, None)?;
             restore_allocations(&transaction, &id, &objects)?;
@@ -1207,6 +1202,7 @@ impl Database {
             (id, LinkProjectStatus::Created, restored)
         };
         let project = require_project(&transaction, &project_id)?;
+        record_mount_point(&transaction, &project)?;
         transaction.commit()?;
 
         Ok(LinkProjectResult {
@@ -1214,6 +1210,27 @@ impl Database {
             project,
             restored,
         })
+    }
+
+    /// Starts the waiting period over for the data that linking `path` takes back, and for that of
+    /// its worktrees, so it outlasts the hooks that run before the link.
+    pub fn restart_cleanup_period(&mut self, path: &Utf8Path) -> Result<()> {
+        let transaction = self.begin_write()?;
+        let waiting = waiting_projects(&transaction)?;
+        if let Some(previous) = waiting_project_at(&waiting, path) {
+            transaction.execute(
+                "UPDATE pending_cleanups SET created_at = ?1
+                WHERE ?2 IN (project_slug, source_slug) AND reason = ?3 AND started = 0",
+                [
+                    timestamp()?.as_str(),
+                    &previous.slug,
+                    CleanupReason::Unlinked.as_str(),
+                ],
+            )?;
+            transaction.commit()?;
+        }
+
+        Ok(())
     }
 
     /// Unlinks a Project at the user's request, and with a source also its discovered Projects.
@@ -1315,23 +1332,6 @@ impl Database {
         Ok(project)
     }
 
-    /// Starts the waiting time of a worktree's data over, so it isn't deleted right before the
-    /// worktree is linked again and takes it back.
-    pub fn restart_cleanup_period(
-        &mut self,
-        source_project_id: &str,
-        worktree_id: &str,
-    ) -> Result<()> {
-        self.connection.execute(
-            "UPDATE pending_cleanups SET created_at = ?1
-            WHERE worktree_id = ?2 AND started = 0
-                AND source_slug = (SELECT project_slug FROM projects WHERE id = ?3)",
-            [timestamp()?.as_str(), worktree_id, source_project_id],
-        )?;
-
-        Ok(())
-    }
-
     /// Follows `git worktree move`: the discovered Project keeps its ID, slug, hostname, and
     /// Resource allocations at its new path.
     pub fn move_discovered_project(
@@ -1370,6 +1370,32 @@ impl Database {
             params![since.map(format_timestamp).transpose()?, project_id],
         )?;
         require_project_match(project_id, recorded != 0)
+    }
+
+    /// Remembers where the drive holding a Project's folder is mounted. While the folder is missing,
+    /// the last known place stays.
+    pub fn record_mount_point(&mut self, project: &ProjectRecord) -> Result<()> {
+        record_mount_point(&self.connection, project)
+    }
+
+    /// Whether the drive that held a Project's folder is mounted, so a missing folder was deleted or
+    /// moved. PV can't tell for a Project whose folder it never saw.
+    pub fn drive_is_mounted(&self, project_id: &str) -> Result<bool> {
+        let mount_point = self
+            .connection
+            .query_row(
+                "SELECT mount_point FROM projects WHERE id = ?1",
+                [project_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+
+        Ok(mount_point.is_some_and(|mount_point| {
+            let mount_point = Utf8Path::new(&mount_point);
+            // The folder it was mounted on may still be there, but it is part of another drive then.
+            fs::mount_point(mount_point) == Some(mount_point)
+        }))
     }
 
     pub fn discovered_projects(&self, source_project_id: &str) -> Result<Vec<ProjectRecord>> {
@@ -2415,7 +2441,7 @@ impl Database {
                 slug: row.get(5)?,
                 primary_hostname: public_project_hostname(row.get(6)?),
                 path: Utf8PathBuf::from(row.get::<_, String>(7)?),
-                removal_at: removal_at_from_row(row, 8)?,
+                removal_at: removal_at(row.get(8)?, row.get(9)?)?,
                 is_worktree: row.get(9)?,
                 observed,
             });
@@ -3214,6 +3240,7 @@ fn pending_cleanup_from_row(row: &Row<'_>) -> Result<PendingCleanupRecord> {
         queued_at: parse_timestamp(&row.get::<_, String>(5)?)?,
         requested: row.get(6)?,
         last_error: row.get(7)?,
+        worktree_id: row.get(8)?,
     })
 }
 
@@ -3652,6 +3679,17 @@ fn queue_cleanups(
     )?)
 }
 
+fn record_mount_point(connection: &Connection, project: &ProjectRecord) -> Result<()> {
+    if let Some(mount_point) = fs::mount_point(&project.path) {
+        connection.execute(
+            "UPDATE projects SET mount_point = ?1 WHERE id = ?2 AND mount_point IS NOT ?1",
+            [mount_point.as_str(), &project.id],
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Projects with data PV can still give back, the last one first. PV never gives back an object once
 /// its deletion began, nor a removed worktree's data listed before PV recorded worktree IDs.
 fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
@@ -3674,6 +3712,18 @@ fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
         .collect()
 }
 
+/// The unlinked Project whose data linking `path` takes back. Only discovery can tell that a folder
+/// is a removed worktree's.
+fn waiting_project_at<'a>(
+    waiting: &'a [WaitingProject],
+    path: &Utf8Path,
+) -> Option<&'a WaitingProject> {
+    waiting
+        .iter()
+        .find(|previous| previous.unlinked && previous.path == path)
+        .or_else(|| moved_waiting_project(waiting, path))
+}
+
 /// The unlinked Project whose folder moved to `path`. Only the folder name tells, so exactly one
 /// Project with that name may be waiting, and its old folder must be gone.
 fn moved_waiting_project<'a>(
@@ -3682,7 +3732,7 @@ fn moved_waiting_project<'a>(
 ) -> Option<&'a WaitingProject> {
     let mut same_name = waiting
         .iter()
-        .filter(|previous| previous.path.file_name() == path.file_name());
+        .filter(|previous| previous.unlinked && previous.path.file_name() == path.file_name());
     let previous = same_name.next()?;
     // A folder PV can't look up may still be there.
     let exists = fs::path_entry_exists(&previous.path).unwrap_or(true);
@@ -4277,18 +4327,22 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord> {
             }),
             None => None,
         },
-        removal_at: removal_at_from_row(row, 17)?,
+        removal_at: removal_at(row.get(17)?, row.get::<_, Option<String>>(14)?.is_some())?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
     })
 }
 
-fn removal_at_from_row(row: &Row<'_>, missing_since: usize) -> Result<Option<OffsetDateTime>> {
-    Ok(row
-        .get::<_, Option<String>>(missing_since)?
+fn removal_at(missing_since: Option<String>, is_worktree: bool) -> Result<Option<OffsetDateTime>> {
+    let period = if is_worktree {
+        MISSING_WORKTREE_PERIOD
+    } else {
+        MISSING_PROJECT_PERIOD
+    };
+    Ok(missing_since
         .map(|since| parse_timestamp(&since))
         .transpose()?
-        .and_then(|since| since.checked_add(MISSING_PERIOD)))
+        .and_then(|since| since.checked_add(period)))
 }
 
 fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result<()> {

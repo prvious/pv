@@ -206,25 +206,25 @@ fn hook_approvals_expire_after_their_last_project_is_unlinked() -> Result<()> {
             .unapproved_hook_commands(folder, &commands)?
             .is_empty())
     };
-    let wait = |days: i64| -> Result<()> {
+    let wait = |minutes: i64| -> Result<()> {
         connection.execute(
             "UPDATE hook_approvals
             SET unlinked_at = strftime('%Y-%m-%dT%H:%M:%SZ', unlinked_at, ?1)",
-            [format!("-{days} days")],
+            [format!("-{minutes} minutes")],
         )?;
         Ok(())
     };
 
     let project = link_test_project(&mut database, temporary.path(), "acme")?;
     database.unlink_project(&project.id)?;
-    wait(6)?;
+    wait(29)?;
     assert!(approved(&database, &acme)?);
     // Linking in time keeps the approval for good, and the next unlink starts a new period.
     let project = link_test_project(&mut database, temporary.path(), "acme")?;
-    wait(6)?;
+    wait(29)?;
     assert!(approved(&database, &acme)?);
     database.unlink_project(&project.id)?;
-    wait(6)?;
+    wait(29)?;
     assert!(approved(&database, &acme)?);
     wait(1)?;
     assert!(!approved(&database, &acme)?);
@@ -1719,11 +1719,11 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
     };
     let second = Duration::SECOND;
     for (delay, waited, expected) in [
-        (None, Duration::hours(12) - second, [false, false]),
-        (None, Duration::hours(12), [true, false]),
-        (None, Duration::days(7) - second, [true, false]),
-        (None, Duration::days(7), [true, true]),
-        (Some("30d"), Duration::days(7), [false, true]),
+        (None, Duration::minutes(5) - second, [false, false]),
+        (None, Duration::minutes(5), [true, false]),
+        (None, Duration::minutes(30) - second, [true, false]),
+        (None, Duration::minutes(30), [true, true]),
+        (Some("1h"), Duration::minutes(30), [false, true]),
         (Some("0"), Duration::ZERO, [true, false]),
         (Some("never"), Duration::days(3650), [false, false]),
     ] {
@@ -1764,7 +1764,7 @@ fn a_cleanup_is_claimed_only_while_it_is_still_due() -> Result<()> {
         .pending_cleanups()?
         .try_into()
         .expect("one cleanup");
-    let due = read.queued_at + Duration::hours(12);
+    let due = read.queued_at + Duration::minutes(5);
     assert!(database.begin_cleanup(&read, due)?);
     // A failed deletion is claimed again by the next attempt.
     assert!(database.begin_cleanup(&read, due)?);

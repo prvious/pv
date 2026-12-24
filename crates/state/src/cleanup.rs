@@ -6,11 +6,14 @@ use time::{Duration, OffsetDateTime};
 
 /// How long the data of a Project the user unlinked waits. It is longer than the worktree default
 /// because nobody confirms `pv unlink`, and linking the Project again takes the data back.
-pub const UNLINKED_CLEANUP_DELAY: Duration = Duration::days(7);
+pub const UNLINKED_CLEANUP_DELAY: Duration = Duration::minutes(30);
 
-/// How long a Project's folder stays missing before PV unlinks the Project, or treats its worktree as
-/// removed. It is long because the folder may come back, such as from a backup or an unplugged drive.
-pub(crate) const MISSING_PERIOD: Duration = Duration::days(7);
+/// How long an ordinary Project's folder stays missing before PV unlinks the Project. It is the
+/// longest wait because PV only guesses that the user is done with the Project.
+pub(crate) const MISSING_PROJECT_PERIOD: Duration = Duration::hours(2);
+
+/// How long a worktree's checkout stays missing before the worktree counts as removed.
+pub(crate) const MISSING_WORKTREE_PERIOD: Duration = Duration::minutes(15);
 
 const MINUTES_PER_HOUR: u32 = 60;
 const MINUTES_PER_DAY: u32 = 24 * MINUTES_PER_HOUR;
@@ -44,7 +47,7 @@ pub enum CleanupDelay {
 
 impl Default for CleanupDelay {
     fn default() -> Self {
-        Self::Minutes(12 * MINUTES_PER_HOUR)
+        Self::Minutes(5)
     }
 }
 
@@ -100,6 +103,8 @@ pub struct PendingCleanupRecord {
     pub generated_name: String,
     /// The slug of the Project that owned it.
     pub project_slug: String,
+    /// The Git worktree of a discovered Project.
+    pub worktree_id: Option<String>,
     pub reason: CleanupReason,
     pub queued_at: OffsetDateTime,
     /// `pv cleanup:run` asked for it, so it doesn't wait.

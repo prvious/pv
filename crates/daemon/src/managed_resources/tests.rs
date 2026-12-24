@@ -278,7 +278,7 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
     clean_up_removed_allocations(&paths, &catalog).await?;
     assert_eq!(database.pending_cleanups()?.len(), 1);
     assert_eq!(postgres_lifecycle(&fake)?, ["started", "clean exit"]);
-    let period = Limit::new("cleanup period", Duration::from_secs(12 * 60 * 60));
+    let period = Limit::new("cleanup period", Duration::from_secs(5 * 60));
     let (_, passed) = tokio::join!(clock::sleep(&period), clock.advance_when_waiting(&period));
     passed?;
     clean_up_removed_allocations(&paths, &catalog).await?;

@@ -10,17 +10,18 @@ use state::WorktreeDiscoveryIssueKind::{
 };
 use state::testing::{execute_batch, project_input};
 use state::{
-    CleanupDelay, CleanupReason, Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue,
+    CleanupReason, Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue,
     WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, fs, hook_approval_folder,
 };
 
 use crate::hooks::DaemonHooks;
+use crate::managed_resources::{RuntimeCatalog, clean_up_removed_allocations};
 #[cfg(target_os = "macos")]
 use crate::test_host::test_gateway_listeners;
 use crate::worktrees::{WorktreeChange, discover_worktrees, plan_worktree_changes};
 
 const MINUTE: Duration = Duration::from_secs(60);
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// Moves PV's clock, which only advances past a wait.
 fn wait(duration: Duration) {
@@ -122,6 +123,13 @@ impl Fixture {
         assert_eq!(observation.status, WorktreeDiscoveryStatus::Partial);
         assert_eq!(observation.issues, expected);
         Ok(())
+    }
+
+    /// Makes PV remember that every Project's drive was mounted at `path`.
+    fn record_mount_point(&self, path: &Utf8Path) -> Result<()> {
+        let mut database = Database::open(&self.paths)?;
+        let update = format!("UPDATE projects SET mount_point = '{path}'");
+        Ok(execute_batch(&mut database, &update)?)
     }
 
     fn pending_changes(&self) -> Result<Vec<WorktreeChange>> {
@@ -482,7 +490,7 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
 }
 
 #[test]
-fn a_checkout_missing_for_seven_days_is_removed_until_it_comes_back() -> Result<()> {
+fn a_checkout_missing_for_fifteen_minutes_is_removed_until_it_comes_back() -> Result<()> {
     clock::install_fake_for_test();
     let (fixture, _, _) = Fixture::with_worktree()?;
     let id = fixture.discover_with_data()?;
@@ -491,14 +499,14 @@ fn a_checkout_missing_for_seven_days_is_removed_until_it_comes_back() -> Result<
 
     fs::delete_dir_all(&checkout)?;
     fixture.discover_only(&[missing(&id, true)])?;
-    wait(7 * DAY - MINUTE);
+    wait(14 * MINUTE);
     assert_eq!(fixture.pending_changes()?, []);
     // The folder comes back just in time, and when it goes again a new period starts.
     fixture.add_worktree("feat")?;
     fixture.discover_only(&[missing(&id, false)])?;
     fs::delete_dir_all(&checkout)?;
     fixture.discover_only(&[missing(&id, true)])?;
-    wait(7 * DAY - MINUTE);
+    wait(14 * MINUTE);
     fixture.discover_only(&[])?;
     assert_eq!(fixture.discovered()?, linked);
 
@@ -533,7 +541,11 @@ fn a_checkout_missing_for_seven_days_is_removed_until_it_comes_back() -> Result<
 #[test]
 fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
     type Doubt = fn(&Fixture, &Utf8Path) -> Result<()>;
-    let doubts: [(&str, Doubt); 4] = [
+    let doubts: [(&str, Doubt); 5] = [
+        // Its mount folder is still there, but nothing is mounted on it.
+        ("drive not mounted", |fixture, _| {
+            fixture.record_mount_point(&fixture.root.join("worktrees"))
+        }),
         ("locked", |_, entry| {
             Ok(fs::write_sensitive_file(&entry.join("locked"), "usb\n")?)
         }),
@@ -565,15 +577,15 @@ fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
             }
             doubt(&fixture, &entry)?;
             fixture.discover()?;
-            wait(30 * DAY);
+            wait(30 * 24 * HOUR);
             fixture.discover_only(&[])?;
             let case = format!("{name}, seen missing first: {seen_missing}");
             assert_eq!(fixture.discovered()?, linked, "{case}");
-            // Doubt never starts the period, and only a lock ends one.
+            // Doubt never starts the period, and only a lock or an unmounted drive ends one.
             let project = Database::open(&fixture.paths)?.require_project(&id)?;
             assert_eq!(
                 project.removal_at.is_some(),
-                seen_missing && name != "locked",
+                seen_missing && !["locked", "drive not mounted"].contains(&name),
                 "{case}"
             );
         }
@@ -582,7 +594,7 @@ fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
 }
 
 #[test]
-fn a_project_whose_folder_is_gone_for_seven_days_is_unlinked_with_its_worktrees() -> Result<()> {
+fn a_project_whose_folder_is_gone_for_two_hours_is_unlinked_with_its_worktrees() -> Result<()> {
     clock::install_fake_for_test();
     let (fixture, source, _) = Fixture::with_worktree()?;
     fixture.discover_with_data()?;
@@ -594,14 +606,14 @@ fn a_project_whose_folder_is_gone_for_seven_days_is_unlinked_with_its_worktrees(
 
     fs::rename(&fixture.repo, &elsewhere)?;
     fixture.discover_only(&[missing(&source.id, true)])?;
-    wait(7 * DAY - MINUTE);
+    wait(2 * HOUR - MINUTE);
     assert_eq!(fixture.pending_changes()?, []);
     // The folder comes back just in time, and when it goes again a new period starts.
     fs::rename(&elsewhere, &fixture.repo)?;
     fixture.discover_only(&[missing(&source.id, false)])?;
     fs::rename(&fixture.repo, &elsewhere)?;
     fixture.discover_only(&[missing(&source.id, true)])?;
-    wait(7 * DAY - MINUTE);
+    wait(2 * HOUR - MINUTE);
     fixture.discover_only(&[])?;
     assert_eq!(database.projects()?.len(), 3);
     assert_eq!(database.pending_cleanups()?, []);
@@ -629,16 +641,32 @@ fn a_project_whose_folder_is_gone_for_seven_days_is_unlinked_with_its_worktrees(
 #[test]
 fn a_missing_project_stays_linked_while_pv_cannot_be_sure() -> Result<()> {
     clock::install_fake_for_test();
-    // The Project's folder, the folder deleted with it, and whether a file takes that one's place.
-    for (name, folder, deleted, replaced) in [
-        ("drive not mounted", "drive/acme", "drive", false),
+    // The Project's folder, the folder deleted with it, whether a file takes that one's place, and
+    // where the drive was mounted if it no longer is.
+    for (name, folder, deleted, replaced, unmounted) in [
+        ("parent folder gone", "code/acme", "code", false, None),
+        (
+            "drive gone from its mount folder",
+            "mnt/drive/acme",
+            "mnt/drive/acme",
+            false,
+            Some("mnt/drive"),
+        ),
+        (
+            "Project at the top of a drive gone with its mount folder",
+            "mnt/drive",
+            "mnt/drive",
+            false,
+            Some("mnt/drive"),
+        ),
         (
             "branch without the folder",
             "repo/apps/web",
             "repo/apps/web",
             false,
+            None,
         ),
-        ("folder can't be looked up", "code/acme", "code", true),
+        ("folder can't be looked up", "code/acme", "code", true, None),
     ] {
         let fixture = Fixture::new()?;
         let project = fixture.link(folder, "acme.test")?;
@@ -647,9 +675,12 @@ fn a_missing_project_stays_linked_while_pv_cannot_be_sure() -> Result<()> {
         if replaced {
             fs::write_sensitive_file(&deleted, "")?;
         }
+        if let Some(drive) = unmounted {
+            fixture.record_mount_point(&fixture.root.join(drive))?;
+        }
 
         fixture.discover_only(&[]).context(name)?;
-        wait(30 * DAY);
+        wait(30 * 24 * HOUR);
         fixture.discover_only(&[]).context(name)?;
         let left = Database::open(&fixture.paths)?.projects()?;
         assert_eq!(left, [project], "{name}");
@@ -672,7 +703,7 @@ fn only_a_missing_checkout_counts_not_a_subfolder_its_branch_lacks() -> Result<(
 
     fs::delete_dir_all(&checkout.join("apps"))?;
     fixture.discover_only(&[])?;
-    wait(30 * DAY);
+    wait(30 * 24 * HOUR);
     fixture.discover_only(&[])?;
     fs::delete_dir_all(&checkout)?;
     fixture.discover_only(&[missing(&project.id, true)])
@@ -687,7 +718,7 @@ fn another_worktree_at_a_removed_ones_path_gets_none_of_its_data() -> Result<()>
         let checkout = fixture.root.join("worktrees/feat");
         fs::delete_dir_all(&checkout)?;
         fixture.discover()?;
-        wait(7 * DAY);
+        wait(15 * MINUTE);
         fixture.discover_only(&[WorktreeChange::Remove { project_id: id }])?;
 
         let expected = if moved_by_hand {
@@ -931,32 +962,41 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
 }
 
 #[tokio::test]
-async fn data_waits_on_while_the_prepare_hook_of_its_returning_worktree_runs() -> Result<()> {
-    let (fixture, source, _) = Fixture::with_worktree()?;
-    fixture.discover()?;
-    let mut database = Database::open(&fixture.paths)?;
-    let worktree = database.discovered_projects(&source.id)?.remove(0);
-    let cache = [("cache", "repo-feat.cache.")];
-    database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
-    database.unlink_project(&source.id)?;
-    execute_batch(
-        &mut database,
-        "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
-    )?;
-
-    fixture.link("repo", "repo.test")?;
-    fs::write_sensitive_file(
-        &worktree.path.join("pv.yml"),
+async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Result<()> {
+    let catalog = RuntimeCatalog::without_adapters()?;
+    for config in [
         "hooks:\n  prepare:\n    - echo pending\n",
-    )?;
-    database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
-    let hooks = DaemonHooks::new(fixture.paths.clone());
-    discover_worktrees(&fixture.paths, Some(&hooks))?;
+        "php: [not, a, version]\n",
+    ] {
+        let (fixture, source, _) = Fixture::with_worktree()?;
+        fixture.discover()?;
+        let mut database = Database::open(&fixture.paths)?;
+        let worktree = database.discovered_projects(&source.id)?.remove(0);
+        let cache = [("cache", "repo-feat.cache.")];
+        database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+        // PV drops a cleanup whose track has no data left.
+        fs::ensure_user_dir(&fixture.paths.resource_data_dir("redis", "8.8"))?;
+        database.unlink_project(&source.id)?;
+        execute_batch(
+            &mut database,
+            "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+        )?;
 
-    assert!(fixture.discovered()?.is_empty(), "the hook runs first");
-    let waiting = database.pending_cleanups()?.remove(0);
-    let now = platform::clock::system_time().into();
-    assert!(!waiting.is_due(CleanupDelay::default(), now));
+        fixture.link("repo", "repo.test")?;
+        fs::write_sensitive_file(&worktree.path.join("pv.yml"), config)?;
+        database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
+        let hooks = DaemonHooks::new(fixture.paths.clone());
+        discover_worktrees(&fixture.paths, Some(&hooks))?;
+        clean_up_removed_allocations(&fixture.paths, &catalog).await?;
+        assert!(fixture.discovered()?.is_empty(), "{config}");
+        assert_eq!(database.pending_cleanups()?[0].last_error, None, "{config}");
+
+        // PV tries to delete the data once nothing can take it back, but the track isn't installed.
+        fs::delete_dir_all(&worktree.path)?;
+        clean_up_removed_allocations(&fixture.paths, &catalog).await?;
+        let error = &database.pending_cleanups()?[0].last_error;
+        assert!(error.is_some(), "{config}");
+    }
     Ok(())
 }
 

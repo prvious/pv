@@ -8,6 +8,7 @@ expression: waiting
         track: "17",
         generated_name: "project_app_db",
         project_slug: "project",
+        worktree_id: None,
         reason: WorktreeRemoved,
         queued_at: <timestamp>,
         requested: false,
