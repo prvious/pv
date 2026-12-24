@@ -437,25 +437,18 @@ fn snapshot(paths: &PvPaths, recording: &Recording, analyze: bool) -> ExecuteRes
     })
 }
 
-impl Report {
-    fn render(&self, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
-        match viewer::analysis(&self.path) {
-            Ok(report) => report.render(context),
-            Err(error) => Ok(context
-                .err
-                .warning(&format!("Could not open report #{}: {error}", self.index))?),
-        }
-    }
+fn date(seconds: u64) -> Option<String> {
+    let time = OffsetDateTime::from_unix_timestamp(i64::try_from(seconds).ok()?).ok()?;
+    time.format(format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second]"
+    ))
+    .ok()
 }
 
 fn report_label(summary: &viewer::Summary) -> String {
-    let name = if summary.method == "CLI" {
-        "PHP command".to_owned()
-    } else {
-        format!("{} {}", summary.method, summary.path)
-    };
     format!(
-        "{name}  ·  {:.2} ms  ·  {:.2} MiB",
+        "{}  ·  {:.2} ms  ·  {:.2} MiB",
+        summary.request(),
         summary.wall_time_us as f64 / 1000.0,
         summary.memory_at_close_bytes as f64 / 1_048_576.0
     )
@@ -495,15 +488,7 @@ impl Snapshot {
     }
 
     fn date(&self) -> String {
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(self.started_at_ms) * 1_000_000)
-            .ok()
-            .and_then(|time| {
-                time.format(format_description!(
-                    "[year]-[month]-[day] [hour]:[minute]:[second]"
-                ))
-                .ok()
-            })
-            .unwrap_or_default()
+        date(self.started_at_ms / 1000).unwrap_or_default()
     }
 
     fn scope(&self) -> &str {
@@ -565,7 +550,12 @@ pub(super) fn show(args: ProfileShowArgs, context: &mut CommandContext<'_>) -> E
                     report.index,
                     report_label(&report.summary)
                 ))?;
-                report.render(context)?;
+                match viewer::analysis(&report.path) {
+                    Ok(analysis) => analysis.render(context)?,
+                    Err(error) => context
+                        .err
+                        .warning(&format!("Could not open report #{}: {error}", report.index))?,
+                }
             }
         }
         return Ok(());

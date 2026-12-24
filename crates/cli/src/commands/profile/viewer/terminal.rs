@@ -159,22 +159,15 @@ impl Screen<'_> {
     }
 
     fn restore(&mut self) -> io::Result<()> {
+        // Attempt both, even if the first one fails.
         let raw = disable_raw_mode();
-        let screen = execute!(
+        execute!(
             self.writer,
             DisableBracketedPaste,
             Show,
             LeaveAlternateScreen
-        );
-        match (raw, screen) {
-            (Err(raw), Err(screen)) => {
-                return Err(io::Error::other(format!(
-                    "raw mode ({raw}), screen ({screen})"
-                )));
-            }
-            (Err(error), _) | (_, Err(error)) => return Err(error),
-            _ => {}
-        }
+        )?;
+        raw?;
         self.active = false;
         Ok(())
     }
@@ -291,12 +284,8 @@ impl Browser<'_> {
                     if key.code == Char('q') && !matches!(self.overlay, Some(Overlay::Input(..))) {
                         return Ok(None);
                     }
-                    if matches!(self.overlay, Some(Overlay::Confirm(_)))
-                        && !key.modifiers.is_empty()
-                    {
-                        self.overlay = None;
-                        continue;
-                    }
+                    // Only a plain `y` confirms. Ctrl and Alt chords stop here
+                    // and Shift-Y arrives as `Y`.
                     if usable
                         && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
                         && let Some(settings) = self.key(key.code)?

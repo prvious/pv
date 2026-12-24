@@ -59,7 +59,6 @@ fn worker_source(
     project: &ProjectRecord,
     settings: WebProfile,
 ) -> Result<(Source, u32)> {
-    settings.filter().map_err(error)?;
     if project.proxy_port.is_some() || project.mode != ProjectMode::Served || project.is_held() {
         return Err(error(
             "web profiling requires a Project served by PV's PHP worker",
@@ -325,7 +324,7 @@ async fn track(paths: &PvPaths, recording: &Recording, lost_receipt: bool) -> Re
                 || recording.web().is_none()
                 || clock::elapsed(*drained.get_or_insert_with(clock::now)) >= FINALIZE_GRACE
             {
-                progress.finish()?;
+                progress.completed_at_ms = Some(storage::timestamp_ms()?);
             }
         }
         if progress != last {

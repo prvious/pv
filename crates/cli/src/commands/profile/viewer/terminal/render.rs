@@ -12,12 +12,12 @@ use ratatui::layout::Constraint::{Fill, Length, Min};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
-use super::super::{HIDDEN, Summary, clean};
+use super::super::{HIDDEN, clean};
 use super::model::{Detail, Order};
 use super::{Browser, Confirm, Overlay, TABS, Tab};
 
 pub(super) const BASE: Color = Color::from_u32(0x101319);
-pub(super) const PANEL: Color = Color::from_u32(0x181d25);
+const PANEL: Color = Color::from_u32(0x181d25);
 const BAR: Color = Color::from_u32(0x1e242e);
 const SELECT: Color = Color::from_u32(0x3a2b43);
 pub(super) const RULE: Color = Color::from_u32(0x374252);
@@ -40,7 +40,7 @@ pub(super) fn row(area: Rect, n: u16) -> Rect {
     )
 }
 
-pub(super) fn inset(area: Rect, x: u16) -> Rect {
+fn inset(area: Rect, x: u16) -> Rect {
     area.inner(Margin::new(x, 0))
 }
 
@@ -100,7 +100,7 @@ pub(super) fn visible(len: usize, cursor: usize, height: usize) -> Range<usize> 
     start..(start + height).min(len)
 }
 
-fn inset_panel(frame: &mut Frame<'_>, area: Rect) -> Rect {
+pub(super) fn inset_panel(frame: &mut Frame<'_>, area: Rect) -> Rect {
     frame.buffer_mut().set_style(area, Style::new().bg(PANEL));
     inset(area, 1)
 }
@@ -137,14 +137,6 @@ fn bar(ratio: f64, width: u16, color: Color) -> Line<'static> {
 fn count(n: usize, noun: &str) -> String {
     let suffix = if n == 1 { "" } else { "s" };
     format!("{} {noun}{suffix}", HumanCount(n as u64))
-}
-
-fn request(summary: &Summary) -> String {
-    if summary.method == "CLI" {
-        "PHP command".into()
-    } else {
-        format!("{} {}", summary.method, summary.path)
-    }
 }
 
 pub(super) fn fits(area: Rect) -> bool {
@@ -197,9 +189,6 @@ impl Browser<'_> {
                 }
                 let detail = self.detail.as_mut().expect("open report for analysis tabs");
                 let aggregate = detail.report.events.is_empty();
-                if detail.report.analysis.timing_warning.is_some() {
-                    warnings.push("Negative CPU time · repeat the run in isolation".to_owned());
-                }
                 if aggregate {
                     warnings.push(
                         "Large report · aggregates only · calls and events omitted".to_owned(),
@@ -249,7 +238,7 @@ impl Browser<'_> {
             Tab::Capture => "Capture settings".into(),
             _ => self
                 .report()
-                .map_or_else(String::new, |report| request(&report.summary)),
+                .map_or_else(String::new, |report| report.summary.request()),
         };
         let info = if narrow {
             format!("{}  ", self.session().state())

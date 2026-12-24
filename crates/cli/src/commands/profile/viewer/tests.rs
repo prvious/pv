@@ -54,7 +54,6 @@ fn redacted_analysis_counts_recursive_work_once_and_preserves_signed_metrics() -
 
     let report = serde_json::to_value(analysis(&path)?)?;
     assert_eq!(report, serde_json::to_value(read(&path)?.analysis)?);
-    assert!(report.get("timing_warning").is_none());
     assert!(!report.to_string().contains("secret"));
     assert_eq!(report["metadata"]["host_name"], HIDDEN);
     assert_eq!(
@@ -87,25 +86,6 @@ fn redacted_analysis_counts_recursive_work_once_and_preserves_signed_metrics() -
 }
 
 #[test]
-fn flags_a_negative_cpu_reading_even_if_cpu_recovers() -> anyhow::Result<()> {
-    let directory = tempdir()?;
-    let path = fixture(
-        directory.path(),
-        "[events]\n0 1 0 0 0\n1 1 1 500 -1\n1 0 1 600 0\n0 0 0 8000 1\n[functions]\nmain\nworker\n",
-    )?;
-    let mut metadata: Metadata = serde_json::from_slice(&fs_err::read(&path)?)?;
-    metadata.enabled_metrics.push("ct".to_owned());
-    metadata.call_count = 2;
-    metadata.recorded_call_count = 2;
-    fs_err::write(&path, serde_json::to_vec(&metadata)?)?;
-    let report = serde_json::to_value(analysis(&path)?)?;
-    assert!(report["timing_warning"].is_string());
-    assert_eq!(report["metrics"][2]["minimum"], -1.);
-    assert_eq!(report["metrics"][2]["last"], 1.);
-    Ok(())
-}
-
-#[test]
 fn rejects_incomplete_or_inconsistent_full_reports() -> anyhow::Result<()> {
     let directory = tempdir()?;
     for damaged in [
@@ -123,7 +103,6 @@ fn rejects_incomplete_or_inconsistent_full_reports() -> anyhow::Result<()> {
     let path = fixture(directory.path(), TRACE)?;
     let original: serde_json::Value = serde_json::from_slice(&fs_err::read(&path)?)?;
     for (field, value) in [
-        ("key", json!("spx-full-2")),
         ("enabled_metrics", json!(["wt", "wt", "zm"])),
         ("enabled_metrics", json!(["wt", "zm", "unknown"])),
         ("called_function_count", json!(MAX_FUNCTIONS + 1)),

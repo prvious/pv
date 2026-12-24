@@ -88,11 +88,6 @@ impl Progress {
         !self.status.active && self.status.pending == 0
     }
 
-    pub(super) fn finish(&mut self) -> Result<()> {
-        self.completed_at_ms = Some(timestamp_ms()?);
-        Ok(())
-    }
-
     pub(super) fn new(status: ProfileStatus) -> Self {
         Self {
             status,
@@ -117,7 +112,7 @@ fn root(paths: &PvPaths) -> Result<Utf8PathBuf> {
     Ok(root)
 }
 
-fn timestamp_ms() -> Result<u64> {
+pub(super) fn timestamp_ms() -> Result<u64> {
     let elapsed = clock::system_time()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
@@ -167,9 +162,6 @@ impl Recording {
     pub(super) fn create(&self, paths: &PvPaths, progress: &Progress) -> Result<()> {
         let directory = self.directory(paths);
         fs::ensure_user_dir(&root(paths)?)?;
-        if fs::path_entry_exists(&directory)? {
-            return Err(error("recording identifier already exists"));
-        }
         fs::ensure_user_dir(&directory)?;
         self.save(paths, progress)?;
         fs::write_sensitive_file(&directory.join(MANIFEST), &serde_json::to_string(self)?)?;

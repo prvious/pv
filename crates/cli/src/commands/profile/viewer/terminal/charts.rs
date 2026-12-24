@@ -7,7 +7,7 @@ use ratatui::widgets::{Sparkline, SparklineBar};
 
 use super::model::{Detail, Flames};
 use super::render::{
-    BASE, BLUE, BRIGHT, GOLD, MINT, MUTED, PANEL, PINK, inset, name, row, rule, stat, visible,
+    BASE, BLUE, BRIGHT, GOLD, MINT, MUTED, PINK, inset_panel, name, row, rule, stat, visible,
 };
 
 const COLORS: [(Color, Color); 5] = [
@@ -253,8 +253,7 @@ impl Detail {
             );
             self.series(frame, row(series, 1));
         }
-        frame.buffer_mut().set_style(footer, Style::new().bg(PANEL));
-        let footer = inset(footer, 1);
+        let footer = inset_panel(frame, footer);
         let function = &report.analysis.functions[call.function];
         let (ids, pos) = self.occurrences();
         let caption = if let Some(merged) = chart.merged {
