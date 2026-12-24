@@ -3,7 +3,7 @@ use std::io;
 use camino::Utf8PathBuf;
 use thiserror::Error;
 
-use crate::CaRepairReason;
+use crate::CaFileState;
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -19,8 +19,14 @@ pub enum PlatformError {
     #[error("could not parse X.509 certificate")]
     X509,
 
-    #[error("local CA certificate is not a usable PV root CA")]
+    #[error("local CA does not match PV’s .test certificate policy")]
     InvalidCaShape,
+
+    #[error("Project certificates require a valid .test hostname")]
+    InvalidProjectHostname,
+
+    #[error("PV local CA is unavailable ({state}). Run `pv ca:trust`.")]
+    LocalCaUnavailable { state: CaFileState },
 
     #[error("could not parse local CA private key")]
     MalformedPrivateKey,
@@ -34,15 +40,6 @@ pub enum PlatformError {
 
     #[error("could not open URL in the browser: {0}")]
     BrowserOpen(#[source] io::Error),
-
-    #[error("generated PV local CA files are missing after writing")]
-    LocalCaPostWriteMissing,
-
-    #[error("generated PV local CA requires repair after writing: {reason:?}")]
-    LocalCaPostWriteRepairRequired { reason: CaRepairReason },
-
-    #[error("generated PV local CA is unreadable after writing at {path}: {message}")]
-    LocalCaPostWriteUnreadable { path: Utf8PathBuf, message: String },
 
     #[error("macOS keychain inspection failed: {0}")]
     Keychain(String),

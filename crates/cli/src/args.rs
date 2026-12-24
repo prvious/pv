@@ -90,7 +90,11 @@ pub(crate) enum Command {
         name = "ca:trust",
         about = "Trust PV local CA in the system trust store"
     )]
-    CaTrust,
+    CaTrust {
+        /// Replace the local root and .test signing key, even when both are current.
+        #[arg(long)]
+        rotate: bool,
+    },
 
     #[command(name = "ca:untrust", about = "Remove PV local CA trust")]
     CaUntrust,

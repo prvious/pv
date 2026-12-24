@@ -23,7 +23,7 @@ use security_framework_sys::trust_settings::{
 use sha1::{Digest, Sha1};
 
 use super::NativeSystemTrustInspector;
-use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata};
+use crate::ca::is_pv_ca_metadata;
 use crate::command::run_system_command;
 use crate::{LocalCaMetadata, PlatformError, Result};
 
@@ -156,22 +156,32 @@ pub(super) fn admin_ca_settings(
     })
 }
 
-pub(super) fn remove_ca_trust(fingerprint: &str, keychain: &impl SystemCaTrust) -> Result<()> {
+fn installed_pv_ca(
+    fingerprint: &str,
+    keychain: &impl SystemCaTrust,
+) -> Result<Option<SecCertificate>> {
     for certificate in keychain.admin_certificates()? {
         if let Ok(metadata) = LocalCaMetadata::from_certificate_der(&certificate.to_der())
             && metadata.fingerprint == fingerprint
             && is_pv_ca_metadata(&metadata)
         {
-            if matches!(
-                admin_ca_settings(keychain, &certificate)?,
-                AdminTrustSettings::Present(_)
-            ) {
-                keychain.remove_admin_settings(&certificate)?;
-            }
-            return keychain.delete_certificate(fingerprint);
+            return Ok(Some(certificate));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+pub(super) fn remove_ca_trust(fingerprint: &str, keychain: &impl SystemCaTrust) -> Result<()> {
+    let Some(certificate) = installed_pv_ca(fingerprint, keychain)? else {
+        return Ok(());
+    };
+    if matches!(
+        admin_ca_settings(keychain, &certificate)?,
+        AdminTrustSettings::Present(_)
+    ) {
+        keychain.remove_admin_settings(&certificate)?;
+    }
+    keychain.delete_certificate(fingerprint)
 }
 
 pub(super) fn certificate_from_der(der: &[u8]) -> Result<SecCertificate> {
@@ -183,12 +193,11 @@ fn keychain_error(error: Error) -> PlatformError {
 }
 
 /// Checks whether PV's certificate has admin settings outside its SSL server trust policy.
-pub fn has_custom_macos_ca_trust(certificate: &Utf8Path) -> Result<bool> {
-    let pem = state::fs::read_to_string(certificate)
-        .map_err(|error| PlatformError::Keychain(error.to_string()))?;
-    let der = certificate_der_from_pem(&pem)
-        .map_err(|error| PlatformError::Keychain(error.to_string()))?;
-    let settings = admin_ca_settings(&NativeSystemTrustInspector, &certificate_from_der(&der)?)?;
+pub fn has_custom_macos_ca_trust(fingerprint: &str) -> Result<bool> {
+    let Some(certificate) = installed_pv_ca(fingerprint, &NativeSystemTrustInspector)? else {
+        return Ok(false);
+    };
+    let settings = admin_ca_settings(&NativeSystemTrustInspector, &certificate)?;
     Ok(
         matches!(settings, AdminTrustSettings::Present(ref settings) if !is_pv_ssl_server_trust(settings)),
     )
