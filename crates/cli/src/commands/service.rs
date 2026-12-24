@@ -8,9 +8,7 @@ use resources::{
     ResourceAdapter, ResourceName, TrackName, TrackSelector,
 };
 use serde::Serialize;
-use state::{
-    Database, PortAssignment, ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
-};
+use state::{Database, PortAssignment, RuntimeObservedStatus, RuntimeSubject};
 
 use super::{
     PhpAction, daemon_is_unavailable, download_resource, php, pv_paths, resource_commands,
@@ -177,7 +175,12 @@ impl Service {
         };
         // `--force` stands in for the usual confirmation, but not when linked Projects lose their data.
         let dependents = if prune && force {
-            self.dependent_projects(&paths, track.as_str())?
+            let database = Database::open(&paths)?;
+            match self {
+                Self::Php => php::projects_on_track(&paths, &database, track.as_str())?,
+                Self::Composer | Self::Backing(..) => database
+                    .projects_demanding_managed_resource_track(self.name(), track.as_str())?,
+            }
         } else {
             Vec::new()
         };
@@ -217,11 +220,7 @@ impl Service {
                 return Ok(());
             }
         }
-        let options = ManagedResourceUninstallOptions {
-            prune,
-            force,
-            confirmed_projects: dependents.into_iter().map(|project| project.id).collect(),
-        };
+        let options = ManagedResourceUninstallOptions { prune, force };
         let output = &mut context.out;
         let decorated = output.surface.decorated;
         let summary = if decorated {
@@ -261,16 +260,6 @@ impl Service {
         super::request_system_reconciliation(&paths, context)?;
         displayed?;
         Ok(())
-    }
-
-    fn dependent_projects(self, paths: &PvPaths, track: &str) -> ExecuteResult<Vec<ProjectRecord>> {
-        let database = Database::open(paths)?;
-        Ok(match self {
-            Self::Php => php::projects_on_track(paths, &database, track)?,
-            Self::Composer | Self::Backing(..) => {
-                database.projects_demanding_managed_resource_track(self.name(), track)?
-            }
-        })
     }
 
     fn list(self, args: ListArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {

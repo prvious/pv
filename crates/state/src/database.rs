@@ -1750,39 +1750,6 @@ impl Database {
         read_tracks(&self.connection, tracks)
     }
 
-    /// Records a forced prune, unless a Project outside `confirmed_projects` uses one of the tracks
-    /// by now. The user hasn't agreed to delete its data. Project Apply refuses the tracks from here.
-    pub fn record_forced_prune_intent(
-        &mut self,
-        tracks: &[ResourceTrack],
-        confirmed_projects: &[String],
-    ) -> Result<()> {
-        let intent = TrackIntent::Remove {
-            prune: true,
-            force: true,
-        };
-        let transaction = self.write_track_intents(tracks, intent)?;
-        for track in tracks {
-            let mut statement = transaction.prepare(
-                "SELECT project_id FROM project_managed_resources
-                WHERE resource_name = ?1 AND track = ?2
-                UNION SELECT id FROM projects WHERE ?1 = 'php' AND ?2 = COALESCE(
-                    desired_php_track, (SELECT track FROM global_php_default_track)
-                )",
-            )?;
-            let mut users = statement.query([&track.resource_name, &track.track])?;
-            while let Some(user) = users.next()? {
-                if !confirmed_projects.contains(&user.get(0)?) {
-                    return Err(StateError::UnconfirmedTrackUse {
-                        resource_name: track.resource_name.clone(),
-                        track: track.track.clone(),
-                    });
-                }
-            }
-        }
-        Ok(transaction.commit()?)
-    }
-
     /// Forgets which release a track has, before its files are deleted. The row and its intent
     /// stay, so setup doesn't bring an uninstalled service back.
     pub fn forget_managed_resource_track_release(
@@ -1814,7 +1781,7 @@ impl Database {
         self.connection.execute(
             "UPDATE managed_resource_tracks
             SET env_json = '{}', removal_prune = 0, updated_at = ?3
-            WHERE resource_name = ?1 AND track = ?2 AND removal_prune = 1",
+            WHERE resource_name = ?1 AND track = ?2",
             params![resource_name, track, timestamp()?],
         )?;
         Ok(())

@@ -1050,7 +1050,6 @@ fn php_pair_rollback_preserves_a_pending_uninstall() -> Result<()> {
         ManagedResourceUninstallOptions {
             prune: true,
             force: true,
-            ..Default::default()
         },
     )?;
     assert!(update.rollback_php_pair(&paths, "8.4", &manifest, TARGET)?);
@@ -1111,7 +1110,6 @@ fn php_pair_removal_is_atomic_and_requires_force_when_in_use() -> Result<()> {
         ManagedResourceUninstallOptions {
             prune: true,
             force: true,
-            ..Default::default()
         },
     )?;
     assert_debug_snapshot!((
@@ -1359,11 +1357,11 @@ fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> 
 
     commands.install(&adapter, TrackSelector::Latest, &client)?;
     // Projects started using the track before the daemon got to an accepted uninstall.
-    let unforced = ManagedResourceUninstallOptions::default;
-    commands.uninstall(&resource_name, &track, unforced())?;
+    let unforced = ManagedResourceUninstallOptions::default();
+    commands.uninstall(&resource_name, &track, unforced)?;
     set_usage_count(&paths, "redis", "7.2", 2)?;
 
-    let rejected = commands.uninstall(&resource_name, &track, unforced());
+    let rejected = commands.uninstall(&resource_name, &track, unforced);
     commands.uninstall(
         &resource_name,
         &track,

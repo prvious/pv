@@ -234,12 +234,10 @@ pub struct ComposerWithPhpPairInstall {
     pub composer: ManagedResourceInstall,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ManagedResourceUninstallOptions {
     pub prune: bool,
     pub force: bool,
-    /// The ids of the Projects whose data the user agreed to delete with a forced prune.
-    pub confirmed_projects: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1004,15 +1002,11 @@ impl ManagedResourceCommands {
         }
 
         // Only record intent. Reconciliation stops the runtime and removes data.
-        if options.prune && options.force {
-            database.record_forced_prune_intent(tracks, &options.confirmed_projects)?;
-        } else {
-            database.record_managed_resource_tracks_removal_intent(
-                tracks,
-                options.prune,
-                options.force,
-            )?;
-        }
+        database.record_managed_resource_tracks_removal_intent(
+            tracks,
+            options.prune,
+            options.force,
+        )?;
         Ok(())
     }
 

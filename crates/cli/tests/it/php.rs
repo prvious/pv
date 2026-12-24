@@ -1016,9 +1016,6 @@ fn php_uninstall_requires_force_for_a_project_track_and_queues_both_removals() -
     );
 
     let command = &["php:uninstall", "8.4", "--force", "--prune", "--no-color"];
-    let before = resource_records(&database, tempdir.path())?;
-    let refused = run_pv(command, &environment)?;
-    assert_eq!(resource_records(&database, tempdir.path())?, before);
     let environment = environment
         .on_terminal(120)
         .interactive([Step::Answer(Answer::Confirmed(true))]);
@@ -1026,12 +1023,7 @@ fn php_uninstall_requires_force_for_a_project_track_and_queues_both_removals() -
     let records = resource_records(&database, tempdir.path())?;
     assert_debug_snapshot!(
         "php_uninstall_force_prune_queues_both_removal_intents_for_a_project_track",
-        (
-            refused,
-            environment.prompts.transcript(),
-            uninstall,
-            records
-        )
+        (environment.prompts.transcript(), uninstall, records)
     );
     Ok(())
 }

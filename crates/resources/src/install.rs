@@ -10,7 +10,6 @@ use crate::{
     Result, TrackName,
 };
 use pv_fs as fs;
-use state::PvPaths;
 
 static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const PUBLICATION_TIME: &str = ".pv-published-at";
@@ -396,15 +395,14 @@ fn clean_archive_path(archive_path: &Utf8Path, path: &Path) -> Result<Utf8PathBu
 
 /// Deletes a track's releases, its `current` link and its unfinished installs. Its data and
 /// settings stay. The caller must first stop every runtime that uses them.
-pub fn remove_track_releases(paths: &PvPaths, resource_name: &str, track: &str) -> Result<()> {
-    let track_dir = paths.resource_track_dir(resource_name, track);
+pub fn remove_track_releases(track_dir: &Utf8Path) -> Result<()> {
     // The link goes first: an install refuses one whose release is missing.
     fs::remove_file_if_exists(&track_dir.join("current"))?;
     fs::remove_dir_atomically(&track_dir.join("releases"))?;
-    if !fs::path_entry_exists(&track_dir)? {
+    if !fs::path_entry_exists(track_dir)? {
         return Ok(());
     }
-    for path in child_directories(&track_dir)? {
+    for path in child_directories(track_dir)? {
         if path
             .file_name()
             .is_some_and(|name| name.starts_with(STAGING_PREFIX))
