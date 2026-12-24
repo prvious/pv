@@ -156,7 +156,7 @@ impl Environment for DiagnosticEnvironment {
     }
 
     #[cfg(target_os = "macos")]
-    fn has_custom_macos_ca_trust(&self, _certificate: &Utf8Path) -> platform::Result<bool> {
+    fn has_custom_macos_ca_trust(&self, _fingerprint: &str) -> platform::Result<bool> {
         Ok(self.custom_macos_ca_trust.get())
     }
 

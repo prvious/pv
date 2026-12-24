@@ -1,12 +1,20 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use platform::{
-    GeneratedLocalCa, KeychainCertificate, KeychainTrustResult, LocalCaMetadata, ResolverConfig,
-    TrustDomainState, generate_local_ca, generate_project_certificate, inspect_local_ca_files,
-    inspect_system_ca_trust, sign_project_certificate, trusted_pv_ca_fingerprints,
+    KeychainCertificate, KeychainTrustResult, LocalCaMetadata, ResolverConfig, TrustDomainState,
+    generate_local_ca, inspect_local_ca_files, inspect_system_ca_trust,
+    installed_pv_ca_fingerprints,
 };
-use state::fs;
+use rcgen::{CertificateParams, Issuer, KeyPair};
+use rustls::RootCertStore;
+use rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
+use rustls::crypto::ring::default_provider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use state::{PvPaths, fs};
 use time::{Duration, OffsetDateTime};
 
 use crate::file_state;
@@ -28,11 +36,22 @@ fn resolver_config_renders_pv_owned_test_resolver_file() {
 }
 
 #[test]
-fn local_ca_generation_produces_matching_pv_root_certificate_and_key() -> Result<()> {
-    let generated: GeneratedLocalCa = generate_local_ca()?;
-    let metadata =
-        LocalCaMetadata::from_pem_pair(&generated.certificate_pem, &generated.private_key_pem)?;
-
+fn local_ca_generation_persists_only_the_constrained_intermediate_key() -> Result<()> {
+    let directory = tempdir()?;
+    let paths = PvPaths::for_home(directory.path());
+    let generated = generate_local_ca()?;
+    generated.write(&paths)?;
+    let metadata = LocalCaMetadata::from_certificate_pem(&generated.certificate_pem)?;
+    assert_eq!(metadata, generated.metadata);
+    assert!(!fs::path_entry_exists(
+        &paths.certificates().join("ca-key.pem")
+    )?);
+    assert!(
+        generated
+            .generate_project_certificate("example.com")
+            .is_err()
+    );
+    assert!(generated.generate_project_certificate("127.0.0.1").is_err());
     assert_eq!(metadata.common_name, "PV Local Development CA");
     assert_eq!(metadata.organization, Some("PV".to_string()));
     assert!(metadata.is_ca);
@@ -43,18 +62,72 @@ fn local_ca_generation_produces_matching_pv_root_certificate_and_key() -> Result
 }
 
 #[test]
+fn tls_clients_enforce_the_persisted_signers_test_boundary() -> Result<()> {
+    let ca = generate_local_ca()?;
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(
+        ca.certificate_pem.as_bytes(),
+    )?)?;
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(default_provider()))
+            .build()?;
+    let chain = [CertificateDer::from_pem_slice(
+        ca.intermediate_pem.as_bytes(),
+    )?];
+    // Sign fixtures directly with the persisted key. This tests the client's
+    // certificate path validation independently of PV's hostname checks.
+    let issuer = Issuer::from_ca_cert_pem(
+        &ca.intermediate_pem,
+        KeyPair::from_pem(&ca.intermediate_key_pem)?,
+    )?;
+    let key = KeyPair::generate()?;
+    for (names, host, allowed) in [
+        ("app.test", "app.test", true),
+        ("*.app.test", "tenant.app.test", true),
+        ("api.shop.test", "api.shop.test", true),
+        ("test", "test", false),
+        ("notatest", "notatest", false),
+        ("app.test.example", "app.test.example", false),
+        ("app.localhost", "app.localhost", false),
+        ("example.com", "example.com", false),
+        ("127.0.0.1", "127.0.0.1", false),
+        ("::1", "::1", false),
+        ("app.test,example.com", "app.test", false),
+        ("app.test,192.0.2.1", "app.test", false),
+    ] {
+        let params =
+            CertificateParams::new(names.split(',').map(str::to_owned).collect::<Vec<_>>())?;
+        let leaf = params.signed_by(&key, &issuer)?;
+        let verified = verifier.verify_server_cert(
+            leaf.der(),
+            &chain,
+            &ServerName::try_from(host)?,
+            &[],
+            UnixTime::now(),
+        );
+        assert_eq!(
+            verified.is_ok(),
+            allowed,
+            "{names} for {host}: {verified:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn project_certificate_matches_the_hostname_and_local_ca_and_is_valid_for_366_days() -> Result<()> {
     let local = generate_local_ca()?;
     let stale = generate_local_ca()?;
     let before_generation = OffsetDateTime::now_utc();
-    let mut generated =
-        generate_project_certificate("acme.test", &local.certificate_pem, &local.private_key_pem)?;
+    let mut generated = local.generate_project_certificate("acme.test")?;
     let after_generation = OffsetDateTime::now_utc();
-    generated.certificate_pem.push_str(&local.certificate_pem);
-    assert!(generated.matches("acme.test", &local.certificate_pem));
-    assert!(!generated.matches("api.acme.test", &local.certificate_pem));
-    assert!(!generated.matches("acme.test", &stale.certificate_pem));
-    assert!(!generated.matches("acme.test", &local.certificate_pem.repeat(2)));
+    assert!(generated.matches("acme.test", &local));
+    assert!(!generated.matches("api.acme.test", &local));
+    assert!(!generated.matches("acme.test", &stale));
+    generated.certificate_pem = generated
+        .certificate_pem
+        .replace(&local.intermediate_pem, &stale.intermediate_pem);
+    assert!(!generated.matches("acme.test", &local));
 
     let mut pem = generated.certificate_pem.as_bytes();
     let certificate_der = rustls_pemfile::certs(&mut pem)
@@ -89,16 +162,9 @@ fn project_certificate_match_requires_current_validity_renewal_margin_and_maximu
         (yesterday, Duration::days(365), true),
         (yesterday, Duration::days(366), false),
     ] {
-        let mut certificate = sign_project_certificate(
-            "acme.test",
-            &local.certificate_pem,
-            &local.private_key_pem,
-            now + start,
-            now + end,
-        )?;
-        certificate.certificate_pem.push_str(&local.certificate_pem);
+        let certificate = local.sign_project_certificate("acme.test", now + start, now + end)?;
         assert_eq!(
-            certificate.matches("acme.test", &local.certificate_pem),
+            certificate.matches("acme.test", &local),
             expected,
             "validity offsets {start} to {end}",
         );
@@ -117,37 +183,37 @@ fn local_ca_file_inspection_reports_missing_current_repair_required_and_unreadab
     let first = generate_local_ca()?;
     let second = generate_local_ca()?;
 
-    let root = tempdir.path();
-    for (name, content) in [
-        ("current-ca.pem", first.certificate_pem.as_str()),
-        ("current-ca-key.pem", &first.private_key_pem),
-        ("mismatched-ca.pem", &first.certificate_pem),
-        ("mismatched-ca-key.pem", &second.private_key_pem),
-        ("malformed-ca.pem", "not a certificate\n"),
-        ("malformed-ca-key.pem", &first.private_key_pem),
-        ("unreadable-ca.pem/child", "child\n"),
-        ("unreadable-key.pem/child", "child\n"),
-        ("unreadable-ca-key.pem", &first.private_key_pem),
-        ("malformed-private-key.pem", "not a private key\n"),
-    ] {
-        fs::write_sensitive_file(&root.join(name), content)?;
+    let paths = PvPaths::for_home(tempdir.path());
+    let inspect = || file_state(tempdir.path(), inspect_local_ca_files(&paths));
+    let mut normalized_states = vec![inspect()];
+    first.write(&paths)?;
+    normalized_states.push(inspect());
+    let root = paths.ca_certificate();
+    let intermediate = paths.ca_intermediate_certificate();
+    let key = paths.ca_intermediate_key();
+    for path in [&root, &intermediate, &key] {
+        fs::remove_file(path)?;
+        normalized_states.push(inspect());
+        fs::write_sensitive_file(path, "not PEM")?;
+        normalized_states.push(inspect());
+        fs::remove_file(path)?;
+        fs::write_sensitive_file(&path.join("child"), "child")?;
+        normalized_states.push(inspect());
+        fs::delete_dir_all(path)?;
+        first.write(&paths)?;
     }
-
-    let inspect = |certificate: &str, key: &str| {
-        let state = inspect_local_ca_files(&root.join(certificate), &root.join(key));
-        file_state(root, state)
-    };
-    let normalized_states = [
-        inspect("missing-ca.pem", "missing-ca-key.pem"),
-        inspect("current-ca.pem", "current-ca-key.pem"),
-        inspect("mismatched-ca.pem", "mismatched-ca-key.pem"),
-        inspect("malformed-ca.pem", "malformed-ca-key.pem"),
-        inspect("unreadable-ca.pem", "unreadable-ca-key.pem"),
-        inspect("current-ca.pem", "unreadable-key.pem"),
-        inspect("unreadable-ca.pem", "unreadable-key.pem"),
-        inspect("current-ca.pem", "missing-ca-key.pem"),
-        inspect("current-ca.pem", "malformed-private-key.pem"),
-    ];
+    fs::write_sensitive_file(
+        &intermediate,
+        &format!("{}{}", first.intermediate_pem, first.intermediate_key_pem),
+    )?;
+    normalized_states.push(inspect());
+    first.write(&paths)?;
+    fs::write_sensitive_file(&key, &second.intermediate_key_pem)?;
+    normalized_states.push(inspect());
+    fs::write_sensitive_file(&intermediate, &second.intermediate_pem)?;
+    normalized_states.push(inspect());
+    fs::write_sensitive_file(&intermediate, &first.certificate_pem)?;
+    normalized_states.push(inspect());
     with_normalized_fingerprint_snapshots(|| assert_debug_snapshot!(normalized_states));
 
     Ok(())
@@ -201,23 +267,24 @@ fn certificate(metadata: &LocalCaMetadata, trust: KeychainTrustResult) -> Keycha
 }
 
 #[test]
-fn trusted_pv_ca_fingerprints_reports_only_pv_owned_trust_entries() -> Result<()> {
+fn installed_pv_ca_fingerprints_reports_only_pv_owned_trust_entries() -> Result<()> {
     let trusted = generate_local_ca()?.metadata;
     let denied = generate_local_ca()?.metadata;
+    let unspecified = generate_local_ca()?.metadata;
     let mut unrelated = generate_local_ca()?.metadata;
     unrelated.common_name = "Unrelated Root".to_string();
 
-    let fingerprints = trusted_pv_ca_fingerprints(vec![
+    let fingerprints = installed_pv_ca_fingerprints(vec![
         certificate(&trusted, KeychainTrustResult::TrustRoot),
         certificate(&denied, KeychainTrustResult::Deny),
-        certificate(
-            &generate_local_ca()?.metadata,
-            KeychainTrustResult::Unspecified,
-        ),
+        certificate(&unspecified, KeychainTrustResult::Unspecified),
         certificate(&unrelated, KeychainTrustResult::TrustRoot),
     ]);
 
     let mut expected = vec![denied.fingerprint, trusted.fingerprint];
+    if cfg!(target_os = "linux") {
+        expected.push(unspecified.fingerprint);
+    }
     expected.sort();
 
     assert_eq!(fingerprints, expected);

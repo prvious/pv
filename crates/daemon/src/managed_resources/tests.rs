@@ -2103,9 +2103,7 @@ mailpit:
         config_before
     );
     assert!(crate::project_env::project_tls_files_are_current(
-        &paths,
-        &project,
-        &local_ca.certificate_pem,
+        &paths, &project, &local_ca,
     )?);
     runtimes.cleanup().await
 }

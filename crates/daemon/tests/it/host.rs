@@ -6,8 +6,8 @@ use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use insta::Settings;
+use platform::LocalCa;
 use platform::clock::{self, real};
-use platform::{GeneratedLocalCa, sign_project_certificate};
 use pv_fake::{InstalledFake, Persona, write_fixture};
 use resources::{
     ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
@@ -242,20 +242,18 @@ pub(crate) fn write_postgres_support_files(release_path: &Utf8Path) -> Result<()
 pub(crate) fn write_project_certificate(
     paths: &PvPaths,
     project: &ProjectRecord,
-    local_ca: &GeneratedLocalCa,
+    local_ca: &LocalCa,
     remaining_days: i64,
 ) -> Result<()> {
     let now = OffsetDateTime::now_utc();
-    let generated = sign_project_certificate(
+    let generated = local_ca.sign_project_certificate(
         project.served_hostname()?,
-        &local_ca.certificate_pem,
-        &local_ca.private_key_pem,
         now - time::Duration::days(1),
         now + time::Duration::days(remaining_days),
     )?;
     write_fixture(
         &paths.project_tls_certificate(&project.id),
-        &format!("{}{}", generated.certificate_pem, local_ca.certificate_pem),
+        &generated.certificate_pem,
     )?;
     write_fixture(
         &paths.project_tls_private_key(&project.id),

@@ -79,49 +79,54 @@ pub fn inspect_system_ca_trust(
             };
         }
     };
-    let fingerprint = local.fingerprint.clone();
-    let mut stale = None;
-    let mut exact = None;
-    for certificate in certificates {
-        if certificate.metadata.fingerprint == fingerprint {
-            exact = Some(certificate.trust);
-        } else if is_pv_ca_metadata(&certificate.metadata)
-            && matches!(
-                certificate.trust,
-                KeychainTrustResult::TrustRoot | KeychainTrustResult::TrustAsRoot
-            )
-        {
-            stale = Some(certificate.metadata.fingerprint);
-        }
-    }
-    match (exact, stale) {
-        (Some(KeychainTrustResult::TrustRoot | KeychainTrustResult::TrustAsRoot), _) => {
-            TrustDomainState::Current { fingerprint }
-        }
-        (Some(KeychainTrustResult::Deny), _) => TrustDomainState::Denied { fingerprint },
-        (Some(KeychainTrustResult::Unspecified) | None, Some(actual_fingerprint)) => {
-            TrustDomainState::Stale {
-                expected_fingerprint: fingerprint,
-                actual_fingerprint,
+    local.system_trust(&certificates)
+}
+
+impl LocalCaMetadata {
+    pub fn system_trust(&self, certificates: &[KeychainCertificate]) -> TrustDomainState {
+        let fingerprint = self.fingerprint.clone();
+        let mut stale = None;
+        let mut exact = None;
+        for certificate in certificates {
+            if certificate.metadata.fingerprint == fingerprint {
+                exact = Some(certificate.trust);
+            } else if is_pv_ca_metadata(&certificate.metadata)
+                && matches!(
+                    certificate.trust,
+                    KeychainTrustResult::TrustRoot | KeychainTrustResult::TrustAsRoot
+                )
+            {
+                stale = Some(certificate.metadata.fingerprint.clone());
             }
         }
-        (Some(KeychainTrustResult::Unspecified) | None, None) => {
-            TrustDomainState::NotTrusted { fingerprint }
+        match (exact, stale) {
+            (Some(KeychainTrustResult::TrustRoot | KeychainTrustResult::TrustAsRoot), _) => {
+                TrustDomainState::Current { fingerprint }
+            }
+            (Some(KeychainTrustResult::Deny), _) => TrustDomainState::Denied { fingerprint },
+            (Some(KeychainTrustResult::Unspecified) | None, Some(actual_fingerprint)) => {
+                TrustDomainState::Stale {
+                    expected_fingerprint: fingerprint,
+                    actual_fingerprint,
+                }
+            }
+            (Some(KeychainTrustResult::Unspecified) | None, None) => {
+                TrustDomainState::NotTrusted { fingerprint }
+            }
         }
     }
 }
 
-pub fn trusted_pv_ca_fingerprints(certificates: Vec<KeychainCertificate>) -> Vec<String> {
+pub fn installed_pv_ca_fingerprints(
+    certificates: impl IntoIterator<Item = KeychainCertificate>,
+) -> Vec<String> {
     let fingerprints = certificates
         .into_iter()
         .filter(|certificate| {
             is_pv_ca_metadata(&certificate.metadata)
-                && matches!(
-                    certificate.trust,
-                    KeychainTrustResult::TrustRoot
-                        | KeychainTrustResult::TrustAsRoot
-                        | KeychainTrustResult::Deny
-                )
+                // An unindexed Linux anchor becomes trusted again on the next
+                // system bundle rebuild. Keep those in the removal set too.
+                && (cfg!(target_os = "linux") || certificate.trust != KeychainTrustResult::Unspecified)
         })
         .map(|certificate| certificate.metadata.fingerprint)
         .collect::<BTreeSet<_>>();
