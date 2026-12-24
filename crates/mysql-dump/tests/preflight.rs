@@ -244,6 +244,23 @@ fn refuse_unfinished_transactions_and_table_locks() {
             "START TRANSACTION; INSERT INTO t VALUES (1); USE mysql; SELECT COUNT(*) FROM time_zone; USE admin; ROLLBACK;",
             true,
         ),
+        // A system query can change a later restore even before the first row.
+        (
+            "SET autocommit=0; SET @saved_autocommit=0; USE mysql; SELECT 1 INTO @saved_autocommit; USE admin; INSERT INTO t VALUES (1); SET autocommit=@saved_autocommit; ROLLBACK;",
+            false,
+        ),
+        (
+            "SET @saved_autocommit=0; USE mysql; SELECT 1 INTO /* name */ @`saved_autocommit`; USE admin; SET autocommit=@saved_autocommit;",
+            false,
+        ),
+        (
+            "SET @saved_autocommit=0; USE mysql; SELECT @saved_autocommit := 1; USE admin; SET autocommit=@saved_autocommit;",
+            false,
+        ),
+        (
+            "SET @saved_autocommit=0; USE mysql; SELECT @saved_autocommit, '@saved_autocommit := 1', 'INTO @saved_autocommit'; USE admin; SET autocommit=@saved_autocommit;",
+            true,
+        ),
         (
             "START TRANSACTION; INSERT INTO t VALUES (1); CREATE DATABASE admin; COMMIT;",
             true,

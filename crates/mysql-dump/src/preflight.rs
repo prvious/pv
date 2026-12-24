@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use squonk::ast::{DropObjectKind, ObjectName, Statement};
 use squonk::dialect::{BuiltinDialect, tokenize_with_builtin_trivia};
-use squonk::tokenizer::{Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
+use squonk::tokenizer::{Operator, Punctuation, Token, TokenKind, TriviaIndex, TriviaKind};
 use thiserror::Error;
 
 use crate::calls::{Caller, qualified};
@@ -470,6 +470,21 @@ pub fn preflight_dump<R: Read, S: Read + Seek>(
             && !word(0, "SET")
             && !transaction
         {
+            // A later SET can restore a connection setting from the result
+            // of this query. Skipping it would restore the previous value.
+            if tokens.iter().enumerate().any(|(index, token)| {
+                token.kind == TokenKind::Operator(Operator::ColonEquals)
+                    || (word(index, "INTO")
+                        && tokens
+                            .get(index + 1)
+                            .and_then(text)
+                            .is_some_and(|name| name.starts_with('@')))
+            }) {
+                return Err(unsupported(
+                    range.start,
+                    "a skipped system query assigns a user variable. Export the application databases separately",
+                ));
+            }
             // A single read cannot commit. Other skipped system statements
             // may do so, including administrative commands like FLUSH.
             if conditional
