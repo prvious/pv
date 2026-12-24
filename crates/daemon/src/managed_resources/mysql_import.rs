@@ -194,7 +194,8 @@ pub(super) async fn recover(connection: &mut MySqlConnection) -> Result<()> {
     Ok(())
 }
 
-/// Recognize only accounts whose recorded scope and generated name agree.
+/// Lock any unlocked owners and return the matching accounts. Recognize
+/// only accounts whose recorded scope and generated name agree.
 /// Matching a prefix alone would claim users PV didn't create.
 async fn recover_owners(
     connection: &mut MySqlConnection,
