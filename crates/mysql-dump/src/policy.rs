@@ -6,13 +6,13 @@ use squonk::ast::generated::Visit;
 use squonk::ast::generated::visit::{walk_expr, walk_statement};
 use squonk::ast::{
     CreateTableOptionKind, DropObjectKind, Expr, FunctionBody, FunctionOption, SessionStatement,
-    SetVariableAssignment, Statement, SystemVariableScope, SystemVariableScopeKind,
-    TableOptionValue,
+    SetVariableAssignment, Statement, TableOptionValue,
 };
 use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
 use thiserror::Error;
 
 use crate::calls::native_call;
+use crate::session::connection_scope;
 use crate::table::{safe_table_engine, safe_table_option_name};
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -88,31 +88,23 @@ pub(crate) fn validate_parsed_statement(parsed: &Parsed) -> Result<(), Statement
 /// A trigger or event body is executable later; inspect its nested SQL before
 /// accepting the definition. `TRUNCATE` remains unsupported here.
 pub fn validate_stored_object_effects(source: &str) -> Result<(), StoredRoutinePolicyError> {
-    validate_effects(source, None, None, true).map(|_| ())
-}
-
-/// Validate the complete AST of a normalized MySQL stored routine. The caller
-/// must still remap and verify every database reference before execution.
-pub fn validate_stored_routine_effects(analysis: &str) -> Result<(), StoredRoutinePolicyError> {
-    validate_effects(analysis, None, None, false).map(|_| ())
+    validate_effects(source, None).map(|_| ())
 }
 
 /// Permit a routine's `TRUNCATE` only when every table resolves to a mapped
 /// source database. Returns whether the routine contains such a statement so
 /// the import plan can disclose it before execution.
-pub fn validate_stored_routine_effects_for_targets(
+pub fn validate_stored_routine_effects(
     analysis: &str,
-    active_database: Option<&str>,
+    active_database: &str,
     mapped_databases: &BTreeSet<String>,
 ) -> Result<bool, StoredRoutinePolicyError> {
-    validate_effects(analysis, active_database, Some(mapped_databases), false)
+    validate_effects(analysis, Some((active_database, mapped_databases)))
 }
 
 fn validate_effects(
     analysis: &str,
-    active_database: Option<&str>,
-    mapped_databases: Option<&BTreeSet<String>>,
-    stored_object: bool,
+    routine_targets: Option<(&str, &BTreeSet<String>)>,
 ) -> Result<bool, StoredRoutinePolicyError> {
     let parsed = squonk::parse_with(analysis, squonk::ParseConfig::new(MySql))
         .map_err(|_| StoredRoutinePolicyError::UnsupportedSyntax)?;
@@ -120,7 +112,7 @@ fn validate_effects(
         return Err(StoredRoutinePolicyError::UnsupportedSyntax);
     };
     match statement {
-        Statement::CreateFunction { create, .. } if !stored_object => {
+        Statement::CreateFunction { create, .. } if routine_targets.is_some() => {
             if create.body.is_none()
                 || create
                     .options
@@ -134,8 +126,9 @@ fn validate_effects(
                 return Err(StoredRoutinePolicyError::OpaqueBody);
             }
         }
-        Statement::CreateProcedure { .. } if !stored_object => {}
-        Statement::CreateStoredTrigger { .. } | Statement::CreateEvent { .. } if stored_object => {}
+        Statement::CreateProcedure { .. } if routine_targets.is_some() => {}
+        Statement::CreateStoredTrigger { .. } | Statement::CreateEvent { .. }
+            if routine_targets.is_none() => {}
         _ => return Err(StoredRoutinePolicyError::UnsupportedSyntax),
     }
     let tokens = tokenize_with_builtin(analysis, BuiltinDialect::MySql)
@@ -154,22 +147,18 @@ fn validate_effects(
     }
     let mut visitor = PolicyVisitor {
         resolver: parsed.resolver(),
-        depth: 0,
         error: None,
-        active_database,
-        mapped_databases,
+        routine_targets,
         has_truncate: false,
     };
-    visitor.visit_statement(statement);
+    walk_statement(&mut visitor, statement);
     visitor.error.map_or(Ok(visitor.has_truncate), Err)
 }
 
 struct PolicyVisitor<'a> {
     resolver: &'a dyn Resolver,
-    depth: usize,
     error: Option<StoredRoutinePolicyError>,
-    active_database: Option<&'a str>,
-    mapped_databases: Option<&'a BTreeSet<String>>,
+    routine_targets: Option<(&'a str, &'a BTreeSet<String>)>,
     has_truncate: bool,
 }
 
@@ -178,46 +167,36 @@ impl<'ast> Visit<'ast> for PolicyVisitor<'_> {
         if self.error.is_some() {
             return;
         }
-        let allowed = if self.depth == 0 {
-            matches!(
-                statement,
-                Statement::CreateFunction { .. }
-                    | Statement::CreateProcedure { .. }
-                    | Statement::CreateStoredTrigger { .. }
-                    | Statement::CreateEvent { .. }
-            )
-        } else {
-            matches!(
-                statement,
-                Statement::Query { .. }
-                    | Statement::Insert { .. }
-                    | Statement::Update { .. }
-                    | Statement::Delete { .. }
-                    | Statement::Call { .. }
-                    | Statement::Do { .. }
-                    | Statement::DoExpressions { .. }
-                    | Statement::Compound { .. }
-                    | Statement::If { .. }
-                    | Statement::Case { .. }
-                    | Statement::Loop { .. }
-                    | Statement::While { .. }
-                    | Statement::Repeat { .. }
-                    | Statement::Leave { .. }
-                    | Statement::Iterate { .. }
-                    | Statement::Return { .. }
-                    | Statement::OpenCursor { .. }
-                    | Statement::FetchCursor { .. }
-                    | Statement::CloseCursor { .. }
-                    | Statement::Signal { .. }
-                    | Statement::Resignal { .. }
-                    | Statement::GetDiagnostics { .. }
-                    | Statement::CreateTable { .. }
-                    | Statement::Drop { .. }
-                    | Statement::Session { .. }
-                    | Statement::Transaction { .. }
-                    | Statement::Truncate { .. }
-            )
-        };
+        let allowed = matches!(
+            statement,
+            Statement::Query { .. }
+                | Statement::Insert { .. }
+                | Statement::Update { .. }
+                | Statement::Delete { .. }
+                | Statement::Call { .. }
+                | Statement::Do { .. }
+                | Statement::DoExpressions { .. }
+                | Statement::Compound { .. }
+                | Statement::If { .. }
+                | Statement::Case { .. }
+                | Statement::Loop { .. }
+                | Statement::While { .. }
+                | Statement::Repeat { .. }
+                | Statement::Leave { .. }
+                | Statement::Iterate { .. }
+                | Statement::Return { .. }
+                | Statement::OpenCursor { .. }
+                | Statement::FetchCursor { .. }
+                | Statement::CloseCursor { .. }
+                | Statement::Signal { .. }
+                | Statement::Resignal { .. }
+                | Statement::GetDiagnostics { .. }
+                | Statement::CreateTable { .. }
+                | Statement::Drop { .. }
+                | Statement::Session { .. }
+                | Statement::Transaction { .. }
+                | Statement::Truncate { .. }
+        );
         if !allowed {
             self.error = Some(StoredRoutinePolicyError::UnsafeStatement {
                 kind: statement_kind(statement),
@@ -269,7 +248,7 @@ impl<'ast> Visit<'ast> for PolicyVisitor<'_> {
             ..
         } = statement
         {
-            let Some(mapped_databases) = self.mapped_databases else {
+            let Some((active_database, mapped_databases)) = self.routine_targets else {
                 self.error = Some(StoredRoutinePolicyError::UnmappedTruncate);
                 return;
             };
@@ -279,7 +258,7 @@ impl<'ast> Visit<'ast> for PolicyVisitor<'_> {
             }
             for table in tables {
                 let database = match table.0.as_slice() {
-                    [_] => self.active_database,
+                    [_] => Some(active_database),
                     [database, _] => self.resolver.try_resolve(database.sym),
                     _ => None,
                 };
@@ -290,9 +269,7 @@ impl<'ast> Visit<'ast> for PolicyVisitor<'_> {
             }
             self.has_truncate = true;
         }
-        self.depth += 1;
         walk_statement(self, statement);
-        self.depth -= 1;
     }
 
     fn visit_expr(&mut self, expression: &'ast Expr) {
@@ -374,17 +351,7 @@ fn safe_routine_session(session: &SessionStatement) -> bool {
         SessionStatement::SetVariables { assignments, .. } => {
             assignments.iter().all(|assignment| match assignment {
                 SetVariableAssignment::UserVariable { .. } => true,
-                SetVariableAssignment::SystemVariable { scope, .. } => matches!(
-                    scope,
-                    SystemVariableScope::Implicit
-                        | SystemVariableScope::AtAt
-                        | SystemVariableScope::Keyword(
-                            SystemVariableScopeKind::Session | SystemVariableScopeKind::Local
-                        )
-                        | SystemVariableScope::AtAtScoped(
-                            SystemVariableScopeKind::Session | SystemVariableScopeKind::Local
-                        )
-                ),
+                SetVariableAssignment::SystemVariable { scope, .. } => connection_scope(*scope),
             })
         }
         _ => false,

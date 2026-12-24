@@ -1,7 +1,9 @@
-use mysql_dump::{
-    Frame, Patch, TableError, alter_table_database_references, scan, table_database_references,
-    write_patched,
-};
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::replay;
+use mysql_dump::{TableError, alter_table_database_references, table_database_references};
 
 #[test]
 fn table_and_foreign_key_qualifiers_have_verified_byte_spans()
@@ -15,38 +17,15 @@ fn table_and_foreign_key_qualifiers_have_verified_byte_spans()
     assert_eq!(source.get(references[0].span.clone()), Some("`admin`"));
     assert_eq!(source.get(references[1].span.clone()), Some("`third`"));
     assert_eq!(source.get(references[2].span.clone()), Some("`other`"));
-    let patches = references.into_iter().map(|reference| Patch {
-        range: reference.span.start as u64..reference.span.end as u64,
-        expected: format!("`{}`", reference.name).into_bytes(),
-        replacement: format!("`project_{}`", reference.name).into_bytes(),
-    });
-    let mut output = Vec::new();
-    write_patched(source.as_bytes(), &mut output, patches)?;
+    let targets = BTreeMap::from(
+        ["admin", "other", "third"].map(|name| (name.to_owned(), format!("project_{name}"))),
+    );
+    let (_, output) = replay(source.as_bytes(), &targets, Some("admin"))?;
     let output = String::from_utf8(output)?;
     assert!(output.contains("CREATE TABLE /* André */ `project_admin`.`children`"));
     assert!(output.contains("REFERENCES `project_third`.`roots`"));
     assert!(output.contains("REFERENCES `project_other`.`parents`"));
     assert!(output.contains("COMMENT='admin.other'"));
-    Ok(())
-}
-
-#[test]
-fn generated_dump_table_definitions_are_supported() -> Result<(), Box<dyn std::error::Error>> {
-    let source = include_str!("../../../it/fixtures/mysql-import/8.4.9/databases.sql");
-    let mut statements = Vec::new();
-    scan(source.as_bytes(), |frame| {
-        if let Frame::Sql { range, .. } = frame
-            && let Some(statement) = source.get(range.start as usize..range.end as usize)
-            && statement.contains("CREATE TABLE")
-        {
-            statements.push(statement);
-        }
-        Ok(())
-    })?;
-    assert!(!statements.is_empty());
-    for statement in statements {
-        assert!(table_database_references(statement).is_ok());
-    }
     Ok(())
 }
 

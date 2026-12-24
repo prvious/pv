@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use squonk::ast::SystemVariableScopeKind::{Global, Local, Session};
 use squonk::ast::{
     Expr, LiteralKind, Resolver, SessionStatement, SessionVariableKind, SetCharacterSetValue,
     SetNamesValue, SetParameterValue, SetVariableAssignment, SetVariableValue, Span, Spanned,
-    Statement, Symbol, SystemVariableScope, SystemVariableScopeKind, TransactionStatement,
+    Statement, Symbol, SystemVariableScope, TransactionStatement,
 };
 use squonk::dialect::{BuiltinDialect, MySql, tokenize_with_builtin};
 use squonk::tokenizer::{Operator, Punctuation, Token, TokenKind};
@@ -333,11 +334,8 @@ impl SessionState {
             return Ok(None);
         };
         let resolver = parsed.resolver();
-        let text = |span: squonk::ast::Span| {
-            source
-                .get(span.start() as usize..span.end() as usize)
-                .map(unquote)
-        };
+        let raw = |span: Span| source.get(span.start() as usize..span.end() as usize);
+        let text = |span: Span| raw(span).map(unquote);
         match session.as_ref() {
             SessionStatement::SetNames { value, .. } => match value.as_ref() {
                 SetNamesValue::Default { .. } => Ok(Some(SessionSetup::Keep)),
@@ -388,8 +386,16 @@ impl SessionState {
                                 return Err(SessionError::UnsafeSetup);
                             };
                             let name = name.to_ascii_lowercase();
+                            // Omit SQLyog's standalone switch for the shared event scheduler.
                             if assignments.len() == 1
-                                && event_scheduler_on(*scope, &name, expr, source)
+                                && name == "event_scheduler"
+                                && matches!(
+                                    scope,
+                                    SystemVariableScope::Keyword(Global)
+                                        | SystemVariableScope::AtAtScoped(Global)
+                                )
+                                && let Expr::Literal { literal, .. } = expr.as_ref()
+                                && raw(literal.meta.span) == Some("1")
                             {
                                 return Ok(Some(SessionSetup::Skip));
                             }
@@ -706,7 +712,7 @@ pub(crate) fn replication_position(source: &str, tokens: &[Token]) -> bool {
         })
 }
 
-/// Match single assignments mysqldump writes for replication or InnoDB statistics.
+/// Match single assignments the import omits from the dump.
 /// GTID_PURGED can use adjacent strings that the parser cannot read.
 fn omitted_setup(source: &str) -> Option<SessionSetup> {
     let tokens = tokenize_with_builtin(source, BuiltinDialect::MySql).ok()?;
@@ -723,18 +729,14 @@ fn omitted_setup(source: &str) -> Option<SessionSetup> {
     let equals = tokens
         .iter()
         .position(|token| token.kind == TokenKind::Operator(Operator::Eq))?;
-    let target = tokens[..equals].iter().map(text).collect::<Vec<_>>();
-    let value = &tokens[equals + 1..];
-    let variable = match target
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["SET", variable] => (*variable).to_owned(),
-        ["SET", scope, variable] => format!("@@{scope}.{variable}"),
+    let variable = match &tokens[..equals] {
+        [set, variable] if text(set) == "SET" => text(variable),
+        [set, scope, variable] if text(set) == "SET" => {
+            format!("@@{}.{}", text(scope), text(variable))
+        }
         _ => return None,
     };
+    let value = &tokens[equals + 1..];
     // Including the mysql schema adds a save, a global switch and a
     // restore for InnoDB statistics. Never change the shared server.
     if let [token] = value
@@ -764,33 +766,13 @@ fn omitted_setup(source: &str) -> Option<SessionSetup> {
     replication.then_some(SessionSetup::Replication)
 }
 
-/// SQLyog writes `SET GLOBAL event_scheduler = 1` before a dump's events. The
-/// scheduler is on by default, so leaving the statement out changes nothing,
-/// while running it would set the shared server.
-fn event_scheduler_on(scope: SystemVariableScope, name: &str, value: &Expr, source: &str) -> bool {
-    let Expr::Literal { literal, .. } = value else {
-        return false;
-    };
-    let span = literal.meta.span;
-    matches!(
-        scope,
-        SystemVariableScope::Keyword(SystemVariableScopeKind::Global)
-            | SystemVariableScope::AtAtScoped(SystemVariableScopeKind::Global)
-    ) && name == "event_scheduler"
-        && source.get(span.start() as usize..span.end() as usize) == Some("1")
-}
-
-fn connection_scope(scope: SystemVariableScope) -> bool {
+pub(crate) fn connection_scope(scope: SystemVariableScope) -> bool {
     matches!(
         scope,
         SystemVariableScope::Implicit
             | SystemVariableScope::AtAt
-            | SystemVariableScope::Keyword(
-                SystemVariableScopeKind::Session | SystemVariableScopeKind::Local
-            )
-            | SystemVariableScope::AtAtScoped(
-                SystemVariableScopeKind::Session | SystemVariableScopeKind::Local
-            )
+            | SystemVariableScope::Keyword(Session | Local)
+            | SystemVariableScope::AtAtScoped(Session | Local)
     )
 }
 

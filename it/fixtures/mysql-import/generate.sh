@@ -9,12 +9,20 @@ dump() {
     --set-gtid-purged=OFF --column-statistics=0 --skip-dump-date "$@"
 }
 
-for version in 8.0.46 8.4.9 9.7.0; do
-  container="pv350-fixture-${version}-$$"
-  output_dir="$fixture_dir/$version"
+work=$(mktemp -d)
+container=
+trap '
+  if [ -n "$container" ]; then
+    docker rm -f "$container" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$work"
+' EXIT
+trap 'exit 1' INT TERM
+
+for version in 8.4.9 8.0.46 9.7.0; do
+  output_dir="$work/$version"
   mkdir -p "$output_dir"
-  docker run --rm -d --name "$container" -e MYSQL_ROOT_PASSWORD=fixture-only "mysql:$version" >/dev/null
-  trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT INT TERM
+  container=$(docker run --rm -d -e MYSQL_ROOT_PASSWORD=fixture-only "mysql:$version")
 
   attempt=0
   until docker exec "$container" mysql -uroot -pfixture-only -N -e 'SELECT 1' >/dev/null 2>&1; do
@@ -32,5 +40,14 @@ for version in 8.0.46 8.4.9 9.7.0; do
   dump --databases admin analytics 'Mixed-Name' > "$output_dir/databases.sql"
 
   docker rm -f "$container" >/dev/null
-  trap - EXIT INT TERM
+  container=
+
+  # Keep a separate fixture only if an exporter starts writing different SQL.
+  for file in plain.sql databases.sql; do
+    sed -E '1s/(Distrib )[0-9.]+,/\1VERSION,/;5s/^(-- Server version[[:space:]]+)[0-9.]+$/\1VERSION/' \
+      "$output_dir/$file" > "$output_dir/$file.normalized"
+    diff -u "$work/8.4.9/$file.normalized" "$output_dir/$file.normalized"
+  done
 done
+
+cp "$work/8.4.9/plain.sql" "$work/8.4.9/databases.sql" "$fixture_dir/"

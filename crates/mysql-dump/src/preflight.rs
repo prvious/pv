@@ -12,9 +12,9 @@ use crate::calls::{Caller, native_call, qualified};
 use crate::insert::{InsertError, MAX_PREFIX_BYTES, literal_insert_references};
 use crate::policy::{
     StatementPolicyError, checked_statement, may_call_stored_function, validate_parsed_statement,
-    validate_stored_object_effects, validate_stored_routine_effects_for_targets,
+    validate_stored_object_effects, validate_stored_routine_effects,
 };
-use crate::reader::{Frame, ReaderError, scan_with};
+use crate::reader::{Frame, ReaderError, scan};
 use crate::reference::{
     DatabaseReference, ReferenceError, StatementReferences, analyze_statement, token_identifier,
     verified_identifier,
@@ -40,7 +40,7 @@ const DEFINER_REPLACEMENT: &[u8] = b"DEFINER=CURRENT_USER";
 
 /// Callers apply the preflight edits to an immutable snapshot while streaming
 /// it to the MySQL client.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ImportPlan {
     read_after_write: BTreeSet<SessionInput>,
     pub edits: Vec<Edit>,
@@ -242,42 +242,15 @@ impl PreflightError {
 ///
 /// `targets` maps each source database name to its physical target. Every
 /// source the dump uses without a target is reported together at the end.
+///
+/// Record literal INSERT patches separately to keep memory bounded. Flush
+/// this stream before passing it to [`crate::write_transformed`] with the plan's edits.
 pub fn preflight_dump<R: Read, S: Read + Seek>(
     scan_source: R,
     inspect_source: &mut S,
     targets: &BTreeMap<String, String>,
     header_database: Option<&str>,
-) -> Result<ImportPlan, PreflightError> {
-    check_dump(scan_source, inspect_source, targets, header_database, None)
-}
-
-/// Preflight a snapshot while recording literal insert patches in a separate
-/// stream. Flush it before replay and use
-/// [`crate::write_transformed_with_insert_patches`] with the remaining edits.
-pub fn preflight_dump_with_insert_patches<R: Read, S: Read + Seek>(
-    scan_source: R,
-    inspect_source: &mut S,
-    targets: &BTreeMap<String, String>,
-    header_database: Option<&str>,
     insert_patches: &mut impl Write,
-) -> Result<ImportPlan, PreflightError> {
-    let plan = check_dump(
-        scan_source,
-        inspect_source,
-        targets,
-        header_database,
-        Some(insert_patches),
-    )?;
-    spool_insert_patch(insert_patches, None)?;
-    Ok(plan)
-}
-
-fn check_dump<R: Read, S: Read + Seek>(
-    scan_source: R,
-    inspect_source: &mut S,
-    targets: &BTreeMap<String, String>,
-    header_database: Option<&str>,
-    mut insert_patches: Option<&mut dyn Write>,
 ) -> Result<ImportPlan, PreflightError> {
     for target in targets.values() {
         let valid = !target.is_empty()
@@ -304,30 +277,17 @@ fn check_dump<R: Read, S: Read + Seek>(
     let mut pending_drops = BTreeMap::<_, Vec<usize>>::new();
     let mut created_functions = BTreeSet::new();
     let mut plan = ImportPlan {
-        read_after_write: BTreeSet::new(),
-        edits: Vec::new(),
-        used_source_databases: BTreeSet::new(),
-        required_collations: BTreeMap::new(),
-        creates_function_or_trigger: false,
-        dropped_objects: Vec::new(),
-        skipped_routines: Vec::new(),
-        broken_callers: Vec::new(),
-        truncating_routines: Vec::new(),
         skipped_system_databases: active_database
             .iter()
             .filter(|name| is_system_database(name))
             .cloned()
             .collect(),
-        skipped_replication: false,
-        largest_statement: 0,
+        ..ImportPlan::default()
     };
     let mut input = BufReader::with_capacity(VALUE_BUFFER_BYTES, inspect_source);
     let mut position = None;
     let mut last_prefix = None;
-    scan_with(scan_source, |frame| {
-        let Frame::Sql { range, delimiter } = frame else {
-            return Ok(());
-        };
+    scan(scan_source, |Frame { range, delimiter }| {
         let require_connection = || {
             if let Some(offset) = session.release {
                 return Err(unsupported(
@@ -399,11 +359,7 @@ fn check_dump<R: Read, S: Read + Seek>(
             let mut length = length;
             for mut patch in patches {
                 length = patched_length(length, &mut patch);
-                if let Some(output) = insert_patches.as_deref_mut() {
-                    spool_insert_patch(output, Some(&patch))?;
-                } else {
-                    plan.edits.push(Edit::Patch(patch));
-                }
+                spool_insert_patch(insert_patches, Some(&patch))?;
             }
             plan.largest_statement = plan.largest_statement.max(length);
             return Ok(());
@@ -820,9 +776,9 @@ fn check_dump<R: Read, S: Read + Seek>(
             let checked = (|| {
                 let analysis = analyze_stored_routine(source, &delimiter)
                     .map_err(|error| error.to_string())?;
-                let truncates = validate_stored_routine_effects_for_targets(
+                let truncates = validate_stored_routine_effects(
                     &analysis.sql,
-                    Some(routine_database),
+                    routine_database,
                     &mapped_databases,
                 )
                 .map_err(|error| error.to_string())?;
@@ -1154,6 +1110,7 @@ fn check_dump<R: Read, S: Read + Seek>(
         plan.read_after_write.insert(input);
     }
     plan.broken_callers = broken_callers(&callers, &plan.skipped_routines)?;
+    spool_insert_patch(insert_patches, None)?;
     Ok(plan)
 }
 
@@ -1311,19 +1268,6 @@ fn unchecked_executable_comment(comments: &[&str]) -> bool {
         .any(|comment| comment.starts_with("/*!") && comment.ends_with("*/"))
 }
 
-/// Every statement that touches objects needs a current database. Without one,
-/// MySQL would stop at the first table name the statement does not qualify,
-/// partway through the import.
-fn require_source(
-    active: Option<&str>,
-    offset: u64,
-    lookup: &mut Targets<'_>,
-) -> Result<(), PreflightError> {
-    let active = active.ok_or(PreflightError::MissingDatabase { offset })?;
-    lookup.get(active);
-    Ok(())
-}
-
 /// Neither parser handles mysqldump's ALTER TABLE … ENABLE/DISABLE KEYS.
 /// Replay it as ordinary DDL because it commits even on InnoDB.
 fn key_toggle_references(source: &str, tokens: &[Token]) -> Option<StatementReferences> {
@@ -1379,7 +1323,8 @@ fn reference_patches(
     }
     // Look targets up only once the statement is accepted, so a skipped
     // routine never asks for an allocation.
-    require_source(active, offset, lookup)?;
+    let active = active.ok_or(PreflightError::MissingDatabase { offset })?;
+    lookup.get(active);
     let mut edits = Vec::new();
     for (reference, span) in references.databases.iter().zip(spans) {
         if let Some(target) = lookup.get(&reference.name) {

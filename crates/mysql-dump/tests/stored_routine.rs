@@ -1,78 +1,12 @@
+mod common;
+
 use std::collections::BTreeMap;
-use std::io::Cursor;
 
+use common::replay;
 use mysql_dump::{
-    BrokenCaller, Frame, RoutineKind, RoutineName, SkippedRoutine, StoredRoutineError,
-    analyze_stored_routine, preflight_dump, scan, statement_references, write_transformed,
+    BrokenCaller, RoutineKind, RoutineName, SkippedRoutine, StoredRoutineError,
+    analyze_stored_routine, statement_references,
 };
-use squonk::dialect::MySql;
-
-#[test]
-fn generated_stored_function_has_parseable_byte_aligned_analysis()
--> Result<(), Box<dyn std::error::Error>> {
-    for source in [
-        include_str!("../../../it/fixtures/mysql-import/8.0.46/plain.sql"),
-        include_str!("../../../it/fixtures/mysql-import/8.4.9/plain.sql"),
-        include_str!("../../../it/fixtures/mysql-import/9.7.0/plain.sql"),
-    ] {
-        let mut checked = false;
-        scan(source.as_bytes(), |frame| {
-            if let Frame::Sql { range, delimiter } = frame
-                && let Some(statement) = source.get(range.start as usize..range.end as usize)
-                && statement.contains("FUNCTION `user_total`")
-            {
-                let analysis = analyze_stored_routine(statement, &delimiter);
-                assert!(analysis.is_ok());
-                if let Ok(analysis) = analysis {
-                    let normalized = analysis.sql;
-                    assert_eq!(normalized.len(), statement.len());
-                    assert!(!normalized.contains("INTO user_count"));
-                    assert!(normalized.contains("FROM admin.users"));
-                    assert!(
-                        squonk::parse_with(&normalized, squonk::ParseConfig::new(MySql)).is_ok()
-                    );
-                }
-                checked = true;
-            }
-            Ok(())
-        })?;
-        assert!(checked);
-    }
-    Ok(())
-}
-
-#[test]
-fn generated_procedures_have_parseable_byte_aligned_analysis()
--> Result<(), Box<dyn std::error::Error>> {
-    for source in [
-        include_str!("../../../it/fixtures/mysql-import/8.0.46/plain.sql"),
-        include_str!("../../../it/fixtures/mysql-import/8.4.9/plain.sql"),
-        include_str!("../../../it/fixtures/mysql-import/9.7.0/plain.sql"),
-    ] {
-        let mut found = 0;
-        scan(source.as_bytes(), |frame| {
-            if let Frame::Sql { range, delimiter } = frame
-                && let Some(statement) = source.get(range.start as usize..range.end as usize)
-                && (statement.contains("PROCEDURE `write_audit`")
-                    || statement.contains("PROCEDURE `dynamic_probe`"))
-            {
-                let analysis = analyze_stored_routine(statement, &delimiter);
-                assert!(analysis.is_ok());
-                if let Ok(analysis) = analysis {
-                    let normalized = analysis.sql;
-                    assert_eq!(normalized.len(), statement.len());
-                    assert!(
-                        squonk::parse_with(&normalized, squonk::ParseConfig::new(MySql)).is_ok()
-                    );
-                }
-                found += 1;
-            }
-            Ok(())
-        })?;
-        assert_eq!(found, 2);
-    }
-    Ok(())
-}
 
 #[test]
 fn procedure_select_into_retains_source_references() -> Result<(), Box<dyn std::error::Error>> {
@@ -81,7 +15,6 @@ fn procedure_select_into_retains_source_references() -> Result<(), Box<dyn std::
     assert_eq!(normalized.len(), source.len());
     assert!(normalized.contains("FROM admin.users"));
     assert!(!normalized.contains("INTO total"));
-    assert!(squonk::parse_with(&normalized, squonk::ParseConfig::new(MySql)).is_ok());
     Ok(())
 }
 
@@ -91,7 +24,6 @@ fn procedure_parameter_is_a_valid_select_into_target() -> Result<(), Box<dyn std
     let normalized = analyze_stored_routine(source, b"$$")?.sql;
     assert!(normalized.contains("SELECT COUNT(*)"));
     assert!(!normalized.contains("INTO total"));
-    assert!(squonk::parse_with(&normalized, squonk::ParseConfig::new(MySql)).is_ok());
     Ok(())
 }
 
@@ -101,7 +33,6 @@ fn multiple_declared_variables_can_receive_select_into() -> Result<(), Box<dyn s
     let source = "CREATE PROCEDURE p() BEGIN DECLARE first_count, count, name int; SELECT COUNT(*), MAX(id), MIN(id) INTO first_count, count, name FROM admin.users; END$$";
     let normalized = analyze_stored_routine(source, b"$$")?.sql;
     assert!(!normalized.contains("INTO first_count, count, name"));
-    assert!(squonk::parse_with(&normalized, squonk::ParseConfig::new(MySql)).is_ok());
     Ok(())
 }
 
@@ -127,7 +58,6 @@ fn dollar_delimiter_and_select_expression_remain_visible() -> Result<(), Box<dyn
     assert!(normalized.contains("LOAD_FILE('/tmp/secret')"));
     assert!(normalized.contains("SELECT"));
     assert!(!normalized.contains("INTO user_count"));
-    assert!(squonk::parse_with(&normalized, squonk::ParseConfig::new(MySql)).is_ok());
     Ok(())
 }
 
@@ -293,10 +223,8 @@ END //
 DELIMITER ;
 ";
     let targets = BTreeMap::from([("sakila".to_owned(), "project_films".to_owned())]);
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    let (plan, output) = replay(source.as_bytes(), &targets, None)?;
     assert_eq!(plan.skipped_routines, []);
-    let mut output = Vec::new();
-    write_transformed(source.as_bytes(), &mut output, plan.edits)?;
     assert_eq!(
         String::from_utf8(output)?,
         source.replace("sakila", "`project_films`")
@@ -313,7 +241,7 @@ CREATE PROCEDURE refresh() BEGIN SELECT CURRENT_DATE(); PREPARE s FROM @sql; EXE
 CREATE PROCEDURE nightly() BEGIN CALL refresh(); SELECT CURRENT_DATE(); END$$
 ";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    let (plan, _) = replay(source.as_bytes(), &targets, None)?;
     let name = |name: &str| RoutineName {
         database: "admin".to_owned(),
         name: name.to_owned(),

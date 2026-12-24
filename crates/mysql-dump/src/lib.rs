@@ -19,21 +19,14 @@ mod view;
 pub use header::{HeaderError, source_database_header};
 pub use policy::{
     StoredRoutinePolicyError, validate_stored_object_effects, validate_stored_routine_effects,
-    validate_stored_routine_effects_for_targets,
 };
 pub use preflight::{
     BrokenCaller, ImportPlan, PreflightError, SkippedRoutine, StoredObjectDrop, is_system_database,
-    preflight_dump, preflight_dump_with_insert_patches,
+    preflight_dump,
 };
-pub use reader::{Frame, ReaderError, scan, scan_with};
-pub use reference::{
-    DatabaseReference, ReferenceError, StatementReferences, database_references,
-    statement_references,
-};
-pub use rewrite::{
-    Edit, Patch, RewriteError, write_patched, write_transformed,
-    write_transformed_with_insert_patches,
-};
+pub use reader::{Frame, ReaderError, scan};
+pub use reference::{DatabaseReference, ReferenceError, StatementReferences, statement_references};
+pub use rewrite::{Edit, Patch, RewriteError, write_transformed};
 pub use routine::{
     RoutineAction, RoutineError, RoutineKind, RoutineName, RoutineReference, routine_reference,
 };

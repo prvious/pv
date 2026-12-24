@@ -1,4 +1,9 @@
-use mysql_dump::{Patch, ViewError, view_statement_references, write_patched};
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::replay;
+use mysql_dump::{ViewError, view_statement_references};
 
 #[test]
 fn fallback_finds_only_verified_database_names_and_explicit_definer()
@@ -26,17 +31,14 @@ fn fallback_finds_only_verified_database_names_and_explicit_definer()
         source.get(references.definers[0].clone()),
         Some("DEFINER=`prod`@`%`")
     );
-    let patches = references.databases.into_iter().map(|reference| Patch {
-        range: reference.span.start as u64..reference.span.end as u64,
-        expected: source[reference.span].as_bytes().to_vec(),
-        replacement: format!("`project_{}`", reference.name).into_bytes(),
-    });
-    let mut output = Vec::new();
-    write_patched(source.as_bytes(), &mut output, patches)?;
+    let targets = BTreeMap::from(
+        ["admin", "other", "analytics"].map(|name| (name.to_owned(), format!("project_{name}"))),
+    );
+    let (_, output) = replay(source.as_bytes(), &targets, Some("admin"))?;
     let output = String::from_utf8(output)?;
     assert_eq!(
         output,
-        "CREATE ALGORITHM=UNDEFINED DEFINER=`prod`@`%` SQL SECURITY DEFINER VIEW `project_admin`.`v` AS SELECT `project_analytics`.`t`.*, `project_analytics`.`t`.`id`, t.*, 'admin.t' AS label FROM `project_analytics`.`t` WHERE MATCH (`project_analytics`.`t`.`body`) AGAINST ('x') AND t.id IN (SELECT id FROM `project_other`.`records`);"
+        "CREATE ALGORITHM=UNDEFINED DEFINER=CURRENT_USER SQL SECURITY DEFINER VIEW `project_admin`.`v` AS SELECT `project_analytics`.`t`.*, `project_analytics`.`t`.`id`, t.*, 'admin.t' AS label FROM `project_analytics`.`t` WHERE MATCH (`project_analytics`.`t`.`body`) AGAINST ('x') AND t.id IN (SELECT id FROM `project_other`.`records`);"
     );
     Ok(())
 }

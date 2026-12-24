@@ -7,20 +7,11 @@ use thiserror::Error;
 const MAX_DIRECTIVE_LINE: usize = 128;
 const SCAN_BUFFER_BYTES: usize = 256 * 1024;
 
-/// Byte range of a SQL statement or MySQL client delimiter directive.
+/// Byte range of one complete SQL statement, including its current delimiter.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Frame {
-    Sql {
-        range: Range<u64>,
-        delimiter: Vec<u8>,
-    },
-    Delimiter {
-        range: Range<u64>,
-        value: Vec<u8>,
-    },
-    Trivia {
-        range: Range<u64>,
-    },
+pub struct Frame {
+    pub range: Range<u64>,
+    pub delimiter: Vec<u8>,
 }
 
 /// Dump framing error. No SQL is safe to execute after this error.
@@ -72,15 +63,7 @@ struct Scanner<F> {
 /// pass. The callback must reject `SET` statements that change string/identifier
 /// lexing (notably `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`) before scanning the
 /// next statement. This reader does not classify SQL effects or authorize execution.
-pub fn scan<R: Read, F: FnMut(Frame) -> Result<(), ReaderError>>(
-    input: R,
-    callback: F,
-) -> Result<(), ReaderError> {
-    scan_with(input, callback)
-}
-
-/// Frame a dump while letting a preflight callback return its own typed error.
-pub fn scan_with<R, F, E>(input: R, callback: F) -> Result<(), E>
+pub fn scan<R, F, E>(input: R, callback: F) -> Result<(), E>
 where
     R: Read,
     F: FnMut(Frame) -> Result<(), E>,
@@ -98,9 +81,6 @@ where
     let mut reader = BufReader::with_capacity(SCAN_BUFFER_BYTES, input);
     let mut offset = 0_u64;
     let mut directive_candidate = Vec::with_capacity(MAX_DIRECTIVE_LINE);
-    let mut candidate_start = 0_u64;
-    let mut candidate_active = false;
-    let mut skip_candidate_until_newline = false;
 
     loop {
         let chunk = reader.fill_buf().map_err(ReaderError::from)?;
@@ -111,114 +91,52 @@ where
         let mut index = 0;
         while index < chunk_length {
             let current = chunk[index];
-            if !candidate_active
-                && !skip_candidate_until_newline
-                && scanner.line_start
-                && scanner.state == State::Normal
-                && !scanner.has_code
-            {
-                candidate_active = true;
-                candidate_start = offset;
-            }
-            if candidate_active {
-                directive_candidate.push(current);
-                if current == b'\n' || directive_candidate.len() == MAX_DIRECTIVE_LINE {
-                    if let Some(value) = parse_delimiter(&directive_candidate, candidate_start)? {
-                        if scanner.start < candidate_start {
-                            (scanner.callback)(Frame::Trivia {
-                                range: scanner.start..candidate_start,
-                            })?;
-                        }
-                        scanner.delimiter = value.clone();
-                        scanner.start = offset + 1;
-                        scanner.line_start = true;
-                        scanner.tail.clear();
-                        (scanner.callback)(Frame::Delimiter {
-                            range: candidate_start..offset + 1,
-                            value,
-                        })?;
-                    } else {
-                        for (index, candidate_byte) in directive_candidate.iter().enumerate() {
-                            scanner.feed(*candidate_byte, candidate_start + index as u64)?;
-                        }
-                        skip_candidate_until_newline = current != b'\n';
-                    }
-                    directive_candidate.clear();
-                    candidate_active = false;
-                }
-            } else {
-                scanner.feed(current, offset)?;
-                if current == b'\n' {
-                    skip_candidate_until_newline = false;
-                }
-            }
-            offset += 1;
             index += 1;
-            // Most of a dump is string data. Inside a string only the closing
-            // quote or a backslash changes state, so skip to the next one.
-            if !candidate_active && let Some(marker) = scanner.state.quote() {
-                let rest = &chunk[index..];
-                let run = if marker == b'`' {
+            offset += 1;
+            if scanner.line_start && scanner.state == State::Normal && !scanner.has_code {
+                // Leave the scanner at the start of the line until we know
+                // whether this is a client command or SQL.
+                directive_candidate.push(current);
+                if current != b'\n' && directive_candidate.len() < MAX_DIRECTIVE_LINE {
+                    continue;
+                }
+                scanner.directive_or_sql(&directive_candidate, offset)?;
+                directive_candidate.clear();
+            } else {
+                scanner.feed(current, offset - 1)?;
+            }
+
+            let rest = &chunk[index..];
+            // Skip string data up to the next closing quote or escape.
+            let next = if let Some(marker) = scanner.state.quote() {
+                if marker == b'`' {
                     memchr(marker, rest)
                 } else {
                     memchr2(marker, b'\\', rest)
                 }
-                .unwrap_or(rest.len());
-                if let Some(last) = rest[..run].last() {
-                    scanner.line_start = *last == b'\n';
-                    if rest[..run].contains(&b'\n') {
-                        skip_candidate_until_newline = false;
-                    }
-                }
-                index += run;
-                offset += run as u64;
-            }
-            // Inside a statement, outside strings, only a quote, a comment
-            // start or a one-byte delimiter changes state.
-            if !candidate_active
-                && scanner.state == State::Normal
+            } else if scanner.state == State::Normal
                 && scanner.has_code
                 && let [delimiter] = scanner.delimiter[..]
             {
-                let rest = &chunk[index..];
-                let run = rest
-                    .iter()
-                    .position(|byte| {
-                        matches!(byte, b'\'' | b'"' | b'`' | b'-' | b'/' | b'#')
-                            || *byte == delimiter
-                    })
-                    .unwrap_or(rest.len());
-                if let Some(last) = rest[..run].last() {
-                    scanner.line_start = *last == b'\n';
-                    if rest[..run].contains(&b'\n') {
-                        skip_candidate_until_newline = false;
-                    }
-                }
-                index += run;
-                offset += run as u64;
+                // Outside strings, stop at quotes, comments and the delimiter.
+                rest.iter().position(|byte| {
+                    matches!(byte, b'\'' | b'"' | b'`' | b'-' | b'/' | b'#') || *byte == delimiter
+                })
+            } else {
+                continue;
+            };
+            let run = next.unwrap_or(rest.len());
+            if let Some(last) = rest[..run].last() {
+                scanner.line_start = *last == b'\n';
             }
+            index += run;
+            offset += run as u64;
         }
         reader.consume(chunk_length);
     }
 
-    if candidate_active {
-        if let Some(value) = parse_delimiter(&directive_candidate, candidate_start)? {
-            if scanner.start < candidate_start {
-                (scanner.callback)(Frame::Trivia {
-                    range: scanner.start..candidate_start,
-                })?;
-            }
-            scanner.delimiter = value.clone();
-            scanner.start = offset;
-            (scanner.callback)(Frame::Delimiter {
-                range: candidate_start..offset,
-                value,
-            })?;
-        } else {
-            for (index, candidate_byte) in directive_candidate.iter().enumerate() {
-                scanner.feed(*candidate_byte, candidate_start + index as u64)?;
-            }
-        }
+    if !directive_candidate.is_empty() {
+        scanner.directive_or_sql(&directive_candidate, offset)?;
     }
     match scanner.state {
         State::Dash | State::Slash => {
@@ -258,11 +176,6 @@ where
             offset: scanner.start,
         }
         .into());
-    }
-    if scanner.start < offset {
-        (scanner.callback)(Frame::Trivia {
-            range: scanner.start..offset,
-        })?;
     }
     Ok(())
 }
@@ -316,12 +229,26 @@ impl State {
     }
 }
 
-impl<F> Scanner<F> {
-    fn feed<E>(&mut self, byte: u8, offset: u64) -> Result<(), E>
-    where
-        F: FnMut(Frame) -> Result<(), E>,
-        E: From<ReaderError>,
-    {
+impl<F, E> Scanner<F>
+where
+    F: FnMut(Frame) -> Result<(), E>,
+    E: From<ReaderError>,
+{
+    fn directive_or_sql(&mut self, line: &[u8], end: u64) -> Result<(), E> {
+        let start = end - line.len() as u64;
+        if let Some(delimiter) = parse_delimiter(line, start)? {
+            self.delimiter = delimiter;
+            self.start = end;
+            self.tail.clear();
+        } else {
+            for (index, &byte) in line.iter().enumerate() {
+                self.feed(byte, start + index as u64)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn feed(&mut self, byte: u8, offset: u64) -> Result<(), E> {
         let mut again = true;
         while again {
             again = false;
@@ -449,11 +376,7 @@ impl<F> Scanner<F> {
         self.state = state;
     }
 
-    fn push_tail<E>(&mut self, byte: u8, offset: u64) -> Result<(), E>
-    where
-        F: FnMut(Frame) -> Result<(), E>,
-        E: From<ReaderError>,
-    {
+    fn push_tail(&mut self, byte: u8, offset: u64) -> Result<(), E> {
         let ends = if let [delimiter] = self.delimiter.as_slice() {
             // The usual `;` needs no history.
             byte == *delimiter
@@ -465,7 +388,7 @@ impl<F> Scanner<F> {
             self.tail == self.delimiter
         };
         if ends {
-            (self.callback)(Frame::Sql {
+            (self.callback)(Frame {
                 range: self.start..offset + 1,
                 delimiter: self.delimiter.clone(),
             })?;

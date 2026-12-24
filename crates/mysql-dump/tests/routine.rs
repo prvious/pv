@@ -1,32 +1,4 @@
-use mysql_dump::{Frame, RoutineAction, RoutineError, RoutineKind, routine_reference, scan};
-
-#[test]
-fn generated_unparseable_routine_has_a_reference() -> Result<(), Box<dyn std::error::Error>> {
-    let source = include_str!("../../../it/fixtures/mysql-import/8.4.9/plain.sql");
-    let mut found_create = false;
-    let mut found_drop = false;
-    scan(source.as_bytes(), |frame| {
-        if let Frame::Sql { range, delimiter } = frame
-            && let Some(statement) = source.get(range.start as usize..range.end as usize)
-            && statement.contains("dynamic_probe")
-        {
-            let reference = routine_reference(statement, &delimiter);
-            assert!(reference.is_ok());
-            if let Ok(Some(reference)) = reference {
-                assert_eq!(reference.kind, RoutineKind::Procedure);
-                assert_eq!(reference.name, "dynamic_probe");
-                assert_eq!(statement.get(reference.name_span), Some("`dynamic_probe`"));
-                match reference.action {
-                    RoutineAction::Create => found_create = true,
-                    RoutineAction::Drop => found_drop = true,
-                }
-            }
-        }
-        Ok(())
-    })?;
-    assert!(found_create && found_drop);
-    Ok(())
-}
+use mysql_dump::{RoutineAction, RoutineError, RoutineKind, routine_reference};
 
 #[test]
 fn qualified_routine_names_and_quoted_definers_are_identified()

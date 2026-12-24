@@ -1,70 +1,22 @@
-use mysql_dump::{Edit, Patch, RewriteError, write_patched, write_transformed};
+use mysql_dump::{Edit, Patch, RewriteError, write_transformed};
 
-#[test]
-fn patches_only_verified_identifier_bytes() -> Result<(), Box<dyn std::error::Error>> {
-    let source = b"USE `admin`; INSERT INTO `admin`.`users` VALUES ('admin');";
-    let mut output = Vec::new();
-    write_patched(
-        source.as_slice(),
-        &mut output,
-        [
-            Patch {
-                range: 4..11,
-                expected: b"`admin`".to_vec(),
-                replacement: b"`google_admin`".to_vec(),
-            },
-            Patch {
-                range: 25..32,
-                expected: b"`admin`".to_vec(),
-                replacement: b"`google_admin`".to_vec(),
-            },
-        ],
-    )?;
-    assert_eq!(
-        output,
-        b"USE `google_admin`; INSERT INTO `google_admin`.`users` VALUES ('admin');"
-    );
-    Ok(())
-}
+const NO_INSERTS: &[u8] = b"null\n";
 
 #[test]
 fn changed_source_is_rejected_before_success() {
-    let result = write_patched(
+    let result = write_transformed(
         b"USE `other`;".as_slice(),
         Vec::new(),
-        [Patch {
+        NO_INSERTS,
+        [Edit::Patch(Patch {
             range: 4..11,
             expected: b"`admin`".to_vec(),
             replacement: b"`google_admin`".to_vec(),
-        }],
+        })],
     );
     assert!(matches!(
         result,
         Err(RewriteError::SourceMismatch { start: 4 })
-    ));
-}
-
-#[test]
-fn overlapping_patches_are_rejected() {
-    let result = write_patched(
-        b"USE `admin`;".as_slice(),
-        Vec::new(),
-        [
-            Patch {
-                range: 4..11,
-                expected: b"`admin`".to_vec(),
-                replacement: b"`google_admin`".to_vec(),
-            },
-            Patch {
-                range: 5..10,
-                expected: b"admin".to_vec(),
-                replacement: b"x".to_vec(),
-            },
-        ],
-    );
-    assert!(matches!(
-        result,
-        Err(RewriteError::InvalidRange { start: 5 })
     ));
 }
 
@@ -76,11 +28,17 @@ fn whole_frame_omission_streams_and_keeps_lines() -> Result<(), Box<dyn std::err
     write_transformed(
         source.as_bytes(),
         &mut output,
+        NO_INSERTS,
         [Edit::Skip(7..(7 + body.len() as u64))],
     )?;
     assert_eq!(output, b"before;\n\nafter;");
     assert!(matches!(
-        write_transformed(b"short".as_slice(), Vec::new(), [Edit::Skip(0..8)]),
+        write_transformed(
+            b"short".as_slice(),
+            Vec::new(),
+            NO_INSERTS,
+            [Edit::Skip(0..8)]
+        ),
         Err(RewriteError::TruncatedSource { start: 0 })
     ));
     Ok(())
@@ -91,6 +49,7 @@ fn overlapping_omission_and_patch_are_rejected() {
     let result = write_transformed(
         b"USE `admin`;".as_slice(),
         Vec::new(),
+        NO_INSERTS,
         [
             Edit::Skip(0..4),
             Edit::Patch(Patch {

@@ -94,10 +94,6 @@ pub(crate) fn analyze_statement(
     ))
 }
 
-pub fn database_references(source: &str) -> Result<Vec<DatabaseReference>, ReferenceError> {
-    Ok(statement_references(source)?.databases)
-}
-
 struct ReferenceCollector<'a> {
     source: &'a str,
     resolver: &'a dyn Resolver,

@@ -1,37 +1,25 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
+use common::replay;
 use mysql_dump::{
     BrokenCaller, PreflightError, ReaderError, RoutineKind, RoutineName, SkippedRoutine,
-    preflight_dump, preflight_dump_with_insert_patches, source_database_header, write_transformed,
-    write_transformed_with_insert_patches,
+    preflight_dump, source_database_header, write_transformed,
 };
 
 #[test]
-fn generated_database_names_are_quoted() -> Result<(), Box<dyn std::error::Error>> {
-    let source = b"USE admin; INSERT INTO admin.items VALUES (1);";
-    let targets = BTreeMap::from([("admin".to_owned(), "current_user".to_owned())]);
-    let plan = preflight_dump(source.as_slice(), &mut Cursor::new(source), &targets, None)?;
-    let mut output = Vec::new();
-    write_transformed(source.as_slice(), &mut output, plan.edits)?;
-    assert_eq!(
-        output,
-        b"USE `current_user`; INSERT INTO `current_user`.items VALUES (1);"
-    );
-    Ok(())
-}
-
-#[test]
 fn literal_insert_patches_replay_in_source_order() -> Result<(), Box<dyn std::error::Error>> {
-    let source = b"USE admin; CREATE TABLE admin.items (id INT);
-INSERT INTO admin.items VALUES (1);
+    let source = b"USE admin; CREATE TABLE admin.items (name TEXT);
+INSERT INTO admin.items VALUES ('admin');
 DROP PROCEDURE IF EXISTS admin.old_refresh;
-INSERT INTO admin.items VALUES (2);
-INSERT INTO items VALUES (3);
+INSERT INTO admin.items VALUES ('NO_BACKSLASH_ESCAPES');
+INSERT INTO items VALUES ('ANSI_QUOTES');
 ";
     let targets = BTreeMap::from([("admin".to_owned(), "current_user".to_owned())]);
     let mut inserts = Vec::new();
-    let plan = preflight_dump_with_insert_patches(
+    let plan = preflight_dump(
         source.as_slice(),
         &mut Cursor::new(source),
         &targets,
@@ -42,7 +30,7 @@ INSERT INTO items VALUES (3);
     // in memory. Each qualified INSERT's patch went to the separate stream.
     assert_eq!(plan.edits.len(), 3);
     let mut output = Vec::new();
-    write_transformed_with_insert_patches(
+    write_transformed(
         source.as_slice(),
         &mut output,
         inserts.as_slice(),
@@ -50,11 +38,11 @@ INSERT INTO items VALUES (3);
     )?;
     assert_eq!(
         output,
-        b"USE `current_user`; CREATE TABLE `current_user`.items (id INT);
-INSERT INTO `current_user`.items VALUES (1);
+        b"USE `current_user`; CREATE TABLE `current_user`.items (name TEXT);
+INSERT INTO `current_user`.items VALUES ('admin');
 DROP PROCEDURE IF EXISTS `current_user`.old_refresh;
-INSERT INTO `current_user`.items VALUES (2);
-INSERT INTO items VALUES (3);
+INSERT INTO `current_user`.items VALUES ('NO_BACKSLASH_ESCAPES');
+INSERT INTO items VALUES ('ANSI_QUOTES');
 "
     );
     // A partial record or a missing completion marker cannot fall through
@@ -66,7 +54,7 @@ INSERT INTO items VALUES (3);
         + 1;
     for length in [inserts.len() - 2, boundary] {
         let mut incomplete = Vec::new();
-        let result = write_transformed_with_insert_patches(
+        let result = write_transformed(
             source.as_slice(),
             &mut incomplete,
             &inserts[..length],
@@ -82,18 +70,13 @@ INSERT INTO items VALUES (3);
 #[test]
 fn generated_multi_database_dump_is_fully_checked_before_rewrite()
 -> Result<(), Box<dyn std::error::Error>> {
-    let source = include_bytes!("../../../it/fixtures/mysql-import/8.4.9/databases.sql");
+    let source = include_str!("../../../it/fixtures/mysql-import/databases.sql");
     let targets = BTreeMap::from([
         ("admin".to_owned(), "project_admin".to_owned()),
         ("analytics".to_owned(), "project_analytics".to_owned()),
         ("Mixed-Name".to_owned(), "project_mixed".to_owned()),
     ]);
-    let plan = preflight_dump(
-        Cursor::new(source),
-        &mut Cursor::new(source),
-        &targets,
-        Some("admin"),
-    )?;
+    let (plan, output) = replay(source.as_bytes(), &targets, Some("admin"))?;
     // Dynamic SQL cannot be checked, so the routine is left out on its own.
     assert_eq!(
         plan.skipped_routines,
@@ -107,8 +90,6 @@ fn generated_multi_database_dump_is_fully_checked_before_rewrite()
                 .to_owned(),
         }]
     );
-    let mut output = Vec::new();
-    write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let output = String::from_utf8(output)?;
     assert!(output.contains("USE `project_admin`"));
     assert!(output.contains("USE `project_analytics`"));
@@ -117,10 +98,11 @@ fn generated_multi_database_dump_is_fully_checked_before_rewrite()
     assert!(output.contains("DEFINER=CURRENT_USER"));
     assert!(plan.creates_function_or_trigger);
     assert!(!output.contains("`dynamic_probe`"));
-    assert_eq!(
-        output.lines().count(),
-        std::str::from_utf8(source)?.lines().count()
-    );
+    assert_eq!(output.lines().count(), source.lines().count());
+    let toggles = |line: &&str| line.contains("DISABLE KEYS") || line.contains("ENABLE KEYS");
+    let expected = source.lines().filter(toggles).collect::<Vec<_>>();
+    assert_eq!(expected.len(), 8);
+    assert_eq!(output.lines().filter(toggles).collect::<Vec<_>>(), expected);
     Ok(())
 }
 
@@ -130,15 +112,8 @@ fn system_sections_are_removed_and_user_section_is_imported()
     let source = include_bytes!("../../../it/fixtures/mysql-import/system-sections.sql");
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     let header = source_database_header(source.as_slice())?;
-    let plan = preflight_dump(
-        Cursor::new(source),
-        &mut Cursor::new(source),
-        &targets,
-        header.as_deref(),
-    )?;
+    let (plan, output) = replay(source, &targets, header.as_deref())?;
     assert_eq!(plan.skipped_system_databases.len(), 4);
-    let mut output = Vec::new();
-    write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let output = String::from_utf8(output)?;
     assert_eq!(
         output
@@ -162,19 +137,16 @@ fn system_sections_are_removed_and_user_section_is_imported()
 
 #[test]
 fn phpmyadmin_dump_with_transactions_is_preflighted() -> Result<(), Box<dyn std::error::Error>> {
-    let source = include_bytes!("../../../it/fixtures/mysql-import/phpmyadmin.sql");
+    let source = include_str!("../../../it/fixtures/mysql-import/phpmyadmin.sql");
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(
-        Cursor::new(source),
-        &mut Cursor::new(source),
-        &targets,
-        Some("admin"),
-    )?;
-    let mut output = Vec::new();
-    write_transformed(Cursor::new(source), &mut output, plan.edits)?;
-    let output = String::from_utf8(output)?;
-    assert!(output.contains("CREATE TABLE `project_admin`.`users`"));
-    assert!(output.contains("COMMIT"));
+    for source in [source.to_owned(), source.replace('\n', "\r\n")] {
+        let header = source_database_header(source.as_bytes())?;
+        let (_, output) = replay(source.as_bytes(), &targets, header.as_deref())?;
+        assert_eq!(
+            String::from_utf8(output)?,
+            source.replace("`admin`.", "`project_admin`.")
+        );
+    }
     Ok(())
 }
 
@@ -513,22 +485,17 @@ fn refuse_unfinished_transactions_and_table_locks() {
             true,
         ),
     ] {
-        let plan = preflight_dump(
-            source.as_bytes(),
-            &mut Cursor::new(source),
-            &targets,
-            Some("admin"),
-        );
+        let result = replay(source.as_bytes(), &targets, Some("admin"));
         if accepted {
-            assert!(plan.is_ok(), "{source}: {plan:?}");
+            assert!(result.is_ok(), "{source}: {result:?}");
         } else {
             assert!(
                 matches!(
-                    plan,
+                    result,
                     Err(PreflightError::Unsupported { .. }
                         | PreflightError::Reader(ReaderError::MissingDelimiter { .. }))
                 ),
-                "{source}: {plan:?}"
+                "{source}: {result:?}"
             );
         }
     }
@@ -539,12 +506,7 @@ fn server_effects_and_unsafe_targets_fail_complete_preflight() {
     let source = include_bytes!("../../../it/fixtures/mysql-import/hostile.sql");
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     assert!(matches!(
-        preflight_dump(
-            Cursor::new(source),
-            &mut Cursor::new(source),
-            &targets,
-            None,
-        ),
+        replay(source, &targets, None),
         Err(PreflightError::Unsupported { .. })
     ));
     let invalid = BTreeMap::from([(
@@ -552,12 +514,7 @@ fn server_effects_and_unsafe_targets_fail_complete_preflight() {
         "project_admin; DROP DATABASE mysql".to_owned(),
     )]);
     assert!(matches!(
-        preflight_dump(
-            Cursor::new(source),
-            &mut Cursor::new(source),
-            &invalid,
-            None,
-        ),
+        replay(source, &invalid, None),
         Err(PreflightError::InvalidTarget { .. })
     ));
 }
@@ -569,24 +526,11 @@ fn only_sources_in_the_dump_can_collide() {
         ("other".to_owned(), "2026_SHOP_ADMIN".to_owned()),
     ]);
     let single = b"USE other; CREATE TABLE t (id INT);";
-    let plan = preflight_dump(
-        Cursor::new(single),
-        &mut Cursor::new(single),
-        &collision,
-        None,
-    )
-    .unwrap();
-    let mut output = Vec::new();
-    write_transformed(single.as_slice(), &mut output, plan.edits).unwrap();
+    let (_, output) = replay(single, &collision, None).unwrap();
     assert_eq!(output, b"USE `2026_SHOP_ADMIN`; CREATE TABLE t (id INT);");
     let source = b"USE admin; CREATE TABLE t (id INT); USE other; CREATE TABLE u (id INT);";
     assert!(matches!(
-        preflight_dump(
-            Cursor::new(source),
-            &mut Cursor::new(source),
-            &collision,
-            None,
-        ),
+        replay(source, &collision, None),
         Err(PreflightError::TargetCollision { .. })
     ));
 }
@@ -622,12 +566,7 @@ fn each_server_scoped_statement_fails_before_rewrite() {
     ] {
         assert!(
             matches!(
-                preflight_dump(
-                    Cursor::new(source.as_bytes()),
-                    &mut Cursor::new(source.as_bytes()),
-                    &targets,
-                    Some("admin"),
-                ),
+                replay(source.as_bytes(), &targets, Some("admin")),
                 Err(PreflightError::Unsupported { .. })
             ),
             "{source}"
@@ -654,14 +593,7 @@ DROP DATABASE admin;
 COMMIT;
 ";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(
-        Cursor::new(source),
-        &mut Cursor::new(source),
-        &targets,
-        None,
-    )?;
-    let mut output = Vec::new();
-    write_transformed(Cursor::new(source), &mut output, plan.edits)?;
+    let (_, output) = replay(source, &targets, None)?;
     assert_eq!(
         output,
         b"START TRANSACTION;
@@ -707,16 +639,9 @@ guard: BEGIN DECLARE count INT; SELECT COUNT(*) INTO count FROM admin.t WHERE id
 IF count > 0 THEN LEAVE guard; END IF; END */;;\n\
 DELIMITER ;\n";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(
-        Cursor::new(source),
-        &mut Cursor::new(source),
-        &targets,
-        None,
-    )?;
+    let (plan, output) = replay(source, &targets, None)?;
     assert!(plan.skipped_replication);
     assert!(plan.creates_function_or_trigger);
-    let mut output = Vec::new();
-    write_transformed(Cursor::new(source), &mut output, plan.edits)?;
     let contains = |needle: &[u8]| output.windows(needle.len()).any(|window| window == needle);
     assert!(contains(b"USE `project_admin`;"));
     assert!(contains(b"_binary '\xff\xfe\\''"));
@@ -728,12 +653,7 @@ DELIMITER ;\n";
     // Outside a string or comment, a raw byte could be SQL.
     let source = b"USE admin;\nUPDATE t SET b\xff = 1;\n";
     assert!(matches!(
-        preflight_dump(
-            Cursor::new(source),
-            &mut Cursor::new(source),
-            &targets,
-            None
-        ),
+        replay(source, &targets, None),
         Err(PreflightError::InvalidUtf8 { .. })
     ));
     Ok(())
@@ -753,14 +673,7 @@ fn object_drops_are_rewritten_to_their_mapped_database() -> Result<(), Box<dyn s
             "DROP FUNCTION IF EXISTS `project_admin`.`total`",
         ),
     ] {
-        let plan = preflight_dump(
-            Cursor::new(source),
-            &mut Cursor::new(source),
-            &targets,
-            None,
-        )?;
-        let mut output = Vec::new();
-        write_transformed(Cursor::new(source), &mut output, plan.edits)?;
+        let (_, output) = replay(source.as_bytes(), &targets, None)?;
         assert!(String::from_utf8(output)?.contains(expected), "{source}");
     }
     // Both regular SELECTs and views parsed by the JSON_TABLE fallback can
@@ -769,7 +682,7 @@ fn object_drops_are_rewritten_to_their_mapped_database() -> Result<(), Box<dyn s
 CREATE OR REPLACE VIEW recent AS SELECT 1 AS id;
 CREATE OR REPLACE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW admin.details AS SELECT jt.id FROM JSON_TABLE('[1]', '$[*]' COLUMNS (id INT PATH '$')) jt;
 CREATE VIEW summary AS SELECT 1 AS id;";
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    let (plan, _) = replay(source.as_bytes(), &targets, None)?;
     assert_eq!(
         plan.dropped_objects
             .iter()
@@ -791,7 +704,7 @@ CREATE FUNCTION TOTAL() RETURNS VARCHAR(64) READS SQL DATA RETURN DATABASE();
 DROP FUNCTION IF EXISTS admin.total;
 DROP FUNCTION IF EXISTS archive.total;
 CREATE FUNCTION archive.total() RETURNS VARCHAR(64) READS SQL DATA RETURN DATABASE();";
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    let (plan, output) = replay(source.as_bytes(), &targets, None)?;
     assert_eq!(plan.skipped_routines.len(), 2);
     let mut drops = plan.dropped_objects;
     drops.sort_by_key(|drop| drop.offset);
@@ -808,8 +721,6 @@ CREATE FUNCTION archive.total() RETURNS VARCHAR(64) READS SQL DATA RETURN DATABA
             ("FUNCTION", "project_admin", "total"),
         ]
     );
-    let mut output = Vec::new();
-    write_transformed(source.as_bytes(), &mut output, plan.edits)?;
     assert_eq!(
         String::from_utf8(output)?
             .split_whitespace()
@@ -828,14 +739,7 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
         "INSERT INTO `admin`.`events` VALUES (1, _binary '{}'),(2, NULL);",
         "a".repeat(9 * 1024 * 1024)
     );
-    let plan = preflight_dump(
-        Cursor::new(source.as_bytes()),
-        &mut Cursor::new(source.as_bytes()),
-        &targets,
-        Some("admin"),
-    )?;
-    let mut output = Vec::new();
-    write_transformed(Cursor::new(source.as_bytes()), &mut output, plan.edits)?;
+    let (plan, output) = replay(source.as_bytes(), &targets, Some("admin"))?;
     assert!(output.starts_with(b"INSERT INTO `project_admin`.`events` VALUES"));
     assert_eq!(plan.largest_statement, output.len() as u64);
     // Even with identical headers a later row can need the ordinary parser.
@@ -848,14 +752,7 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
          INSERT INTO `admin`.events VALUES (3, 'next');",
         "a".repeat(300 * 1024)
     );
-    let plan = preflight_dump(
-        source.as_bytes(),
-        &mut Cursor::new(source.as_bytes()),
-        &targets,
-        Some("admin"),
-    )?;
-    let mut output = Vec::new();
-    write_transformed(source.as_bytes(), &mut output, plan.edits)?;
+    let (_, output) = replay(source.as_bytes(), &targets, Some("admin"))?;
     assert_eq!(
         String::from_utf8(output)?,
         source.replace("`admin`", "`project_admin`")
@@ -866,12 +763,7 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
         "a".repeat(9 * 1024 * 1024)
     );
     assert!(matches!(
-        preflight_dump(
-            Cursor::new(unsafe_source.as_bytes()),
-            &mut Cursor::new(unsafe_source.as_bytes()),
-            &targets,
-            Some("admin"),
-        ),
+        replay(unsafe_source.as_bytes(), &targets, Some("admin")),
         Err(PreflightError::Unsupported { .. })
     ));
     Ok(())
@@ -881,7 +773,7 @@ fn large_literal_insert_streams_and_rejects_expressions() -> Result<(), Box<dyn 
 fn explicit_collations_are_reported_before_replay() -> Result<(), Box<dyn std::error::Error>> {
     let source = "USE admin;CREATE TABLE t (name TEXT COLLATE utf8mb4_bin) DEFAULT COLLATE='utf8mb4_uca1400_ai_ci';CREATE TABLE t2 (id INT) COLLATE=utf8mb4_bin;";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    let (plan, _) = replay(source.as_bytes(), &targets, None)?;
     assert_eq!(
         plan.required_collations,
         BTreeMap::from([
@@ -903,7 +795,7 @@ fn explicit_collations_are_reported_before_replay() -> Result<(), Box<dyn std::e
         "SET @@session.collation_connection=utf8mb4_uca1400_ai_ci, SQL_NOTES=0;",
     ] {
         let source = format!("USE admin;{statement}");
-        let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
+        let (plan, _) = replay(source.as_bytes(), &targets, None)?;
         assert_eq!(
             plan.required_collations,
             BTreeMap::from([("utf8mb4_uca1400_ai_ci".to_owned(), 10)]),
@@ -913,12 +805,12 @@ fn explicit_collations_are_reported_before_replay() -> Result<(), Box<dyn std::e
     let source = "USE admin;SET @saved=@@collation_connection;SET collation_connection=@saved;\
                   ALTER TABLE t ADD COLUMN a TEXT COMMENT 'COLLATE unknown';\
                   USE mysql;ALTER TABLE t ADD COLUMN a TEXT COLLATE utf8mb4_bin;";
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    let (plan, _) = replay(source.as_bytes(), &targets, None)?;
     assert!(plan.required_collations.is_empty());
     let saved = "USE admin;SET @old_collation='utf8mb4_bin';";
     let source =
         format!("{saved}SET collation_connection=IFNULL(@old_collation,'utf8mb4_unicode_ci');");
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
+    let (plan, _) = replay(source.as_bytes(), &targets, None)?;
     assert_eq!(
         plan.required_collations,
         BTreeMap::from([("utf8mb4_bin".to_owned(), saved.len() as u64)])
@@ -939,7 +831,7 @@ BEGIN DECLARE result TEXT; SELECT name INTO result FROM `admin`.users WHERE id =
 BEGIN UPDATE `admin`.a, `admin`.b SET a.n = 1; RETURN 'on'; END";
     let source = format!("USE `admin`;\nDELIMITER ;;\n{label} ;;{state} ;;\nDELIMITER ;\n");
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
+    let (plan, output) = replay(source.as_bytes(), &targets, None)?;
     assert_eq!(plan.skipped_routines, []);
     let offset = |statement| source.find(statement).map(|offset| offset as u64);
     assert_eq!(
@@ -955,8 +847,6 @@ BEGIN UPDATE `admin`.a, `admin`.b SET a.n = 1; RETURN 'on'; END";
             ),
         ])
     );
-    let mut output = Vec::new();
-    write_transformed(source.as_bytes(), &mut output, plan.edits)?;
     assert_eq!(
         String::from_utf8(output)?,
         source
@@ -982,7 +872,7 @@ fn other_routine_collations_are_still_skipped() -> Result<(), Box<dyn std::error
         "FUNCTION f() RETURNS text CHARSET utf8mb4 COLLATE utf8mb4_bin BEGIN PREPARE s FROM @sql; RETURN 'a'; END",
     ] {
         let source = format!("USE admin;\nDELIMITER ;;\nCREATE {routine} ;;\n");
-        let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
+        let (plan, _) = replay(source.as_bytes(), &targets, None)?;
         assert_eq!(plan.skipped_routines.len(), 1, "{routine}");
         // A routine left out of the import needs no collation.
         assert_eq!(plan.required_collations, BTreeMap::new(), "{routine}");
@@ -998,9 +888,7 @@ fn a_multiline_definer_keeps_the_following_statement_on_its_line()
         " \n".repeat(5000)
     );
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None)?;
-    let mut output = Vec::new();
-    write_transformed(source.as_bytes(), &mut output, plan.edits)?;
+    let (plan, output) = replay(source.as_bytes(), &targets, None)?;
     let output = String::from_utf8(output)?;
     assert_eq!(output.lines().count(), source.lines().count());
     assert!(output.starts_with("USE `project_admin`; CREATE DEFINER=CURRENT_USER\n"));
@@ -1014,7 +902,7 @@ fn a_multiline_definer_keeps_the_following_statement_on_its_line()
 fn packet_check_counts_only_retained_sql() -> Result<(), Box<dyn std::error::Error>> {
     let source = "USE mysql; INSERT INTO t VALUES ('this row and section will be skipped');USE a;INSERT INTO a.t VALUES (1);";
     let targets = BTreeMap::from([("a".to_owned(), "project_admin".to_owned())]);
-    let plan = preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None)?;
+    let (plan, _) = replay(source.as_bytes(), &targets, None)?;
     assert_eq!(
         plan.largest_statement,
         b"INSERT INTO `project_admin`.t VALUES (1);".len() as u64
@@ -1036,12 +924,7 @@ fn statements_need_a_current_database() {
     ] {
         assert!(
             matches!(
-                preflight_dump(
-                    Cursor::new(source.as_bytes()),
-                    &mut Cursor::new(source.as_bytes()),
-                    &targets,
-                    None,
-                ),
+                replay(source.as_bytes(), &targets, None),
                 Err(PreflightError::MissingDatabase { .. })
             ),
             "{source}"
@@ -1054,7 +937,7 @@ fn every_database_without_an_allocation_is_reported_together() {
     let source = b"USE admin;\nCREATE TABLE t (id INT);\nUSE reports;\nCREATE TABLE r (id INT);\nINSERT INTO archive.r SELECT * FROM r;\n";
     let targets = BTreeMap::from([("admin".to_owned(), "project_admin".to_owned())]);
     assert!(matches!(
-        preflight_dump(Cursor::new(source), &mut Cursor::new(source), &targets, None),
+        replay(source, &targets, None),
         Err(PreflightError::UnmappedDatabases { databases }) if databases == ["archive", "reports"]
     ));
 }
@@ -1068,12 +951,7 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
     // MySQL creates the trigger without checking what it calls, so it imports
     // and fails when it runs; the trigger comes before the routine in dumps.
     let source = b"USE admin;\nCREATE TABLE users (id INT);\nDELIMITER ;;\nCREATE TRIGGER audit AFTER INSERT ON users FOR EACH ROW CALL refresh() ;;\nCREATE PROCEDURE refresh() BEGIN PREPARE s FROM @sql; EXECUTE s; END ;;\nDELIMITER ;\n";
-    let plan = preflight_dump(
-        Cursor::new(source),
-        &mut Cursor::new(source),
-        &targets,
-        None,
-    )?;
+    let (plan, _) = replay(source, &targets, None)?;
     let name = |name: &str| RoutineName {
         database: "admin".to_owned(),
         name: name.to_owned(),
@@ -1114,7 +992,7 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
         let source = format!("{skipped}{view_sql}\n");
         assert!(
             matches!(
-                preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None),
+                replay(source.as_bytes(), &targets, None),
                 Err(PreflightError::ViewCallsSkippedRoutine { view, routine, .. })
                     if view.database == owner && view.name == "labels" && routine == name("secret")
             ),
@@ -1145,9 +1023,10 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
         (format!("{create}{drop}{omitted}{view}"), Some(2)),
     ] {
         let source = format!("{skipped}{sql}");
-        let result = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None);
+        let result = replay(source.as_bytes(), &targets, None);
         if let Some(expected_skips) = expected_skips {
-            assert_eq!(result?.skipped_routines.len(), expected_skips, "{sql}");
+            let (plan, _) = result?;
+            assert_eq!(plan.skipped_routines.len(), expected_skips, "{sql}");
         } else {
             assert!(
                 matches!(result, Err(PreflightError::ViewCallsSkippedRoutine { .. })),
@@ -1171,7 +1050,7 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
         (drops.as_str(), gated, false),
     ] {
         let source = format!("{skipped}{create}{drop}{replacement}{view}");
-        let result = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None);
+        let result = replay(source.as_bytes(), &targets, None);
         if blocked {
             assert!(
                 matches!(result, Err(PreflightError::Unsupported { offset, .. })
@@ -1179,7 +1058,8 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
                 "{replacement}"
             );
         } else {
-            assert_eq!(result?.skipped_routines.len(), 1, "{replacement}");
+            let (plan, _) = result?;
+            assert_eq!(plan.skipped_routines.len(), 1, "{replacement}");
         }
     }
     let skipped = "USE admin;\nDELIMITER ;;\nCREATE FUNCTION pi() RETURNS INT DETERMINISTIC \
@@ -1190,9 +1070,10 @@ fn callers_of_skipped_routines_are_reported() -> Result<(), Box<dyn std::error::
         ("admin.pi() AS number, DATABASE() AS db", false),
     ] {
         let source = format!("{skipped}CREATE VIEW labels AS SELECT {query};\n");
-        let result = preflight_dump(source.as_bytes(), &mut Cursor::new(&source), &targets, None);
+        let result = replay(source.as_bytes(), &targets, None);
         if expects_native_call {
-            assert_eq!(result?.skipped_routines.len(), 1, "{query}");
+            let (plan, _) = result?;
+            assert_eq!(plan.skipped_routines.len(), 1, "{query}");
         } else {
             assert!(
                 matches!(
@@ -1218,7 +1099,7 @@ fn system_section_with_user_statement_fails_preflight() {
         ] {
             assert!(
                 matches!(
-                    preflight_dump(source.as_bytes(), &mut Cursor::new(source), &targets, None),
+                    replay(source.as_bytes(), &targets, None),
                     Err(PreflightError::MixedSystemSection { database, .. }) if database == "admin"
                 ),
                 "{source}"

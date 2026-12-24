@@ -2,14 +2,14 @@ use std::collections::BTreeSet;
 
 use mysql_dump::{
     StoredRoutinePolicyError, analyze_stored_routine, validate_stored_object_effects,
-    validate_stored_routine_effects, validate_stored_routine_effects_for_targets,
+    validate_stored_routine_effects,
 };
 
 #[test]
 fn routine_effects_accept_database_local_sql() -> Result<(), Box<dyn std::error::Error>> {
     let source = "CREATE PROCEDURE p() BEGIN INSERT IGNORE t VALUES (1); UPDATE t SET id=2; DELETE t FROM t t WHERE t.id=3; END$$";
     let analysis = analyze_stored_routine(source, b"$$")?;
-    validate_stored_routine_effects(&analysis.sql)?;
+    validate_stored_routine_effects(&analysis.sql, "admin", &BTreeSet::new())?;
     Ok(())
 }
 
@@ -19,22 +19,14 @@ fn truncate_requires_every_table_to_resolve_to_a_mapped_target()
     let source = "CREATE PROCEDURE p() BEGIN TRUNCATE TABLE local_data; TRUNCATE TABLE `other`.`audit`; END$$";
     let analysis = analyze_stored_routine(source, b"$$")?;
     let mapped = BTreeSet::from(["admin".to_owned(), "other".to_owned()]);
-    assert!(matches!(
-        validate_stored_routine_effects(&analysis.sql),
-        Err(StoredRoutinePolicyError::UnmappedTruncate)
-    ));
-    assert!(validate_stored_routine_effects_for_targets(
+    assert!(validate_stored_routine_effects(
         &analysis.sql,
-        Some("admin"),
+        "admin",
         &mapped
     )?);
-    assert!(matches!(
-        validate_stored_routine_effects_for_targets(&analysis.sql, None, &mapped),
-        Err(StoredRoutinePolicyError::UnmappedTruncate)
-    ));
     let unmapped = BTreeSet::from(["admin".to_owned()]);
     assert!(matches!(
-        validate_stored_routine_effects_for_targets(&analysis.sql, Some("admin"), &unmapped),
+        validate_stored_routine_effects(&analysis.sql, "admin", &unmapped),
         Err(StoredRoutinePolicyError::UnmappedTruncate)
     ));
     Ok(())
@@ -70,7 +62,7 @@ fn routine_effects_reject_dynamic_sql_and_server_files() -> Result<(), Box<dyn s
     ] {
         let analysis = analyze_stored_routine(source, b"$$")?;
         assert!(matches!(
-            validate_stored_routine_effects(&analysis.sql),
+            validate_stored_routine_effects(&analysis.sql, "admin", &BTreeSet::new()),
             Err(StoredRoutinePolicyError::UnsafeStatement { .. }
                 | StoredRoutinePolicyError::ServerFileFunction)
         ));

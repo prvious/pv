@@ -1,23 +1,15 @@
 use mysql_dump::{HeaderError, source_database_header};
 
 #[test]
-fn plain_dump_header_selects_its_source_database() -> Result<(), Box<dyn std::error::Error>> {
+fn dump_header_selects_its_initial_database() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
-        include_bytes!("../../../it/fixtures/mysql-import/8.0.46/plain.sql").as_slice(),
-        include_bytes!("../../../it/fixtures/mysql-import/8.4.9/plain.sql").as_slice(),
-        include_bytes!("../../../it/fixtures/mysql-import/9.7.0/plain.sql").as_slice(),
+        include_bytes!("../../../it/fixtures/mysql-import/plain.sql").as_slice(),
         include_bytes!("../../../it/fixtures/mysql-import/phpmyadmin.sql").as_slice(),
+        // A multi-database dump can name its first database before any USE.
+        include_bytes!("../../../it/fixtures/mysql-import/databases.sql").as_slice(),
     ] {
         assert_eq!(source_database_header(source)?, Some("admin".to_owned()));
     }
-    // A multi-database dump can still name the first database in its header.
-    // Its executable CREATE/USE sections take precedence during full preflight.
-    assert_eq!(
-        source_database_header(
-            include_bytes!("../../../it/fixtures/mysql-import/8.4.9/databases.sql").as_slice()
-        )?,
-        Some("admin".to_owned())
-    );
     Ok(())
 }
 

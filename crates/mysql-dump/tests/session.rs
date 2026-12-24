@@ -1,4 +1,4 @@
-use mysql_dump::{Frame, SessionError, SessionSetup, SessionState, scan};
+use mysql_dump::{SessionError, SessionSetup, SessionState};
 
 fn session_setup(source: &str) -> Result<Option<SessionSetup>, SessionError> {
     SessionState::default().setup(source, |_| {})
@@ -37,6 +37,7 @@ fn generated_connection_setup_is_accepted() -> Result<(), Box<dyn std::error::Er
         // SQLyog, before a dump's events. MySQL runs the scheduler already.
         "/*!50106 set global event_scheduler = 1*/;",
         "SET @@GLOBAL.event_scheduler = 1;",
+        "SET GLOBAL `event_scheduler` := (1);",
         // mysqldump includes these when dumping the mysql schema.
         "/*!50606 SET @OLD_INNODB_STATS_AUTO_RECALC=@@INNODB_STATS_AUTO_RECALC */;",
         "/*!50606 SET GLOBAL INNODB_STATS_AUTO_RECALC=OFF */;",
@@ -115,7 +116,7 @@ fn server_scope_and_unsafe_expressions_fail_preflight() {
 
 #[test]
 fn generated_plain_dump_session_setup_is_covered() -> Result<(), Box<dyn std::error::Error>> {
-    let source = include_str!("../../../it/fixtures/mysql-import/8.4.9/plain.sql");
+    let source = include_str!("../../../it/fixtures/mysql-import/plain.sql");
     // Every restore, including SQL mode between routines and the final reset,
     // brings back a value the dump saved earlier in the same session.
     let mut session = SessionState::default();
@@ -131,31 +132,5 @@ fn generated_plain_dump_session_setup_is_covered() -> Result<(), Box<dyn std::er
         }
     }
     assert!(checked > 25);
-    Ok(())
-}
-
-#[test]
-fn framed_dump_setup_uses_the_same_statement_ranges_as_preflight()
--> Result<(), Box<dyn std::error::Error>> {
-    for source in [
-        include_str!("../../../it/fixtures/mysql-import/8.0.46/plain.sql"),
-        include_str!("../../../it/fixtures/mysql-import/8.4.9/plain.sql"),
-        include_str!("../../../it/fixtures/mysql-import/9.7.0/plain.sql"),
-        include_str!("../../../it/fixtures/mysql-import/phpmyadmin.sql"),
-    ] {
-        let mut checked = 0;
-        scan(source.as_bytes(), |frame| {
-            if let Frame::Sql { range, .. } = frame
-                && let Some(statement) = source.get(range.start as usize..range.end as usize)
-                && (statement.contains("SET @OLD_CHARACTER_SET_CLIENT")
-                    || statement.contains("SET SQL_MODE = \"NO_AUTO_VALUE_ON_ZERO\""))
-            {
-                assert_eq!(session_setup(statement), Ok(Some(SessionSetup::Keep)));
-                checked += 1;
-            }
-            Ok(())
-        })?;
-        assert!(checked > 0);
-    }
     Ok(())
 }

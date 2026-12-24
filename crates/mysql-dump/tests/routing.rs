@@ -1,4 +1,4 @@
-use mysql_dump::{Frame, RoutingAction, routing_reference, scan};
+use mysql_dump::{RoutingAction, routing_reference};
 
 #[test]
 fn routing_names_have_verified_source_spans() -> Result<(), Box<dyn std::error::Error>> {
@@ -74,23 +74,5 @@ fn generated_create_database_options_are_routing_only() -> Result<(), Box<dyn st
         assert_eq!(reference.action, RoutingAction::Create, "{source}");
         assert_eq!(reference.name, "admin", "{source}");
     }
-    Ok(())
-}
-
-#[test]
-fn generated_dump_database_markers_are_identified() -> Result<(), Box<dyn std::error::Error>> {
-    let source = include_str!("../../../it/fixtures/mysql-import/8.4.9/databases.sql");
-    let mut database_names = Vec::new();
-    scan(source.as_bytes(), |frame| {
-        if let Frame::Sql { range, .. } = frame
-            && let Some(statement) = source.get(range.start as usize..range.end as usize)
-            && let Ok(Some(reference)) = routing_reference(statement)
-            && reference.action == RoutingAction::Create
-        {
-            database_names.push(reference.name);
-        }
-        Ok(())
-    })?;
-    assert_eq!(database_names, ["admin", "analytics", "Mixed-Name"]);
     Ok(())
 }

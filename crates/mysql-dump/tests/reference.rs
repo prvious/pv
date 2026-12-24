@@ -1,4 +1,4 @@
-use mysql_dump::{analyze_stored_routine, database_references, statement_references};
+use mysql_dump::{analyze_stored_routine, statement_references};
 
 #[test]
 fn object_qualifiers_are_found_without_column_aliases_or_strings()
@@ -22,7 +22,7 @@ fn object_qualifiers_are_found_without_column_aliases_or_strings()
             vec!["admin"],
         ),
     ] {
-        let references = database_references(source)?;
+        let references = statement_references(source)?.databases;
         let names: Vec<&str> = references
             .iter()
             .map(|reference| reference.name.as_str())
@@ -53,7 +53,7 @@ fn named_definer_span_can_be_replaced_without_changing_data()
 fn normalized_function_keeps_qualified_reference_spans() -> Result<(), Box<dyn std::error::Error>> {
     let source = "CREATE FUNCTION admin.total() RETURNS int BEGIN DECLARE n int; SELECT COUNT(*) INTO n FROM admin.users; RETURN n; END;;";
     let analysis = analyze_stored_routine(source, b";;")?;
-    let references = database_references(&analysis.sql)?;
+    let references = statement_references(&analysis.sql)?.databases;
     assert_eq!(references.len(), 2);
     for reference in references {
         assert_eq!(reference.name, "admin");
@@ -67,7 +67,7 @@ fn normalized_procedure_keeps_qualified_reference_spans() -> Result<(), Box<dyn 
 {
     let source = "CREATE PROCEDURE admin.total_users(OUT total int) BEGIN SELECT COUNT(*) INTO total FROM admin.users; INSERT INTO analytics.audit(message) VALUES ('counted'); END$$";
     let analysis = analyze_stored_routine(source, b"$$")?;
-    let references = database_references(&analysis.sql)?;
+    let references = statement_references(&analysis.sql)?.databases;
     let names: Vec<&str> = references
         .iter()
         .map(|reference| reference.name.as_str())

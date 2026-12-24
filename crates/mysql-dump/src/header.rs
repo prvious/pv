@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use memchr::memmem;
 use thiserror::Error;
 
-use crate::reader::{Frame, scan};
+use crate::reader::{ReaderError, scan};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
@@ -54,10 +54,8 @@ pub fn source_database_header(input: impl Read) -> Result<Option<String>, Header
                 let mut ends = Vec::new();
                 // Only complete statements can be skipped. The bounded
                 // prefix can end inside SQL.
-                let _ = scan(source, |frame| {
-                    if let Frame::Sql { range, .. } = frame {
-                        ends.push(range.end as usize);
-                    }
+                let _: Result<(), ReaderError> = scan(source, |frame| {
+                    ends.push(frame.range.end as usize);
                     Ok(())
                 });
                 ends.into_iter()

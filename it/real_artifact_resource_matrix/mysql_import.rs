@@ -28,22 +28,22 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/it/fixtures/mysql-i
 #[tokio::test]
 #[ignore = "requires PV_E2E_MYSQL_ARTIFACTS, or PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn mysql_8_0_imports_through_a_restricted_account() -> Result<()> {
-    imports_through_a_restricted_account("8.0", "8.0.46").await
+    imports_through_a_restricted_account("8.0").await
 }
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_MYSQL_ARTIFACTS, or PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn mysql_8_4_imports_through_a_restricted_account() -> Result<()> {
-    imports_through_a_restricted_account("8.4", "8.4.9").await
+    imports_through_a_restricted_account("8.4").await
 }
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_MYSQL_ARTIFACTS, or PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn mysql_9_7_imports_through_a_restricted_account() -> Result<()> {
-    imports_through_a_restricted_account("9.7", "9.7.0").await
+    imports_through_a_restricted_account("9.7").await
 }
 
-async fn imports_through_a_restricted_account(track: &str, dumps: &str) -> Result<()> {
+async fn imports_through_a_restricted_account(track: &str) -> Result<()> {
     let Some((tempdir, paths, artifact)) = mysql_home(track)? else {
         return Ok(());
     };
@@ -120,7 +120,7 @@ mysql:
 
         import.home = paths.home().to_owned();
         let run_files = sorted_entries(paths.run())?;
-        let transcript = import.transcript(&Utf8Path::new(FIXTURES).join(dumps))?;
+        let transcript = import.transcript()?;
         let transcript =
             format!("# different server on the recorded port\n{wrong_track}\n{transcript}");
         ensure!(
@@ -238,7 +238,8 @@ struct Import {
 }
 
 impl Import {
-    fn transcript(&mut self, dumps: &Utf8Path) -> Result<String> {
+    fn transcript(&mut self) -> Result<String> {
+        let dumps = Utf8Path::new(FIXTURES);
         let named = state::fs::read_to_string(&dumps.join("databases.sql"))?;
         let omitted = named.replace(" DEFINER=`root`@`localhost`", "");
         ensure!(named != omitted && !omitted.contains("DEFINER="));

@@ -9,8 +9,7 @@ use config::ProjectConfigFile;
 use daemon::MysqlImportAccount;
 use mysql_dump::{
     Edit, ImportPlan, PreflightError, RewriteError, RoutineKind, StoredObjectDrop,
-    compatible_sql_mode, preflight_dump_with_insert_patches, source_database_header,
-    write_transformed_with_insert_patches,
+    compatible_sql_mode, preflight_dump, source_database_header, write_transformed,
 };
 use platform::clock::{self, Limit};
 use resources::TrackSelector;
@@ -190,7 +189,7 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     let insert_patches = state::fs::create_new_file(&insert_patches_path)?;
     state::fs::secure_sensitive_file(&insert_patches_path)?;
     let mut insert_patches = BufWriter::new(insert_patches);
-    let plan = preflight_dump_with_insert_patches(
+    let plan = preflight_dump(
         open_cancellable(&snapshot, &cancel)?,
         &mut open_cancellable(&snapshot, &cancel)?,
         &targets,
@@ -328,8 +327,8 @@ pub(crate) fn run(args: MysqlImportArgs, context: &mut CommandContext<'_>) -> Ex
     }
     for caller in &plan.broken_callers {
         context.err.warning(&format!(
-            "{} {}.{} calls skipped routine {}.{} and may fail or use an existing definition",
-            capitalized(caller.kind),
+            "The {} {}.{} calls skipped routine {}.{} and may fail or use an existing definition",
+            caller.kind,
             caller.object.database,
             caller.object.name,
             caller.calls.database,
@@ -607,14 +606,6 @@ fn routine_kind(kind: RoutineKind) -> &'static str {
         RoutineKind::Function => "function",
         RoutineKind::Procedure => "procedure",
     }
-}
-
-fn capitalized(word: &str) -> String {
-    let mut characters = word.chars();
-    characters
-        .next()
-        .map(|first| first.to_uppercase().chain(characters).collect())
-        .unwrap_or_default()
 }
 
 // The private snapshot makes each pass stable. Check cancellation as it streams,
@@ -928,8 +919,7 @@ async fn execute_import(
         .map_err(|error| fail(format!("starting the MySQL client at {client}: {error}")))?;
     *replay_started = true;
     let mut writing = tokio::task::spawn_blocking(move || {
-        let written =
-            write_transformed_with_insert_patches(source, &mut output, insert_patches, edits);
+        let written = write_transformed(source, &mut output, insert_patches, edits);
         // Hand the pipe back open: closing it would let the client run the
         // cut-off statement at the end of its input.
         (written, output)
