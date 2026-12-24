@@ -1630,7 +1630,29 @@ async fn project_config_watcher_follows_projects_linked_before_and_after_startup
         let next = database.link_project(next)?.project;
         let job = daemon::submit_job(&paths, "reconcile", &format!("project:{}", next.id)).await?;
         wait_for_succeeded_job_id(&paths, &job).await?;
-        check(next).await
+        check(next.clone()).await?;
+
+        // The folder moves, and `pv link` in the new place follows it.
+        let moved = tempdir.path().join("moved/next");
+        state::fs::ensure_user_dir(&tempdir.path().join("moved"))?;
+        state::fs::rename(&next.path, &moved)?;
+        assert_eq!(database.follow_moved_project(&moved)?, Some(next.path));
+        let input = project_input(&moved, "next.test", None);
+        let config_path = input.config_path.clone();
+        assert_eq!(database.link_project(input)?.project.id, next.id);
+        let job = daemon::submit_job(&paths, "reconcile", &format!("project:{}", next.id)).await?;
+        wait_for_succeeded_job_id(&paths, &job).await?;
+        write_fixture(&config_path, "env:\n  APP_NAME: moved\n")?;
+        poll_until(
+            JOB_STATUS_WAIT_TIMEOUT,
+            JOB_STATUS_POLL_INTERVAL,
+            async || {
+                let env = state::fs::read_to_string(&moved.join(".env"))?;
+                Ok(env.contains("APP_NAME=moved\n").then_some(()))
+            },
+        )
+        .await
+        .context("the moved Project's config edit was not applied")
     })
     .await
 }

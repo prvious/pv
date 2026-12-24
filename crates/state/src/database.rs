@@ -1359,6 +1359,48 @@ impl Database {
         require_project_match(project_id, moved != 0)
     }
 
+    /// Follows the folder of a linked Project to `path`, and returns where it was. The Project keeps
+    /// its ID, slug, hostname, and Resource allocations. Only the folder name tells, so exactly one
+    /// Project with that name may be gone, whether it is linked or its data waits.
+    pub fn follow_moved_project(&mut self, path: &Utf8Path) -> Result<Option<Utf8PathBuf>> {
+        validate_project_path("path", path)?;
+        if project_by_path_in_connection(&self.connection, path)?.is_some()
+            || waiting_projects(&self.connection)?
+                .iter()
+                .any(|waiting| waiting.unlinked && waiting.path.file_name() == path.file_name())
+        {
+            return Ok(None);
+        }
+        let mut gone = Vec::new();
+        for project in self.projects()? {
+            // A folder PV can't look up may still be there, and another branch may still have one
+            // inside a Git checkout.
+            if project.worktree.is_none()
+                && project.path.file_name() == path.file_name()
+                && matches!(fs::path_entry_exists(&project.path), Ok(false))
+                && matches!(fs::git_checkout_root(&project.path), Ok(None))
+                && self.drive_is_mounted(&project.id)?
+            {
+                gone.push(project);
+            }
+        }
+        let Ok([project]) = <[ProjectRecord; 1]>::try_from(gone) else {
+            return Ok(None);
+        };
+        let moved_from = project.path.clone();
+        let transaction = self.begin_write()?;
+        transaction.execute(
+            "UPDATE projects SET path = ?1, missing_since = NULL WHERE id = ?2",
+            [path.as_str(), &project.id],
+        )?;
+        // A repository put at the old path later must be approved again.
+        let objects = 0;
+        expire_hook_approvals(&transaction, &[UnlinkedProject { project, objects }])?;
+        transaction.commit()?;
+
+        Ok(Some(moved_from))
+    }
+
     /// Records when a Project's folder went missing, or `None` once that no longer holds.
     pub fn record_missing_since(
         &mut self,

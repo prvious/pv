@@ -1998,6 +1998,95 @@ fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
 }
 
 #[test]
+fn a_linked_project_follows_its_folder_only_when_the_match_is_certain() -> Result<()> {
+    type Doubt = fn(&Utf8Path, &mut Database) -> Result<()>;
+    let doubts: [(&str, Option<Doubt>); 6] = [
+        ("moved", None),
+        (
+            "the old folder still exists",
+            Some(|root, _| Ok(state::fs::ensure_user_dir(&root.join("old/acme"))?)),
+        ),
+        (
+            "another branch may have the folder",
+            Some(|root, _| Ok(state::fs::ensure_user_dir(&root.join("old/.git"))?)),
+        ),
+        (
+            "the drive isn't mounted",
+            Some(|root, database| {
+                state::fs::ensure_user_dir(&root.join("old"))?;
+                let update = format!("UPDATE projects SET mount_point = '{root}/old'");
+                Ok(execute_batch(database, &update)?)
+            }),
+        ),
+        (
+            "another linked Project with the name is gone too",
+            Some(|root, database| {
+                let path = root.join("other/acme");
+                state::fs::ensure_user_dir(&path)?;
+                database.link_project(resource_only_input(&path, None))?;
+                Ok(state::fs::delete_dir_all(&path)?)
+            }),
+        ),
+        (
+            "an unlinked Project with the name waits",
+            Some(|root, database| {
+                let input = resource_only_input(&root.join("other/acme"), None);
+                let project = database.link_project(input)?.project;
+                let cache = [("cache", "other.")];
+                database.replace_project_resource_allocations(
+                    &project.id,
+                    "redis",
+                    "8.8",
+                    &cache,
+                )?;
+                database.unlink_project(&project.id)?;
+                Ok(())
+            }),
+        ),
+    ];
+    let commands = ["composer install".to_owned()];
+    for (name, doubt) in doubts {
+        let (tempdir, _, mut database) = test_database()?;
+        let old = tempdir.path().join("old/acme");
+        let new = tempdir.path().join("new/acme");
+        for folder in [&old, &new] {
+            state::fs::ensure_user_dir(folder)?;
+        }
+        let project = database
+            .link_project(resource_only_input(&old, None))?
+            .project;
+        database.approve_hook_commands(&old, &commands)?;
+        state::fs::delete_dir_all(&tempdir.path().join("old"))?;
+        if let Some(doubt) = doubt {
+            doubt(tempdir.path(), &mut database)?;
+        }
+
+        let store = tempdir.path().join("new/store");
+        assert_eq!(database.follow_moved_project(&store)?, None, "{name}");
+        let moved_from = database.follow_moved_project(&new)?;
+
+        assert_eq!(moved_from, doubt.is_none().then(|| old.clone()), "{name}");
+        let path = database.require_project(&project.id)?.path;
+        assert_eq!(
+            path,
+            if doubt.is_none() { new } else { old.clone() },
+            "{name}"
+        );
+        // The approvals of the old folder end with the move.
+        execute_batch(
+            &mut database,
+            "UPDATE hook_approvals SET unlinked_at = '2000-01-01T00:00:00Z'
+            WHERE unlinked_at IS NOT NULL",
+        )?;
+        let expired = !database
+            .unapproved_hook_commands(&old, &commands)?
+            .is_empty();
+        assert_eq!(expired, doubt.is_none(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_moved_project_takes_back_its_data_only_when_the_match_is_certain() -> Result<()> {
     struct Case {
         name: &'static str,

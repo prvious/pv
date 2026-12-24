@@ -150,10 +150,15 @@ the folder. `pv unlink` and `pv status` show what is waiting. To keep it longer,
 `pv cleanup:delay never`; to delete it now, run `pv cleanup:run`.
 
 If you delete a Project's folder without unlinking it, PV unlinks the Project
-after 2 hours, and its data waits another 30 minutes. `pv status` shows when. If
-you moved the folder, run `pv link` in its new place before that. PV leaves the
-Project alone while its drive is unplugged, if the parent folder is gone too, or
-if the folder was inside a Git checkout, where another branch may still have it.
+after 2 hours, and its data waits another 30 minutes. `pv status` shows when. PV
+leaves the Project alone while its drive is unplugged, if the parent folder is
+gone too, or if the folder was inside a Git checkout, where another branch may
+still have it.
+
+If you moved or renamed a folder above the Project, run `pv link` in the new place
+within that time. PV recognizes the Project by its folder name and keeps its data.
+If you rename the Project's own folder, PV can't recognize it, and deletes its data
+after that time unless you rename it back.
 
 ## HTTPS certificate trust
 
