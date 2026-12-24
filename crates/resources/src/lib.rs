@@ -41,9 +41,7 @@ pub use http::{ResourceHttpClient, UreqResourceHttpClient};
 pub use identity::{
     ArtifactVersion, PublishedAt, PvVersion, ResourceName, Sha256Digest, TrackName, TrackSelector,
 };
-pub use install::{
-    ArtifactInstall, ArtifactInstaller, remove_track_releases, remove_unrecorded_releases,
-};
+pub use install::{ArtifactInstall, ArtifactInstaller, remove_all_releases, remove_track_releases};
 pub use manifest::{
     ArtifactManifest, ManifestArtifact, ManifestArtifactMetadata, ManifestSelection,
     RevocationState,

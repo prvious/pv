@@ -17,7 +17,7 @@ use resources::{
     ManifestPolicy::{AllowCached, LatestOnly},
     NoDownloadProgress, PHP_TRACK_DEFAULT_INI, PhpTrackDefaults, ResourceAdapter, ResourceName,
     ResourcesError, TargetPlatform, TrackName, TrackSelector, caddy_adapter, composer_adapter,
-    frankenphp_adapter, php_adapter, php_track_defaults, remove_unrecorded_releases,
+    frankenphp_adapter, php_adapter, php_track_defaults, remove_all_releases,
 };
 use serde_json::json;
 use state::testing::{execute, execute_batch, test_home};
@@ -28,14 +28,14 @@ use crate::download::{RecordingDownloadProgress, ScriptedClient};
 const TARGET: TargetPlatform = TargetPlatform::DarwinArm64;
 
 #[test]
-fn unrecorded_releases_are_never_deleted_through_a_symlink() -> Result<()> {
+fn releases_are_never_deleted_through_a_symlink() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let release = tempdir.path().join("other/app/web/releases/1");
     fs::ensure_user_dir(&release)?;
     fs::ensure_user_dir(paths.root())?;
     fs::symlink_file(&tempdir.path().join("other"), paths.resources())?;
 
-    remove_unrecorded_releases(&paths)?;
+    remove_all_releases(paths.resources())?;
     assert!(fs::path_is_directory(&release)?);
     Ok(())
 }

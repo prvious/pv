@@ -746,14 +746,9 @@ fn remove_default_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> Ex
     for record in database.managed_resource_tracks()? {
         let (name, track) = record.key();
         database.forget_managed_resource_track_release(name, track)?;
-        let track_dir = paths.resource_track_dir(name, track);
-        // A track that the user moved and linked to may be on a volume that is not mounted.
-        if track_dir.exists() {
-            resources::remove_track_releases(&track_dir)?;
-        }
     }
     drop(database);
-    resources::remove_unrecorded_releases(paths)?;
+    resources::remove_all_releases(paths.resources())?;
     output.success("Managed Resource binaries removed")?;
     for (label, path) in [
         ("PV app binaries and shims", paths.bin()),

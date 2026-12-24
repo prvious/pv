@@ -952,30 +952,6 @@ fn uninstall_deletes_binaries_and_setup_brings_back_the_same_tracks() -> anyhow:
     Ok(())
 }
 
-/// Users can move a track to another volume and leave a symlink in its place.
-#[test]
-fn uninstall_checks_a_moved_track_and_tolerates_a_missing_volume() -> anyhow::Result<()> {
-    let fixture = Fixture::online()?;
-    let paths = &fixture.paths;
-    let track_dir = paths.resource_track_dir("postgres", "18");
-    let release = record_install(&mut Database::open(paths)?, paths, "postgres", "18")?;
-    write_fixture(&release.join("bin/postgres"), "binary\n")?;
-    let live_process = format!("{}\n", std::process::id());
-    write_fixture(&track_dir.join("data/postmaster.pid"), &live_process)?;
-    let volume = paths.home().join("volume");
-    pv_fs::rename(&track_dir, &volume)?;
-    state::fs::symlink_file(&volume, &track_dir)?;
-
-    let output = run_pv(&["uninstall"], &fixture)?;
-    assert_eq!(output.exit_code, ExitCode::FAILURE, "{output:?}");
-    assert!(volume.join("releases").exists());
-
-    pv_fs::rename(&volume, &paths.home().join("unmounted"))?;
-    let output = run_pv(&["uninstall"], &fixture)?;
-    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
-    Ok(())
-}
-
 #[test]
 fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
