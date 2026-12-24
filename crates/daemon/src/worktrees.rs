@@ -408,14 +408,13 @@ fn plan_source_changes(
                 .find(|(_, child)| child.path == worktree.path),
         };
         if let Some((&id, child)) = child {
-            let missing = worktree.checkout_missing;
-            // While the drive isn't mounted, the checkout may still be on it. Once the main checkout
-            // moved, a relative registration names another folder, but the checkout may be where it
-            // was.
-            let unknown = missing
-                && (!database.drive_is_mounted(&child.id)?
-                    || (child.path != worktree.path
-                        && !matches!(state::fs::path_entry_exists(&child.path), Ok(false))));
+            // Once the main checkout moved, a relative registration names another folder, but the
+            // checkout may be where it was.
+            let missing = worktree.checkout_missing
+                && (child.path == worktree.path
+                    || matches!(state::fs::path_entry_exists(&child.path), Ok(false)));
+            // While the drive isn't mounted, the checkout may still be on it.
+            let unknown = missing && !database.drive_is_mounted(&child.id)?;
             // A worktree whose checkout stayed missing too long counts as one Git removed.
             if !missing || unknown || !removal_is_due(child) {
                 registered.insert(id);

@@ -593,11 +593,14 @@ fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
             fixture.discover_only(&[])?;
             let case = format!("{name}, seen missing first: {seen_missing}");
             assert_eq!(fixture.discovered()?, linked, "{case}");
-            // Doubt never starts the period, and only a lock or an unmounted drive ends one.
+            // Doubt never starts the period. Only a lock, a checkout that is still there and an
+            // unmounted drive end one.
             let project = Database::open(&fixture.paths)?.require_project(&id)?;
             assert_eq!(
                 project.removal_at.is_some(),
-                seen_missing && name != "locked" && !name.starts_with("drive"),
+                seen_missing
+                    && !["locked", "registration names another folder"].contains(&name)
+                    && !name.starts_with("drive"),
                 "{case}"
             );
         }

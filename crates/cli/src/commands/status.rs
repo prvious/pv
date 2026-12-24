@@ -716,7 +716,7 @@ fn project_statuses(database: &Database) -> state::Result<Vec<ProjectStatus>> {
                 let removal_at = format_timestamp(removal_at)?;
                 Some(if project.is_worktree {
                     format!(
-                        "folder is missing; PV treats the worktree as removed after {removal_at} unless the folder comes back. To keep it, run `git worktree lock`"
+                        "folder is missing; PV treats the worktree as removed after {removal_at} unless the folder comes back. To keep it, run `git worktree lock <worktree>` in its repository"
                     )
                 } else {
                     format!(

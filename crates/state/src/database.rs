@@ -1361,11 +1361,13 @@ impl Database {
     ) -> Result<()> {
         validate_project_path("path", path)?;
         validate_project_path("config path", config_path)?;
+        // The new folder may be on another drive.
         let moved = self.connection.execute(
             "UPDATE projects
             SET path = ?1,
                 original_path = ?1,
                 config_path = ?2,
+                mount_point = NULL,
                 updated_at = ?3
             WHERE id = ?4 AND source_project_id IS NOT NULL",
             params![
