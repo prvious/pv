@@ -394,17 +394,30 @@ fn clean_archive_path(archive_path: &Utf8Path, path: &Path) -> Result<Utf8PathBu
     Ok(clean)
 }
 
+/// Deletes the releases of every track on disk. An interrupted first install leaves files that no
+/// record names.
+pub fn remove_all_releases(paths: &PvPaths) -> Result<()> {
+    if !fs::path_entry_exists(paths.resources())? {
+        return Ok(());
+    }
+    for resource_dir in child_directories(paths.resources())? {
+        for track_dir in child_directories(&resource_dir)? {
+            remove_track_releases(&track_dir)?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes a track's releases, its `current` link and its unfinished installs. Its data and
 /// settings stay. The caller must first stop every runtime that uses them.
-pub fn remove_track_releases(paths: &PvPaths, resource_name: &str, track: &str) -> Result<()> {
-    let track_dir = paths.resource_track_dir(resource_name, track);
+pub fn remove_track_releases(track_dir: &Utf8Path) -> Result<()> {
     // The link goes first: an install refuses one whose release is missing.
     fs::remove_file_if_exists(&track_dir.join("current"))?;
     fs::remove_dir_atomically(&track_dir.join("releases"))?;
-    if !fs::path_entry_exists(&track_dir)? {
+    if !fs::path_entry_exists(track_dir)? {
         return Ok(());
     }
-    for path in child_directories(&track_dir)? {
+    for path in child_directories(track_dir)? {
         if path
             .file_name()
             .is_some_and(|name| name.starts_with(STAGING_PREFIX))

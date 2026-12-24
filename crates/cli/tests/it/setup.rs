@@ -912,9 +912,17 @@ fn uninstall_deletes_binaries_and_setup_brings_back_the_same_tracks() -> anyhow:
     )?;
     let mailpit = ResourceTrack::new("mailpit", "1");
     database.record_managed_resource_tracks_removal_intent(&[mailpit], false, false)?;
+    // A first install was interrupted before PV recorded it.
+    let unrecorded = ("postgres", "18");
+    write_fixture(
+        &paths
+            .resource_track_dir(unrecorded.0, unrecorded.1)
+            .join("releases/18.0-pv1/bin/postgres"),
+        "binary\n",
+    )?;
     let track_files = || -> anyhow::Result<Vec<String>> {
         let mut files = Vec::new();
-        for (name, track) in tracks {
+        for (name, track) in tracks.into_iter().chain([unrecorded]) {
             for path in state::fs::read_dir_paths(&paths.resource_track_dir(name, track))? {
                 files.push(path.strip_prefix(paths.resources())?.to_string());
             }

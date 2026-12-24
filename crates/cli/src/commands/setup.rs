@@ -747,9 +747,9 @@ fn remove_default_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> Ex
     for record in database.managed_resource_tracks()? {
         let (name, track) = record.key();
         database.forget_managed_resource_track_release(name, track)?;
-        resources::remove_track_releases(paths, name, track)?;
     }
     drop(database);
+    resources::remove_all_releases(paths)?;
     output.success("Managed Resource binaries removed")?;
     for (label, path) in [
         ("PV app binaries and shims", paths.bin()),

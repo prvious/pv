@@ -63,7 +63,9 @@ async fn remove_track(
         let resource = ResourceTrack::new(name, track);
         move || -> Result<()> {
             if remove {
-                resources::remove_track_releases(&paths, &resource.resource_name, &resource.track)?;
+                resources::remove_track_releases(
+                    &paths.resource_track_dir(&resource.resource_name, &resource.track),
+                )?;
             }
             if prune {
                 prune_track(&paths, &resource)?;
