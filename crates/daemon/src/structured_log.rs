@@ -323,6 +323,20 @@ event!(daemon_started(), "info", "daemon", "daemon started");
 event!(daemon_stopped(), "info", "daemon", "daemon stopped");
 
 event!(
+    missing_project_unlinked(project, path),
+    "warn",
+    "reconciliation",
+    "unlinked a project whose folder stayed missing"
+);
+
+event!(
+    env_not_cleared(project, error),
+    "warn",
+    "reconciliation",
+    "could not clear PV's values from an unlinked project's env file"
+);
+
+event!(
     job_started(job_id, kind, scope),
     "info",
     "reconciliation",

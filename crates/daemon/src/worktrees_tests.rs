@@ -152,8 +152,8 @@ impl Fixture {
     }
 }
 
-fn checkout_missing(project_id: &str, missing: bool) -> WorktreeChange {
-    WorktreeChange::CheckoutMissing {
+fn missing(project_id: &str, missing: bool) -> WorktreeChange {
+    WorktreeChange::Missing {
         project_id: project_id.to_owned(),
         missing,
     }
@@ -491,14 +491,14 @@ fn a_checkout_missing_for_seven_days_is_removed_until_it_comes_back() -> Result<
     let checkout = fixture.root.join("worktrees/feat");
 
     fs::delete_dir_all(&checkout)?;
-    fixture.discover_only(&[checkout_missing(&id, true)])?;
+    fixture.discover_only(&[missing(&id, true)])?;
     wait(7 * DAY - MINUTE);
     assert_eq!(fixture.pending_changes()?, []);
     // The folder comes back just in time, and when it goes again a new period starts.
     fixture.add_worktree("feat")?;
-    fixture.discover_only(&[checkout_missing(&id, false)])?;
+    fixture.discover_only(&[missing(&id, false)])?;
     fs::delete_dir_all(&checkout)?;
-    fixture.discover_only(&[checkout_missing(&id, true)])?;
+    fixture.discover_only(&[missing(&id, true)])?;
     wait(7 * DAY - MINUTE);
     fixture.discover_only(&[])?;
     assert_eq!(fixture.discovered()?, linked);
@@ -527,12 +527,9 @@ fn a_checkout_missing_for_seven_days_is_removed_until_it_comes_back() -> Result<
 #[test]
 fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
     type Doubt = fn(&Fixture, &Utf8Path) -> Result<()>;
-    let doubts: [(&str, Doubt); 5] = [
+    let doubts: [(&str, Doubt); 4] = [
         ("locked", |_, entry| {
             Ok(fs::write_sensitive_file(&entry.join("locked"), "usb\n")?)
-        }),
-        ("source missing", |fixture, _| {
-            Ok(fs::rename(&fixture.repo, &fixture.root.join("unmounted"))?)
         }),
         ("another entry skipped", |fixture, _| {
             let entry = fixture.repo.join(".git/worktrees/incomplete");
@@ -569,11 +566,87 @@ fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
             // Doubt never starts the period, and only a lock ends one.
             let project = Database::open(&fixture.paths)?.require_project(&id)?;
             assert_eq!(
-                project.worktree.unwrap().checkout_missing_since.is_some(),
+                project.removal_at.is_some(),
                 seen_missing && name != "locked",
                 "{case}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_project_whose_folder_is_gone_for_seven_days_is_unlinked_with_its_worktrees() -> Result<()> {
+    clock::install_fake_for_test();
+    let (fixture, source, _) = Fixture::with_worktree()?;
+    fixture.discover_with_data()?;
+    let mut database = Database::open(&fixture.paths)?;
+    let app = [("app", "repo_app")];
+    database.replace_project_resource_allocations(&source.id, "postgres", "17", &app)?;
+    let kept = fixture.link("kept", "kept.test")?;
+    let elsewhere = fixture.root.join("elsewhere");
+
+    fs::rename(&fixture.repo, &elsewhere)?;
+    fixture.discover_only(&[missing(&source.id, true)])?;
+    wait(7 * DAY - MINUTE);
+    assert_eq!(fixture.pending_changes()?, []);
+    // The folder comes back just in time, and when it goes again a new period starts.
+    fs::rename(&elsewhere, &fixture.repo)?;
+    fixture.discover_only(&[missing(&source.id, false)])?;
+    fs::rename(&fixture.repo, &elsewhere)?;
+    fixture.discover_only(&[missing(&source.id, true)])?;
+    wait(7 * DAY - MINUTE);
+    fixture.discover_only(&[])?;
+    assert_eq!(database.projects()?.len(), 3);
+    assert_eq!(database.pending_cleanups()?, []);
+
+    wait(MINUTE);
+    fixture.discover_only(&[WorktreeChange::Unlink {
+        project_id: source.id,
+    }])?;
+    assert_eq!(database.projects()?, [kept]);
+    let waiting = database
+        .pending_cleanups()?
+        .into_iter()
+        .map(|cleanup| (cleanup.generated_name, cleanup.reason))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        waiting,
+        [
+            ("repo_app".to_owned(), CleanupReason::Unlinked),
+            ("repo-feat.cache.".to_owned(), CleanupReason::Unlinked),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_project_stays_linked_while_pv_cannot_be_sure() -> Result<()> {
+    clock::install_fake_for_test();
+    // The Project's folder, the folder deleted with it, and whether a file takes that one's place.
+    for (name, folder, deleted, replaced) in [
+        ("drive not mounted", "drive/acme", "drive", false),
+        (
+            "branch without the folder",
+            "repo/apps/web",
+            "repo/apps/web",
+            false,
+        ),
+        ("folder can't be looked up", "code/acme", "code", true),
+    ] {
+        let fixture = Fixture::new()?;
+        let project = fixture.link(folder, "acme.test")?;
+        let deleted = fixture.root.join(deleted);
+        fs::delete_dir_all(&deleted)?;
+        if replaced {
+            fs::write_sensitive_file(&deleted, "")?;
+        }
+
+        fixture.discover_only(&[]).context(name)?;
+        wait(30 * DAY);
+        fixture.discover_only(&[]).context(name)?;
+        let left = Database::open(&fixture.paths)?.projects()?;
+        assert_eq!(left, [project], "{name}");
     }
     Ok(())
 }
@@ -596,7 +669,7 @@ fn only_a_missing_checkout_counts_not_a_subfolder_its_branch_lacks() -> Result<(
     wait(30 * DAY);
     fixture.discover_only(&[])?;
     fs::delete_dir_all(&checkout)?;
-    fixture.discover_only(&[checkout_missing(&project.id, true)])
+    fixture.discover_only(&[missing(&project.id, true)])
 }
 
 #[test]

@@ -181,7 +181,7 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
 }
 
 #[test]
-fn status_says_when_a_missing_worktree_is_removed() -> anyhow::Result<()> {
+fn status_says_when_a_missing_project_is_removed() -> anyhow::Result<()> {
     let (tempdir, paths, environment) = diagnostic_home()?;
     let mut database = Database::open(&paths)?;
     let source = database
@@ -194,8 +194,8 @@ fn status_says_when_a_missing_worktree_is_removed() -> anyhow::Result<()> {
     let path = tempdir.path().join("worktrees/feat");
     let input = worktree_input(&source, "w1", &path, ProjectMode::Served);
     let worktree = database.link_discovered_project(input)?;
-    database.record_checkout_missing_since(&worktree.id, Some(SystemTime::UNIX_EPOCH.into()))?;
     for project in [&source, &worktree] {
+        database.record_missing_since(&project.id, Some(SystemTime::UNIX_EPOCH.into()))?;
         database.record_project_env_observed_snapshot(
             &project.id,
             ProjectEnvObservedStatus::Failed,

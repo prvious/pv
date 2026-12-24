@@ -149,6 +149,11 @@ then, `pv link` in the same folder brings them back, also after you moved the
 folder. `pv unlink` and `pv status` show what is waiting. To keep it longer, run
 `pv cleanup:delay never`; to delete it now, run `pv cleanup:run`.
 
+If you delete a Project's folder without unlinking it, PV unlinks the Project
+after 7 days, and its data waits another 7 days. `pv status` shows when. PV leaves
+the Project alone if the parent folder is gone too, as on an unplugged drive, or
+if the folder was inside a Git checkout, where another branch may still have it.
+
 ## HTTPS certificate trust
 
 On macOS, PV-managed PHP and Composer trust `.test` certificates after `pv ca:trust`. Setup runs this step for you. PHP uses Apple's `/etc/ssl/cert.pem` for public roots and does not use authorities added only to the keychain.

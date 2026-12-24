@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, config_after, project_after, records,\nenvironment.text_request_count(), environment.byte_request_count(),)"
+expression: "(output, config, after, records, texts, downloads)"
 ---
 (
     RunOutput {
@@ -33,6 +33,7 @@ expression: "(output, config_after, project_after, records,\nenvironment.text_re
             ignored_extensions: [],
         },
         worktree: None,
+        removal_at: None,
         created_at: "",
         updated_at: "",
     },

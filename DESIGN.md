@@ -1493,9 +1493,9 @@ Persisted Project state records serving mode and Project slug additively. Where 
 
 If a Project directory moves and is linked again at the new path, PV v1 treats it as a new Project, unless the old one was unlinked first and its data can still come back, as described in Project Unlinking. A discovered worktree Project instead follows `git worktree move`, as described in Git Worktrees.
 
-If a linked Project path no longer exists, PV marks the Project failed or missing in observed state but keeps desired state. PV does not auto-unlink missing Projects, except a discovered worktree Project: when Git no longer registers its worktree, or when its checkout has been missing for 7 days, as described in Git Worktrees.
+If a linked Project path no longer exists, PV marks the Project failed or missing in observed state but keeps desired state. After 7 days PV unlinks it, as described in Project Unlinking. A discovered worktree Project follows the rules in Git Worktrees instead.
 
-Missing Projects continue to own their Project hostnames until the user unlinks or repairs them. If technically feasible, the Gateway returns a specific missing-Project response for linked hostnames whose Project path is missing.
+Missing Projects continue to own their Project hostnames until they are unlinked or repaired. If technically feasible, the Gateway returns a specific missing-Project response for linked hostnames whose Project path is missing.
 
 If the derived Project hostname is already assigned to another Project, `pv link` fails with a clear collision error. The user can pass an explicit Project hostname with `--hostname <hostname>` to resolve the collision.
 
@@ -1535,6 +1535,12 @@ If a bare selector could resolve both an exact Project slug and a normalized hos
 
 `pv unlink` clears PV's values from the configured env file, as removing the last env mapping does, and restores the `# pv: ` lines. PV doesn't write them back, even if a reconciliation was already running. A missing folder, Project config, or env file leaves nothing to clear. A Project config PV can't read or damaged markers cause a warning, and the unlink still succeeds.
 
+**PV unlinks a Project whose folder has been missing for 7 days**, with the same effect as `pv unlink`: its data waits another 7 days, and `pv link` brings it back until then. A missing source takes its discovered Projects with it. The first 7 days count from when PV first saw the folder missing, and start again if it comes back and goes once more. `pv status` shows when PV will unlink the Project, and the daemon log records it. PV leaves the Project linked when the folder may still exist somewhere:
+
+- PV can't look the folder up, such as after a permission error.
+- Its parent folder is missing too, as on a drive that isn't mounted.
+- It was inside a Git checkout, where another branch may still have it.
+
 ## Git Worktrees
 
 PV discovers the Git worktrees of linked Projects and links each one as its own Project. There is no worktree config key and no PV worktree command. A discovered worktree Project gets its own hostname and its own Resource allocations, and shares the running Managed Resource processes with every other Project.
@@ -1573,7 +1579,7 @@ PV removes an object from the cleanup list only after its deletion succeeds. It 
 
 Slugs and generated names in the cleanup list stay reserved, so no new Project receives a name that is about to be deleted. A previous PV version ignores the list, so after a rollback it can give a listed name to a new Project. While a linked Project owns that name, as a current or retired allocation, PV drops it from the list without deleting the object. PV never deletes Project directories, env files, shared Managed Resource data directories, or Mailpit data, which has no per-Project allocation.
 
-Only a missing entry directory, or a checkout missing for 7 days, counts as removal. A checkout PV can't look up isn't missing. A missing source directory or an unreadable `.git/worktrees/` directory changes nothing for that source. PV skips an entry it can't read or trust: one without a `gitdir` file, as while `git worktree add` runs or after a removal that stopped partway, one whose `gitdir` is half-written, one with an invalid `pv-id`, and every entry sharing a `pv-id`. PV still links, moves, and restores the IDs of the source's other worktrees, but while it skips an entry it removes no discovered Project, starts no 7-day wait, and forgets no `pv unlink` for that source, because the skipped entry may be theirs.
+Only a missing entry directory, or a checkout missing for 7 days, counts as removal. A checkout PV can't look up isn't missing. A missing source directory says nothing about its worktrees, which go only when the source itself is unlinked. An unreadable `.git/worktrees/` directory changes nothing for that source. PV skips an entry it can't read or trust: one without a `gitdir` file, as while `git worktree add` runs or after a removal that stopped partway, one whose `gitdir` is half-written, one with an invalid `pv-id`, and every entry sharing a `pv-id`. PV still links, moves, and restores the IDs of the source's other worktrees, but while it skips an entry it removes no discovered Project, starts no 7-day wait, and forgets no `pv unlink` for that source, because the skipped entry may be theirs.
 
 System reconciliation records the source and its skipped entries or blocked registration directory. It logs new skipped entries as warnings and a newly blocked directory as an error. The read-only health scan requests reconciliation when the findings change or clear. A scan that cannot reach the source keeps its last observation. Git can list a registration with a missing or incomplete `gitdir` for pruning even when the checkout still exists. From the source repository's main checkout, run `git worktree repair '/path/to/checkout'` first with the surviving checkout's current path, even if it never moved. For deliberately deleted checkouts, preview with `git -C '/path/to/source' worktree prune --dry-run --verbose`. Prune only after confirming that every listed checkout was deliberately deleted. Pruning a discovered worktree's registration starts the period after which PV deletes its databases, Redis keys, and buckets.
 

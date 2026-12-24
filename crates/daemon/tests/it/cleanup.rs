@@ -227,7 +227,7 @@ async fn a_missing_worktree_folder_requests_one_reconciliation_per_change() -> R
         scan(clock).await?;
         settled(2).await?;
         let missing = database.require_project(&linked.id)?;
-        assert!(missing.worktree.unwrap().checkout_missing_since.is_some());
+        assert!(missing.removal_at.is_some());
         // `pv status` lists the Project because reconciliation records its env as failed.
         assert_eq!(
             database

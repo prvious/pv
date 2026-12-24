@@ -1,6 +1,6 @@
 //! Git worktree discovery: PV reads a source Project's `.git/worktrees/` directly, without running
 //! `git`, and links each linked worktree as its own Project. DESIGN.md's Git Worktrees has the
-//! rules.
+//! rules. The same pass unlinks the ordinary Projects whose folder is gone.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -13,11 +13,12 @@ use state::WorktreeDiscoveryIssueKind::{
     RegistrationDirectoryUnreadable, RepeatedPvId,
 };
 use state::{
-    Database, DiscoveredWorktree, LinkDiscoveredProjectInput, ProjectRecord, PvPaths, StateError,
+    Database, LinkDiscoveredProjectInput, ProjectRecord, PvPaths, StateError, UnlinkedProject,
     WorktreeDiscoveryIssue, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
 };
 
 use crate::hooks::DaemonHooks;
+use crate::unlink::unlink_project;
 use crate::watcher::{ConfigModifiedTimes, config_modified_times};
 use crate::{DaemonError, Result, structured_log};
 
@@ -42,8 +43,11 @@ pub(crate) enum WorktreeChange {
         project_id: String,
         path: Utf8PathBuf,
     },
-    /// The checkout of a worktree Git still registers went missing, or exists again.
-    CheckoutMissing { project_id: String, missing: bool },
+    /// A linked Project's folder, or the checkout of a worktree Git still registers, went missing or
+    /// no longer counts as missing.
+    Missing { project_id: String, missing: bool },
+    /// The folder of an ordinary Project stayed missing too long.
+    Unlink { project_id: String },
     /// Git no longer registers the worktree, or its checkout stayed missing too long.
     Remove { project_id: String },
     /// Git no longer registers a worktree the user unlinked.
@@ -151,6 +155,23 @@ pub(crate) fn plan_worktree_changes(
     let mut plan = WorktreePlan::default();
 
     for source in projects.iter().filter(|project| project.worktree.is_none()) {
+        let missing = folder_is_gone(&source.path);
+        if missing
+            && source
+                .removal_at
+                .is_some_and(|removal_at| removal_at <= clock::system_time())
+        {
+            plan.changes.push(WorktreeChange::Unlink {
+                project_id: source.id.clone(),
+            });
+            continue;
+        }
+        if missing != source.removal_at.is_some() {
+            plan.changes.push(WorktreeChange::Missing {
+                project_id: source.id.clone(),
+                missing,
+            });
+        }
         let mut scan = match source_worktrees(&source.path) {
             Ok(Some(source_worktrees)) => source_worktrees,
             Ok(None) => continue,
@@ -286,6 +307,17 @@ impl Registrations {
     }
 }
 
+/// Whether the folder of an ordinary Project was deleted or moved. Only a definite "not found"
+/// counts. Without its parent folder it may be on a drive that isn't mounted, and inside a Git
+/// checkout it may only be absent from the current branch.
+fn folder_is_gone(path: &Utf8Path) -> bool {
+    matches!(state::fs::path_entry_exists(path), Ok(false))
+        && path.parent().is_some_and(|parent| {
+            matches!(state::fs::path_is_directory(parent), Ok(true))
+                && matches!(state::fs::git_checkout_root(parent), Ok(None))
+        })
+}
+
 fn plan_source_changes(
     database: &Database,
     source_id: &str,
@@ -310,10 +342,7 @@ fn plan_source_changes(
                 .find(|(_, child)| child.path == worktree.path),
         };
         if let Some((&id, child)) = child {
-            let removal_at = child
-                .worktree
-                .as_ref()
-                .and_then(DiscoveredWorktree::removal_at);
+            let removal_at = child.removal_at;
             // A worktree whose checkout stayed missing too long counts as one Git removed.
             if !worktree.checkout_missing || removal_at.is_none_or(|removal_at| removal_at > now) {
                 registered.insert(id);
@@ -323,7 +352,7 @@ fn plan_source_changes(
             if worktree.checkout_missing != removal_at.is_some()
                 && (complete || !worktree.checkout_missing)
             {
-                worktree_changes.push(WorktreeChange::CheckoutMissing {
+                worktree_changes.push(WorktreeChange::Missing {
                     project_id: child.id.clone(),
                     missing: worktree.checkout_missing,
                 });
@@ -629,12 +658,26 @@ fn apply_change(
             };
             database.move_discovered_project(project_id, path, &config_path)?;
         }
-        WorktreeChange::CheckoutMissing {
+        WorktreeChange::Missing {
             project_id,
             missing,
         } => {
             let since = missing.then(|| clock::system_time().into());
-            database.record_checkout_missing_since(project_id, since)?;
+            database.record_missing_since(project_id, since)?;
+        }
+        WorktreeChange::Unlink { project_id } => {
+            for (UnlinkedProject { project, .. }, env_error) in
+                unlink_project(paths, database, project_id)?
+            {
+                structured_log::missing_project_unlinked(
+                    paths,
+                    &project.slug,
+                    project.path.as_str(),
+                );
+                if let Some(error) = env_error {
+                    structured_log::env_not_cleared(paths, &project.slug, &error.to_string());
+                }
+            }
         }
         WorktreeChange::Remove { project_id } => {
             if let Some(discovered) = database
@@ -717,7 +760,8 @@ fn change_subject(change: &WorktreeChange) -> &str {
         WorktreeChange::Link { worktree, .. } => worktree.entry_dir.as_str(),
         WorktreeChange::RestoreId { entry_dir, .. } => entry_dir.as_str(),
         WorktreeChange::Move { project_id, .. }
-        | WorktreeChange::CheckoutMissing { project_id, .. }
+        | WorktreeChange::Missing { project_id, .. }
+        | WorktreeChange::Unlink { project_id }
         | WorktreeChange::Remove { project_id } => project_id,
         WorktreeChange::ForgetOptOut {
             source_project_id, ..

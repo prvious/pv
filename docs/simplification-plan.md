@@ -268,7 +268,7 @@ Each row becomes a test that runs `pv link` with no terminal, the way an agent d
 - PV already records the moment it noticed a worktree was gone. An item is due when that moment plus the period has passed, worked out each time PV checks. So changing the period also applies to data already waiting.
 - Nothing is deleted while PV is not running. If the machine was asleep past the deadline, deletion happens after it wakes.
 - The data of a project you unlink goes the same way, but always after 7 days: nobody confirms `pv unlink`, and linking the project again within that time takes the data back. `never` stops this deletion too.
-- A worktree whose folder is missing for 7 days counts as removed, even if Git still registers it, unless it is locked with `git worktree lock`. PV never unlinks an ordinary project because its folder is missing.
+- A worktree whose folder is missing for 7 days counts as removed, even if Git still registers it, unless it is locked with `git worktree lock`. An ordinary project whose folder is missing for 7 days is unlinked, and its data then waits the usual 7 days.
 - There is one machine-wide value and no per-project override. An override would be extra machinery for one user; `never` plus `pv cleanup:run` covers "keep this longer".
 
 **What the window does and does not give you.** If the same worktree path is created again within the window, PV treats it as a new project with new, empty databases (Checked). The old data is still there under its old name and can be dumped by hand, but PV does not reattach it. The window is time to rescue data, not an undo.

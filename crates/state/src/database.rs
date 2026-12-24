@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use self::ManagedResourceDesiredState::{Installed, Removed};
-use crate::cleanup::MISSING_CHECKOUT_PERIOD;
+use crate::cleanup::MISSING_PERIOD;
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
 use crate::{
     CleanupDelay, CleanupReason, PendingCleanupRecord, PvPaths, Result, StateError,
@@ -402,20 +402,7 @@ pub struct LinkDiscoveredProjectInput {
 pub struct DiscoveredWorktree {
     pub source_project_id: String,
     pub worktree_id: String,
-    /// When PV first saw the checkout missing, until it exists again.
-    pub checkout_missing_since: Option<OffsetDateTime>,
     first_reconciliation_pending: bool,
-}
-
-impl DiscoveredWorktree {
-    /// When PV treats the worktree as removed if its checkout stays missing.
-    pub fn removal_at(&self) -> Option<OffsetDateTime> {
-        missing_checkout_removal_at(self.checkout_missing_since)
-    }
-}
-
-fn missing_checkout_removal_at(missing_since: Option<OffsetDateTime>) -> Option<OffsetDateTime> {
-    missing_since?.checked_add(MISSING_CHECKOUT_PERIOD)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -500,6 +487,8 @@ pub struct ProjectRecord {
     pub config_path: Utf8PathBuf,
     pub php_runtime: ProjectPhpRuntimeRecord,
     pub worktree: Option<DiscoveredWorktree>,
+    /// When PV removes the Project unless its missing folder comes back.
+    pub removal_at: Option<OffsetDateTime>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -682,8 +671,9 @@ pub struct ProjectEnvIssue {
     pub slug: String,
     pub primary_hostname: Option<String>,
     pub path: Utf8PathBuf,
-    /// When PV treats a worktree whose checkout is missing as removed.
-    pub worktree_removal_at: Option<OffsetDateTime>,
+    pub is_worktree: bool,
+    /// When PV removes the Project unless its missing folder comes back.
+    pub removal_at: Option<OffsetDateTime>,
     pub observed: Option<ProjectEnvObservedStateRecord>,
 }
 
@@ -760,7 +750,7 @@ macro_rules! select_projects {
                 projects.desired_php_requested_extensions_json, projects.desired_php_loaded_extensions_json,
                 projects.desired_php_ignored_extensions_json,
                 projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL,
-                projects.checkout_missing_since
+                projects.missing_since
              FROM projects ",
             $clause
         )
@@ -1337,15 +1327,14 @@ impl Database {
         require_project_match(project_id, moved != 0)
     }
 
-    /// Records when a discovered worktree's checkout went missing, or `None` once it exists again.
-    pub fn record_checkout_missing_since(
+    /// Records when a Project's folder went missing, or `None` once that no longer holds.
+    pub fn record_missing_since(
         &mut self,
         project_id: &str,
         since: Option<OffsetDateTime>,
     ) -> Result<()> {
         let recorded = self.connection.execute(
-            "UPDATE projects SET checkout_missing_since = ?1
-            WHERE id = ?2 AND source_project_id IS NOT NULL",
+            "UPDATE projects SET missing_since = ?1 WHERE id = ?2",
             params![since.map(format_timestamp).transpose()?, project_id],
         )?;
         require_project_match(project_id, recorded != 0)
@@ -2382,7 +2371,7 @@ impl Database {
         let mut statement = self.connection.prepare(
             "SELECT env.subject_id, env.status, env.message, env.observed_at,
                     projects.serves_http, projects.project_slug, projects.primary_hostname,
-                    projects.path, projects.checkout_missing_since
+                    projects.path, projects.missing_since, projects.source_project_id IS NOT NULL
              FROM projects LEFT JOIN observed_states AS env
                 ON env.subject_kind = ?1 AND env.subject_id = projects.id
              WHERE env.status IS NULL OR env.status != ?2
@@ -2403,7 +2392,8 @@ impl Database {
                 slug: row.get(5)?,
                 primary_hostname: public_project_hostname(row.get(6)?),
                 path: Utf8PathBuf::from(row.get::<_, String>(7)?),
-                worktree_removal_at: missing_checkout_removal_at(missing_since_from_row(row, 8)?),
+                removal_at: removal_at_from_row(row, 8)?,
+                is_worktree: row.get(9)?,
                 observed,
             });
         }
@@ -4220,20 +4210,21 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord> {
                 source_project_id,
                 worktree_id: row.get(15)?,
                 first_reconciliation_pending: row.get(16)?,
-                checkout_missing_since: missing_since_from_row(row, 17)?,
             }),
             None => None,
         },
+        removal_at: removal_at_from_row(row, 17)?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
     })
 }
 
-fn missing_since_from_row(row: &Row<'_>, column: usize) -> Result<Option<OffsetDateTime>> {
+fn removal_at_from_row(row: &Row<'_>, missing_since: usize) -> Result<Option<OffsetDateTime>> {
     Ok(row
-        .get::<_, Option<String>>(column)?
+        .get::<_, Option<String>>(missing_since)?
         .map(|since| parse_timestamp(&since))
-        .transpose()?)
+        .transpose()?
+        .and_then(|since| since.checked_add(MISSING_PERIOD)))
 }
 
 fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result<()> {

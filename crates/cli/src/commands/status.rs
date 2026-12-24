@@ -706,13 +706,19 @@ fn project_statuses(database: &Database) -> state::Result<Vec<ProjectStatus>> {
                 None,
             ),
         };
-        let message = match project.worktree_removal_at {
+        let message = match project.removal_at {
             // The daemon may not have noticed yet that the folder is back.
             Some(removal_at) if !state::fs::path_entry_exists(&project.path).unwrap_or(true) => {
-                Some(format!(
-                    "folder is missing; PV treats the worktree as removed after {} unless the folder comes back. If its drive isn't always mounted, run `git worktree lock` to keep it",
-                    format_timestamp(removal_at)?
-                ))
+                let removal_at = format_timestamp(removal_at)?;
+                Some(if project.is_worktree {
+                    format!(
+                        "folder is missing; PV treats the worktree as removed after {removal_at} unless the folder comes back. If its drive isn't always mounted, run `git worktree lock` to keep it"
+                    )
+                } else {
+                    format!(
+                        "folder is missing; PV unlinks the Project after {removal_at} unless the folder comes back"
+                    )
+                })
             }
             _ => message,
         };
