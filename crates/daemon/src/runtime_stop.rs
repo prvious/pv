@@ -9,6 +9,7 @@ use platform::{BootSessionId, current_boot_session_id};
 use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 
+use crate::managed_resources::remove_mysql_run_files;
 use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
 use crate::{DaemonError, Result, monitor, supervisor};
 
@@ -168,13 +169,14 @@ pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<()> {
     }
     require_directory(paths.run())?;
     let _jobs_lock = state::JobsLock::acquire(paths)?;
-    let records = runtime_records(paths)?;
+    let mut records = runtime_records(paths)?;
     let mut failures = Vec::new();
     let mut stopped_subjects = BTreeSet::new();
     // A published monitor record is enough even when the runtime metadata was never written.
     for subject in monitor::recorded_monitor_subjects(paths)? {
         match supervisor::stop_monitored_for_shutdown(paths, &subject).await {
             Ok(true) => {
+                records.insert(paths.run().join(format!("{subject}.json")));
                 stopped_subjects.insert(subject);
             }
             Ok(false) => {}
@@ -272,6 +274,9 @@ fn remove_record_without_monitor(
     }
     if !stop_proven {
         supervisor::require_no_unmonitored_runtime(paths, metadata_path, subject)?;
+    }
+    if let Some(track) = subject.strip_prefix("resources/mysql/") {
+        remove_mysql_run_files(paths, track)?;
     }
     fs::remove_file_if_exists(metadata_path)?;
     Ok(reservation.finish_check()?)

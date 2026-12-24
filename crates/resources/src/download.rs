@@ -194,7 +194,8 @@ impl ArtifactDownloader {
         workers.into_iter().flatten().collect()
     }
 
-    fn remove_stale_downloads(&self) {
+    /// Skips what it cannot delete, so that expiry never holds up a download.
+    pub fn remove_stale_downloads(&self) {
         if !matches!(state::fs::path_is_directory(&self.downloads_dir), Ok(true)) {
             return;
         }

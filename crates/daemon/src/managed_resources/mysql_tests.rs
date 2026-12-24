@@ -112,6 +112,8 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     mysql_settings(tempdir.path(), port).bind(|| assert_debug_snapshot!(observed));
     runtimes.cleanup().await?;
     assert!(!state::fs::path_entry_exists(&metadata)?);
+    let init_file = paths.run().join("resources/mysql-8.0.init.sql");
+    assert!(!state::fs::path_entry_exists(&init_file)?);
     Ok(())
 }
 

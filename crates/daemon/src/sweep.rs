@@ -12,7 +12,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectConfigFile;
 use platform::clock;
 use regex_lite::Regex;
-use resources::{PHP_OVERLAY_INI, Sha256Digest};
+use resources::{ArtifactDownloader, PHP_OVERLAY_INI, Sha256Digest};
 use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
 
 use crate::gateway::runtime_worker_tracks;
@@ -189,17 +189,19 @@ fn remove_retired_runtime_logs(paths: &PvPaths) -> Result<()> {
 /// Looks only where PV alone writes. Data directories, editable settings and Caddy's certificate
 /// storage are left out.
 fn remove_interrupted_work(paths: &PvPaths) -> Result<()> {
-    for tree in [
-        paths.bin(),
-        paths.run(),
-        paths.config(),
-        &paths.certificates().join("projects"),
-    ] {
+    for tree in [paths.bin(), paths.run(), paths.config()] {
         remove_interrupted_work_in(tree, true)?;
+    }
+    for directory in directories(paths.certificates())? {
+        if directory.file_name() == Some("projects") {
+            remove_interrupted_work_in(&directory, true)?;
+        }
     }
     for directory in [paths.root(), paths.certificates(), paths.downloads()] {
         remove_interrupted_work_in(directory, false)?;
     }
+    // An interrupted install leaves its archive cached until the next download.
+    ArtifactDownloader::new(paths.downloads()).remove_stale_downloads();
     for resource in directories(paths.resources())? {
         for track in directories(&resource)? {
             remove_interrupted_work_in(&track, false)?;
@@ -214,10 +216,16 @@ fn remove_interrupted_work_in(directory: &Utf8Path, descend: bool) -> Result<()>
         return Ok(());
     }
     for path in fs::read_dir_paths(directory)? {
-        if path
-            .file_name()
-            .is_some_and(|name| INTERRUPTED_WORK.is_match(name))
+        if let Some(name) = path.file_name()
+            && INTERRUPTED_WORK.is_match(name)
         {
+            // Until the configuration it backs up is replaced, a backup is the only copy of what
+            // PV last applied. It also keeps the age of the original.
+            if let Some((replaced, _)) = name.rsplit_once(".previous.")
+                && !fs::path_entry_exists(&directory.join(replaced))?
+            {
+                continue;
+            }
             remove_if_expired(&path)?;
         } else if descend {
             remove_interrupted_work_in(&path, descend)?;
@@ -226,8 +234,12 @@ fn remove_interrupted_work_in(directory: &Utf8Path, descend: bool) -> Result<()>
     Ok(())
 }
 
+/// Lists nothing when `parent` is itself a symlink.
 fn directories(parent: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut directories = Vec::new();
+    if pv_fs::optional(pv_fs::symlink_metadata(parent))?.is_some_and(|entry| entry.is_symlink()) {
+        return Ok(directories);
+    }
     for path in fs::read_dir_paths(parent)? {
         if fs::path_is_directory(&path)? {
             directories.push(path);

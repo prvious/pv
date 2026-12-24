@@ -33,6 +33,7 @@ async fn daemon_start_removes_expired_leftovers_of_interrupted_work() -> Result<
         "certificates/ca.pem.a1B2c3.tmp",
         "certificates/projects/project/tls.key.a1B2c3.tmp",
         "config/gateway/Caddyfile.candidate.123.4.tmp",
+        "downloads/0000000000000000000000000000000000000000000000000000000000000000-redis.tar.gz",
         "downloads/pv-app-1.2.3-123-0.tmp",
         "downloads/pv-helper-1.2.3-beta.1-123-0.tmp",
         "env.zsh.a1B2c3.tmp",
@@ -41,6 +42,9 @@ async fn daemon_start_removes_expired_leftovers_of_interrupted_work() -> Result<
     let leftover_link = root.join("resources/redis/8.2/.tmpa1B2c3.tmp");
     let kept = [
         "config/gateway/Caddyfile.old.tmp",
+        // The fragments were replaced before the crash, but this configuration was not.
+        "config/gateway/Caddyfile.previous.123.4.tmp",
+        "config/gateway/projects/app.Caddyfile",
         // PV points the user to this one after a failed rollback.
         "downloads/pv-helper-rollback-123-0.tmp",
         "resources/postgres/18/etc/postgresql.conf.a1B2c3.tmp",
