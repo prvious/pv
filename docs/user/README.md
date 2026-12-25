@@ -348,7 +348,7 @@ mailpit:
     MAIL_PASSWORD: "${smtp_password}"
 ```
 
-`${smtp_username}` is the Project's slug, and Mailpit tags each message with it. Every worktree has its own slug, so it gets its own tag. The password is a dummy value because Mailpit accepts any.
+`${smtp_username}` is the Project's slug, and Mailpit tags each message with it. Every worktree has its own slug, so it gets its own tag. The password is a dummy value because Mailpit accepts any. `pv init` writes these mappings when it configures Mailpit.
 
 Projects that don't send a username keep working without changes. Their mail arrives untagged. If an app already sends its own SMTP username, Mailpit accepts it and uses it as the tag.
 

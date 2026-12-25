@@ -1273,7 +1273,7 @@ For Redis prefixes, allocation names are normalized the same way as RustFS bucke
 
 Mailpit does not support Resource allocations in v1. It is a shared capture service that may expose resource-level env values such as SMTP host, SMTP port, and dashboard URL.
 
-Mailpit tags each message with the SMTP username that sent it. A Project that maps `${smtp_username}` therefore gets its mail tagged with its slug, and each worktree gets its own tag because it has its own slug. Authentication is optional: a Project that sends no SMTP credentials needs no config change, and its mail arrives untagged in the same inbox.
+Mailpit tags each message with the SMTP username that sent it. A Project that maps `${smtp_username}` therefore gets its mail tagged with its slug, and each worktree gets its own tag because it has its own slug. Authentication is optional: a Project that sends no SMTP credentials needs no config change, and its mail arrives untagged in the same inbox. `pv init` maps both credentials when it configures Mailpit.
 
 RustFS uses one randomly generated PV-managed root/access credential per Managed Resource instance/track so PV can manage and access the local RustFS instance. RustFS Resource allocations create per-Project buckets and render the shared instance access credentials plus bucket name. PV v1 does not create dedicated per-allocation RustFS access keys.
 
