@@ -3,8 +3,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 
-use camino::Utf8PathBuf;
-use procfs::process::{Process, Stat, all_processes};
+use camino::{Utf8Path, Utf8PathBuf};
+use procfs::process::{FDTarget, Process, Stat, all_processes};
 use procfs::{ProcError, ProcResult};
 use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, getuid, pidfd_open, waitid};
 
@@ -179,6 +179,27 @@ pub fn process_group_has_live_members(process_group: u32) -> Result<bool> {
         group_has_live_members(process_group).map_err(inspection_error)?
             || group_has_live_members(process_group).map_err(inspection_error)?,
     )
+}
+
+/// This account's processes that have `path` open. It can miss one that is starting or exiting.
+pub fn processes_with_open_file(path: &Utf8Path) -> Result<Vec<u32>> {
+    // procfs reports resolved paths.
+    let path = state::fs::canonicalize(path).map_err(inspection_error)?;
+    let mut pids = Vec::new();
+    for process in all_processes().map_err(inspection_error)? {
+        // Another account's files can't be read, and a process can exit meanwhile.
+        if let Ok(process) = process
+            && let Ok(mut files) = process.fd()
+            && files.any(|file| {
+                file.is_ok_and(|file| {
+                    matches!(file.target, FDTarget::Path(target) if target == path.as_std_path())
+                })
+            })
+        {
+            pids.push(process.pid().unsigned_abs());
+        }
+    }
+    Ok(pids)
 }
 
 fn group_has_live_members(process_group: i32) -> ProcResult<bool> {

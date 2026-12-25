@@ -239,6 +239,11 @@ pub enum DaemonError {
     #[error("cleanup of process {pid} is unproven: {reason}")]
     RuntimeCleanupUnproven { pid: u32, reason: String },
 
+    #[error(
+        "Postgres ended, but PV could not stop its processes {pids:?}, which may still use its data. PV checks them again on the next try"
+    )]
+    PostgresLeftovers { pids: Vec<u32> },
+
     #[error("monitor socket path {path} is longer than the {limit}-byte Unix socket limit")]
     MonitorSocketPathTooLong {
         path: camino::Utf8PathBuf,
@@ -286,14 +291,10 @@ pub enum DaemonError {
         source: JsonError,
     },
 
-    #[error(
-        "cannot prove Postgres stopped using {path}; stop the existing Postgres server or restart your computer, then run `pv setup`"
-    )]
+    #[error("another Postgres server may be using {path}. Stop it so PV can continue")]
     UnprovenPostgresLock { path: camino::Utf8PathBuf },
 
-    #[error(
-        "cannot confirm Postgres stopped using {path}. Stop the Postgres server or restart your computer, then retry this command"
-    )]
+    #[error("a Postgres server may still be using {path}. Stop it, then retry this command")]
     PostgresDataMayBeInUse { path: camino::Utf8PathBuf },
 
     #[error(

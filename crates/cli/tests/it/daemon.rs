@@ -359,7 +359,7 @@ fn daemon_disable_keeps_a_live_runtime_record_without_a_monitor_record() -> anyh
 }
 
 #[test]
-fn daemon_disable_keeps_unproven_postgres_records_until_reboot_and_spares_a_reused_pid()
+fn daemon_disable_removes_records_from_an_earlier_boot_and_spares_a_reused_pid()
 -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     let mut spec = gateway_spec(&paths);
@@ -367,13 +367,8 @@ fn daemon_disable_keeps_unproven_postgres_records_until_reboot_and_spares_a_reus
     spec.track = "18".to_owned();
     spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
     let runtime = RuntimeFixture::start(&paths, spec)?;
-    // Killed, Postgres exits by signal, which proves nothing about its backends.
     runtime.cleanup()?;
     let metadata_path = paths.resource_runtime_metadata("postgres", "18");
-    let metadata = state::fs::read_to_string(&metadata_path)?;
-    let output = run_pv(&["daemon:disable"], &environment)?;
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert_eq!(state::fs::read_to_string(&metadata_path)?, metadata);
     let subject = "resources/postgres/18";
     let record_path = paths.monitor_dir(subject).join("monitor.json");
     let mut record: serde_json::Value =

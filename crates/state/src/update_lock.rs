@@ -114,6 +114,25 @@ impl MonitorReservation {
     }
 }
 
+/// Locks `path` for the program this process is about to exec. That program and every process it
+/// starts inherit the open file, so the lock stays held until the last of them exits, however it
+/// ends.
+pub fn lock_through_exec(path: &Utf8Path) -> Result<OwnedFd> {
+    let file = acquire_exclusive(path)?;
+    rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty())
+        .map_err(|error| StateError::filesystem(path.to_owned(), error.into()))?;
+    Ok(file)
+}
+
+/// Whether any process still holds the lock at `path`. A missing file is locked by none.
+pub fn lock_is_held(path: &Utf8Path) -> Result<bool> {
+    match require_lock_not_held(path) {
+        Ok(()) => Ok(false),
+        Err(StateError::CoordinationLockHeld { .. }) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 impl RuntimeLifecycleLock {
     pub fn acquire_shared(paths: &PvPaths) -> Result<Self> {
         Self::acquire(paths, NonBlockingLockShared)

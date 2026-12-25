@@ -1,0 +1,5 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: failed.unwrap_err().to_string()
+---
+PostgreSQL failed to start: daemon protocol error: runtime `postgres-16` exited before readiness was verified. Check <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf and see the track log at <tempdir>/home/.pv/logs/resources/postgres/16.log
