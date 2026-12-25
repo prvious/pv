@@ -328,10 +328,7 @@ fn ensure_low_ports(paths: &PvPaths, context: &mut CommandContext<'_>) -> Execut
     );
     // PV's own registered daemon may hold the ports. A conflict then shows on the Gateway and in
     // `pv doctor` instead.
-    if !matches!(
-        registration,
-        platform::DaemonRegistrationFileState::Current { .. }
-    ) {
+    if !registration.may_hold_low_ports() {
         let inspection = environment.inspect_low_ports()?;
         if inspection.ports.iter().any(|port| !port.available) {
             output.failure("Ports 80 and 443 are not free")?;
