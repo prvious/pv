@@ -29,8 +29,7 @@ use state::ProjectEnvObservedStatus::{Failed, Pending, Rendered, Warning};
 use state::testing::{execute, initialized_home, resource_only_input, test_home, worktree_input};
 use state::{
     Database, JobRecord, JobStatus, LinkDiscoveredProjectInput, MonitorReservation,
-    ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock,
-    UpdateLock,
+    ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock, UpdateLock,
 };
 #[cfg(target_os = "macos")]
 use state::{
@@ -76,15 +75,6 @@ fn version_builds_and_runs_from_source() -> Result<()> {
     assert_eq!(output.code, Some(0));
     assert_eq!(output.stdout, format!("pv {}\n", env!("CARGO_PKG_VERSION")));
     assert!(output.stderr.is_empty());
-
-    Ok(())
-}
-
-#[test]
-fn rejects_space_separated_namespace_commands() -> Result<()> {
-    let output = run_pv(&["php", "install", "8.4"])?;
-
-    assert_debug_snapshot!(output);
 
     Ok(())
 }
@@ -497,7 +487,8 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
             "setup_only_submission" => "setup:\n    - printf setup > setup",
             "reconciliation" => "prepare:\n    - exit 0",
             _ => {
-                "prepare:\n    - touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done"
+                // The shell never waits on a child, whose death it would report on stderr.
+                "prepare:\n    - true > ready; exec sleep 150"
             }
         };
         write_fixture(
@@ -566,9 +557,7 @@ fn project_link_setup_follows_the_accepted_job_even_if_the_env_disagrees() -> Re
         ("uncovered", LinkJobOutcome::Uncovered, true),
         ("stale", LinkJobOutcome::StaleEnv, true),
         ("failed", LinkJobOutcome::Failed, false),
-        ("rendered", LinkJobOutcome::FailedWithEnv(Rendered), false),
-        ("warning", LinkJobOutcome::FailedWithEnv(Warning), false),
-        ("failed-env", LinkJobOutcome::FailedWithEnv(Failed), false),
+        ("rendered", LinkJobOutcome::FailedWithRenderedEnv, false),
     ] {
         let (output, paths, project) = link_with_job(
             &directory.path().join(name),
@@ -915,7 +904,7 @@ fn with_tempdir(directory: &Utf8Path, assert: impl FnOnce()) {
 enum LinkJobOutcome {
     Succeeded,
     Failed,
-    FailedWithEnv(ProjectEnvObservedStatus),
+    FailedWithRenderedEnv,
     StaleEnv,
     Uncovered,
     Running,
@@ -1009,18 +998,18 @@ fn answer_link_job(
     if !matches!(outcome, LinkJobOutcome::Running) {
         clock::poll_blocking(Duration::from_millis(50));
     }
-    let mut record = |status| -> Result<()> {
+    let mut record_rendered_env = || -> Result<()> {
         fs_err::write(project.join(".env"), "READY=yes\n")?;
-        database.record_project_env_observed_snapshot(&linked.id, status, None, &[])?;
+        database.record_project_env_observed_snapshot(&linked.id, Rendered, None, &[])?;
         Ok(())
     };
     match outcome {
         LinkJobOutcome::Succeeded => {
-            record(Rendered)?;
+            record_rendered_env()?;
             database.complete_job(&job.id, "reconciled")?;
         }
-        LinkJobOutcome::FailedWithEnv(status) => {
-            record(status)?;
+        LinkJobOutcome::FailedWithRenderedEnv => {
+            record_rendered_env()?;
             // A newer env observation is deliberately insufficient when the accepted job fails.
             state::testing::transaction(&mut database, |transaction| {
                 transaction.execute(

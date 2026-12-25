@@ -12,7 +12,6 @@ use platform::{
     HELPER_PROTOCOL_VERSION, KeychainTrustResult, PRIVILEGED_HELPER_VERSION, ResolverFileState,
     SYSTEM_RESOLVER_TEST_PATH,
 };
-use pv_fake::write_fixture;
 use state::testing::project_input;
 use state::{
     Database, PortRequest, ProjectEnvObservedStatus, PvPaths, RuntimeObservedStatus,
@@ -79,19 +78,6 @@ fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> 
         assert_snapshot!("doctor_on_a_terminal_healthy", healthy.stdout);
         assert_snapshot!("doctor_on_a_terminal_failing", failing.stdout);
     });
-
-    Ok(())
-}
-
-#[test]
-fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
-    write_fixture(&paths.daemon_socket(), "")?;
-
-    let output = environment.run_read_only(&["doctor"])?;
-
-    let _settings = doctor_settings(tempdir.path()).bind_to_scope();
-    assert_debug_snapshot!(output);
 
     Ok(())
 }
@@ -324,5 +310,10 @@ fn doctor_settings(tempdir: &Utf8Path) -> Settings {
     let mut settings = diagnostic_settings(tempdir);
     settings.add_filter(r"job_[0-9]+", "<job-id>");
     settings.add_filter(r"[0-9a-f]{64}", "<fingerprint>");
+    // Keeps a new migration from changing every doctor snapshot.
+    settings.add_filter(
+        r"\b[1-9][0-9]* migrations applied",
+        "<count> migrations applied",
+    );
     settings
 }

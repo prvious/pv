@@ -210,11 +210,14 @@ jobs:
             release/artifacts/recipes/php/darwin/nm
 
   linux:
-    name: Linux (${{ matrix.runner }})
+    name: Linux${{ matrix.suite == 'daemon' && ' daemon' || '' }} (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
         runner: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-22.04","ubuntu-26.04"]' || '["ubuntu-22.04","ubuntu-24.04","ubuntu-26.04","ubuntu-24.04-arm"]') }}
+        # Daemon tests take about two thirds of the test time. The other runner also runs the
+        # serial system tests. Keep one build per runner on main, where the cache is saved.
+        suite: ${{ fromJSON(github.event_name == 'pull_request' && '["daemon","rest"]' || '["all"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
 
@@ -242,6 +245,8 @@ jobs:
 
       - name: Run Linux workspace tests
         id: tests
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           cat > "$RUNNER_TEMP/nextest-user.toml" <<'EOF'
           [experimental]
@@ -250,10 +255,18 @@ jobs:
           [record]
           enabled = true
           EOF
-          # PV syncs every file it writes. In memory the syncs return at once.
+          # PV syncs every file it writes. In memory the syncs return at once, so the tests mostly
+          # wait for processes and file events, and twice as many tests as cores finish sooner.
           TMPDIR=$(mktemp -d /dev/shm/pv-test.XXXXXX)
           export TMPDIR
-          cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked
+          # Filter after building the workspace. Both suites need the daemon's fixture binaries.
+          case "$SUITE" in
+            daemon) filter='package(=daemon)' ;;
+            rest)   filter='not package(=daemon)' ;;
+            all)    filter='all()' ;;
+          esac
+          cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" \
+            --workspace --all-features --locked --test-threads "$(($(nproc) * 2))" -E "$filter"
 
       - name: Export test recording
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
@@ -263,10 +276,11 @@ jobs:
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
-          name: nextest-run-${{ matrix.runner }}
+          name: nextest-run-${{ matrix.runner }}${{ matrix.suite == 'daemon' && '-daemon' || '' }}
           path: ${{ runner.temp }}/nextest-run.zip
 
       - name: Prepare native Linux system tests
+        if: matrix.suite != 'daemon'
         shell: bash
         run: |
           set -euo pipefail
@@ -288,6 +302,7 @@ jobs:
       # The system tests share systemd and the helper, so they run one at a time.
       - name: Run native Linux system tests
         id: linux_system_tests
+        if: matrix.suite != 'daemon'
         env:
           PV_LINUX_SYSTEM_TESTS: "1"
           PV_LINUX_SYSTEM_PV: ${{ github.workspace }}/target/debug/pv

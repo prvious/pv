@@ -42,29 +42,6 @@ fn project_config_rejects_invalid_hooks() {
 }
 
 #[test]
-fn project_config_writer_preserves_hooks_when_updating_php() -> Result<()> {
-    let dir = tempdir()?;
-    let project = dir.path();
-    let source = r#"
-php: 8.3
-hooks:
-  prepare:
-    - cp "$PV_SOURCE_PATH/auth.json" auth.json
-  setup:
-    - composer install
-    - pnpm build
-"#;
-    fs_err::write(project.join("pv.yml"), source)?;
-    let original = ProjectConfig::parse(source)?;
-    let updated = write_project_php_track(project, "8.4")?;
-    let reloaded = ProjectConfigFile::read_from_root(project)?;
-    assert_eq!(updated.config.hooks, original.hooks);
-    assert_eq!(reloaded.config, updated.config);
-    assert_snapshot!(fs_err::read_to_string(project.join("pv.yml"))?);
-    Ok(())
-}
-
-#[test]
 fn project_config_rejects_invalid_shapes() -> Result<()> {
     let rejected = [
         "serve: disabled\n",

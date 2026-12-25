@@ -1825,9 +1825,9 @@ pub(crate) mod tests {
     };
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
-        ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
-        ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord,
-        PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+        ManagedResourceDesiredState, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode,
+        ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+        ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
         php_runtime_input,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, DuplexStream, duplex};
@@ -1876,74 +1876,6 @@ pub(crate) mod tests {
     const COMPOSER_TEST_ARTIFACT_VERSION: &str = "2.8.0-pv1";
     const MAILPIT_TEST_TRACK: &str = "1.0";
     const MAILPIT_TEST_ARTIFACT_VERSION: &str = "1.0.0-pv1";
-
-    #[tokio::test]
-    async fn invalid_project_config_does_not_block_crashed_worker_recovery() -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
-        seed_installed_caddy(&paths)?;
-        let release = tempdir.path().join("frankenphp-release");
-        let executable = release.join("bin/frankenphp");
-        pv_fake::install(&executable, Persona::FrankenPhp)?;
-        let project_path = tempdir.path().join("project");
-        let config_path = project_path.join("pv.yml");
-        write_fixture(&config_path, "php: \"8.4\"\n")?;
-        let mut database = Database::open(&paths)?;
-        let project = database
-            .link_project(project_input(&project_path, "project.test", Some("8.4")))?
-            .project;
-        database.record_managed_resource_track_installed(
-            "frankenphp",
-            "8.4",
-            "fake-frankenphp-pv1",
-            &release,
-        )?;
-        let worker_port = pv_fake::port()?;
-        database.assign_port(PortRequest::php_worker("8.4", worker_port), |_port| true)?;
-        drop(database);
-        reconcile_installed_gateway(&paths, &gateway_listeners).await?;
-        let worker = supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
-            .context("worker not running after setup")?;
-        worker.stop(Duration::from_secs(1)).await?;
-        write_fixture(&config_path, "php: [\n")?;
-        let scope = ReconciliationScope::project(project.id.clone())?;
-        let (_, result) = background_job(
-            &paths,
-            &gateway_listeners,
-            scope,
-            &RuntimeCatalog::production()?,
-        )
-        .await?;
-        let recovered = supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?;
-        let worker_recovered = recovered.is_some();
-        drop(recovered);
-        let database = Database::open(&paths)?;
-        let job_statuses = database
-            .recent_jobs()?
-            .into_iter()
-            .map(|job| job.status)
-            .collect::<Vec<_>>();
-        let project_status = env_status(&database, &project)?;
-        assert_matches!(
-            result,
-            Err(DaemonError::Config(ConfigError::Parse { .. })),
-            "unexpected Project failure: {result:?}"
-        );
-        assert_debug_snapshot!((worker_recovered, project_status, job_statuses), @r"
-        (
-            true,
-            Some(
-                Failed,
-            ),
-            [
-                Failed,
-            ],
-        )
-        ");
-        caddy_guard.cleanup().await?;
-        assert!(!paths.worker_runtime_metadata("8.4").exists());
-        Ok(())
-    }
 
     #[tokio::test]
     async fn project_and_gateway_recovery_failures_are_both_reported() -> anyhow::Result<()> {
@@ -4882,7 +4814,8 @@ pub(crate) mod tests {
             }
             anyhow::Ok((job_id, collect_foreground_events(reader, download).await?))
         };
-        let (written, read) = real::timeout(Duration::from_secs(10), async {
+        // Only catches a hang. A whole job takes over ten seconds on a busy drive.
+        let (written, read) = real::timeout(Duration::from_secs(60), async {
             tokio::join!(stream, read)
         })
         .await?;

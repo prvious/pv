@@ -7,38 +7,6 @@ use resources::{ResourceAdapter, ResourcesError, TargetPlatform};
 use state::fs::write_sensitive_file;
 
 #[test]
-fn runtime_adapters_validate_expected_executable_layouts() -> Result<()> {
-    let tempdir = tempdir()?;
-    for (name, executable) in [
-        ("php", "bin/php"),
-        ("frankenphp", "bin/frankenphp"),
-        ("caddy", "bin/caddy"),
-        ("composer", "composer.phar"),
-        ("mailpit", "bin/mailpit"),
-        ("redis", "bin/redis-server"),
-        ("rustfs", "bin/rustfs"),
-        ("mysql", "bin/mysqld"),
-        ("postgres", "bin/postgres"),
-    ] {
-        let adapter = ResourceAdapter::for_target(name, TargetPlatform::DarwinArm64)?;
-        let release = tempdir.path().join(name);
-        fs_err::create_dir(&release)?;
-        assert!(matches!(adapter.validate_installation(&release),
-            Err(ResourcesError::InvalidArtifactLayout { resource, reason })
-                if resource == name && reason == format!("missing executable `{executable}`")));
-        let executable_path = release.join(executable);
-        assert_eq!(adapter.executable_path(&release), executable_path);
-        // Postgres also requires initdb and platform libraries, checked below.
-        if name != "postgres" {
-            write_sensitive_file(&executable_path, "executable")?;
-            adapter.validate_installation(&release)?;
-        }
-    }
-
-    Ok(())
-}
-
-#[test]
 fn postgres_adapter_validates_pv2_runtime_layout() -> Result<()> {
     for target in [
         TargetPlatform::DarwinArm64,

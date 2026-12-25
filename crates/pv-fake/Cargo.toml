@@ -32,6 +32,3 @@ state = { path = "../state", features = ["test-support"] }
 time = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
-
-[dev-dependencies]
-command-fds = { workspace = true }

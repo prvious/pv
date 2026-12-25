@@ -3411,7 +3411,6 @@ dependencies = [
  "bytes",
  "camino",
  "camino-tempfile",
- "command-fds",
  "futures-util",
  "http-body-util",
  "hyper 1.10.1",

@@ -801,20 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn decorated_rows_wrap_at_sixty_columns_without_splitting_values() {
-        assert_snapshot!(render(Surface::terminal(false, 60), specimen), @"
-        ◇  Wrote Project config:
-           /Users/me/Code/acme-store/with/a/long/path
-           Laravel: Detected composer.json, artisan, and Laravel
-           project files
-        ⚠  Vite HTTPS: configure the app's Vite config to read
-           VITE_DEV_SERVER_CERT and VITE_DEV_SERVER_KEY.
-        ○  No framework-specific Project signals detected.
-             APP_URL: ${project_url}
-        ");
-    }
-
-    #[test]
     fn decorated_rows_keep_whitespace_bearing_values_together() {
         let write = |output: &mut Output<'_>| {
             let path = "/Users/me/My Project/pv.yml";

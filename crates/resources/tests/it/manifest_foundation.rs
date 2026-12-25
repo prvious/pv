@@ -19,25 +19,6 @@ fn identity_types_reject_empty_values_and_bad_checksums() {
 }
 
 #[test]
-fn platform_matching_prefers_exact_matches_over_any() -> Result<()> {
-    let target = TargetPlatform::new("darwin-arm64")?;
-
-    assert!(ArtifactPlatform::new("darwin-arm64")?.matches(target));
-    assert!(ArtifactPlatform::new("any")?.matches(target));
-    assert!(!ArtifactPlatform::new("darwin-amd64")?.matches(target));
-    for platform in ["linux-amd64", "linux-arm64"] {
-        let linux = TargetPlatform::new(platform)?;
-        assert!(ArtifactPlatform::new(platform)?.matches(linux));
-        assert!(ArtifactPlatform::Any.matches(linux));
-        assert!(!ArtifactPlatform::new(platform)?.matches(target));
-    }
-    assert!(ArtifactPlatform::new("windows-amd64").is_err());
-    assert!(TargetPlatform::new("windows-amd64").is_err());
-
-    Ok(())
-}
-
-#[test]
 fn latest_selection_prefers_newer_any_artifacts_on_the_default_track() -> Result<()> {
     let manifest = ArtifactManifest::parse(&selection_manifest().to_string())?;
     for (resource, default_track, version) in

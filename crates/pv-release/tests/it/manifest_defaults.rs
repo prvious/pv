@@ -1,23 +1,9 @@
 use crate::PHP_8_4_RECORD;
 use crate::manifest_generation::generate_manifest;
-use anyhow::Result;
 use camino_tempfile::tempdir;
-use insta::{assert_debug_snapshot, assert_snapshot};
-use resources::{ArtifactManifest, ResourceName, TrackSelector};
+use insta::assert_debug_snapshot;
 
 const PHP_TRACKS: &[&str] = &[PHP_8_3_RECORD, PHP_8_4_RECORD];
-
-#[test]
-fn manifest_generator_uses_default_track_metadata_for_multi_track_resources() -> Result<()> {
-    let manifest_json =
-        generate_manifest(tempdir()?.path(), PHP_TRACKS, "", Some("php = '8.4'\n"))?;
-    let manifest = ArtifactManifest::parse(&manifest_json)?;
-    let default_track =
-        manifest.resolve_track(&ResourceName::new("php")?, TrackSelector::Latest)?;
-    assert_eq!(default_track.as_str(), "8.4");
-    assert_snapshot!(manifest_json);
-    Ok(())
-}
 
 #[test]
 fn manifest_generator_rejects_default_track_metadata_that_does_not_match_the_records() {

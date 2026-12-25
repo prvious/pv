@@ -922,9 +922,11 @@ async fn fresh_gateway_reloads_only_for_failed_issuance_that_cannot_retry_in_tim
                 clock
                     .advance_when_waiting(&GATEWAY_CERTIFICATE_GRACE)
                     .await?;
+                // Advancing cancels the probe in flight, and the fake can record its request late.
+                // The third new request proves that a whole probe ran after the grace period.
                 let before = gateway_requests(&root)?.len();
                 wait_until(Duration::from_secs(5), async || {
-                    Ok(gateway_requests(&root)?.len() >= before + 2)
+                    Ok(gateway_requests(&root)?.len() >= before + 3)
                 })
                 .await?;
                 pv_fake::write_gateway_control(&root, json!({}))

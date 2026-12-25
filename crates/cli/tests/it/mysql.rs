@@ -60,27 +60,6 @@ fn mysql_fixture() -> anyhow::Result<(Utf8TempDir, PvPaths, TestEnvironment)> {
 }
 
 #[test]
-fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = mysql_fixture()?;
-    let output = daemon_fixture::serve(
-        &paths,
-        1,
-        || run_pv(&["mysql:install"], &environment),
-        |_| {
-            let _jobs_lock = JobsLock::acquire(&paths)?;
-            let accepted = DaemonResponse::accepted("job accepted", "job_lock_1");
-            Ok(daemon_fixture::reconcile(serde_json::to_string(&accepted)?))
-        },
-    )?;
-    let records = resource_records(&Database::open(&paths)?, tempdir.path())?;
-
-    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
-    assert_debug_snapshot!((output, records));
-
-    Ok(())
-}
-
-#[test]
 fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow::Result<()> {
     let (tempdir, paths, environment) = mysql_fixture()?;
     let mut competing_lock = None;

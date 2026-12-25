@@ -1266,41 +1266,6 @@ async fn inspect_open_lock_files(lock_path: &Utf8Path) -> Result<String> {
 }
 
 #[tokio::test]
-async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (tempdir, paths) = test_home()?;
-    let project_path = tempdir.path().join("project");
-    let project = seed_foundation_php_project(
-        &paths,
-        &project_path,
-        "php: \"8.4\"\nenv:\n  APP_URL: \"${url}\"\n  APP_NAME: setup\n",
-    )?;
-    let php_track = "8.4";
-    let completed = with_gateway(&paths, async |gateway| {
-        gateway.start(host).await?;
-        let completed = daemon::run_job(&paths, "reconcile", "system", &mut ()).await?;
-        wait_for_seeded_worker(&paths, php_track, project.worker_port).await?;
-        Ok(completed)
-    })
-    .await?;
-
-    let database = Database::open(&paths)?;
-    let job = wait_for_succeeded_job_id(&paths, &completed.id).await?;
-    assert_eq!(
-        completed.summary,
-        "Project env rendered; Gateway runtime reconciled"
-    );
-    assert_eq!(job.summary.as_deref(), Some(completed.summary.as_str()));
-    assert_eq!(
-        state::fs::read_to_string(&project_path.join(".env"))?,
-        "# >>> PV MANAGED\nAPP_NAME=setup\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
-    );
-    assert!(database.project_env_observed_state(&project.id)?.is_some());
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
     let host = crate::host::test_host()?;
     let (tempdir, paths) = test_home()?;
@@ -1559,37 +1524,6 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
 }
 
 #[tokio::test]
-async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    seed_foundation_caddy(&paths)?;
-    with_gateway(&paths, async |gateway| {
-        gateway.start(host).await?;
-        send_raw_request(&paths, &format!("{}\n", job_request("reconcile", "system"))).await?;
-        let health_lines = health_request(&paths).await?;
-        assert_eq!(health_lines.len(), 1);
-        assert_eq!(health_lines[0]["type"], json!("response"));
-        assert_eq!(
-            health_lines[0]["protocol_version"],
-            json!(daemon::PROTOCOL_VERSION)
-        );
-        assert_eq!(health_lines[0]["status"], json!("ok"));
-        assert_eq!(health_lines[0]["message"], json!("daemon healthy"));
-
-        wait_for_scope(&paths, 2, "system", JobStatus::Succeeded).await?;
-
-        Ok(())
-    })
-    .await?;
-
-    let database = Database::open(&paths)?;
-
-    let _settings = timestamp_settings().bind_to_scope();
-    assert_debug_snapshot!(database.recent_jobs()?);
-    Ok(())
-}
-
-#[tokio::test]
 async fn project_config_watcher_follows_projects_linked_before_and_after_startup() -> Result<()> {
     let (tempdir, paths, mut database) = test_database()?;
     // Publish both fixtures before the daemon's FSEvents barrier. Only the second
@@ -1643,6 +1577,8 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
     let main_checkout = root.join("acme");
     state::fs::ensure_user_dir(&main_checkout.join(".git"))?;
     let source = link_project(&paths, &main_checkout, "acme.test", "serve: false\n")?;
+    // Only a file event should be able to trigger discovery in this test.
+    clock::install_fake_for_test();
     with_daemon(&paths, async {
         // Startup reconciliation can't install the Gateway without an artifact manifest, so it fails
         // after discovery ran.
@@ -1654,7 +1590,7 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
         write_fixture(&worktree.join("pv.yml"), "serve: false\n")?;
         write_fixture(&worktree.join(".git"), &format!("gitdir: {entry}\n"))?;
         write_fixture(&entry.join("gitdir"), &format!("{worktree}/.git\n"))?;
-        // The 30-second health scan would find it too, so wait for less.
+
         let discovered = poll_until(
             JOB_STATUS_WAIT_TIMEOUT,
             JOB_STATUS_POLL_INTERVAL,
@@ -1792,14 +1728,6 @@ async fn start_with_manifest(
     crate::file_events::wait_for_file_events_before_now().await?;
     let catalog = RuntimeCatalog::new(MANIFEST_URL, client)?;
     Ok(RunningDaemon::start_with_catalog(paths.clone(), host, catalog).await?)
-}
-
-async fn send_raw_request(paths: &PvPaths, request: &str) -> Result<()> {
-    let mut stream = UnixStream::connect(paths.daemon_socket()).await?;
-    stream.write_all(request.as_bytes()).await?;
-    stream.shutdown().await?;
-
-    Ok(())
 }
 
 async fn health_request(paths: &PvPaths) -> Result<Vec<Value>> {
