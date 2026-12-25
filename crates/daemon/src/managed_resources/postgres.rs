@@ -18,8 +18,9 @@ use crate::{DaemonError, ProcessSpec, Result};
 
 /// Written before the user include, so the user's settings file overrides them. Eight worktrees
 /// running Pest with 14 parallel processes each peaked at 224 connections (#574). With 300
-/// connections, 2048 gives a lock table of about 1,060,000 locks. Those 112 processes can each reset
-/// a schema that takes up to about 9,400 locks, or 360 tables with indexes and foreign keys.
+/// connections, 2048 gives room for about 1,000,000 locks, slightly fewer on PostgreSQL 17 than on
+/// 18. Those 112 processes can each hold about 8,900. A schema reset takes 10 to 40 locks per table,
+/// depending on its indexes and foreign keys.
 const POSTGRES_DEFAULTS: &str = concat!(
     "max_connections = 300\n",
     "max_locks_per_transaction = 2048\n",
