@@ -74,10 +74,11 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}
     env:
-      CARGO_BUILD_JOBS: 2
+      # Hosted runners have four cores, or three on Apple silicon.
+      CARGO_BUILD_JOBS: 4
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
-      PV_BUILD_JOBS: 2
+      PV_BUILD_JOBS: 4
       PV_RECIPE_RESOURCE: ${{ matrix.resource }}
       PV_RECIPE_TRACK: ${{ matrix.track }}
       PV_RECIPE_PLATFORM: ${{ matrix.platform }}
