@@ -21,6 +21,7 @@ use crate::output::{CommandContext, Line, Mark, Output};
 use crate::progress::DownloadProgressRenderer;
 
 mod ca;
+mod cleanup;
 mod completions;
 mod daemon;
 mod dns;
@@ -80,6 +81,8 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
         Command::HooksTrust => project::trust_hooks(context),
         Command::Init(args) => init::run(args, context),
         Command::Unlink(args) => project::unlink(args, context),
+        Command::CleanupDelay(args) => cleanup::delay(args, context),
+        Command::CleanupRun(args) => cleanup::run(args, context),
         Command::Open(args) => project::open(args, context),
         Command::ProjectEnv(args) => project::env(args, context),
         Command::Status(args) => status::run(args, context),
@@ -145,6 +148,7 @@ fn admit_command(
         | Command::RustfsOpen
         | Command::S3Open => false,
         Command::Update(args) => args.check,
+        Command::CleanupDelay(args) => args.period.is_some(),
         Command::Php(args) => args.blocks_update(),
         Command::Mailpit(args) => args.blocks_update(),
         Command::Mail(args) => args.blocks_update(),
@@ -165,6 +169,7 @@ fn admit_command(
         | Command::Link(_)
         | Command::HooksTrust
         | Command::Unlink(_)
+        | Command::CleanupRun(_)
         | Command::PhpUse(_)
         | Command::ComposerInstall
         | Command::ComposerUpdate
@@ -353,8 +358,8 @@ fn write_left_in_place(
 }
 
 /// Reports a declined `--prune` confirmation, which changes nothing.
-fn write_prune_cancelled(output: &mut Output<'_>) -> io::Result<()> {
-    output.note("Prune cancelled.")?;
+fn write_cancelled(output: &mut Output<'_>, action: &str) -> io::Result<()> {
+    output.note(format!("{action} cancelled."))?;
     if output.surface.decorated {
         output.detail("·  nothing changed")?;
     }

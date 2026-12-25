@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/cleanup.rs
+expression: forced
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "Waiting for deletion:\n  acme-feat\n    mysql 8.0 acme_feat_app\n    redis 8.8 acme-feat.cache.\n  acme-fix\n    mysql 8.0 acme_fix_app\n    redis 8.8 acme-fix.cache.\nQueued 4 objects for deletion\n  see what is left: pv status\nSystem reconciliation requested: job_1\n",
+    stderr: "",
+}

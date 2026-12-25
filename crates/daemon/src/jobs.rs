@@ -1304,6 +1304,9 @@ impl Reconciliation<'_> {
         // Worktree discovery links, moves, and unlinks Projects, so it runs before PV reads them.
         if let Some(context) = self.hooks {
             context.stop_obsolete().await?;
+            if let Err(error) = context.delete_unlinked_logs() {
+                structured_log::cleanup_failed(paths, &error.to_string());
+            }
         }
         crate::worktrees::discover_worktrees(paths, self.hooks)?;
         let discovery_timer =
@@ -1374,8 +1377,8 @@ impl Reconciliation<'_> {
             let _deleting = self.catalog.initializers.read().await;
             crate::managed_resources::remove_uninstalled_tracks(paths, gateway_result.is_ok()).await
         };
-        // The Gateway now runs without removed worktrees' routes, so their data can go. Cleanup keeps
-        // its failures on the cleanup list instead of failing this job.
+        // The Gateway now runs without removed Projects' routes, so data that waited long enough can
+        // go. Cleanup keeps its failures on the cleanup list instead of failing this job.
         if gateway_result.is_ok() {
             // Git or a terminal unlink may have changed since discovery's initial barrier.
             // A stopped group, not a removed Project row, admits allocation deletion.
@@ -1385,7 +1388,7 @@ impl Reconciliation<'_> {
             if let Err(error) =
                 crate::managed_resources::clean_up_removed_allocations(paths, self.catalog).await
             {
-                structured_log::worktree_cleanup_failed(paths, &error.to_string());
+                structured_log::cleanup_failed(paths, &error.to_string());
             }
         }
         let (project_report, gateway) = match (
@@ -4200,20 +4203,23 @@ pub(crate) mod tests {
     fn background_error_deduplication_resets_after_successful_coverage() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
         let error = crate::DaemonError::Io(io::Error::other("background task failed"));
-
-        record_background_reconciliation_error(&paths, "project:project_1", &error)?;
-        record_background_reconciliation_error(&paths, "project:project_1", &error)?;
         let mut database = Database::open(&paths)?;
+        let input = project_input(&paths.home().join("acme"), "acme.test", None);
+        let project = database.link_project(input)?.project;
+        let scope = format!("project:{}", project.id);
+
+        record_background_reconciliation_error(&paths, &scope, &error)?;
+        record_background_reconciliation_error(&paths, &scope, &error)?;
         assert_eq!(database.recent_jobs()?.len(), 1);
-        let success = database.start_job("reconcile", "project:project_1")?;
+        let success = database.start_job("reconcile", &scope)?;
         database.finish_job(
             &success.id,
             Ok("Project reconciled"),
-            &[JobDiagnosticSubject::Project("project_1".to_owned())],
+            &[JobDiagnosticSubject::Project(project.id)],
         )?;
         drop(database);
 
-        record_background_reconciliation_error(&paths, "project:project_1", &error)?;
+        record_background_reconciliation_error(&paths, &scope, &error)?;
 
         let database = Database::open(&paths)?;
         let failed = database

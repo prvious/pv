@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, preferred_after, alternate_after, project_after, records,\nenvironment.text_request_count(), environment.byte_request_count(),)"
+expression: "(output, config, other, after, records, texts, downloads)"
 ---
 (
     RunOutput {
@@ -34,6 +34,7 @@ expression: "(output, preferred_after, alternate_after, project_after, records,\
             ignored_extensions: [],
         },
         worktree: None,
+        removal_at: None,
         created_at: "",
         updated_at: "",
     },

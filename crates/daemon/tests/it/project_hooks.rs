@@ -14,10 +14,10 @@ use platform::clock::{self, real};
 use pv_fake::{FakeSettings, InstalledFake, Persona, register_worktree};
 use state::testing::{resource_only_input, worktree_input};
 use state::{
-    Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
-    WorktreeDiscoveryIssueKind,
+    CleanupDelay, Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectMode,
+    ProjectRecord, PvPaths, WorktreeDiscoveryIssueKind,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Fixture {
     _tempdir: Utf8TempDir,
@@ -75,7 +75,7 @@ impl Fixture {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         Database::open(&self.paths)?
-            .approve_hook_commands(&daemon::hook_approval_folder(&path), &commands)?;
+            .approve_hook_commands(&state::hook_approval_folder(&path), &commands)?;
         Ok(path)
     }
 
@@ -564,6 +564,46 @@ async fn unlinking_a_source_stops_running_and_queued_hooks_for_its_children() ->
         assert!(database.projects()?.is_empty());
         assert_eq!(fixture.hook_failure_count()?, 0);
         assert_eq!(started_count(&paths), 4);
+        // The running hooks were stopped before their logs were deleted.
+        assert!(state::fs::read_dir_paths(&fixture.paths.logs().join("hooks"))?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unlinking_deletes_only_the_unlinked_projects_hook_logs() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for name in ["kept", "unlinked"] {
+        fixture.worktree(name, Some("printf prepare"), Some("printf setup"))?;
+    }
+    let logs = fixture.paths.logs().join("hooks");
+    let project_logs = |project: &ProjectRecord| {
+        let worktree = project.worktree.as_ref().expect("a discovered Project");
+        BTreeSet::from([
+            fixture.paths.project_hook_log(&project.id),
+            fixture
+                .paths
+                .worktree_hook_log(&worktree.source_project_id, &worktree.worktree_id),
+        ])
+    };
+    with_daemon(&fixture.paths, async {
+        fixture.wait_for_hooks(4, JobStatus::Succeeded).await?;
+        let mut database = Database::open(&fixture.paths)?;
+        let (unlinked, kept): (Vec<_>, Vec<_>) = fixture
+            .discovered()?
+            .into_iter()
+            .partition(|project| project.path.ends_with("unlinked"));
+        assert!(project_logs(&unlinked[0]).iter().all(|log| log.is_file()));
+        database.unlink_project(&unlinked[0].id)?;
+        reconcile(&fixture.paths, "system").await?;
+        assert_eq!(
+            BTreeSet::from_iter(state::fs::read_dir_paths(&logs)?),
+            project_logs(&kept[0])
+        );
+        database.unlink_project(&fixture.source.id)?;
+        reconcile(&fixture.paths, "system").await?;
+        assert!(state::fs::read_dir_paths(&logs)?.is_empty());
         Ok(())
     })
     .await
@@ -578,6 +618,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
         .join("postgres/18/releases/18.0-pv1");
     install_postgres_fakes(&release, Persona::Postgres)?;
     let mut database = Database::open(&fixture.paths)?;
+    database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
     database.record_managed_resource_track_installed("postgres", "18", "18.0-pv1", &release)?;
     pv_fake::seed_resource_port(&mut database, "postgres", "18", "postgres")?;
     let setup = format!(

@@ -1,0 +1,27 @@
+---
+source: crates/cli/tests/it/cleanup.rs
+expression: "(refused, declined, environment.prompts.transcript())"
+---
+(
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        stdout: "Waiting for deletion:\n  acme-feat\n    mysql 8.0 acme_feat_app\n    redis 8.8 acme-feat.cache.\n  acme-fix\n    mysql 8.0 acme_fix_app\n    redis 8.8 acme-fix.cache.\n",
+        stderr: "error: Refusing to delete data without an interactive confirmation.\n  Rerun with `pv cleanup:run --force` to delete it non-interactively.\n",
+    },
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                0,
+            ),
+        ),
+        stdout: "Waiting for deletion:\n  acme-feat\n    mysql 8.0 acme_feat_app\n    redis 8.8 acme-feat.cache.\n  acme-fix\n    mysql 8.0 acme_fix_app\n    redis 8.8 acme-fix.cache.\nCleanup cancelled.\n",
+        stderr: "",
+    },
+    [
+        "Delete 4 objects now? -> Confirmed(false)",
+    ],
+)

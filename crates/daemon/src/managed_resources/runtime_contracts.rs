@@ -175,41 +175,65 @@ async fn redis_contract(
             // Only real Redis returns a nonzero SCAN cursor. One large keyspace is enough.
             Artifact::Real => (&[1], 1500, 1),
         };
-        let deleted = (0..key_count)
-            .map(|index| format!("acme.cache.{index}"))
-            .collect::<Vec<_>>();
-        let kept = [
-            "acme.cache-jobs.1",
-            "acme-feat.cache.1",
-            "acme-cache-1",
-            "acme.cachex",
+        // Prefix, other recorded prefixes, and keys that must survive.
+        let cases: [(&str, &[&str], &[&str]); 2] = [
+            (
+                "acme.cache.",
+                &[],
+                &[
+                    "acme.cache-jobs.1",
+                    "acme-feat.cache.1",
+                    "acme-cache-1",
+                    "acme.cachex",
+                ],
+            ),
+            // The format before `.` lets one prefix start another, in either format.
+            (
+                "acme-cache-",
+                &["acme-cache-v2-", "acme-cache-v3.jobs.", "acme-"],
+                &["acme-cache-v2-1", "acme-cache-v3.jobs.1", "acme-cachex"],
+            ),
         ];
         let mut connections = Vec::new();
         for &database in databases {
             let client = redis::Client::open(format!("redis://127.0.0.1:{port}/{database}"))?;
-            let mut connection = client.get_multiplexed_async_connection().await?;
-            let mut pipeline = redis::pipe();
-            for key in deleted.iter().map(String::as_str).chain(kept) {
-                pipeline.cmd("SET").arg(key).arg("1").ignore();
-            }
-            pipeline.query_async::<()>(&mut connection).await?;
-            connections.push((database, connection));
+            connections.push((database, client.get_multiplexed_async_connection().await?));
         }
 
-        for attempt in 1..=attempts {
-            adapter.delete_allocation(context, "acme.cache.").await?;
-            for (database, connection) in &mut connections {
-                let left: (usize, usize) = redis::pipe()
-                    .cmd("EXISTS")
-                    .arg(&deleted)
-                    .cmd("EXISTS")
-                    .arg(&kept)
-                    .query_async(connection)
-                    .await?;
-                ensure!(
-                    left == (0, kept.len()),
-                    "after cleanup {attempt}, database {database} has {left:?} (target, other) keys"
-                );
+        for (prefix, others, kept) in cases {
+            let others = others.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let deleted = (0..key_count)
+                .map(|index| format!("{prefix}{index}"))
+                .chain([format!("{prefix}v2")])
+                .collect::<Vec<_>>();
+            for (_, connection) in &mut connections {
+                let mut pipeline = redis::pipe();
+                for key in deleted
+                    .iter()
+                    .map(String::as_str)
+                    .chain(kept.iter().copied())
+                {
+                    pipeline.cmd("SET").arg(key).arg("1").ignore();
+                }
+                pipeline.query_async::<()>(connection).await?;
+            }
+
+            for attempt in 1..=attempts {
+                adapter.delete_allocation(context, prefix, &others).await?;
+                for (database, connection) in &mut connections {
+                    let left: (usize, usize) = redis::pipe()
+                        .cmd("EXISTS")
+                        .arg(&deleted)
+                        .cmd("EXISTS")
+                        .arg(kept)
+                        .query_async(connection)
+                        .await?;
+                    ensure!(
+                        left == (0, kept.len()),
+                        "after cleanup {attempt} of {prefix}, database {database} has {left:?} \
+                         (target, other) keys"
+                    );
+                }
             }
         }
         Ok(())
@@ -252,7 +276,7 @@ async fn rustfs_deletes_allocations(
     // Checked after each call: the first must finish the job, and a retried cleanup that runs
     // again after the bucket is gone must succeed.
     for attempt in 1..=2 {
-        adapter.delete_allocation(context, deleted).await?;
+        adapter.delete_allocation(context, deleted, &[]).await?;
         let deleted_bucket = client.head_bucket().bucket(deleted).send().await;
         let kept_objects = client
             .list_objects_v2()
@@ -278,6 +302,17 @@ async fn rustfs_deletes_allocations(
     Ok(())
 }
 
+/// Copies of `pv_contract` that cleanup drops with it.
+const TEST_COPIES: [&str; 3] = ["pv_contract_1", "pv_contract_test_1", "pv_contract_test_16"];
+/// Named like a copy, but recorded for another Project.
+const RECORDED_COPY: &str = "pv_contract_7";
+const KEPT_DATABASES: [&str; 4] = [
+    "pv_contract_2025",
+    RECORDED_COPY,
+    "pv_contract_backup",
+    "pv_contract_v2",
+];
+
 async fn postgres_contract(
     paths: &PvPaths,
     artifact_path: &Utf8Path,
@@ -294,48 +329,59 @@ async fn postgres_contract(
             .await?;
         // Keep an admin client connected through PV's monitored stop (#391).
         let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
-        let kept = "pv_contract_kept";
         let attempts = match artifact {
             Artifact::Fake => {
-                // One failed statement must not block the next Project on this connection.
-                let blocked = context.data_dir.join("databases/pv_contract_blocked");
-                state::fs::ensure_user_dir(&blocked)?;
+                // A copy that can't be dropped keeps its database for the next cleanup, and must
+                // not block the next Project on this connection.
+                let blocked = "pv_contract_blocked";
+                let blocked_copy = context
+                    .data_dir
+                    .join("databases/pv_contract_blocked_test_1");
+                SqlEngine::Postgres
+                    .execute(&server, DatabaseAction::Create, blocked)
+                    .await?;
+                state::fs::ensure_user_dir(&blocked_copy)?;
                 ensure!(
                     adapter
-                        .delete_allocation(context, "pv_contract_blocked")
+                        .delete_allocation(context, blocked, &[])
                         .await
                         .is_err()
                 );
+                ensure!(
+                    SqlEngine::Postgres
+                        .databases(&server)
+                        .await?
+                        .contains(&blocked.to_owned())
+                );
+                state::fs::delete_dir_all(&blocked_copy)?;
+                adapter.delete_allocation(context, blocked, &[]).await?;
 
-                // Reconciliation must find the existing database and leave its neighbor alone.
+                // Reconciliation must find the existing database.
                 SqlEngine::Postgres
                     .execute(&server, DatabaseAction::Create, database)
-                    .await?;
-                SqlEngine::Postgres
-                    .execute(&server, DatabaseAction::Create, kept)
                     .await?;
                 2
             }
             Artifact::Real => 1,
         };
+        for name in TEST_COPIES.iter().chain(&KEPT_DATABASES) {
+            SqlEngine::Postgres
+                .execute(&server, DatabaseAction::Create, name)
+                .await?;
+        }
         // A real app connection would block an ordinary DROP DATABASE.
         let _app = PgPool::connect_with(sql::postgres_options(port).database(database)).await?;
-        let exists = async |name: &str| {
-            sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(name)
-                .fetch_optional(&pool)
-                .await
-                .map(|row| row.is_some())
-        };
         for attempt in 1..=attempts {
-            adapter.delete_allocation(context, database).await?;
+            adapter
+                .delete_allocation(context, database, &[RECORDED_COPY.to_owned()])
+                .await?;
+            let mut left = SqlEngine::Postgres.databases(&server).await?;
+            left.retain(|name| name.starts_with(database));
+            left.sort();
             ensure!(
-                !exists(database).await?,
-                "{database} survived cleanup {attempt}"
+                left == KEPT_DATABASES,
+                "cleanup {attempt} of {database} left {left:?}"
             );
-            if let Artifact::Fake = artifact {
-                ensure!(exists(kept).await?, "{kept} lost after cleanup {attempt}");
-            }
         }
         Ok(pool)
     })
@@ -375,7 +421,7 @@ async fn real_mysql_deletes_allocations(
             .await?;
         let (create, drop) = tokio::join!(
             SqlEngine::Mysql.execute(&server, DatabaseAction::Create, deleted),
-            adapter.delete_allocation(context, deleted),
+            adapter.delete_allocation(context, deleted, &[]),
         );
         for (operation, held) in [("create", create), ("drop", drop)] {
             // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
@@ -389,13 +435,18 @@ async fn real_mysql_deletes_allocations(
             );
         }
         transaction.rollback().await?;
-        adapter.delete_allocation(context, deleted).await?;
-        let remaining =
-            sqlx::query("SELECT 1 FROM information_schema.schemata WHERE schema_name = ?")
-                .bind(deleted)
-                .fetch_optional(&pool)
+        for name in TEST_COPIES.iter().chain(&KEPT_DATABASES) {
+            SqlEngine::Mysql
+                .execute(&server, DatabaseAction::Create, name)
                 .await?;
-        ensure!(remaining.is_none(), "{deleted} survived cleanup");
+        }
+        adapter
+            .delete_allocation(context, deleted, &[RECORDED_COPY.to_owned()])
+            .await?;
+        let mut left = SqlEngine::Mysql.databases(&server).await?;
+        left.retain(|name| name.starts_with(deleted));
+        left.sort();
+        ensure!(left == KEPT_DATABASES, "cleanup of {deleted} left {left:?}");
 
         Ok(())
     })

@@ -89,6 +89,7 @@ pub(crate) async fn serve(
     let mut runtime_health_task: Option<JoinHandle<Result<RuntimeHealthScan>>> = None;
     let mut recovery_backoff = RuntimeRecoveryBackoff::default();
     let mut next_health_scan: Option<Instant> = None;
+    let mut requested_cleanups = Vec::new();
     let dns_repair = host.dns_repair;
     #[cfg(target_os = "macos")]
     let openssl_ca = host.openssl_ca.map(|host| {
@@ -134,6 +135,14 @@ pub(crate) async fn serve(
                         for scope in scan.maintenance_scopes {
                             debouncer.request(scope);
                         }
+                        // The same cleanups as last time mean that the job hasn't run yet or never
+                        // reached them, as when the Gateway fails. Another job wouldn't either.
+                        if !scan.due_cleanups.is_empty()
+                            && scan.due_cleanups != requested_cleanups
+                        {
+                            debouncer.request(ReconciliationScope::System);
+                        }
+                        requested_cleanups = scan.due_cleanups;
                     }
                     Ok(Err(error)) => {
                         structured_log::runtime_health_scan_failed(paths, &error.to_string());

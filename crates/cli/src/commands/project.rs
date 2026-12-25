@@ -6,16 +6,18 @@ use daemon::DaemonError;
 use resources::TrackSelector;
 use serde::Serialize;
 use state::{
-    Database, LinkProjectInput, LinkProjectStatus, ProjectEnvObservedStateRecord,
+    CleanupDelay, Database, LinkProjectInput, LinkProjectStatus, ProjectEnvObservedStateRecord,
     ProjectEnvObservedStatus, ProjectMode, ProjectRecord, ResourceTrack, RuntimeLifecycleLock,
+    UNLINKED_CLEANUP_DELAY, UnlinkedProject,
 };
 
 use super::project_hooks::{self, LinkHookRun};
-use super::{current_dir, project_display_name, pv_paths, resolve_project_path};
+use super::{cleanup, current_dir, project_display_name, pv_paths, resolve_project_path};
 use crate::args::{LinkArgs, ListArgs, OpenArgs, ProjectEnvArgs, UnlinkArgs};
 use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{CommandContext, Line, Mark, Table, Tone};
 use crate::prompt::{self, Choice};
+use crate::shell::shell_quote;
 
 pub(crate) fn link(
     args: LinkArgs,
@@ -44,7 +46,10 @@ pub(crate) fn link(
         Some(TrackSelector::Track(track)) => Some(track.to_string()),
     };
     let mut database = Database::open(&paths)?;
-    let existing = database.project_by_path(&project_path)?;
+    let existing = match database.project_by_path(&project_path)? {
+        Some(project) => Some(project),
+        None => database.moved_project(&project_path)?,
+    };
     if let Some(port) = config_file.config.active_proxy_port() {
         let project_id = existing.as_ref().map_or("", |project| project.id.as_str());
         database.validate_project_proxy_port(project_id, port)?;
@@ -79,10 +84,13 @@ pub(crate) fn link(
         (None, Some(project)) => project.hostname_or_default(),
         (None, None) => config::hostname_from_project_path(&project_path)?,
     };
+    let prepare = hooks_enabled && !hooks.prepare.is_empty();
+    if prepare && existing.is_none() {
+        database.restart_cleanup_period(&project_path)?;
+    }
     drop(database);
     let mut hook_run =
         LinkHookRun::new(&paths, &project_path, source_path, runtime_lifecycle_lock)?;
-    let prepare = hooks_enabled && !hooks.prepare.is_empty();
     let setup = hooks_enabled && !hooks.setup.is_empty();
     if prepare && let Err(error) = hook_run.run("prepare", &hooks.prepare, context)? {
         return match &existing {
@@ -148,6 +156,21 @@ pub(crate) fn link(
             Line::field(&format!("{verb} {project_name} -> "), &result.project.path),
         )?;
     }
+    if let Some(moved_from) = &result.moved_from {
+        output.detail(Line::field(
+            "Kept its data and settings from the Project linked at ",
+            moved_from,
+        ))?;
+    }
+    if let Some(restored) = &result.restored {
+        output.detail(Line::field(
+            &format!(
+                "Took back its data ({}) from the Project unlinked at ",
+                cleanup::objects(restored.objects)
+            ),
+            &restored.path,
+        ))?;
+    }
     let submitted = hook_run.request_reconciliation(&result.project, context, hooks_enabled);
     let setup_skipped = setup && matches!(submitted, Ok(None));
     let outcome = match submitted {
@@ -210,7 +233,7 @@ fn approve_hooks(
     context: &mut CommandContext<'_>,
     question: &str,
 ) -> ExecuteResult<bool> {
-    let folder = daemon::hook_approval_folder(project_path);
+    let folder = state::hook_approval_folder(project_path);
     let unapproved = database.unapproved_hook_commands(&folder, hooks.commands())?;
     if unapproved.is_empty() {
         return Ok(true);
@@ -282,22 +305,49 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
     let paths = pv_paths(context.environment)?;
     let mut database = Database::open(&paths)?;
     let project = resolve_project(&database, args.hostname.as_deref(), context, false)?;
-    // Unlinking a source also unlinks the worktree Projects PV discovered for it.
-    let project_id = project.id.clone();
-    let mut unlinked = vec![project];
-    unlinked.extend(database.discovered_projects(&project_id)?);
-    for project in &unlinked {
-        state::fs::remove_dir_all_if_exists(&paths.project_tls_dir(&project.id))?;
-    }
-    database.unlink_project(&project_id)?;
+    let unlinked = daemon::unlink_project(&paths, &mut database, &project.id)?;
+    let deletion = match database.cleanup_delay()? {
+        CleanupDelay::Never => "is kept until you run `pv cleanup:run`".to_owned(),
+        CleanupDelay::Minutes(_) => format!(
+            "will be deleted in {} minutes",
+            UNLINKED_CLEANUP_DELAY.whole_minutes()
+        ),
+    };
     let output = &mut context.out;
-    for project in &unlinked {
+    for (UnlinkedProject { project, objects }, _) in &unlinked {
         let name = project_display_name(project);
         if output.surface.decorated {
             output.success(Line::field("Unlinked ", name))?;
             output.detail(Line::default().value(project.path.as_str()))?;
         } else {
             output.success(Line::field(&format!("Unlinked {name} -> "), &project.path))?;
+        }
+        if *objects > 0 {
+            output.detail(format!(
+                "Its data ({}) {deletion}",
+                cleanup::objects(*objects)
+            ))?;
+        }
+    }
+    if unlinked.iter().any(|(unlinked, _)| unlinked.objects > 0) {
+        let mut command = format!("pv link {}", shell_quote(project.path.as_str()));
+        // Without the option, linking picks the hostname from the folder name.
+        if let Some(hostname) = &project.primary_hostname
+            && config::hostname_from_project_path(&project.path)
+                .ok()
+                .as_ref()
+                != Some(hostname)
+        {
+            command.push_str(&format!(" --hostname {hostname}"));
+        }
+        output.hint("get the data back", &command)?;
+    }
+    for (UnlinkedProject { project, .. }, env_error) in &unlinked {
+        if let Some(error) = env_error {
+            context.err.warning(&format!(
+                "Couldn't clear PV's values from the env file of {}: {error}",
+                project_display_name(project)
+            ))?;
         }
     }
     super::request_system_reconciliation(&paths, context)?;

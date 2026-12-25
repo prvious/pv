@@ -7,18 +7,48 @@ expression: listed
         resource_name: "mysql",
         track: "8.0",
         generated_name: "acme_feat_app",
+        project_slug: "acme-feat",
+        worktree: Some(
+            (
+                "w1",
+                "acme",
+            ),
+        ),
+        reason: WorktreeRemoved,
+        queued_at: <timestamp>,
+        requested: false,
         last_error: None,
     },
     PendingCleanupRecord {
         resource_name: "mysql",
         track: "8.4",
         generated_name: "acme_feat_app",
+        project_slug: "acme-feat",
+        worktree: Some(
+            (
+                "w1",
+                "acme",
+            ),
+        ),
+        reason: WorktreeRemoved,
+        queued_at: <timestamp>,
+        requested: false,
         last_error: None,
     },
     PendingCleanupRecord {
         resource_name: "redis",
         track: "8.8",
         generated_name: "acme-feat.cache.",
+        project_slug: "acme-feat",
+        worktree: Some(
+            (
+                "w1",
+                "acme",
+            ),
+        ),
+        reason: WorktreeRemoved,
+        queued_at: <timestamp>,
+        requested: false,
         last_error: None,
     },
 ]
