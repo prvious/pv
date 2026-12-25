@@ -9,6 +9,7 @@ use platform::{BootSessionId, current_boot_session_id};
 use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 
+use crate::managed_resources::remove_mysql_run_files;
 use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
 use crate::{DaemonError, Result, monitor, supervisor};
 
@@ -272,6 +273,9 @@ fn remove_record_without_monitor(
     }
     if !stop_proven {
         supervisor::require_no_unmonitored_runtime(paths, metadata_path, subject)?;
+    }
+    if let Some(track) = subject.strip_prefix("resources/mysql/") {
+        remove_mysql_run_files(paths, track)?;
     }
     fs::remove_file_if_exists(metadata_path)?;
     Ok(reservation.finish_check()?)

@@ -26,6 +26,7 @@ platform = { path = "../platform" }
 protocol = { path = "../protocol" }
 redis = { workspace = true }
 pv-fs = { path = "../pv-fs" }
+regex-lite = { workspace = true }
 resources = { path = "../resources" }
 rustix = { workspace = true }
 rustls = { workspace = true }

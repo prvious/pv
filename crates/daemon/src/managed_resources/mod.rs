@@ -1513,7 +1513,19 @@ fn cleanup_resource_runtime(
 ) -> Result<()> {
     state::fs::remove_file_if_exists(&paths.resource_runtime_metadata(resource_name, track))?;
     state::fs::remove_file_if_exists(&paths.resource_runtime_config(resource_name, track))?;
+    if resource_name == "mysql" {
+        remove_mysql_run_files(paths, track)?;
+    }
     release_resource_track_ports(database, resource_name, track)
+}
+
+/// Removes what a stopped MySQL track leaves beside its record. The server removes its own socket
+/// and lock only when it shuts down cleanly.
+pub(crate) fn remove_mysql_run_files(paths: &PvPaths, track: &str) -> Result<()> {
+    for path in mysql::run_files(paths, track) {
+        state::fs::remove_file_if_exists(&path)?;
+    }
+    Ok(())
 }
 
 fn release_resource_track_ports(

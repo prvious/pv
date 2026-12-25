@@ -72,6 +72,7 @@ pv_layout! {
     config => "config" {
         gateway_root_config => "gateway/Caddyfile",
         gateway_projects_config_dir => "gateway/projects",
+        php_runtime_overlays => "php-runtimes",
     }
     certificates => "certificates" {
         ca_certificate => "ca.pem",

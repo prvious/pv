@@ -1,0 +1,40 @@
+---
+source: crates/daemon/tests/it/leftovers.rs
+expression: "(marked, remaining)"
+---
+(
+    [
+        (
+            "8.4+xdebug",
+            "zend_extension=<home>/php-release/lib/php/extensions/xdebug.so\n",
+            false,
+        ),
+        (
+            "8.4+xdebug",
+            "zend_extension=<home>/pruned-php-release/lib/php/extensions/xdebug.so\n",
+            true,
+        ),
+        (
+            "8.5+redis",
+            "extension=<home>/php-release/lib/php/extensions/redis.so\n",
+            true,
+        ),
+        (
+            "8.5+xdebug",
+            "zend_extension=<home>/php-release/lib/php/extensions/xdebug.so\n",
+            true,
+        ),
+    ],
+    [
+        (
+            "8.4+xdebug",
+            "zend_extension=<home>/php-release/lib/php/extensions/xdebug.so\n",
+            false,
+        ),
+        (
+            "8.5+xdebug",
+            "zend_extension=<home>/php-release/lib/php/extensions/xdebug.so\n",
+            false,
+        ),
+    ],
+)

@@ -1366,6 +1366,7 @@ dependencies = [
  "rcgen",
  "redis",
  "regex",
+ "regex-lite",
  "resources",
  "rusqlite",
  "rustix",

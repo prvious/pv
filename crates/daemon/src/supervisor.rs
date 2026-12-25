@@ -252,8 +252,8 @@ async fn start_with_listeners(
         let data = paths.resource_data_dir("postgres", track);
         match read_postgres_lock(&data)? {
             Some(PostgresLock::EarlierBoot(path)) => {
-                let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-                fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
+                // The last one is enough to explain a cluster that doesn't start.
+                fs::rename(&path, &data.join("postmaster.pid.earlier-boot"))?;
             }
             Some(PostgresLock::Live(path)) => {
                 return Err(DaemonError::UnprovenPostgresLock { path });

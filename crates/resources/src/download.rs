@@ -14,7 +14,7 @@ use crate::http::ResourceHttpClient;
 use crate::{ManifestArtifact, ResourcesError, Result};
 
 const DOWNLOAD_ATTEMPTS: usize = 2;
-const DOWNLOAD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const DOWNLOAD_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a download waits after a transient failure before its second attempt.
 pub const DOWNLOAD_RETRY_BACKOFF: Limit =
     Limit::new("download retry backoff", Duration::from_millis(300));
@@ -194,7 +194,8 @@ impl ArtifactDownloader {
         workers.into_iter().flatten().collect()
     }
 
-    fn remove_stale_downloads(&self) {
+    /// Skips what it cannot delete, so that expiry never holds up a download.
+    pub fn remove_stale_downloads(&self) {
         if !matches!(state::fs::path_is_directory(&self.downloads_dir), Ok(true)) {
             return;
         }

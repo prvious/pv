@@ -1,0 +1,31 @@
+---
+source: crates/daemon/tests/it/leftovers.rs
+expression: remaining
+---
+(
+    [
+        "notes.log",
+        "php-8.3+redis.log",
+        "php-8.4-20260101-000000-000.log",
+        "php-8.4.log",
+    ],
+    [],
+    [
+        "1.log",
+    ],
+    [
+        "1.log",
+    ],
+    [
+        PhpRuntimeWorker {
+            php_runtime_key: "8.3+redis",
+        },
+        PhpWorker {
+            php_track: "8.4",
+        },
+        Resource {
+            name: "redis",
+            track: "8.2",
+        },
+    ],
+)

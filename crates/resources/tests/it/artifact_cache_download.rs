@@ -155,16 +155,16 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
     let manifest = downloads_dir.join("manifest.json");
     let rollback = downloads_dir.join("pv-helper-rollback-123-0.tmp");
     let now = clock::system_time();
-    for (path, days_old) in [
-        (&old, 8),
-        (&recent, 6),
-        (&partial, 8),
-        (&unrelated, 8),
-        (&manifest, 8),
-        (&rollback, 8),
+    for (path, hours_old) in [
+        (&old, 25),
+        (&recent, 23),
+        (&partial, 25),
+        (&unrelated, 25),
+        (&manifest, 25),
+        (&rollback, 25),
     ] {
         let file = state::fs::open_private_append_file(path)?;
-        file.set_modified(now - Duration::from_secs(days_old * 24 * 60 * 60))?;
+        file.set_modified(now - Duration::from_secs(hours_old * 60 * 60))?;
     }
 
     let artifact = redis_artifact()?;
