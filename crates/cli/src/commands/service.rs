@@ -216,7 +216,7 @@ impl Service {
                 ),
             };
             if !prompt::confirm_or(context, refusal, &message, false)? {
-                super::write_prune_cancelled(&mut context.out)?;
+                super::write_cancelled(&mut context.out, "Prune")?;
                 return Ok(());
             }
         }

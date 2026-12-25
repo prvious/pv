@@ -39,7 +39,7 @@ use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use futures_util::{StreamExt, TryFutureExt};
 use insta::{Settings, assert_debug_snapshot};
-use platform::clock::{self, real};
+use platform::clock::{self, Limit, real};
 use protocol::{DaemonResponse, ResponseStatus};
 use pv_fake::{
     EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Persona, write_fixture,
@@ -57,7 +57,7 @@ use sqlx::postgres::PgPool;
 use state::RuntimeObservedStatus::{Failed, Running, Stopped};
 use state::testing::{execute_batch, test_home};
 use state::{
-    Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
+    CleanupDelay, Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
     ManagedResourceDesiredState, PortOwner, ProjectEnvObservedStateRecord,
     ProjectEnvObservedStatus, ProjectRecord, PvPaths, ReleaseChannel, ResourceAllocationRecord,
     ResourceAllocationStatus, ResourceTrack, RuntimeSubject, StateError,
@@ -255,10 +255,32 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
     // The fake keeps a file per database so the allocation survives the stop.
     let database_file = data_dir.join("databases/project_app_db");
     assert!(state::fs::path_entry_exists(&database_file)?);
+    // Two copies from a parallel test run. The second is also another Project's own database.
+    let copies = ["project_app_db_test_1", "project_app_db_1"]
+        .map(|name| data_dir.join("databases").join(name));
+    for copy in &copies {
+        write_fixture(copy, "")?;
+    }
+    let other = link_project(&paths, &tempdir.path().join("other"), "other.test", "{}")?;
+    database.replace_project_resource_allocations(
+        &other.id,
+        "postgres",
+        POSTGRES_TRACK,
+        &[("app-db-1", "project_app_db_1")],
+    )?;
     database.remove_discovered_project(&project.id)?;
     stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_entry_exists(&database_file)?);
     reserve_postgres_port(&paths)?;
+
+    // Until the period has passed, PV keeps the database and doesn't start its track.
+    let clock = clock::install_fake_for_test();
+    clean_up_removed_allocations(&paths, &catalog).await?;
+    assert_eq!(database.pending_cleanups()?.len(), 1);
+    assert_eq!(postgres_lifecycle(&fake)?, ["started", "clean exit"]);
+    let period = Limit::new("cleanup period", Duration::from_secs(5 * 60));
+    let (_, passed) = tokio::join!(clock::sleep(&period), clock.advance_when_waiting(&period));
+    passed?;
     clean_up_removed_allocations(&paths, &catalog).await?;
 
     assert_eq!(database.pending_cleanups()?, []);
@@ -267,6 +289,20 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
         ["started", "clean exit", "started", "clean exit"]
     );
     assert!(!state::fs::path_entry_exists(&database_file)?);
+    assert!(!state::fs::path_entry_exists(&copies[0])?);
+    assert!(state::fs::path_entry_exists(&copies[1])?);
+    let logged = state::fs::read_to_string(&paths.daemon_log())?
+        .lines()
+        .filter(|line| line.contains("allocation_deleted"))
+        .map(|line| {
+            let line = serde_json::from_str::<Value>(line)?;
+            Ok(["resource", "track", "name"].map(|field| line[field].clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        logged,
+        [["postgres", POSTGRES_TRACK, "project_app_db"].map(Value::from)]
+    );
     assert_eq!(
         RuntimeSubject::resource("postgres", POSTGRES_TRACK)
             .status_in(&database.runtime_observed_states()?),
@@ -441,12 +477,14 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
         &[("app-db", "project_app_db")],
     )?;
     database.remove_discovered_project(&project.id)?;
+    database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
     let data_dir = paths.resource_data_dir("postgres", "17");
     state::fs::ensure_user_dir(&data_dir)?;
 
     clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
     let waiting = Database::open(&paths)?.pending_cleanups()?;
-    // `--prune` deletes the data directory, and the database with it.
+    // `--prune` deletes the data directory, and the database with it, whatever the period.
+    database.record_cleanup_delay(CleanupDelay::Never)?;
     Database::open(&paths)?.record_managed_resource_tracks_removal_intent(
         &[ResourceTrack::new("postgres", "17")],
         true,
@@ -455,10 +493,53 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
     remove_uninstalled_tracks(&paths, true).await?;
     clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
 
-    assert_debug_snapshot!(waiting);
+    let mut settings = Settings::clone_current();
+    settings.add_filter(r"queued_at: .*", "queued_at: <timestamp>,");
+    settings.bind(|| assert_debug_snapshot!(waiting));
     assert_eq!(Database::open(&paths)?.pending_cleanups()?, []);
 
     Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_spares_data_the_user_keeps_while_its_track_starts() -> Result<()> {
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    let catalog = RuntimeCatalog::production()?;
+    let (project, fake, _) = postgres_fixture(&paths, tempdir.path())?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+    let mut database = Database::open(&paths)?;
+    database.remove_discovered_project(&project.id)?;
+    database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
+    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+    reserve_postgres_port(&paths)?;
+    let gate = tempdir.path().join("start-postgres");
+    let fake = pv_fake::install_with_settings(
+        fake.executable(),
+        Persona::Postgres,
+        FakeSettings {
+            start_hold_until: Some(gate.clone()),
+            ..FakeSettings::default()
+        },
+    )?;
+
+    let user = async {
+        fake.wait_for_hold(&gate).await?;
+        database.record_cleanup_delay(CleanupDelay::Never)?;
+        write_fixture(&gate, "")
+    };
+    tokio::try_join!(
+        clean_up_removed_allocations(&paths, &catalog).map_err(anyhow::Error::from),
+        user
+    )?;
+
+    let database_file = paths
+        .resource_data_dir("postgres", POSTGRES_TRACK)
+        .join("databases/project_app_db");
+    assert!(state::fs::path_entry_exists(&database_file)?);
+    let waiting = Database::open(&paths)?.pending_cleanups()?;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].last_error, None);
+    runtimes.cleanup().await
 }
 
 #[tokio::test]

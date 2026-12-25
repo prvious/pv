@@ -129,6 +129,8 @@ pub(super) trait SqlAdmin: Clone + Send + Sync + 'static {
         action: DatabaseAction,
         database: &str,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// The name of every database on the server, as the server spells it.
+    fn databases(&self, server: &SqlEndpoint) -> impl Future<Output = Result<Vec<String>>> + Send;
 }
 
 impl SqlAdmin for SqlEngine {
@@ -191,6 +193,21 @@ impl SqlAdmin for SqlEngine {
             }
         }
         Ok(())
+    }
+
+    async fn databases(&self, server: &SqlEndpoint) -> Result<Vec<String>> {
+        Ok(match self {
+            SqlEngine::Mysql => {
+                sqlx::query_scalar("SELECT schema_name FROM information_schema.schemata")
+                    .fetch_all(&mut mysql_ddl_connection(server.port).await?)
+                    .await?
+            }
+            SqlEngine::Postgres => {
+                sqlx::query_scalar("SELECT datname FROM pg_database")
+                    .fetch_all(&server.postgres())
+                    .await?
+            }
+        })
     }
 }
 
@@ -296,11 +313,38 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
         &self,
         context: &ManagedResourceRuntimeContext,
         generated_name: &str,
+        other_names: &[String],
     ) -> Result<()> {
         let server = context.sql_endpoint()?;
+        // Drop the copies first. If one fails, the database's own cleanup stays queued and the
+        // next run finds the copies that are left.
+        for database in self.databases(&server).await? {
+            if is_test_copy(&database, generated_name)
+                && !other_names
+                    .iter()
+                    .any(|other| database == *other || is_test_copy(&database, other))
+            {
+                self.execute(&server, DatabaseAction::Drop, &database)
+                    .await?;
+            }
+        }
         self.execute(&server, DatabaseAction::Drop, generated_name)
             .await
     }
+}
+
+/// Whether `database` is named like a copy of `name` that a parallel test runner made:
+/// `<name>_<N>` or `<name>_test_<N>`, where `N` is one or two digits. Anything looser could be a
+/// database the user made, such as `<name>_2025`. Generated names are lowercase, so comparing
+/// exact bytes also leaves alone a name that only MySQL's collation would call equal.
+fn is_test_copy(database: &str, name: &str) -> bool {
+    database
+        .strip_prefix(name)
+        .map(|suffix| suffix.strip_prefix("_test").unwrap_or(suffix))
+        .and_then(|suffix| suffix.strip_prefix('_'))
+        .is_some_and(|number| {
+            matches!(number.len(), 1 | 2) && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 fn mysql_options(port: u16) -> MySqlConnectOptions {

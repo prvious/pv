@@ -96,23 +96,31 @@ set-proc-title no
         &self,
         context: &ManagedResourceRuntimeContext,
         generated_name: &str,
+        other_names: &[String],
     ) -> Result<()> {
-        delete_prefixed_keys(context.required_port("redis")?, generated_name).await
+        delete_prefixed_keys(context.required_port("redis")?, generated_name, other_names).await
     }
 }
 
 /// Deletes every key that starts with `prefix`, in each logical database: an app can keep one
 /// prefix's keys in several, as Laravel keeps its cache in database 1. Generated prefixes contain
 /// no glob characters, so the `MATCH` pattern only matches keys that start with the prefix.
-async fn delete_prefixed_keys(port: u16, prefix: &str) -> Result<()> {
+///
+/// A prefix from before the `<slug>.<allocation>.` format can be the start of another one, as
+/// `acme-cache-` is of `acme-cache-v2-`. Keys under a longer recorded prefix belong to that one.
+async fn delete_prefixed_keys(port: u16, prefix: &str, other_prefixes: &[String]) -> Result<()> {
     let pattern = format!("{prefix}*");
+    let longer_prefixes = other_prefixes
+        .iter()
+        .filter(|other| other.starts_with(prefix))
+        .collect::<Vec<_>>();
 
     for database in 0..DATABASES {
         let client = redis::Client::open(format!("redis://{RESOURCE_HOST}:{port}/{database}"))?;
         let mut connection = client.get_multiplexed_async_connection().await?;
         let mut cursor = 0_u64;
         loop {
-            let (next, keys): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
+            let (next, mut keys): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
                 .arg(cursor)
                 .arg("MATCH")
                 .arg(&pattern)
@@ -120,6 +128,11 @@ async fn delete_prefixed_keys(port: u16, prefix: &str) -> Result<()> {
                 .arg(SCAN_COUNT)
                 .query_async(&mut connection)
                 .await?;
+            keys.retain(|key| {
+                !longer_prefixes
+                    .iter()
+                    .any(|longer| key.starts_with(longer.as_bytes()))
+            });
             if !keys.is_empty() {
                 let _deleted: u64 = redis::cmd("UNLINK")
                     .arg(&keys)

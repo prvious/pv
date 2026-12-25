@@ -1,0 +1,51 @@
+---
+source: crates/cli/tests/it/cleanup.rs
+expression: "format!(\"{section}\\n{:#}\", json[\"pending_cleanups\"])"
+---
+  acme-feat: 1 object, due now
+    mysql 8.0 acme_feat_app: locked
+  acme-feat: 1 object, will be deleted at 2099-01-01T01:00:00Z
+  acme-fix: 2 objects, will be deleted at 2099-01-01T00:30:00Z
+
+[
+  {
+    "delete_at": "2020-01-01T01:00:00Z",
+    "error": "locked",
+    "name": "acme_feat_app",
+    "project": "acme-feat",
+    "queued_at": "2020-01-01T00:00:00Z",
+    "reason": "worktree_removed",
+    "resource": "mysql",
+    "track": "8.0"
+  },
+  {
+    "delete_at": "2099-01-01T00:30:00Z",
+    "error": null,
+    "name": "acme_fix_app",
+    "project": "acme-fix",
+    "queued_at": "2099-01-01T00:00:00Z",
+    "reason": "unlinked",
+    "resource": "mysql",
+    "track": "8.0"
+  },
+  {
+    "delete_at": "2099-01-01T01:00:00Z",
+    "error": null,
+    "name": "acme-feat.cache.",
+    "project": "acme-feat",
+    "queued_at": "2099-01-01T00:00:00Z",
+    "reason": "worktree_removed",
+    "resource": "redis",
+    "track": "8.8"
+  },
+  {
+    "delete_at": "2099-01-01T00:30:00Z",
+    "error": null,
+    "name": "acme-fix.cache.",
+    "project": "acme-fix",
+    "queued_at": "2099-01-01T00:00:00Z",
+    "reason": "unlinked",
+    "resource": "redis",
+    "track": "8.8"
+  }
+]

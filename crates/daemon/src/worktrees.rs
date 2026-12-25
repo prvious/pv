@@ -1,22 +1,24 @@
 //! Git worktree discovery: PV reads a source Project's `.git/worktrees/` directly, without running
 //! `git`, and links each linked worktree as its own Project. DESIGN.md's Git Worktrees has the
-//! rules.
+//! rules. The same pass unlinks the ordinary Projects whose folder is gone.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
-use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use camino::{Utf8Path, Utf8PathBuf};
 use config::{ProjectConfigFile, RenderedProjectEnv};
+use platform::clock;
 use state::WorktreeDiscoveryIssueKind::{
     CheckoutUnreadable, EntryUnreadable, GitdirMissing, GitdirUnreadable, InvalidPvId,
     RegistrationDirectoryUnreadable, RepeatedPvId,
 };
 use state::{
-    Database, LinkDiscoveredProjectInput, ProjectRecord, PvPaths, StateError,
+    Database, LinkDiscoveredProjectInput, ProjectRecord, PvPaths, StateError, UnlinkedProject,
     WorktreeDiscoveryIssue, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
 };
 
 use crate::hooks::DaemonHooks;
+use crate::unlink::unlink_project;
 use crate::watcher::{ConfigModifiedTimes, config_modified_times};
 use crate::{DaemonError, Result, structured_log};
 
@@ -41,7 +43,12 @@ pub(crate) enum WorktreeChange {
         project_id: String,
         path: Utf8PathBuf,
     },
-    /// Git no longer registers the worktree.
+    /// A linked Project's folder, or the checkout of a worktree Git still registers, went missing or
+    /// no longer counts as missing.
+    Missing { project_id: String, missing: bool },
+    /// The folder of an ordinary Project stayed missing too long.
+    Unlink { project_id: String },
+    /// Git no longer registers the worktree, or its checkout stayed missing too long.
     Remove { project_id: String },
     /// Git no longer registers a worktree the user unlinked.
     ForgetOptOut {
@@ -55,6 +62,8 @@ pub(crate) struct WorktreePlan {
     pub(crate) changes: Vec<WorktreeChange>,
     pub(crate) discovery_updates: Vec<DiscoveryUpdate>,
     pub(crate) source_errors: Vec<(String, DaemonError)>,
+    /// The source and, if PV could read it, the worktree ID of each skipped entry.
+    unreadable_entries: Vec<(String, Option<String>)>,
 }
 
 pub(crate) struct DiscoveryUpdate {
@@ -70,6 +79,7 @@ pub(crate) struct Worktree {
     worktree_id: Option<String>,
     worktree_name: String,
     path: Utf8PathBuf,
+    checkout_missing: bool,
 }
 
 impl Worktree {
@@ -78,6 +88,23 @@ impl Worktree {
             Some(registered) => registered == id,
             None => self.path == path,
         }
+    }
+
+    /// Whether the folder at the worktree's path is its checkout. Git keeps the entry of a missing
+    /// checkout, so a plain folder, a clone, or another worktree's checkout may have taken its
+    /// place, and only the folder's `.git` file tells.
+    fn owns_checkout(&self) -> bool {
+        state::linked_worktree(&self.path).is_some_and(|(_, entry_dir)| {
+            match (
+                state::fs::canonicalize(&entry_dir),
+                state::fs::canonicalize(&self.entry_dir),
+            ) {
+                (Ok(owner), Ok(entry_dir)) => owner == entry_dir,
+                // After the main checkout moved, the file names its old path until
+                // `git worktree repair`.
+                _ => true,
+            }
+        })
     }
 }
 
@@ -133,7 +160,30 @@ pub(crate) fn plan_worktree_changes(
     }
     let mut plan = WorktreePlan::default();
 
+    // A worktree's source may be on the same drive, and PV doesn't scan the worktrees of a source
+    // that isn't there.
+    for child in projects.iter().filter(|project| project.worktree.is_some()) {
+        if child.removal_at.is_some() && !database.drive_is_mounted(&child.id)? {
+            plan.changes.push(WorktreeChange::Missing {
+                project_id: child.id.clone(),
+                missing: false,
+            });
+        }
+    }
     for source in projects.iter().filter(|project| project.worktree.is_none()) {
+        let missing = folder_is_gone(&source.path) && database.drive_is_mounted(&source.id)?;
+        if missing && removal_is_due(source) {
+            plan.changes.push(WorktreeChange::Unlink {
+                project_id: source.id.clone(),
+            });
+            continue;
+        }
+        if missing != source.removal_at.is_some() {
+            plan.changes.push(WorktreeChange::Missing {
+                project_id: source.id.clone(),
+                missing,
+            });
+        }
         let mut scan = match source_worktrees(&source.path) {
             Ok(Some(source_worktrees)) => source_worktrees,
             Ok(None) => continue,
@@ -154,6 +204,8 @@ pub(crate) fn plan_worktree_changes(
             &mut plan.changes,
         )?;
         for issue in &mut scan.issues {
+            plan.unreadable_entries
+                .push((source.id.clone(), issue.worktree_id.clone()));
             if issue
                 .worktree_id
                 .as_ref()
@@ -173,6 +225,49 @@ pub(crate) fn plan_worktree_changes(
     }
 
     Ok(plan)
+}
+
+/// The worktrees that may still take back their waiting data, with their source's slug: PV has yet to
+/// link them, such as while their prepare hook runs, or can't read their Git entry. Without an ID, it
+/// may be any worktree of the source.
+pub(crate) fn returning_worktrees(
+    database: &Database,
+) -> Result<BTreeSet<(Option<String>, String)>> {
+    let projects = database.projects()?;
+    // Without `hooks`, the plan also has the worktrees whose prepare hook runs or failed.
+    let plan = plan_worktree_changes(database, &projects, None)?;
+    let to_link = plan.changes.into_iter().filter_map(|change| match change {
+        // No data waits for a worktree without an ID, because it is new.
+        WorktreeChange::Link {
+            source_project_id,
+            worktree,
+        } => Some((source_project_id, Some(worktree.worktree_id?))),
+        _ => None,
+    });
+    let unreadable_sources = plan
+        .source_errors
+        .into_iter()
+        .map(|(source_project_id, _)| source_project_id);
+    // Discovery skips a source whose folder is missing. Its worktrees may still be there.
+    let missing_sources = projects
+        .iter()
+        .filter(|project| !matches!(state::fs::path_entry_exists(&project.path), Ok(true)))
+        .map(|project| project.id.clone());
+
+    Ok(to_link
+        .chain(plan.unreadable_entries)
+        .chain(
+            unreadable_sources
+                .chain(missing_sources)
+                .map(|source_project_id| (source_project_id, None)),
+        )
+        .filter_map(|(source_project_id, worktree_id)| {
+            let source = projects
+                .iter()
+                .find(|project| project.id == source_project_id)?;
+            Some((worktree_id, source.slug.clone()))
+        })
+        .collect())
 }
 
 /// Applies discovery's changes while system reconciliation holds the jobs lock. Commands are
@@ -224,6 +319,9 @@ pub(crate) fn discover_worktrees(paths: &PvPaths, hooks: Option<&DaemonHooks>) -
     if let Some(hooks) = hooks {
         hooks.remember_failed_worktree_changes(failed);
     }
+    for project in database.projects()? {
+        database.record_mount_point(&project)?;
+    }
 
     Ok(())
 }
@@ -269,6 +367,24 @@ impl Registrations {
     }
 }
 
+/// Whether the folder of an ordinary Project was deleted or moved. Only a definite "not found"
+/// counts. Without its parent folder that one may have been renamed, and inside a Git checkout it may
+/// only be absent from the current branch.
+fn folder_is_gone(path: &Utf8Path) -> bool {
+    matches!(state::fs::path_entry_exists(path), Ok(false))
+        && path.parent().is_some_and(|parent| {
+            matches!(state::fs::path_is_directory(parent), Ok(true))
+                && matches!(state::fs::git_checkout_root(parent), Ok(None))
+        })
+}
+
+/// Whether a Project's folder has been missing for as long as PV waits.
+fn removal_is_due(project: &ProjectRecord) -> bool {
+    project
+        .removal_at
+        .is_some_and(|removal_at| removal_at <= clock::system_time())
+}
+
 fn plan_source_changes(
     database: &Database,
     source_id: &str,
@@ -278,6 +394,8 @@ fn plan_source_changes(
     hooks: Option<&DaemonHooks>,
     changes: &mut Vec<WorktreeChange>,
 ) -> Result<()> {
+    // An unreadable entry may belong to any Project or opt-out. Only remove after a complete scan.
+    let complete = scan.status().is_none();
     let mut registered = BTreeSet::new();
     // Applied after the removals, so a re-created worktree can take the name its predecessor had.
     let mut worktree_changes = Vec::new();
@@ -290,7 +408,24 @@ fn plan_source_changes(
                 .find(|(_, child)| child.path == worktree.path),
         };
         if let Some((&id, child)) = child {
-            registered.insert(id);
+            // Once the main checkout moved, a relative registration names another folder, but the
+            // checkout may be where it was.
+            let missing = worktree.checkout_missing
+                && matches!(state::fs::path_entry_exists(&child.path), Ok(false));
+            // While the drive isn't mounted, the checkout may still be on it.
+            let unknown = missing && !database.drive_is_mounted(&child.id)?;
+            // A worktree whose checkout stayed missing too long counts as one Git removed.
+            if !missing || unknown || !removal_is_due(child) {
+                registered.insert(id);
+            }
+            // A checkout that exists again always stops the wait, but only a complete scan starts
+            // one.
+            if !unknown && missing != child.removal_at.is_some() && (complete || !missing) {
+                worktree_changes.push(WorktreeChange::Missing {
+                    project_id: child.id.clone(),
+                    missing,
+                });
+            }
             if worktree.worktree_id.is_none() {
                 worktree_changes.push(WorktreeChange::RestoreId {
                     entry_dir: worktree.entry_dir,
@@ -310,7 +445,7 @@ fn plan_source_changes(
             registered.insert(ignored.as_str());
             continue;
         }
-        if !path_is_free(database, &worktree.path)? {
+        if !path_is_free(database, &worktree.path)? || !worktree.owns_checkout() {
             continue;
         }
         if let (Some(hooks), Some(id)) = (hooks, &worktree.worktree_id)
@@ -324,8 +459,7 @@ fn plan_source_changes(
         });
     }
 
-    // An unreadable entry may belong to any Project or opt-out. Only remove after a complete scan.
-    if scan.status().is_none() {
+    if complete {
         for (&id, child) in children {
             if !registered.contains(id) {
                 changes.push(WorktreeChange::Remove {
@@ -440,7 +574,7 @@ fn read_entry(
     // `gitdir` names the checkout's `.git` file, relative to the entry directory when Git's
     // `worktree.useRelativePaths` is on. Git truncates the file before rewriting it, so an
     // empty or partly written path is uncertain rather than a move.
-    let checkout_git_file = normalize(&entry_dir.join(gitdir.trim()));
+    let checkout_git_file = state::fs::normalize(&entry_dir.join(gitdir.trim()));
     if checkout_git_file.file_name() != Some(".git") {
         return Err(GitdirUnreadable.at(entry_dir));
     }
@@ -461,6 +595,14 @@ fn read_entry(
         path
     };
 
+    // Only a definite "not found" counts, for the whole checkout: its branch may lack the source's
+    // subfolder. Git doesn't prune a locked worktree either.
+    let checkout_missing = matches!(state::fs::path_entry_exists(checkout), Ok(false))
+        && matches!(
+            state::fs::path_entry_exists(&entry_dir.join("locked")),
+            Ok(false)
+        );
+
     let worktree_id = read_worktree_id(entry_dir).map_err(|_| WorktreeDiscoveryIssue {
         worktree_path: Some(path.clone()),
         ..InvalidPvId.at(entry_dir)
@@ -470,6 +612,7 @@ fn read_entry(
         worktree_name: worktree_name.to_string(),
         entry_dir: entry_dir.to_owned(),
         path,
+        checkout_missing,
     }))
 }
 
@@ -492,48 +635,6 @@ pub(crate) fn main_checkout(path: &Utf8Path) -> Result<Option<(&Utf8Path, &Utf8P
     Ok(None)
 }
 
-/// The folder whose hook approvals cover a Project at `path`: the same folder in the
-/// repository's main checkout, wherever a registered linked worktree lives on disk. Anything PV
-/// can't confirm, such as a submodule, a bare repository's worktree or an unreadable entry, keeps
-/// `path`, so PV asks again instead of borrowing another folder's approvals.
-pub fn hook_approval_folder(path: &Utf8Path) -> Utf8PathBuf {
-    linked_worktree_main_folder(path).unwrap_or_else(|| path.to_owned())
-}
-
-fn linked_worktree_main_folder(path: &Utf8Path) -> Option<Utf8PathBuf> {
-    let checkout = path
-        .ancestors()
-        .find(|ancestor| state::fs::path_entry_exists(&ancestor.join(".git")).unwrap_or(false))?;
-    let git_file = checkout.join(".git");
-    // A main checkout's `.git` is a directory, which reads as an error here.
-    let gitdir = state::fs::read_to_string(&git_file).ok()?;
-    let entry_dir = normalize(&checkout.join(gitdir.trim().strip_prefix("gitdir:")?.trim()));
-    // Git's entry names the checkout it registered. Comparing checkout folders, not `.git` files,
-    // rejects a hand-made `.git` file and a `.git` symlinked to a registered worktree's.
-    let registered = state::fs::read_to_string(&entry_dir.join("gitdir")).ok()?;
-    let registered_git = normalize(&entry_dir.join(registered.trim()));
-    if state::fs::canonicalize(registered_git.parent()?).ok()?
-        != state::fs::canonicalize(checkout).ok()?
-    {
-        return None;
-    }
-    let common_dir = state::fs::read_to_string(&entry_dir.join("commondir")).ok()?;
-    let common_dir =
-        state::fs::canonicalize(&normalize(&entry_dir.join(common_dir.trim()))).ok()?;
-    // A bare repository has no main checkout.
-    if common_dir.file_name() != Some(".git") {
-        return None;
-    }
-    // Git keeps the entry inside that repository; a folder elsewhere could name any repository.
-    if state::fs::canonicalize(&entry_dir).ok()?.parent()
-        != Some(common_dir.join("worktrees").as_path())
-    {
-        return None;
-    }
-
-    Some(common_dir.parent()?.join(path.strip_prefix(checkout).ok()?))
-}
-
 fn read_worktree_id(entry_dir: &Utf8Path) -> Result<Option<String>> {
     let path = entry_dir.join(WORKTREE_ID_FILE);
     if !state::fs::path_entry_exists(&path)? {
@@ -544,22 +645,6 @@ fn read_worktree_id(entry_dir: &Utf8Path) -> Result<Option<String>> {
         .map_err(|_| invalid_entry(entry_dir, InvalidPvId.reason()))?;
 
     Ok(Some(worktree_id))
-}
-
-/// Resolves `.` and `..` without touching the filesystem, since the checkout may be gone.
-fn normalize(path: &Utf8Path) -> Utf8PathBuf {
-    let mut normalized = Utf8PathBuf::new();
-    for component in path.components() {
-        match component {
-            Utf8Component::CurDir => {}
-            Utf8Component::ParentDir => {
-                normalized.pop();
-            }
-            component => normalized.push(component),
-        }
-    }
-
-    normalized
 }
 
 fn apply_change(
@@ -642,6 +727,31 @@ fn apply_change(
             };
             database.move_discovered_project(project_id, path, &config_path)?;
         }
+        WorktreeChange::Missing {
+            project_id,
+            missing,
+        } => {
+            let since = missing.then(|| clock::system_time().into());
+            database.record_missing_since(project_id, since)?;
+        }
+        WorktreeChange::Unlink { project_id } => {
+            // `pv link` may have followed the folder since the change was planned.
+            if !removal_is_due(&database.require_project(project_id)?) {
+                return Ok(());
+            }
+            for (UnlinkedProject { project, .. }, env_error) in
+                unlink_project(paths, database, project_id)?
+            {
+                structured_log::missing_project_unlinked(
+                    paths,
+                    &project.slug,
+                    project.path.as_str(),
+                );
+                if let Some(error) = env_error {
+                    structured_log::env_not_cleared(paths, &project.slug, &error.to_string());
+                }
+            }
+        }
         WorktreeChange::Remove { project_id } => {
             if let Some(discovered) = database
                 .project_by_id(project_id)?
@@ -722,9 +832,10 @@ fn change_subject(change: &WorktreeChange) -> &str {
     match change {
         WorktreeChange::Link { worktree, .. } => worktree.entry_dir.as_str(),
         WorktreeChange::RestoreId { entry_dir, .. } => entry_dir.as_str(),
-        WorktreeChange::Move { project_id, .. } | WorktreeChange::Remove { project_id } => {
-            project_id
-        }
+        WorktreeChange::Move { project_id, .. }
+        | WorktreeChange::Missing { project_id, .. }
+        | WorktreeChange::Unlink { project_id }
+        | WorktreeChange::Remove { project_id } => project_id,
         WorktreeChange::ForgetOptOut {
             source_project_id, ..
         } => source_project_id,

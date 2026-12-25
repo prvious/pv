@@ -220,6 +220,36 @@ impl DaemonHooks {
         }
     }
 
+    /// Deletes the logs of Projects the user unlinked, whose hooks [`Self::stop_obsolete`] has
+    /// stopped by now.
+    pub(crate) fn delete_unlinked_logs(&self) -> Result<()> {
+        // A hook starts its log only once its Project or source is linked. Listing the logs first
+        // means a Project linked meanwhile can't look unlinked.
+        let logs = state::fs::read_dir_paths(&self.paths.logs().join("hooks"))?;
+        let database = Database::open(&self.paths)?;
+        let opt_outs = database.worktree_opt_outs()?;
+        for log in logs {
+            let scope = log.file_stem().unwrap_or_default().replace('-', ":");
+            if self.paths.hook_log_for_scope(&scope).as_ref() != Some(&log) {
+                continue;
+            }
+            let linked = match scope.split(':').collect::<Vec<_>>()[..] {
+                ["worktree", source, worktree] => {
+                    database.project_by_id(source)?.is_some()
+                        && !opt_outs
+                            .get(source)
+                            .is_some_and(|worktrees| worktrees.contains(worktree))
+                }
+                [_, project] => database.project_by_id(project)?.is_some(),
+                _ => true,
+            };
+            if !linked {
+                delete_log(&log)?;
+            }
+        }
+        Ok(())
+    }
+
     fn cancel_obsolete(&self) -> Result<bool> {
         let mut state = self.state();
         if state.queued.is_empty() && state.active.is_empty() && state.prepares.is_empty() {
@@ -474,7 +504,7 @@ impl DaemonHooks {
                     );
                 }
                 if let Err(error) = delete_log(&run.log) {
-                    structured_log::worktree_cleanup_failed(&self.paths, &error.to_string());
+                    structured_log::cleanup_failed(&self.paths, &error.to_string());
                 }
                 return;
             };
@@ -532,7 +562,7 @@ pub(crate) fn hooks_approved(
     project_path: &Utf8Path,
     hooks: &ProjectHooks,
 ) -> Result<bool> {
-    let folder = worktrees::hook_approval_folder(project_path);
+    let folder = state::hook_approval_folder(project_path);
 
     Ok(database
         .unapproved_hook_commands(&folder, hooks.commands())?
@@ -611,7 +641,7 @@ mod tests {
         )?;
         let mut database = Database::open(&paths)?;
         database.approve_hook_commands(
-            &crate::worktrees::hook_approval_folder(&project_path),
+            &state::hook_approval_folder(&project_path),
             &["touch setup-ran".to_owned()],
         )?;
         let source = database

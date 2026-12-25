@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, fs_err::read_to_string(project.join(\"pv.yml\"))?, config_file.config,\nproject_after, records, environment.text_request_count(),\nenvironment.byte_request_count(),)"
+expression: "(output, fs_err::read_to_string(project.path.join(\"pv.yml\"))?,\nconfig_file.config, project_after, records,\nenvironment.client.text_request_count(),\nenvironment.client.byte_request_count(),)"
 ---
 (
     RunOutput {
@@ -60,6 +60,7 @@ expression: "(output, fs_err::read_to_string(project.join(\"pv.yml\"))?, config_
             ignored_extensions: [],
         },
         worktree: None,
+        removal_at: None,
         created_at: "",
         updated_at: "",
     },

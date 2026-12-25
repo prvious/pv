@@ -1,23 +1,36 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
+use platform::clock::{self, Limit};
 use pv_fake::register_worktree;
 use state::WorktreeDiscoveryIssueKind::{
     GitdirMissing, GitdirUnreadable, InvalidPvId, RegistrationDirectoryUnreadable, RepeatedPvId,
 };
-use state::testing::project_input;
+use state::testing::{execute_batch, project_input};
 use state::{
-    Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus, fs,
+    CleanupReason, Database, PendingCleanupRecord, ProjectRecord, PvPaths, WorktreeDiscoveryIssue,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, fs, hook_approval_folder,
 };
 
-#[cfg(target_os = "macos")]
 use crate::hooks::DaemonHooks;
+use crate::managed_resources::{
+    RuntimeCatalog, clean_up_removed_allocations, untried_due_cleanups,
+};
 #[cfg(target_os = "macos")]
 use crate::test_host::test_gateway_listeners;
-use crate::worktrees::{
-    WorktreeChange, discover_worktrees, hook_approval_folder, plan_worktree_changes,
-};
+use crate::worktrees::{WorktreeChange, discover_worktrees, plan_worktree_changes};
+
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// Moves PV's clock, which only advances past a wait.
+fn wait(duration: Duration) {
+    let limit = Limit::new("time passing", duration);
+    clock::install_fake_for_test().advance_when_waiting_in_background(&limit);
+    clock::sleep_blocking(&limit);
+}
 
 /// A discovered Project's worktree ID, slug, hostname, and path under the fixture root.
 type Discovered = (String, String, Option<String>, String);
@@ -114,9 +127,44 @@ impl Fixture {
         Ok(())
     }
 
+    /// Makes PV remember that every Project's drive was mounted at `path`.
+    fn record_mount_point(&self, path: &Utf8Path) -> Result<()> {
+        let mut database = Database::open(&self.paths)?;
+        let update = format!("UPDATE projects SET mount_point = '{path}'");
+        Ok(execute_batch(&mut database, &update)?)
+    }
+
     fn pending_changes(&self) -> Result<Vec<WorktreeChange>> {
         let database = Database::open(&self.paths)?;
         Ok(plan_worktree_changes(&database, &database.projects()?, None)?.changes)
+    }
+
+    /// Links the worktree at `worktrees/feat` with one allocation, and returns its Project ID.
+    fn discover_with_data(&self) -> Result<String> {
+        self.discover()?;
+        let mut database = Database::open(&self.paths)?;
+        let project = database
+            .project_by_slug("repo-feat")?
+            .context("missing worktree Project")?;
+        let cache = [("cache", "repo-feat.cache.")];
+        database.replace_project_resource_allocations(&project.id, "redis", "8.8", &cache)?;
+        Ok(project.id)
+    }
+
+    /// Checks the changes a health scan would request reconciliation for, and that making them
+    /// leaves none.
+    fn discover_only(&self, expected: &[WorktreeChange]) -> Result<()> {
+        assert_eq!(self.pending_changes()?, expected);
+        self.discover()?;
+        assert_eq!(self.pending_changes()?, []);
+        Ok(())
+    }
+}
+
+fn missing(project_id: &str, missing: bool) -> WorktreeChange {
+    WorktreeChange::Missing {
+        project_id: project_id.to_owned(),
+        missing,
     }
 }
 
@@ -444,6 +492,282 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
 }
 
 #[test]
+fn a_checkout_missing_for_fifteen_minutes_is_removed_until_it_comes_back() -> Result<()> {
+    clock::install_fake_for_test();
+    let (fixture, _, _) = Fixture::with_worktree()?;
+    let id = fixture.discover_with_data()?;
+    let linked = fixture.discovered()?;
+    let checkout = fixture.root.join("worktrees/feat");
+
+    fs::delete_dir_all(&checkout)?;
+    fixture.discover_only(&[missing(&id, true)])?;
+    wait(14 * MINUTE);
+    assert_eq!(fixture.pending_changes()?, []);
+    // The folder comes back just in time, and when it goes again a new period starts.
+    fixture.add_worktree("feat")?;
+    fixture.discover_only(&[missing(&id, false)])?;
+    fs::delete_dir_all(&checkout)?;
+    fixture.discover_only(&[missing(&id, true)])?;
+    wait(14 * MINUTE);
+    fixture.discover_only(&[])?;
+    assert_eq!(fixture.discovered()?, linked);
+
+    wait(MINUTE);
+    fixture.discover_only(&[WorktreeChange::Remove { project_id: id }])?;
+    assert_eq!(fixture.discovered()?, []);
+    let database = Database::open(&fixture.paths)?;
+    let [cleanup] = database.pending_cleanups()?.try_into().unwrap();
+    assert_eq!(cleanup.generated_name, "repo-feat.cache.");
+    assert_eq!(cleanup.reason, CleanupReason::WorktreeRemoved);
+
+    // Neither a plain folder nor a clone at its path is the checkout.
+    fs::ensure_user_dir(&checkout)?;
+    assert_eq!(fixture.pending_changes()?, []);
+    fs::ensure_user_dir(&checkout.join(".git"))?;
+    assert_eq!(fixture.pending_changes()?, []);
+    fs::delete_dir_all(&checkout)?;
+
+    // Git still registers the worktree, so it is linked again as it was once its folder is back.
+    fixture.add_worktree("feat")?;
+    assert!(matches!(
+        fixture.pending_changes()?.as_slice(),
+        [WorktreeChange::Link { .. }]
+    ));
+    fixture.discover()?;
+    assert_eq!(fixture.pending_changes()?, []);
+    assert_eq!(fixture.discovered()?, linked);
+    assert_eq!(database.pending_cleanups()?, []);
+    Ok(())
+}
+
+#[test]
+fn a_missing_checkout_is_kept_while_pv_cannot_be_sure() -> Result<()> {
+    type Doubt = fn(&Fixture, &Utf8Path) -> Result<()>;
+    let doubts: [(&str, Doubt); 6] = [
+        // Its mount folder is still there, but nothing is mounted on it.
+        ("drive not mounted", |fixture, _| {
+            fixture.record_mount_point(&fixture.root.join("worktrees"))
+        }),
+        ("drive of the whole repository not mounted", |fixture, _| {
+            fs::delete_dir_all(&fixture.repo)?;
+            fixture.record_mount_point(&fixture.root)
+        }),
+        ("locked", |_, entry| {
+            Ok(fs::write_sensitive_file(&entry.join("locked"), "usb\n")?)
+        }),
+        // A relative registration resolves to another folder once the main checkout moved.
+        ("registration names another folder", |fixture, entry| {
+            fs::ensure_user_dir(&fixture.root.join("worktrees/feat"))?;
+            let gitdir = format!("{}\n", fixture.root.join("elsewhere/feat/.git"));
+            Ok(fs::write_sensitive_file(&entry.join("gitdir"), &gitdir)?)
+        }),
+        ("another entry skipped", |fixture, _| {
+            let entry = fixture.repo.join(".git/worktrees/incomplete");
+            Ok(fs::ensure_user_dir(&entry)?)
+        }),
+        // A file in place of a parent folder makes the lookup fail even for a privileged test runner.
+        ("checkout can't be looked up", |fixture, _| {
+            let parent = fixture.root.join("worktrees");
+            fs::delete_dir_all(&parent)?;
+            Ok(fs::write_sensitive_file(&parent, "")?)
+        }),
+    ];
+    clock::install_fake_for_test();
+    for (name, doubt) in doubts {
+        for seen_missing in [false, true] {
+            let (fixture, _, entry) = Fixture::with_worktree()?;
+            let id = fixture.discover_with_data()?;
+            let linked = fixture.discovered()?;
+            fs::delete_dir_all(&fixture.root.join("worktrees/feat"))?;
+            if seen_missing {
+                fixture.discover()?;
+            }
+            doubt(&fixture, &entry)?;
+            fixture.discover()?;
+            wait(30 * 24 * HOUR);
+            fixture.discover_only(&[])?;
+            let case = format!("{name}, seen missing first: {seen_missing}");
+            assert_eq!(fixture.discovered()?, linked, "{case}");
+            // Doubt never starts the period. Only a lock, a checkout that is still there and an
+            // unmounted drive end one.
+            let project = Database::open(&fixture.paths)?.require_project(&id)?;
+            assert_eq!(
+                project.removal_at.is_some(),
+                seen_missing
+                    && !["locked", "registration names another folder"].contains(&name)
+                    && !name.starts_with("drive"),
+                "{case}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_project_whose_folder_is_gone_for_two_hours_is_unlinked_with_its_worktrees() -> Result<()> {
+    clock::install_fake_for_test();
+    let (fixture, source, _) = Fixture::with_worktree()?;
+    fixture.discover_with_data()?;
+    let mut database = Database::open(&fixture.paths)?;
+    let app = [("app", "repo_app")];
+    database.replace_project_resource_allocations(&source.id, "postgres", "17", &app)?;
+    let kept = fixture.link("kept", "kept.test")?;
+    let elsewhere = fixture.root.join("elsewhere");
+
+    // The folder comes back just in time, and when it goes again a new period starts. `pv link` can
+    // find it before discovery does.
+    for relinked in [false, true] {
+        fs::rename(&fixture.repo, &elsewhere)?;
+        fixture.discover_only(&[missing(&source.id, true)])?;
+        wait(2 * HOUR - MINUTE);
+        assert_eq!(fixture.pending_changes()?, []);
+        fs::rename(&elsewhere, &fixture.repo)?;
+        if relinked {
+            fixture.link("repo", "repo.test")?;
+        } else {
+            fixture.discover_only(&[missing(&source.id, false)])?;
+        }
+    }
+    fs::rename(&fixture.repo, &elsewhere)?;
+    fixture.discover_only(&[missing(&source.id, true)])?;
+    wait(2 * HOUR - MINUTE);
+    fixture.discover_only(&[])?;
+    assert_eq!(database.projects()?.len(), 3);
+    assert_eq!(database.pending_cleanups()?, []);
+
+    wait(MINUTE);
+    fixture.discover_only(&[WorktreeChange::Unlink {
+        project_id: source.id,
+    }])?;
+    assert_eq!(database.projects()?, [kept]);
+    let waiting = database
+        .pending_cleanups()?
+        .into_iter()
+        .map(|cleanup| (cleanup.generated_name, cleanup.reason))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        waiting,
+        [
+            ("repo_app".to_owned(), CleanupReason::Unlinked),
+            ("repo-feat.cache.".to_owned(), CleanupReason::Unlinked),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_project_stays_linked_while_pv_cannot_be_sure() -> Result<()> {
+    clock::install_fake_for_test();
+    // The Project's folder, the folder deleted with it, whether a file takes that one's place, and
+    // where the drive was mounted if it no longer is.
+    for (name, folder, deleted, replaced, unmounted) in [
+        ("parent folder gone", "code/acme", "code", false, None),
+        (
+            "drive gone from its mount folder",
+            "mnt/drive/acme",
+            "mnt/drive/acme",
+            false,
+            Some("mnt/drive"),
+        ),
+        (
+            "Project at the top of a drive gone with its mount folder",
+            "mnt/drive",
+            "mnt/drive",
+            false,
+            Some("mnt/drive"),
+        ),
+        (
+            "branch without the folder",
+            "repo/apps/web",
+            "repo/apps/web",
+            false,
+            None,
+        ),
+        ("folder can't be looked up", "code/acme", "code", true, None),
+    ] {
+        let fixture = Fixture::new()?;
+        let project = fixture.link(folder, "acme.test")?;
+        let deleted = fixture.root.join(deleted);
+        fs::delete_dir_all(&deleted)?;
+        if replaced {
+            fs::write_sensitive_file(&deleted, "")?;
+        }
+        if let Some(drive) = unmounted {
+            let drive = fixture.root.join(drive);
+            fixture.record_mount_point(&drive)?;
+            // An empty mount folder may stay behind for a while.
+            fs::ensure_user_dir(&drive)?;
+            fixture.discover()?;
+            fs::remove_dir_all_if_exists(&deleted)?;
+        }
+
+        fixture.discover_only(&[]).context(name)?;
+        wait(30 * 24 * HOUR);
+        fixture.discover_only(&[]).context(name)?;
+        let left = Database::open(&fixture.paths)?.projects()?;
+        assert_eq!(left, [project], "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_missing_checkout_counts_not_a_subfolder_its_branch_lacks() -> Result<()> {
+    clock::install_fake_for_test();
+    let fixture = Fixture::new()?;
+    fixture.link("repo/apps/web", "web.test")?;
+    fixture.add_worktree("feat")?;
+    let checkout = fixture.root.join("worktrees/feat");
+    fs::ensure_user_dir(&checkout.join("apps/web"))?;
+    fixture.discover()?;
+    let project = Database::open(&fixture.paths)?
+        .project_by_slug("web-feat")?
+        .context("missing worktree Project")?;
+
+    fs::delete_dir_all(&checkout.join("apps"))?;
+    fixture.discover_only(&[])?;
+    wait(30 * 24 * HOUR);
+    fixture.discover_only(&[])?;
+    fs::delete_dir_all(&checkout)?;
+    fixture.discover_only(&[missing(&project.id, true)])
+}
+
+#[test]
+fn another_worktree_at_a_removed_ones_path_gets_none_of_its_data() -> Result<()> {
+    clock::install_fake_for_test();
+    let (fixture, _, _) = Fixture::with_worktree()?;
+    let id = fixture.discover_with_data()?;
+    let checkout = fixture.root.join("worktrees/feat");
+    fs::delete_dir_all(&checkout)?;
+    fixture.discover()?;
+    wait(15 * MINUTE);
+    fixture.discover_only(&[WorktreeChange::Remove { project_id: id }])?;
+
+    // `mv` and `git worktree repair` leave two entries that name this path.
+    let other = fixture.add_worktree("other")?;
+    fixture.discover()?;
+    let database = Database::open(&fixture.paths)?;
+    let project = database
+        .project_by_slug("repo-other")?
+        .context("missing other worktree Project")?;
+    fs::delete_dir_all(&fixture.root.join("worktrees/other"))?;
+    register_worktree(&fixture.repo, "other", &checkout)?;
+    fixture.discover_only(&[WorktreeChange::Move {
+        project_id: project.id,
+        path: checkout,
+    }])?;
+    assert_eq!(
+        fixture.discovered()?,
+        [served(
+            &worktree_id(&other)?,
+            "repo-other",
+            "worktrees/feat"
+        )]
+    );
+    assert_eq!(database.pending_cleanups()?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn discovery_copies_the_source_env_file_without_the_sources_pv_values() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.link("repo", "repo.test")?;
@@ -651,6 +975,100 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
     Ok(())
 }
 
+#[tokio::test]
+async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Result<()> {
+    type Hold = fn(&Utf8Path, &Utf8Path) -> state::Result<()>;
+    let catalog = RuntimeCatalog::without_adapters()?;
+    // What keeps PV from linking the worktree, given its checkout and its Git entry, and whether
+    // that also leaves open if another source's worktree in the repository returns.
+    let holds: [(&str, bool, Hold); 4] = [
+        ("prepare hook pending", false, |checkout, _| {
+            let config = "hooks:\n  prepare:\n    - echo pending\n";
+            fs::write_sensitive_file(&checkout.join("pv.yml"), config)
+        }),
+        ("entry can't be read", true, |_, entry| {
+            fs::write_sensitive_file(&entry.join("gitdir"), "")
+        }),
+        ("entries can't be read", true, |_, entry| {
+            let registrations = entry.parent().expect("an entry has a parent");
+            fs::rename(registrations, &registrations.with_extension("moved"))?;
+            fs::write_sensitive_file(registrations, "")
+        }),
+        ("source folder missing", true, |_, entry| {
+            let repo = entry
+                .ancestors()
+                .nth(3)
+                .expect("an entry is in its repository");
+            Ok(fs::rename(repo, &repo.with_extension("moved"))?)
+        }),
+    ];
+    for (name, holds_other, hold) in holds {
+        let fixture = Fixture::new()?;
+        let source = fixture.link("repo", "repo.test")?;
+        fixture.link("repo/api", "api.test")?;
+        let entry = fixture.add_worktree("feat")?;
+        let checkout = fixture.root.join("worktrees/feat");
+        fs::ensure_user_dir(&checkout.join("api"))?;
+        fixture.discover()?;
+        let mut database = Database::open(&fixture.paths)?;
+        for slug in ["repo-feat", "api-feat"] {
+            let worktree = database.project_by_slug(slug)?.context("not discovered")?;
+            let prefix = format!("{slug}.");
+            let cache = [("cache", prefix.as_str())];
+            database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+            if slug == "api-feat" {
+                database.unlink_project(&worktree.id)?;
+            }
+        }
+        // PV drops a cleanup whose track has no data left.
+        fs::ensure_user_dir(&fixture.paths.resource_data_dir("redis", "8.8"))?;
+        database.unlink_project(&source.id)?;
+        // PV tries to delete data that nothing takes back, but fails without the track. The health
+        // scan asks for no more than that.
+        let tried = async || -> Result<Vec<String>> {
+            let slugs = |cleanups: Vec<PendingCleanupRecord>| {
+                let slugs = cleanups.into_iter().map(|cleanup| cleanup.project_slug);
+                slugs.collect::<Vec<_>>()
+            };
+            let database = Database::open(&fixture.paths)?;
+            let untried = slugs(untried_due_cleanups(&database)?);
+            clean_up_removed_allocations(&fixture.paths, &catalog).await?;
+            assert!(untried_due_cleanups(&database)?.is_empty());
+            let mut tried = database.pending_cleanups()?;
+            tried.retain(|cleanup| cleanup.last_error.is_some());
+            let tried = slugs(tried);
+            assert!(untried.iter().all(|slug| tried.contains(slug)));
+            assert_eq!(untried.is_empty(), tried.is_empty());
+            Ok(tried)
+        };
+
+        fixture.link("repo", "repo.test")?;
+        execute_batch(
+            &mut database,
+            "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+        )?;
+        database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
+        hold(&checkout, &entry)?;
+        let hooks = DaemonHooks::new(fixture.paths.clone());
+        discover_worktrees(&fixture.paths, Some(&hooks))?;
+        assert!(fixture.discovered()?.is_empty(), "{name}");
+        let expected: &[&str] = if holds_other { &[] } else { &["api-feat"] };
+        assert_eq!(tried().await?, expected, "{name}");
+
+        fs::delete_dir_all(&checkout)?;
+        let moved = fixture.repo.with_extension("moved");
+        if fs::path_is_directory(&moved)? {
+            fs::rename(&moved, &fixture.repo)?;
+        }
+        fs::remove_file_if_exists(&fixture.repo.join(".git/worktrees"))
+            .or_else(|_| fs::delete_dir_all(&fixture.repo.join(".git/worktrees")))?;
+        let mut all = tried().await?;
+        all.sort();
+        assert_eq!(all, ["api-feat", "repo-feat"], "{name}");
+    }
+    Ok(())
+}
+
 #[test]
 fn hook_approvals_use_the_folder_in_the_main_checkout() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -669,6 +1087,11 @@ fn hook_approvals_use_the_folder_in_the_main_checkout() -> Result<()> {
     assert_eq!(
         hook_approval_folder(&worktree_web),
         fs::canonicalize(&fixture.repo)?.join("apps/web")
+    );
+    // Approvals match the folder's text, so a trailing slash would make it another folder.
+    assert_eq!(
+        hook_approval_folder(&fixture.root.join("elsewhere/feat")).as_str(),
+        fs::canonicalize(&fixture.repo)?.as_str()
     );
     // A hand-made `.git` file that Git's entry doesn't point back at keeps its own folder.
     let impostor = fixture.root.join("impostor");

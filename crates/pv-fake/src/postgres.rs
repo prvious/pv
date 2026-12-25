@@ -45,6 +45,7 @@ const SELECT_ONE: &str = "SELECT 1";
 const MAX_LOCKS_PER_TRANSACTION: &str = "max_locks_per_transaction";
 const PG_STAT_STATEMENTS_TRACK: &str = "pg_stat_statements.track";
 const DATABASE_EXISTS: &str = "SELECT 1 FROM pg_database WHERE datname = $1";
+const LIST_DATABASES: &str = "SELECT datname FROM pg_database";
 const SHADOWED_SETTINGS: &str = concat!(
     "WITH settings AS (SELECT lower(name COLLATE \"C\") AS name, sourcefile ",
     "FROM pg_catalog.pg_file_settings) ",
@@ -284,6 +285,25 @@ impl Cluster {
         self.database(name).is_some_and(|path| path.exists())
     }
 
+    fn list_databases(&self, columns: Arc<Vec<FieldInfo>>) -> PgWireResult<Response> {
+        let paths = state::fs::read_dir_paths(&self.data_dir.join("databases"))
+            .map_err(|source| PgWireError::ApiError(Box::new(source)))?;
+        let mut encoder = DataRowEncoder::new(columns.clone());
+        let rows = paths
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| {
+                encoder.encode_field(&name)?;
+                Ok(encoder.take_row())
+            })
+            .collect::<Vec<PgWireResult<_>>>();
+
+        Ok(Response::Query(QueryResponse::new(
+            columns,
+            stream::iter(rows),
+        )))
+    }
+
     fn create_database(&self, name: &str) -> PgWireResult<Response> {
         let Some(path) = self.database(name) else {
             return Err(unsupported(&format!("CREATE DATABASE \"{name}\"")));
@@ -336,6 +356,7 @@ impl AuthSource for Cluster {
 enum Statement<'a> {
     SelectOne,
     DatabaseExists,
+    ListDatabases,
     ShadowedSettings,
     UnappliedSettings,
     CreateDatabase(&'a str),
@@ -348,6 +369,7 @@ impl<'a> Statement<'a> {
         match sql {
             SELECT_ONE => Ok(Self::SelectOne),
             DATABASE_EXISTS => Ok(Self::DatabaseExists),
+            LIST_DATABASES => Ok(Self::ListDatabases),
             SHADOWED_SETTINGS => Ok(Self::ShadowedSettings),
             USER_SETTING_ERRORS => Ok(Self::UnappliedSettings),
             _ if let Some(name) = between("CREATE DATABASE \"", "\"") => {
@@ -364,7 +386,10 @@ impl<'a> Statement<'a> {
         match self {
             Self::DatabaseExists => vec![Type::TEXT],
             Self::ShadowedSettings | Self::UnappliedSettings => vec![Type::TEXT, Type::TEXT],
-            Self::SelectOne | Self::CreateDatabase(_) | Self::DropDatabase(_) => Vec::new(),
+            Self::SelectOne
+            | Self::ListDatabases
+            | Self::CreateDatabase(_)
+            | Self::DropDatabase(_) => Vec::new(),
         }
     }
 
@@ -374,6 +399,7 @@ impl<'a> Statement<'a> {
         };
         match self {
             Self::SelectOne | Self::DatabaseExists => vec![column(0, "?column?", Type::INT4)],
+            Self::ListDatabases => vec![column(0, "datname", Type::NAME)],
             Self::ShadowedSettings => vec![column(0, "name", Type::TEXT)],
             Self::UnappliedSettings => vec![
                 column(0, "name", Type::TEXT),
@@ -441,6 +467,7 @@ impl ExtendedQueryHandler for Cluster {
         let found = match statement {
             Statement::CreateDatabase(name) => return self.create_database(name),
             Statement::DropDatabase(name) => return self.drop_database(name),
+            Statement::ListDatabases => return self.list_databases(columns),
             Statement::SelectOne | Statement::DatabaseExists => {
                 encoder.encode_field(&1_i32)?;
                 matches!(statement, Statement::SelectOne)

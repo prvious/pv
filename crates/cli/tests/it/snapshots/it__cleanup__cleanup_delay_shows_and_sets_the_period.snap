@@ -1,0 +1,78 @@
+---
+source: crates/cli/tests/it/cleanup.rs
+expression: outputs
+---
+[
+    (
+        "cleanup:delay",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    0,
+                ),
+            ),
+            stdout: "PV deletes the data of a removed worktree after 5m\n  An unlinked Project keeps its data for 30 minutes.\n",
+            stderr: "",
+        },
+    ),
+    (
+        "cleanup:delay 30m",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    0,
+                ),
+            ),
+            stdout: "PV deletes the data of a removed worktree after 30m\n  An unlinked Project keeps its data for 30 minutes.\n  This also applies to data that is already waiting.\n",
+            stderr: "",
+        },
+    ),
+    (
+        "cleanup:delay 0",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    0,
+                ),
+            ),
+            stdout: "PV deletes the data of a removed worktree as soon as the worktree is gone\n  An unlinked Project keeps its data for 30 minutes.\n  This also applies to data that is already waiting.\n",
+            stderr: "",
+        },
+    ),
+    (
+        "cleanup:delay never",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    0,
+                ),
+            ),
+            stdout: "PV never deletes the data of removed worktrees or unlinked Projects by itself\n  delete it now: pv cleanup:run\n",
+            stderr: "",
+        },
+    ),
+    (
+        "cleanup:delay soon",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    2,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: invalid value 'soon' for '[period]': expected minutes, hours or days such as 30m, 12h or 7d, 0 to delete at once, or never\n\nFor more information, try '--help'.\n",
+        },
+    ),
+    (
+        "cleanup:delay",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    0,
+                ),
+            ),
+            stdout: "PV never deletes the data of removed worktrees or unlinked Projects by itself\n  delete it now: pv cleanup:run\n",
+            stderr: "",
+        },
+    ),
+]

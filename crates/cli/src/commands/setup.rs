@@ -244,7 +244,7 @@ pub(crate) fn uninstall(
             false,
         )?
     {
-        super::write_prune_cancelled(&mut context.out)?;
+        super::write_cancelled(&mut context.out, "Prune")?;
         return Ok(());
     }
 

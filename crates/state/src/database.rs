@@ -11,10 +11,16 @@ use rusqlite::{
     TransactionBehavior, ffi, params, types::FromSql,
 };
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use self::ManagedResourceDesiredState::{Installed, Removed};
+use crate::cleanup::{MISSING_PROJECT_PERIOD, MISSING_WORKTREE_PERIOD};
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
-use crate::{PvPaths, Result, StateError, fs, migrations, timestamp};
+use crate::{
+    CleanupDelay, CleanupReason, PendingCleanupRecord, PvPaths, Result, StateError,
+    UNLINKED_CLEANUP_DELAY, format_timestamp, fs, hook_approval_folder, migrations,
+    parse_timestamp, timestamp,
+};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const RECENT_JOB_LIMIT: i64 = 100;
@@ -399,23 +405,47 @@ pub struct DiscoveredWorktree {
     first_reconciliation_pending: bool,
 }
 
-/// An allocation object of a removed worktree Project that PV still has to delete.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct PendingCleanupRecord {
-    #[serde(rename = "resource")]
-    pub resource_name: String,
-    pub track: String,
-    #[serde(rename = "name")]
-    pub generated_name: String,
-    /// Why the last attempt didn't delete it, if one failed.
-    #[serde(rename = "error")]
-    pub last_error: Option<String>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinkProjectResult {
     pub status: LinkProjectStatus,
     pub project: ProjectRecord,
+    /// Where the Project was linked, if this link followed its moved folder.
+    pub moved_from: Option<Utf8PathBuf>,
+    /// The data an unlinked Project left behind, if this link took it back.
+    pub restored: Option<RestoredData>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestoredData {
+    /// Where the unlinked Project was. It differs from the new path when the folder moved.
+    pub path: Utf8PathBuf,
+    pub objects: usize,
+}
+
+/// A Project that is no longer linked, and how many allocation objects it left for deletion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnlinkedProject {
+    pub project: ProjectRecord,
+    pub objects: usize,
+}
+
+/// A Project that is no longer linked and whose data PV can still give back. Its slug stays
+/// reserved, so the slug identifies it.
+struct WaitingProject {
+    slug: String,
+    path: Utf8PathBuf,
+    /// The Git worktree and source slug of a discovered Project.
+    worktree: Option<(String, String)>,
+    /// The user unlinked it, rather than PV removing its worktree.
+    unlinked: bool,
+}
+
+struct WaitingObject {
+    resource_name: String,
+    track: String,
+    generated_name: String,
+    /// `None` for an object the Project left on a previous track.
+    allocation_name: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -460,6 +490,8 @@ pub struct ProjectRecord {
     pub config_path: Utf8PathBuf,
     pub php_runtime: ProjectPhpRuntimeRecord,
     pub worktree: Option<DiscoveredWorktree>,
+    /// When PV removes the Project unless its missing folder comes back.
+    pub removal_at: Option<OffsetDateTime>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -641,6 +673,10 @@ pub struct ProjectEnvIssue {
     pub mode: ProjectMode,
     pub slug: String,
     pub primary_hostname: Option<String>,
+    pub path: Utf8PathBuf,
+    pub is_worktree: bool,
+    /// When PV removes the Project unless its missing folder comes back.
+    pub removal_at: Option<OffsetDateTime>,
     pub observed: Option<ProjectEnvObservedStateRecord>,
 }
 
@@ -716,7 +752,8 @@ macro_rules! select_projects {
                 projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port,
                 projects.desired_php_requested_extensions_json, projects.desired_php_loaded_extensions_json,
                 projects.desired_php_ignored_extensions_json,
-                projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL
+                projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL,
+                projects.missing_since
              FROM projects ",
             $clause
         )
@@ -731,6 +768,34 @@ macro_rules! select_allocations {
             "SELECT id, project_id, resource_name, track, allocation_name, generated_name,
                     env_json, status, created_at, updated_at
              FROM resource_allocations WHERE project_id = ?1 AND resource_name = ?2 ",
+            $clause
+        )
+    };
+}
+
+// Keep the projection paired with pending_cleanup_from_row.
+macro_rules! select_pending_cleanups {
+    ($clause:literal) => {
+        concat!(
+            "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
+                requested, last_error, iif(started, NULL, worktree_id), source_slug
+            FROM pending_cleanups ",
+            $clause
+        )
+    };
+}
+
+// Every name PV has recorded for an object on a track: current, retired or waiting for cleanup.
+macro_rules! select_recorded_names {
+    ($clause:literal) => {
+        concat!(
+            "SELECT generated_name FROM (
+                SELECT resource_name, track, generated_name FROM resource_allocations
+                UNION ALL
+                SELECT resource_name, track, generated_name FROM retired_resource_allocations
+                UNION ALL
+                SELECT resource_name, track, generated_name FROM pending_cleanups
+             ) WHERE resource_name = ?1 AND track = ?2 ",
             $clause
         )
     };
@@ -1040,7 +1105,7 @@ impl Database {
             let (kind, id) = subject.database_identity();
             if !success.exists(params![kind, id, sequence.unwrap_or(0)])?
                 && !self.has_newer_healthy_observation(&job, &subject, &runtime_states)?
-                && self.hook_failure_is_linked(&subject)?
+                && self.failed_project_is_linked(&subject)?
             {
                 unresolved.push(UnresolvedJobFailure { job, subject });
             }
@@ -1048,7 +1113,12 @@ impl Database {
         Ok(unresolved)
     }
 
-    fn hook_failure_is_linked(&self, subject: &JobDiagnosticSubject) -> Result<bool> {
+    /// Whether the Project a failure is about is still linked. After it is unlinked, no later job
+    /// could resolve the failure.
+    fn failed_project_is_linked(&self, subject: &JobDiagnosticSubject) -> Result<bool> {
+        if let JobDiagnosticSubject::Project(project_id) = subject {
+            return Ok(self.project_by_id(project_id)?.is_some());
+        }
         if let JobDiagnosticSubject::Other { kind, scope } = subject
             && kind == "hooks"
         {
@@ -1109,96 +1179,129 @@ impl Database {
         })
     }
 
+    /// Links a Project. A new Project takes back the slug and data of the Project unlinked at the
+    /// same path, or of one whose folder moved here.
     pub fn link_project(&mut self, input: LinkProjectInput) -> Result<LinkProjectResult> {
         validate_link_project_input(&input)?;
         let transaction = self.begin_write()?;
-        let existing = project_by_path_in_connection(&transaction, &input.path)?;
-        let (project_id, status) = if let Some(project) = existing {
+        renew_hook_approvals(&transaction, &input.path)?;
+        let mut existing = project_by_path_in_connection(&transaction, &input.path)?;
+        let path = input.path.clone();
+        let mut moved_from = None;
+        if existing.is_none() {
+            existing = moved_project_in_connection(&transaction, &path)?;
+            if let Some(project) = &existing {
+                transaction.execute(
+                    "UPDATE projects SET path = ?1 WHERE id = ?2",
+                    [path.as_str(), &project.id],
+                )?;
+                // A repository put at the old path later must be approved again.
+                expire_hook_approvals(&transaction, [&project.path])?;
+                moved_from = Some(project.path.clone());
+            }
+        }
+        let (project_id, status, restored) = if let Some(project) = existing {
             let status = update_project_link(&transaction, &project, input, None)?;
-            (project.id, status)
+            (project.id, status, None)
         } else {
             let id = generate_project_id(&transaction)?;
-            let slug =
-                generate_project_slug(&transaction, &project_slug_base(&input.path)?, false)?;
+            let base = project_slug_base(&input.path)?;
+            let waiting = waiting_projects(&transaction)?;
+            let previous = waiting_project_at(&waiting, &input.path);
+            let (slug, objects) = take_back(&transaction, previous, &base, false)?;
             insert_project(&transaction, &id, &slug, input, None)?;
-            (id, LinkProjectStatus::Created)
+            restore_allocations(&transaction, &id, &objects)?;
+            restart_cleanup_period(&transaction, &slug)?;
+            let restored = previous.map(|previous| RestoredData {
+                path: previous.path.clone(),
+                objects: objects.len(),
+            });
+            (id, LinkProjectStatus::Created, restored)
         };
+        // The folder is there now, whichever drive held it before.
+        transaction.execute(
+            "UPDATE projects SET mount_point = ?1, missing_since = NULL WHERE id = ?2",
+            params![fs::mount_point(&path).map(Utf8Path::as_str), project_id],
+        )?;
         let project = require_project(&transaction, &project_id)?;
         transaction.commit()?;
 
-        Ok(LinkProjectResult { status, project })
+        Ok(LinkProjectResult {
+            status,
+            project,
+            moved_from,
+            restored,
+        })
     }
 
-    /// Unlinks a Project at the user's request. Unlinking a discovered worktree Project also stops
-    /// PV from discovering that worktree again, and unlinking a source unlinks its discovered
-    /// Projects too.
-    pub fn unlink_project(&mut self, project_id: &str) -> Result<()> {
-        self.unlink_project_in_transaction(project_id, false)
+    /// Starts the waiting period over for the data that linking `path` takes back, and for that of
+    /// its worktrees, so it outlasts the hooks that run before the link.
+    pub fn restart_cleanup_period(&mut self, path: &Utf8Path) -> Result<()> {
+        let transaction = self.begin_write()?;
+        let waiting = waiting_projects(&transaction)?;
+        let slug = match waiting_project_at(&waiting, path) {
+            Some(previous) => previous.slug.clone(),
+            // Its worktrees may still have left data, which they find by the slug the link picks.
+            None => generate_project_slug(&transaction, &project_slug_base(path)?, false)?,
+        };
+        restart_cleanup_period(&transaction, &slug)?;
+
+        Ok(transaction.commit()?)
     }
 
-    /// Unlinks a discovered worktree Project whose Git worktree is gone, and lists every
-    /// allocation object it owned, on any track, for deletion. Its slug and generated names stay
-    /// reserved until each object is deleted.
-    pub fn remove_discovered_project(&mut self, project_id: &str) -> Result<()> {
-        self.unlink_project_in_transaction(project_id, true)
-    }
-
-    fn unlink_project_in_transaction(
-        &mut self,
-        project_id: &str,
-        removed_by_git: bool,
-    ) -> Result<()> {
+    /// Unlinks a Project at the user's request, and with a source also its discovered Projects.
+    /// Every allocation object they owned, on any track, waits on the cleanup list, where linking
+    /// the Project again takes it back. Unlinking a discovered worktree Project also stops PV from
+    /// discovering that worktree again. Lists the unlinked Projects, the chosen one first.
+    pub fn unlink_project(&mut self, project_id: &str) -> Result<Vec<UnlinkedProject>> {
         let transaction = self.begin_write()?;
         let project = require_project(&transaction, project_id)?;
-        if removed_by_git {
-            // The allocation rows go with the Project, so this is the last chance to name them.
-            transaction.execute(
-                "INSERT OR IGNORE INTO pending_cleanups (
-                    resource_name,
-                    track,
-                    generated_name,
-                    project_slug,
-                    created_at
-                )
-                SELECT resource_name, track, generated_name, ?2, ?3
-                FROM resource_allocations
-                WHERE project_id = ?1
-                UNION
-                SELECT resource_name, track, generated_name, ?2, ?3
-                FROM retired_resource_allocations
-                WHERE project_id = ?1",
-                params![project_id, project.slug, timestamp()?],
-            )?;
-        } else if let Some(worktree) = project.worktree {
-            // Manual unlink keeps the data and opts the worktree out of discovery.
+        if let Some(worktree) = &project.worktree {
             transaction.execute(
                 "INSERT OR IGNORE INTO worktree_opt_outs (source_project_id, worktree_id)
                 VALUES (?1, ?2)",
                 params![worktree.source_project_id, worktree.worktree_id],
             )?;
         }
-        // Deleting the source cascades to its children, but observations have no foreign key.
-        transaction.execute(
-            "DELETE FROM observed_states
-            WHERE (subject_id = ?1 AND subject_kind IN (?2, ?3))
-               OR (subject_kind = ?2 AND subject_id IN (
-                    SELECT id FROM projects WHERE source_project_id = ?1
-               ))",
-            params![
-                project_id,
-                PROJECT_ENV_OBSERVED_SUBJECT_KIND,
-                WORKTREE_DISCOVERY_SUBJECT_KIND
-            ],
-        )?;
-        let deleted = transaction.execute("DELETE FROM projects WHERE id = ?1", [project_id])?;
-        require_project_match(project_id, deleted != 0)?;
-        recalculate_managed_resource_usage_counts_in_transaction(&transaction)?;
+        let mut unlinked = Vec::new();
+        for project in
+            iter::once(project).chain(discovered_projects_in_connection(&transaction, project_id)?)
+        {
+            let objects = queue_cleanups(&transaction, &project, CleanupReason::Unlinked)?;
+            unlinked.push(UnlinkedProject { project, objects });
+        }
+        delete_project(&transaction, project_id)?;
+        let paths = unlinked.iter().map(|unlinked| &unlinked.project.path);
+        expire_hook_approvals(&transaction, paths)?;
+        transaction.commit()?;
+
+        Ok(unlinked)
+    }
+
+    /// Keeps a linked Project linked until the guard is dropped. The guard holds the database's one
+    /// write lock, so drop it soon.
+    pub fn hold_linked(&mut self, project_id: &str) -> Result<impl Sized> {
+        let transaction = self.begin_write()?;
+        require_project(&transaction, project_id)?;
+        Ok(transaction)
+    }
+
+    /// Unlinks a discovered worktree Project whose Git worktree is gone, and lists every
+    /// allocation object it owned, on any track, for deletion. Its slug and generated names stay
+    /// reserved until each object is deleted.
+    pub fn remove_discovered_project(&mut self, project_id: &str) -> Result<()> {
+        let transaction = self.begin_write()?;
+        let project = require_project(&transaction, project_id)?;
+        queue_cleanups(&transaction, &project, CleanupReason::WorktreeRemoved)?;
+        delete_project(&transaction, project_id)?;
         Ok(transaction.commit()?)
     }
 
     /// Links a Git worktree of a source Project as its own Project. The slug is
     /// `<source-slug>-<worktree-name>` with the first numeric suffix that leaves both the slug and
-    /// `<slug>.test` free, and a served Project's hostname is that `<slug>.test`.
+    /// `<slug>.test` free, and a served Project's hostname is that `<slug>.test`. A worktree whose
+    /// Project was unlinked with its source, or removed while its checkout was missing, takes back
+    /// its slug and data instead.
     pub fn link_discovered_project(
         &mut self,
         input: LinkDiscoveredProjectInput,
@@ -1210,7 +1313,25 @@ impl Database {
         let source = require_project(&transaction, &input.source_project_id)?;
         let project_id = generate_project_id(&transaction)?;
         let base = discovered_project_slug_base(&source, &input.worktree_name);
-        let project_slug = generate_project_slug(&transaction, &base, true)?;
+        let waiting = waiting_projects(&transaction)?;
+        // Git can register another worktree at a removed one's path, but never with its ID: Git
+        // deletes the ID with the entry.
+        let registered = |previous: &&WaitingProject| {
+            previous
+                .worktree
+                .as_ref()
+                .is_some_and(|(worktree_id, source_slug)| {
+                    *worktree_id == input.worktree_id && *source_slug == source.slug
+                })
+        };
+        // The same folder may also have been linked by hand and unlinked again.
+        let previous = waiting.iter().find(registered).or_else(|| {
+            waiting
+                .iter()
+                .find(|previous| previous.worktree.is_none() && previous.path == input.path)
+        });
+        let (project_slug, objects) = take_back(&transaction, previous, &base, true)?;
+        renew_hook_approvals(&transaction, &input.path)?;
         let link = LinkProjectInput {
             path: input.path.clone(),
             original_path: input.path,
@@ -1225,6 +1346,7 @@ impl Database {
             link,
             Some((&input.source_project_id, &input.worktree_id)),
         )?;
+        restore_allocations(&transaction, &project_id, &objects)?;
         let project = require_project(&transaction, &project_id)?;
         transaction.commit()?;
 
@@ -1241,11 +1363,13 @@ impl Database {
     ) -> Result<()> {
         validate_project_path("path", path)?;
         validate_project_path("config path", config_path)?;
+        // The new folder may be on another drive.
         let moved = self.connection.execute(
             "UPDATE projects
             SET path = ?1,
                 original_path = ?1,
                 config_path = ?2,
+                mount_point = NULL,
                 updated_at = ?3
             WHERE id = ?4 AND source_project_id IS NOT NULL",
             params![
@@ -1258,13 +1382,48 @@ impl Database {
         require_project_match(project_id, moved != 0)
     }
 
+    /// The linked Project whose folder moved to `path`, which linking `path` follows.
+    pub fn moved_project(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>> {
+        moved_project_in_connection(&self.connection, path)
+    }
+
+    /// Records when a Project's folder went missing, or `None` once that no longer holds.
+    pub fn record_missing_since(
+        &mut self,
+        project_id: &str,
+        since: Option<OffsetDateTime>,
+    ) -> Result<()> {
+        let recorded = self.connection.execute(
+            "UPDATE projects SET missing_since = ?1 WHERE id = ?2",
+            params![since.map(format_timestamp).transpose()?, project_id],
+        )?;
+        require_project_match(project_id, recorded != 0)
+    }
+
+    /// Remembers where the drive holding a Project's folder is mounted. While the folder is missing
+    /// or that drive isn't mounted, the last known place stays: a Project at the top of a drive may
+    /// leave an empty mount folder at its path.
+    pub fn record_mount_point(&mut self, project: &ProjectRecord) -> Result<()> {
+        if let Some(mount_point) = fs::mount_point(&project.path) {
+            let mounted = drive_is_mounted_in_connection(&self.connection, &project.id)?;
+            self.connection.execute(
+                "UPDATE projects SET mount_point = ?1
+                WHERE id = ?2 AND mount_point IS NOT ?1 AND (mount_point IS NULL OR ?3)",
+                params![mount_point.as_str(), project.id, mounted],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Whether the drive that held a Project's folder is mounted, so a missing folder was deleted or
+    /// moved. PV can't tell for a Project whose folder it never saw.
+    pub fn drive_is_mounted(&self, project_id: &str) -> Result<bool> {
+        drive_is_mounted_in_connection(&self.connection, project_id)
+    }
+
     pub fn discovered_projects(&self, source_project_id: &str) -> Result<Vec<ProjectRecord>> {
-        self.connection
-            .prepare(select_projects!(
-                "WHERE source_project_id = ?1 ORDER BY worktree_id"
-            ))?
-            .query_and_then([source_project_id], project_from_row)?
-            .collect()
+        discovered_projects_in_connection(&self.connection, source_project_id)
     }
 
     /// Worktrees the user unlinked. Discovery skips them until Git drops them.
@@ -1294,19 +1453,22 @@ impl Database {
         Ok(())
     }
 
-    /// The commands not yet approved for `folder`, in their order and without repeats.
+    /// The commands not yet approved for `folder`, in their order and without repeats. Approvals
+    /// that expired after their last Project was unlinked don't count.
     pub fn unapproved_hook_commands<'a>(
         &self,
         folder: &Utf8Path,
         commands: impl IntoIterator<Item = &'a String>,
     ) -> Result<Vec<String>> {
-        let mut approved = self
-            .connection
-            .prepare("SELECT 1 FROM hook_approvals WHERE folder = ?1 AND command = ?2")?;
+        let mut approved = self.connection.prepare(
+            "SELECT 1 FROM hook_approvals
+            WHERE folder = ?1 AND command = ?2 AND (unlinked_at IS NULL OR unlinked_at > ?3)",
+        )?;
+        let expired = expired_hook_approval_timestamp()?;
         let mut unapproved = Vec::new();
         for command in commands {
             if !unapproved.contains(command)
-                && !approved.exists(params![folder.as_str(), command])?
+                && !approved.exists(params![folder.as_str(), command, expired])?
             {
                 unapproved.push(command.clone());
             }
@@ -1315,7 +1477,8 @@ impl Database {
         Ok(unapproved)
     }
 
-    /// Records approval of each exact command for `folder`. Existing approvals are kept.
+    /// Records approval of each exact command for `folder`. Existing approvals are kept, and stop
+    /// expiring.
     pub fn approve_hook_commands<'a>(
         &mut self,
         folder: &Utf8Path,
@@ -1325,8 +1488,9 @@ impl Database {
         let transaction = self.begin_write()?;
         for command in commands {
             transaction.execute(
-                "INSERT OR IGNORE INTO hook_approvals (folder, command, approved_at)
-                VALUES (?1, ?2, ?3)",
+                "INSERT INTO hook_approvals (folder, command, approved_at)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(folder, command) DO UPDATE SET unlinked_at = NULL",
                 params![folder.as_str(), command, approved_at],
             )?;
         }
@@ -1335,21 +1499,92 @@ impl Database {
         Ok(())
     }
 
-    /// Allocation objects of removed worktree Projects that PV still has to delete.
+    /// Allocation objects no linked Project owns that PV still has to delete, due or not. The latest
+    /// failure is last, so objects PV can't delete don't use up every job.
     pub fn pending_cleanups(&self) -> Result<Vec<PendingCleanupRecord>> {
         self.query_all(
-            "SELECT resource_name, track, generated_name, last_error
-            FROM pending_cleanups
-            ORDER BY resource_name, track, generated_name",
-            |row| {
-                Ok(PendingCleanupRecord {
-                    resource_name: row.get(0)?,
-                    track: row.get(1)?,
-                    generated_name: row.get(2)?,
-                    last_error: row.get(3)?,
-                })
-            },
+            select_pending_cleanups!(
+                "ORDER BY last_failed_at, resource_name, track, generated_name"
+            ),
+            pending_cleanup_from_row,
         )
+    }
+
+    pub fn cleanup_delay(&self) -> Result<CleanupDelay> {
+        cleanup_delay_in_connection(&self.connection)
+    }
+
+    pub fn record_cleanup_delay(&mut self, delay: CleanupDelay) -> Result<()> {
+        let minutes = match delay {
+            CleanupDelay::Minutes(minutes) => Some(minutes),
+            CleanupDelay::Never => None,
+        };
+        self.connection.execute(
+            "INSERT INTO cleanup_delay (id, minutes) VALUES (1, ?1)
+            ON CONFLICT(id) DO UPDATE SET minutes = excluded.minutes",
+            [minutes],
+        )?;
+        Ok(())
+    }
+
+    /// Makes the given entries due now, and returns how many that is. An entry that is gone, or was
+    /// queued again since it was read, is left alone: the user agreed to delete what they were
+    /// shown. A past failure is forgotten, so each object gets a new attempt.
+    pub fn request_cleanups(&mut self, cleanups: &[PendingCleanupRecord]) -> Result<usize> {
+        let transaction = self.begin_write()?;
+        let mut requested = 0;
+        for cleanup in cleanups {
+            requested += transaction
+                .prepare_cached(
+                    "UPDATE pending_cleanups
+                    SET requested = 1, last_error = NULL, last_failed_at = NULL
+                    WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3
+                        AND created_at = ?4",
+                )?
+                .execute(params![
+                    cleanup.resource_name,
+                    cleanup.track,
+                    cleanup.generated_name,
+                    format_timestamp(cleanup.queued_at)?,
+                ])?;
+        }
+        transaction.commit()?;
+        Ok(requested)
+    }
+
+    /// Claims a listed object right before PV deletes it. From then on nothing may hand the object
+    /// back to a Project, even if the deletion fails partway. Returns false, and then PV must not
+    /// delete the object, when the entry is gone or no longer due: the user may have linked the
+    /// Project again or turned automatic deletion off since the entry was read.
+    pub fn begin_cleanup(
+        &mut self,
+        cleanup: &PendingCleanupRecord,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let key = [
+            &cleanup.resource_name,
+            &cleanup.track,
+            &cleanup.generated_name,
+        ];
+        let transaction = self.begin_write()?;
+        let delay = cleanup_delay_in_connection(&transaction)?;
+        let due = transaction
+            .prepare_cached(select_pending_cleanups!(
+                "WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3"
+            ))?
+            .query_and_then(key, pending_cleanup_from_row)?
+            .next()
+            .transpose()?
+            .is_some_and(|current| current.is_due(delay, now));
+        if due {
+            transaction.execute(
+                "UPDATE pending_cleanups SET started = 1
+                WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3",
+                key,
+            )?;
+            transaction.commit()?;
+        }
+        Ok(due)
     }
 
     /// Forgets cleanups whose names a linked Project owns again, on its current track or as a
@@ -1375,6 +1610,25 @@ impl Database {
         Ok(())
     }
 
+    /// The names of every other object PV has recorded on the cleanup's track. A test copy or a
+    /// Redis key can match the cleanup's name and still belong to one of these.
+    pub fn other_recorded_names(&self, cleanup: &PendingCleanupRecord) -> Result<Vec<String>> {
+        Ok(self
+            .connection
+            .prepare_cached(select_recorded_names!(
+                "AND generated_name <> ?3 ORDER BY generated_name"
+            ))?
+            .query_map(
+                [
+                    &cleanup.resource_name,
+                    &cleanup.track,
+                    &cleanup.generated_name,
+                ],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Forgets a cleanup whose object is deleted, which also frees its names.
     pub fn complete_cleanup(&mut self, cleanup: &PendingCleanupRecord) -> Result<()> {
         self.connection.execute(
@@ -1393,13 +1647,14 @@ impl Database {
     ) -> Result<()> {
         self.connection.execute(
             "UPDATE pending_cleanups
-            SET last_error = ?4
+            SET last_error = ?4, last_failed_at = ?5
             WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3",
             params![
                 cleanup.resource_name,
                 cleanup.track,
                 cleanup.generated_name,
-                error
+                error,
+                timestamp()?,
             ],
         )?;
 
@@ -1926,8 +2181,20 @@ impl Database {
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
-        let check_name =
-            |name: &str| ensure_name_available(&transaction, resource_name, track, name);
+        // A name this Project left on the track earlier reconnects to its own object there. Any
+        // other owner of the name, active or retired, is a collision: two Project slugs and
+        // allocation names can generate the same name.
+        let claim_name = |name: &str| {
+            transaction.execute(
+                "DELETE FROM retired_resource_allocations
+                WHERE project_id = ?1
+                AND resource_name = ?2
+                AND track = ?3
+                AND generated_name = ?4",
+                params![project_id, resource_name, track, name],
+            )?;
+            ensure_name_available(&transaction, resource_name, track, name)
+        };
         let existing = project_allocations(&transaction, project_id, resource_name)?;
         let mut remaining = existing
             .iter()
@@ -1937,18 +2204,7 @@ impl Database {
         for &(name, generated) in allocations {
             if let Some(existing) = remaining.remove(name) {
                 if existing.track != track {
-                    // Moving back to a track reconnects to this Project's own object there. Any
-                    // other owner of the name on the new track, active or retired, is a collision:
-                    // two Project slugs and allocation names can generate the same name.
-                    transaction.execute(
-                        "DELETE FROM retired_resource_allocations
-                        WHERE project_id = ?1
-                        AND resource_name = ?2
-                        AND track = ?3
-                        AND generated_name = ?4",
-                        params![project_id, resource_name, track, existing.generated_name],
-                    )?;
-                    check_name(&existing.generated_name)?;
+                    claim_name(&existing.generated_name)?;
                     // The object on the previous track stays in place, so keep a record of it
                     // for cleanup.
                     transaction.execute(
@@ -1979,7 +2235,7 @@ impl Database {
                     params![track, status.as_str(), updated_at, existing.id],
                 )?;
             } else {
-                check_name(generated)?;
+                claim_name(generated)?;
 
                 let id = next_resource_allocation_id(&transaction)?;
                 transaction.execute(
@@ -2224,7 +2480,8 @@ impl Database {
     pub fn project_env_issues(&self) -> Result<Vec<ProjectEnvIssue>> {
         let mut statement = self.connection.prepare(
             "SELECT env.subject_id, env.status, env.message, env.observed_at,
-                    projects.serves_http, projects.project_slug, projects.primary_hostname
+                    projects.serves_http, projects.project_slug, projects.primary_hostname,
+                    projects.path, projects.missing_since, projects.source_project_id IS NOT NULL
              FROM projects LEFT JOIN observed_states AS env
                 ON env.subject_kind = ?1 AND env.subject_id = projects.id
              WHERE env.status IS NULL OR env.status != ?2
@@ -2244,6 +2501,9 @@ impl Database {
                 mode: ProjectMode::from_database(row.get(4)?)?,
                 slug: row.get(5)?,
                 primary_hostname: public_project_hostname(row.get(6)?),
+                path: Utf8PathBuf::from(row.get::<_, String>(7)?),
+                removal_at: removal_at(row.get(8)?, row.get(9)?)?,
+                is_worktree: row.get(9)?,
                 observed,
             });
         }
@@ -2999,6 +3259,101 @@ fn project_by_path_in_connection(
     )
 }
 
+fn discovered_projects_in_connection(
+    connection: &Connection,
+    source_project_id: &str,
+) -> Result<Vec<ProjectRecord>> {
+    connection
+        .prepare(select_projects!(
+            "WHERE source_project_id = ?1 ORDER BY worktree_id"
+        ))?
+        .query_and_then([source_project_id], project_from_row)?
+        .collect()
+}
+
+/// The linked Project whose folder moved to `path`. Only the folder name tells, so exactly one
+/// Project with that name may be gone, whether it is linked or its data waits.
+fn moved_project_in_connection(
+    connection: &Connection,
+    path: &Utf8Path,
+) -> Result<Option<ProjectRecord>> {
+    let same_name = |other: &Utf8Path| other.file_name() == path.file_name();
+    if waiting_projects(connection)?
+        .iter()
+        .any(|waiting| waiting.unlinked && same_name(&waiting.path))
+    {
+        return Ok(None);
+    }
+    let projects = connection
+        .prepare(select_projects!("WHERE source_project_id IS NULL"))?
+        .query_and_then([], project_from_row)?
+        .collect::<Result<Vec<_>>>()?;
+    let mut gone = Vec::new();
+    for project in projects {
+        // A folder PV can't look up may still be there, and another branch may still have one inside
+        // a Git checkout.
+        if same_name(&project.path)
+            && matches!(fs::path_entry_exists(&project.path), Ok(false))
+            && matches!(fs::git_checkout_root(&project.path), Ok(None))
+            && drive_is_mounted_in_connection(connection, &project.id)?
+        {
+            gone.push(project);
+        }
+    }
+
+    Ok(gone.pop().filter(|_| gone.is_empty()))
+}
+
+fn drive_is_mounted_in_connection(connection: &Connection, project_id: &str) -> Result<bool> {
+    let mount_point = query_optional(
+        connection,
+        "SELECT mount_point FROM projects WHERE id = ?1",
+        [project_id],
+        |row| Ok(row.get::<_, Option<String>>(0)?),
+    )?
+    .flatten();
+
+    Ok(mount_point.is_some_and(|mount_point| {
+        let mount_point = Utf8Path::new(&mount_point);
+        // The folder it was mounted on may still be there, but it is part of another drive then.
+        fs::mount_point(mount_point) == Some(mount_point)
+    }))
+}
+
+fn cleanup_delay_in_connection(connection: &Connection) -> Result<CleanupDelay> {
+    let minutes: Option<Option<u32>> = connection
+        .query_row(
+            "SELECT minutes FROM cleanup_delay WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match minutes {
+        None => CleanupDelay::default(),
+        Some(None) => CleanupDelay::Never,
+        Some(Some(minutes)) => CleanupDelay::Minutes(minutes),
+    })
+}
+
+fn pending_cleanup_from_row(row: &Row<'_>) -> Result<PendingCleanupRecord> {
+    Ok(PendingCleanupRecord {
+        resource_name: row.get(0)?,
+        track: row.get(1)?,
+        generated_name: row.get(2)?,
+        project_slug: row.get(3)?,
+        // The table allows only the two reasons.
+        reason: if row.get::<_, String>(4)? == CleanupReason::Unlinked.as_str() {
+            CleanupReason::Unlinked
+        } else {
+            CleanupReason::WorktreeRemoved
+        },
+        queued_at: parse_timestamp(&row.get::<_, String>(5)?)?,
+        requested: row.get(6)?,
+        last_error: row.get(7)?,
+        worktree: row.get::<_, Option<_>>(8)?.zip(row.get(9)?),
+    })
+}
+
 fn project_by_id_in_connection(
     connection: &Connection,
     project_id: &str,
@@ -3213,19 +3568,9 @@ fn ensure_name_available(
     track: &str,
     generated_name: &str,
 ) -> Result<()> {
-    let exists: bool = transaction
-        .prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1 FROM (
-                    SELECT resource_name, track, generated_name FROM resource_allocations
-                    UNION ALL
-                    SELECT resource_name, track, generated_name FROM retired_resource_allocations
-                    UNION ALL
-                    SELECT resource_name, track, generated_name FROM pending_cleanups
-                ) WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3
-            )",
-        )?
-        .query_row([resource_name, track, generated_name], |row| row.get(0))?;
+    let exists = transaction
+        .prepare_cached(select_recorded_names!("AND generated_name = ?3"))?
+        .exists([resource_name, track, generated_name])?;
 
     if exists {
         return Err(StateError::ResourceAllocationGeneratedNameCollision {
@@ -3377,6 +3722,256 @@ fn insert_project(
     if serves_http {
         insert_project_primary_hostname(transaction, project_id, &hostname)?;
     }
+    Ok(())
+}
+
+/// Removes a Project and everything recorded only for it. Its discovered Projects go with it.
+fn delete_project(transaction: &Transaction<'_>, project_id: &str) -> Result<()> {
+    // Deleting the source cascades to its children, but observations have no foreign key.
+    transaction.execute(
+        "DELETE FROM observed_states
+        WHERE (subject_id = ?1 AND subject_kind IN (?2, ?3))
+           OR (subject_kind = ?2 AND subject_id IN (
+                SELECT id FROM projects WHERE source_project_id = ?1
+           ))",
+        params![
+            project_id,
+            PROJECT_ENV_OBSERVED_SUBJECT_KIND,
+            WORKTREE_DISCOVERY_SUBJECT_KIND
+        ],
+    )?;
+    let deleted = transaction.execute("DELETE FROM projects WHERE id = ?1", [project_id])?;
+    require_project_match(project_id, deleted != 0)?;
+    recalculate_managed_resource_usage_counts_in_transaction(transaction)
+}
+
+/// Lists every allocation object a Project owns, on any track, for deletion, and returns how many
+/// there are. The allocation rows go with the Project, so this is the last chance to name them.
+fn queue_cleanups(
+    transaction: &Transaction<'_>,
+    project: &ProjectRecord,
+    reason: CleanupReason,
+) -> Result<usize> {
+    let worktree = project.worktree.as_ref();
+    // The Project owns these objects until now, so an entry already listed for one is a leftover
+    // whose waiting time must not count.
+    Ok(transaction.execute(
+        "INSERT OR REPLACE INTO pending_cleanups (
+            resource_name,
+            track,
+            generated_name,
+            allocation_name,
+            project_slug,
+            project_path,
+            worktree_id,
+            source_slug,
+            reason,
+            created_at
+        )
+        SELECT resource_name, track, generated_name, allocation_name, ?2, ?3, ?4,
+            (SELECT project_slug FROM projects WHERE id = ?5), ?6, ?7
+        FROM resource_allocations
+        WHERE project_id = ?1
+        UNION ALL
+        SELECT resource_name, track, generated_name, NULL, ?2, ?3, ?4,
+            (SELECT project_slug FROM projects WHERE id = ?5), ?6, ?7
+        FROM retired_resource_allocations
+        WHERE project_id = ?1",
+        params![
+            project.id,
+            project.slug,
+            project.path.as_str(),
+            worktree.map(|worktree| worktree.worktree_id.as_str()),
+            worktree.map(|worktree| worktree.source_project_id.as_str()),
+            reason.as_str(),
+            timestamp()?,
+        ],
+    )?)
+}
+
+/// Projects with data PV can still give back, the last one first. PV never gives back an object once
+/// its deletion began, nor a removed worktree's data listed before PV recorded worktree IDs.
+fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
+    connection
+        .prepare(
+            "SELECT project_slug, project_path, worktree_id, source_slug, reason = ?1
+            FROM pending_cleanups
+            WHERE (reason = ?1 OR worktree_id IS NOT NULL) AND started = 0
+            GROUP BY project_slug, worktree_id
+            ORDER BY MAX(created_at) DESC, MAX(rowid) DESC",
+        )?
+        .query_and_then([CleanupReason::Unlinked.as_str()], |row| {
+            Ok(WaitingProject {
+                slug: row.get(0)?,
+                path: Utf8PathBuf::from(row.get::<_, String>(1)?),
+                worktree: row.get::<_, Option<_>>(2)?.zip(row.get(3)?),
+                unlinked: row.get(4)?,
+            })
+        })?
+        .collect()
+}
+
+/// The unlinked Project whose data linking `path` takes back: the one unlinked there, or one whose
+/// folder moved there. Only the folder name tells that, so exactly one Project with that name may be
+/// waiting, and its old folder must be gone. Only discovery can tell that a folder is a removed
+/// worktree's.
+fn waiting_project_at<'a>(
+    waiting: &'a [WaitingProject],
+    path: &Utf8Path,
+) -> Option<&'a WaitingProject> {
+    let unlinked = waiting.iter().filter(|previous| previous.unlinked);
+    let unlinked_there = unlinked.clone().find(|previous| previous.path == path);
+    if unlinked_there.is_some() {
+        return unlinked_there;
+    }
+    let mut same_name = unlinked.filter(|previous| previous.path.file_name() == path.file_name());
+    let previous = same_name.next()?;
+    // A folder PV can't look up may still be there.
+    let exists = fs::path_entry_exists(&previous.path).unwrap_or(true);
+
+    (same_name.next().is_none() && !exists).then_some(previous)
+}
+
+/// Starts the waiting period over for what an unlinked Project and its worktrees left.
+fn restart_cleanup_period(transaction: &Transaction<'_>, slug: &str) -> Result<()> {
+    transaction.execute(
+        "UPDATE pending_cleanups SET created_at = ?1
+        WHERE ?2 IN (project_slug, source_slug) AND reason = ?3 AND started = 0",
+        [&timestamp()?, slug, CleanupReason::Unlinked.as_str()],
+    )?;
+
+    Ok(())
+}
+
+/// Takes what a previous Project left off the cleanup list, and picks the new Project's slug: the
+/// previous Project's own, or else the first free one from `base`.
+fn take_back(
+    transaction: &Transaction<'_>,
+    previous: Option<&WaitingProject>,
+    base: &str,
+    hostname_free: bool,
+) -> Result<(String, Vec<WaitingObject>)> {
+    let Some(previous) = previous else {
+        let slug = generate_project_slug(transaction, base, hostname_free)?;
+        return Ok((slug, Vec::new()));
+    };
+    let worktree_id = previous
+        .worktree
+        .as_ref()
+        .map(|(worktree_id, _)| worktree_id);
+    let objects = transaction
+        .prepare(
+            "DELETE FROM pending_cleanups
+            WHERE project_slug = ?1 AND worktree_id IS ?2 AND started = 0
+            RETURNING resource_name, track, generated_name, allocation_name",
+        )?
+        .query_and_then(params![previous.slug, worktree_id], |row| {
+            Ok(WaitingObject {
+                resource_name: row.get(0)?,
+                track: row.get(1)?,
+                generated_name: row.get(2)?,
+                allocation_name: row.get(3)?,
+            })
+        })?
+        .collect::<Result<_>>()?;
+    // An object whose deletion began still holds the slug and its generated name, so the Project
+    // gets the next slug instead of waiting for that name.
+    let slug = generate_project_slug(transaction, &previous.slug, hostname_free)?;
+
+    Ok((slug, objects))
+}
+
+/// Records objects taken off the cleanup list as the Project's own. Allocations stay inactive until
+/// the Project's config asks for them again.
+fn restore_allocations(
+    transaction: &Transaction<'_>,
+    project_id: &str,
+    objects: &[WaitingObject],
+) -> Result<()> {
+    let restored_at = timestamp()?;
+    for object in objects {
+        if let Some(allocation_name) = &object.allocation_name {
+            transaction.execute(
+                "INSERT INTO resource_allocations (
+                    id, project_id, resource_name, track, allocation_name, generated_name,
+                    status, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                params![
+                    next_resource_allocation_id(transaction)?,
+                    project_id,
+                    object.resource_name,
+                    object.track,
+                    allocation_name,
+                    object.generated_name,
+                    ResourceAllocationStatus::Inactive.as_str(),
+                    restored_at,
+                ],
+            )?;
+        } else {
+            transaction.execute(
+                "INSERT INTO retired_resource_allocations
+                (project_id, resource_name, track, generated_name, retired_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    project_id,
+                    object.resource_name,
+                    object.track,
+                    object.generated_name,
+                    restored_at,
+                ],
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Approvals of a folder unlinked at or before this moment have expired. They last as long as an
+/// unlinked Project's data, so a repository put at the path later must be approved again.
+fn expired_hook_approval_timestamp() -> Result<String> {
+    Ok(format_timestamp(
+        OffsetDateTime::now_utc() - UNLINKED_CLEANUP_DELAY,
+    )?)
+}
+
+/// Keeps the approvals of a Project linked at `path`, unless they expired before that.
+fn renew_hook_approvals(transaction: &Transaction<'_>, path: &Utf8Path) -> Result<()> {
+    transaction.execute(
+        "DELETE FROM hook_approvals WHERE unlinked_at <= ?1",
+        [expired_hook_approval_timestamp()?],
+    )?;
+    transaction.execute(
+        "UPDATE hook_approvals SET unlinked_at = NULL WHERE folder = ?1",
+        [hook_approval_folder(path).as_str()],
+    )?;
+
+    Ok(())
+}
+
+/// Starts the expiry of approvals that no Project uses now that these paths have none.
+fn expire_hook_approvals<'a>(
+    transaction: &Transaction<'_>,
+    unlinked: impl IntoIterator<Item = &'a Utf8PathBuf>,
+) -> Result<()> {
+    let mut folders = unlinked
+        .into_iter()
+        .map(|path| hook_approval_folder(path))
+        .collect::<BTreeSet<_>>();
+    let linked = transaction
+        .prepare("SELECT path FROM projects")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for path in linked {
+        folders.remove(&hook_approval_folder(Utf8Path::new(&path)));
+    }
+    let unlinked_at = timestamp()?;
+    for folder in folders {
+        transaction.execute(
+            "UPDATE hook_approvals SET unlinked_at = ?1 WHERE folder = ?2 AND unlinked_at IS NULL",
+            [unlinked_at.as_str(), folder.as_str()],
+        )?;
+    }
+
     Ok(())
 }
 
@@ -3835,9 +4430,22 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord> {
             }),
             None => None,
         },
+        removal_at: removal_at(row.get(17)?, row.get::<_, Option<String>>(14)?.is_some())?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
     })
+}
+
+fn removal_at(missing_since: Option<String>, is_worktree: bool) -> Result<Option<OffsetDateTime>> {
+    let period = if is_worktree {
+        MISSING_WORKTREE_PERIOD
+    } else {
+        MISSING_PROJECT_PERIOD
+    };
+    Ok(missing_since
+        .map(|since| parse_timestamp(&since))
+        .transpose()?
+        .and_then(|since| since.checked_add(period)))
 }
 
 fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result<()> {
