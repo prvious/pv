@@ -18,7 +18,7 @@ env:
 
 jobs:
   lint:
-    name: Lint
+    name: Lint (macOS)
     runs-on: macos-26
     timeout-minutes: 30
 
@@ -38,44 +38,8 @@ jobs:
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install cargo-shear
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-shear
-
-      - name: Install workflow and shell linters
-        run: brew install actionlint shellcheck
-
-      - name: Check GitHub Actions workflows
-        run: actionlint
-
-      - name: Check formatting
-        run: cargo fmt --all --check
-
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-      - name: Check unused dependencies
-        run: cargo shear
-
-      - name: Enforce privileged-helper sudo boundary
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo_references=$(git grep -n -F '"/usr/bin/sudo"' -- 'crates/**/*.rs')
-          printf '%s\n' "$sudo_references"
-          reference_count=$(printf '%s\n' "$sudo_references" | wc -l | tr -d '[:space:]')
-          test "$reference_count" = 1
-          case "$sudo_references" in
-            crates/platform/src/helper.rs:*) ;;
-            *) exit 1 ;;
-          esac
-
-      - name: Check shell scripts
-        run: |
-          shellcheck scripts/test.sh scripts/ci/*.sh scripts/linux/*.sh scripts/release/*.sh \
-            release/artifacts/recipes/common.sh release/artifacts/recipes/*/*.sh \
-            release/artifacts/recipes/php/darwin/nm
 
   rust:
     name: Rust (${{ matrix.lane.name }})
@@ -178,8 +142,9 @@ jobs:
           )
           sudo -n "$test_binary" --ignored --exact helper::tests::low_port_inspection_names_a_root_owned_listener_as_root
 
+  # Every check that gives the same answer on both systems runs here, so the macOS job only runs Clippy.
   linux-clippy:
-    name: Linux Clippy
+    name: Lint (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -196,8 +161,53 @@ jobs:
           prefix-key: v1-rust
           key: linux-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-shear and shellcheck
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-shear,shellcheck
+
+      - name: Install actionlint
+        env:
+          VERSION: 1.7.12
+          SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v$VERSION/actionlint_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP/actionlint" actionlint
+          echo "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
+
+      - name: Check GitHub Actions workflows
+        run: actionlint
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
       - name: Run Clippy including Linux implementations
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Check unused dependencies
+        run: cargo shear
+
+      - name: Enforce privileged-helper sudo boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo_references=$(git grep -n -F '"/usr/bin/sudo"' -- 'crates/**/*.rs')
+          printf '%s\n' "$sudo_references"
+          reference_count=$(printf '%s\n' "$sudo_references" | wc -l | tr -d '[:space:]')
+          test "$reference_count" = 1
+          case "$sudo_references" in
+            crates/platform/src/helper.rs:*) ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Check shell scripts
+        run: |
+          shellcheck scripts/test.sh scripts/ci/*.sh scripts/linux/*.sh scripts/release/*.sh \
+            release/artifacts/recipes/common.sh release/artifacts/recipes/*/*.sh \
+            release/artifacts/recipes/php/darwin/nm
 
   linux:
     name: Linux (${{ matrix.runner }})
