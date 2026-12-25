@@ -324,5 +324,10 @@ fn doctor_settings(tempdir: &Utf8Path) -> Settings {
     let mut settings = diagnostic_settings(tempdir);
     settings.add_filter(r"job_[0-9]+", "<job-id>");
     settings.add_filter(r"[0-9a-f]{64}", "<fingerprint>");
+    // Keeps a new migration from changing every doctor snapshot.
+    settings.add_filter(
+        r"\b[1-9][0-9]* migrations applied",
+        "<count> migrations applied",
+    );
     settings
 }
