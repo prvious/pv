@@ -211,6 +211,41 @@ fn discovery_links_follows_and_unlinks_worktrees() -> Result<()> {
 }
 
 #[test]
+fn discovery_links_a_worktree_once_git_has_checked_it_out() -> Result<()> {
+    // `git worktree add --lock` keeps the lock, and `--no-checkout` never writes an index.
+    for (option, index, unlocked) in [
+        ("none", true, true),
+        ("--lock", true, false),
+        ("--no-checkout", false, true),
+    ] {
+        let (fixture, source, entry) = Fixture::with_worktree()?;
+        let locked = entry.join("locked");
+        fs::write_sensitive_file(&locked, "initializing")?;
+        fixture.discover_only(&[])?;
+        assert_eq!(fixture.discovered()?, [], "{option}");
+
+        if index {
+            fs::write_sensitive_file(&entry.join("index"), "")?;
+        }
+        if unlocked {
+            fs::remove_file(&locked)?;
+        }
+        fixture.discover()?;
+        let linked = fixture.discovered()?;
+        assert_eq!(linked.len(), 1, "{option}");
+
+        // `git worktree lock` on a worktree PV already knows doesn't stop it from coming back.
+        fs::write_sensitive_file(&locked, "")?;
+        Database::open(&fixture.paths)?.unlink_project(&source.id)?;
+        fixture.link("repo", "repo.test")?;
+        fixture.discover()?;
+        assert_eq!(fixture.discovered()?, linked, "{option}");
+    }
+
+    Ok(())
+}
+
+#[test]
 fn discovery_tells_a_recreated_worktree_from_one_that_lost_its_id() -> Result<()> {
     let (fixture, _, entry) = Fixture::with_worktree()?;
     fixture.discover()?;
