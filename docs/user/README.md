@@ -400,8 +400,8 @@ git -C '/path/to/source' worktree prune --dry-run --verbose
 Git can list a surviving checkout if its registration's `gitdir` is missing or
 incomplete. Prune only after confirming that every listed checkout was
 deliberately deleted. Once PV confirms a discovered Project's registration is
-gone, cleanup deletes its PV-owned databases, Redis keys, and RustFS buckets
-and their contents.
+gone, cleanup deletes its PV-owned databases and their numbered parallel-test
+copies, Redis keys, and RustFS buckets and their contents.
 
 Targeted commands are also available for specific system integrations:
 

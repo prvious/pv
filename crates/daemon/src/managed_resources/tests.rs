@@ -254,6 +254,19 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
     // The fake keeps a file per database so the allocation survives the stop.
     let database_file = data_dir.join("databases/project_app_db");
     assert!(state::fs::path_entry_exists(&database_file)?);
+    // Two copies from a parallel test run. The second is also another Project's own database.
+    let copies = ["project_app_db_test_1", "project_app_db_1"]
+        .map(|name| data_dir.join("databases").join(name));
+    for copy in &copies {
+        write_fixture(copy, "")?;
+    }
+    let other = link_project(&paths, &tempdir.path().join("other"), "other.test", "{}")?;
+    database.replace_project_resource_allocations(
+        &other.id,
+        "postgres",
+        POSTGRES_TRACK,
+        &[("app-db-1", "project_app_db_1")],
+    )?;
     database.remove_discovered_project(&project.id)?;
     stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_entry_exists(&database_file)?);
@@ -266,6 +279,8 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
         ["started", "clean exit", "started", "clean exit"]
     );
     assert!(!state::fs::path_entry_exists(&database_file)?);
+    assert!(!state::fs::path_entry_exists(&copies[0])?);
+    assert!(state::fs::path_entry_exists(&copies[1])?);
     assert_eq!(
         RuntimeSubject::resource("postgres", POSTGRES_TRACK)
             .status_in(&database.runtime_observed_states()?),
