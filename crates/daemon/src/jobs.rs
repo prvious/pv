@@ -605,12 +605,13 @@ async fn stream_foreground_job(
                 restart_running_resource(paths, resource, runtime_catalog, progress).await
             };
         }
-        complete_job(
+        // On the heap, because the futures around it would each take its size on the stack.
+        Box::pin(complete_job(
             &running,
             runtime_catalog,
             gateway_listeners,
             JobSource::Foreground(streaming.then_some((sender, phase_sender))),
-        )
+        ))
         .await
         .map_err(JobError::into_error)
     };
