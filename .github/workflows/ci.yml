@@ -250,10 +250,12 @@ jobs:
           [record]
           enabled = true
           EOF
-          # PV syncs every file it writes. In memory the syncs return at once.
+          # PV syncs every file it writes. In memory the syncs return at once, so the tests mostly
+          # wait for processes and file events, and twice as many tests as cores finish sooner.
           TMPDIR=$(mktemp -d /dev/shm/pv-test.XXXXXX)
           export TMPDIR
-          cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked
+          cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" \
+            --workspace --all-features --locked --test-threads "$(($(nproc) * 2))"
 
       - name: Export test recording
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
