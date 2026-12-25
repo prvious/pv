@@ -1133,8 +1133,8 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
         Command::new("/bin/zsh")
             .env_clear()
             .env("HOME", paths.home())
-            .env("PATH", "/bin")
-            .args(["-fc", command])
+            // zsh always reads /etc/zshenv, which replaces PATH on some machines.
+            .args(["-fc", &format!("export PATH=/bin\n{command}")])
             .output()
     };
     let terminal = open_shell(
