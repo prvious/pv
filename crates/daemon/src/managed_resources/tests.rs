@@ -74,6 +74,8 @@ const MAILPIT_ENV: &str = r#"mailpit:
   env:
     MAIL_HOST: "${smtp_host}"
     MAIL_PORT: "${smtp_port}"
+    MAIL_USERNAME: "${smtp_username}"
+    MAIL_PASSWORD: "${smtp_password}"
     MAILPIT_DASHBOARD: "${dashboard_url}"
 "#;
 const RUSTFS_BUCKET: &str = r#"rustfs:

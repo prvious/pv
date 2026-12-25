@@ -944,6 +944,7 @@ fn project_env_context_for_plan(
     Ok(ProjectEnvContext::for_project(
         paths,
         &project.id,
+        &project.slug,
         hostname,
         resources,
     ))

@@ -334,6 +334,24 @@ PHP restarts each running FrankenPHP worker on the selected track. Requests to P
 
 Edit `~/.pv/resources/php/<track>/etc/php.ini` or add an `.ini` file in the track's `etc/conf.d/` directory. Run `pv php:restart <track>` to apply those edits to running workers. Standalone PHP and Composer pick them up on their next invocation.
 
+### Mail by Project
+
+Projects on the same Mailpit track share one inbox. To tell their mail apart, map the SMTP username and password in `pv.yml`:
+
+```yaml
+mailpit:
+  env:
+    MAIL_MAILER: smtp
+    MAIL_HOST: "${smtp_host}"
+    MAIL_PORT: "${smtp_port}"
+    MAIL_USERNAME: "${smtp_username}"
+    MAIL_PASSWORD: "${smtp_password}"
+```
+
+`${smtp_username}` is the Project's slug, and Mailpit tags each message with it. Every worktree has its own slug, so it gets its own tag. The password is a dummy value because Mailpit accepts any.
+
+Projects that don't send a username keep working without changes. Their mail arrives untagged. If an app already sends its own SMTP username, Mailpit accepts it and uses it as the tag.
+
 ### PostgreSQL settings
 
 PV starts each PostgreSQL track with `max_connections = 300`, `max_locks_per_transaction = 4096`, `wal_buffers = 16MB`, `synchronous_commit = off`, UTC as `timezone` and `log_timezone`, and `default_text_search_config = 'pg_catalog.english'`. With `synchronous_commit = off`, a crash can lose the last fraction of a second of commits; add `synchronous_commit = on` if you need every commit on disk. These defaults also apply to existing tracks on their next restart. If a Project stores search vectors built without naming a configuration, add `default_text_search_config = 'pg_catalog.simple'` before restarting so its queries keep matching them. Settings you add override these defaults.
