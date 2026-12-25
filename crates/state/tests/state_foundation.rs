@@ -977,6 +977,9 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     let (tempdir, paths) = test_home()?;
     let project_id = "project_1";
     let mut database = migrate_legacy_project(&paths, &tempdir.path().join("acme"), project_id)?;
+    let (_fresh_home, _, fresh) = test_database()?;
+    assert_eq!(database.inspect()?, fresh.inspect()?);
+
     // A last-valid fragment may still serve a legacy alias. It must stay reserved.
     let collision = database.link_project(project_input(
         &tempdir.path().join("api"),
@@ -2923,6 +2926,18 @@ fn gateway_health_resolves_only_strictly_older_gateway_failures() -> Result<()> 
             "UPDATE observed_states SET observed_at = '2026-01-01T00:00:01Z';",
         )?;
         assert_eq!(database.unresolved_job_failures()?, unresolved[1..]);
+    }
+    Ok(())
+}
+
+#[test]
+fn finishing_unknown_job_returns_typed_error() -> Result<()> {
+    let (_tempdir, _, mut database) = test_database()?;
+    for result in [
+        database.complete_job("missing", "done"),
+        database.fail_job("missing", "failed"),
+    ] {
+        assert!(matches!(result, Err(StateError::JobNotFound { id }) if id == "missing"));
     }
     Ok(())
 }

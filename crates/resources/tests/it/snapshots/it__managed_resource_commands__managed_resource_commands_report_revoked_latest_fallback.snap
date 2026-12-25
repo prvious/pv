@@ -1,0 +1,22 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: installed
+---
+ManagedResourceInstall {
+    revoked_latest: Some(
+        ManagedResourceUpdateRevocation {
+            artifact_version: "7.2.7-pv1",
+            reason: "bad package",
+        },
+    ),
+    download_path: None,
+    artifact_install: ArtifactInstall {
+        resource_name: ResourceName("redis"),
+        track: TrackName("7.2"),
+        artifact_version: ArtifactVersion("7.2.6-pv1"),
+        release_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.6-pv1",
+        track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
+        previous_release: None,
+        release_existed_before: false,
+    },
+}

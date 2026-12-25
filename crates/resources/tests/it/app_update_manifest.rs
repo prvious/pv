@@ -5,6 +5,17 @@ use resources::app_update::{AppUpdateManifest, AppUpdateManifestError, parse_ver
 use serde_json::{Value, json};
 
 #[test]
+fn app_update_manifest_selects_linux_platforms() -> Result<()> {
+    let manifest = AppUpdateManifest::parse(&valid_manifest("linux").to_string())?;
+
+    for platform in [TargetPlatform::LinuxArm64, TargetPlatform::LinuxAmd64] {
+        assert_eq!(manifest.select_platform(platform)?.platform(), platform);
+    }
+
+    Ok(())
+}
+
+#[test]
 fn app_update_manifest_rejects_schema_channel_version_and_compatibility_errors() {
     let errors = invalid_fields([
         ("unsupported_schema", "/schema_version", json!(3)),

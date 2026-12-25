@@ -524,6 +524,25 @@ impl RecipeFixture {
 }
 
 #[test]
+fn common_recipe_helper_ad_hoc_signs_macho_files() -> Result<()> {
+    let fixture = RecipeFixture::for_build(&["CODESIGN"])?;
+    let mut command = fixture.macho_helper(
+        "pv_recipe_ad_hoc_sign_macho_tree",
+        &["bin/mysql", "bin/mysqladmin", "lib/libmysqlclient.dylib"],
+        FAKE_OTOOL,
+        ("codesign", FAKE_CODESIGN),
+    )?;
+    write_file(
+        &fixture.tempdir.path().join("artifact/bin/README"),
+        "plain text\n",
+    )?;
+    assert_command_success(&command.output()?, "signing helper")?;
+    let signed_files = fixture.sorted_log("CODESIGN")?;
+    assert_debug_snapshot!(signed_files);
+    Ok(())
+}
+
+#[test]
 fn common_recipe_helper_removes_only_unmanaged_macho_rpaths() -> Result<()> {
     let fixture = RecipeFixture::for_build(&["INSTALL_NAME", "REMOVED_RPATHS"])?;
     let mut command = fixture.macho_helper(

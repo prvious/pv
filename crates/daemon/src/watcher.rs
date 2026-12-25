@@ -550,6 +550,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watcher_enqueues_an_edit_to_the_file_a_config_links_to() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let (project_path, scope) = fixture.link("project")?;
+        let target = project_path.join("config/project.yml");
+        write(&target, "php: '8.3'\n")?;
+        state::fs::symlink_file(&target, &project_path.join("pv.yml"))?;
+        let mut watcher = fixture.run().await?;
+
+        write(&target, "php: '8.4'\n")?;
+
+        assert_eq!(watcher.requested().await?, vec![scope]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn watcher_enqueues_a_linked_config_recreated_after_a_reload() -> Result<()> {
         let fixture = Fixture::new()?;
         let (project_path, scope) = fixture.link("project")?;

@@ -69,6 +69,17 @@ fn run_with_home(args: &[&str], current_dir: &Utf8Path, home: &Utf8Path) -> Resu
 }
 
 #[test]
+fn version_builds_and_runs_from_source() -> Result<()> {
+    let output = run_pv(&["--version"])?;
+
+    assert_eq!(output.code, Some(0));
+    assert_eq!(output.stdout, format!("pv {}\n", env!("CARGO_PKG_VERSION")));
+    assert!(output.stderr.is_empty());
+
+    Ok(())
+}
+
+#[test]
 fn daemon_run_is_hidden_from_top_level_help() -> Result<()> {
     let output = run_pv(&["--help"])?;
 
@@ -476,8 +487,8 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
             "setup_only_submission" => "setup:\n    - printf setup > setup",
             "reconciliation" => "prepare:\n    - exit 0",
             _ => {
-                // Replaces the shell, which would report a killed child on stderr if it outlived it.
-                "prepare:\n    - touch ready; exec sleep 150"
+                // The shell never waits on a child, whose death it would report on stderr.
+                "prepare:\n    - true > ready; exec sleep 150"
             }
         };
         write_fixture(

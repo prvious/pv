@@ -1,9 +1,9 @@
 use crate::daemon_fixture::{
-    JOB_STATUS_POLL_INTERVAL, JOB_STATUS_WAIT_TIMEOUT, advance_to_health_recovery, finish_checks,
-    job_request, request_lines, request_lines_from_bytes, seed_foundation_caddy,
-    seed_foundation_caddy_with, seed_php_pair, seed_worker_port, start_daemon,
-    start_without_adapters, wait_for_finished_job, wait_for_health_scan, wait_for_jobs,
-    wait_for_scope, with_daemon,
+    JOB_STATUS_POLL_INTERVAL, JOB_STATUS_WAIT_TIMEOUT, REQUEST_LINES_TIMEOUT,
+    advance_to_health_recovery, finish_checks, job_request, open_request, request_lines,
+    request_lines_from_bytes, seed_foundation_caddy, seed_foundation_caddy_with, seed_php_pair,
+    seed_worker_port, start_daemon, start_without_adapters, wait_for_finished_job,
+    wait_for_health_scan, wait_for_jobs, wait_for_scope, with_daemon,
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project, link_project,
@@ -845,6 +845,56 @@ fn inherited_sockets(fake: &InstalledFake) -> Result<InheritedSockets> {
 }
 
 #[tokio::test]
+async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Result<()> {
+    let host = crate::host::test_host()?;
+    let (_tempdir, paths) = test_home()?;
+    let (caddy, release_validation) = seed_barrier_foundation_caddy(&paths)?;
+    with_gateway(&paths, async |gateway| {
+        gateway.start(host).await?;
+        caddy.wait_for_hold(&release_validation).await?;
+
+        let request = serde_json::to_string(&job_request("reconcile", "system"))?;
+        let mut responses = Vec::new();
+        real::timeout(REQUEST_LINES_TIMEOUT, async {
+            let mut readers = Vec::new();
+            for reader_index in 0..3 {
+                let mut lines = open_request(&paths, request.as_bytes())
+                    .await
+                    .with_context(|| format!("sending request for reader {reader_index}"))?;
+                let line = lines
+                    .next_line()
+                    .await?
+                    .context("missing initial response")?;
+                responses.push(serde_json::from_str::<Value>(&line)?);
+                readers.push(lines);
+            }
+
+            assert!(responses.iter().all(|response| {
+                response["job_id"] == "job_000002"
+                    && matches!(response["status"].as_str(), Some("accepted" | "coalesced"))
+            }));
+            write_fixture(&release_validation, "release\n")?;
+            for mut lines in readers {
+                while lines.next_line().await?.is_some() {}
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .with_context(|| {
+            format!("timed out waiting for {request}; initial responses: {responses:?}")
+        })??;
+        wait_for_scope(&paths, 2, "system", JobStatus::Succeeded).await?;
+
+        let jobs = Database::open(&paths)?.recent_jobs()?;
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|job| job.status == JobStatus::Succeeded));
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn daemon_start_writes_migration_failed_startup_marker() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
@@ -1527,6 +1577,8 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
     let main_checkout = root.join("acme");
     state::fs::ensure_user_dir(&main_checkout.join(".git"))?;
     let source = link_project(&paths, &main_checkout, "acme.test", "serve: false\n")?;
+    // Only a file event should be able to trigger discovery in this test.
+    clock::install_fake_for_test();
     with_daemon(&paths, async {
         // Startup reconciliation can't install the Gateway without an artifact manifest, so it fails
         // after discovery ran.
@@ -1538,7 +1590,7 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
         write_fixture(&worktree.join("pv.yml"), "serve: false\n")?;
         write_fixture(&worktree.join(".git"), &format!("gitdir: {entry}\n"))?;
         write_fixture(&entry.join("gitdir"), &format!("{worktree}/.git\n"))?;
-        // The 30-second health scan would find it too, so wait for less.
+
         let discovered = poll_until(
             JOB_STATUS_WAIT_TIMEOUT,
             JOB_STATUS_POLL_INTERVAL,

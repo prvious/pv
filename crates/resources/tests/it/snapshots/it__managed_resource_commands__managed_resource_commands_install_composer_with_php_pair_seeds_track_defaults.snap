@@ -1,0 +1,54 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: "(installed, defaults)"
+---
+(
+    ComposerWithPhpPairInstall {
+        php_pair: PhpPairInstall {
+            php: ManagedResourceInstall {
+                revoked_latest: None,
+                download_path: None,
+                artifact_install: ArtifactInstall {
+                    resource_name: ResourceName("php"),
+                    track: TrackName("8.4"),
+                    artifact_version: ArtifactVersion("8.4.8-pv1"),
+                    release_path: "<tempdir>/home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+                    track_dir: "<tempdir>/home/.pv/resources/php/8.4",
+                    previous_release: None,
+                    release_existed_before: false,
+                },
+            },
+            frankenphp: ManagedResourceInstall {
+                revoked_latest: None,
+                download_path: None,
+                artifact_install: ArtifactInstall {
+                    resource_name: ResourceName("frankenphp"),
+                    track: TrackName("8.4"),
+                    artifact_version: ArtifactVersion("8.4.8-pv1"),
+                    release_path: "<tempdir>/home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+                    track_dir: "<tempdir>/home/.pv/resources/frankenphp/8.4",
+                    previous_release: None,
+                    release_existed_before: false,
+                },
+            },
+        },
+        composer: ManagedResourceInstall {
+            revoked_latest: None,
+            download_path: None,
+            artifact_install: ArtifactInstall {
+                resource_name: ResourceName("composer"),
+                track: TrackName("2"),
+                artifact_version: ArtifactVersion("2.8.1-pv1"),
+                release_path: "<tempdir>/home/.pv/resources/composer/2/releases/2.8.1-pv1",
+                track_dir: "<tempdir>/home/.pv/resources/composer/2",
+                previous_release: None,
+                release_existed_before: false,
+            },
+        },
+    },
+    PhpTrackDefaults {
+        etc_dir: "<tempdir>/home/.pv/resources/php/8.4/etc",
+        php_ini: "<tempdir>/home/.pv/resources/php/8.4/etc/php.ini",
+        conf_dir: "<tempdir>/home/.pv/resources/php/8.4/etc/conf.d",
+    },
+)

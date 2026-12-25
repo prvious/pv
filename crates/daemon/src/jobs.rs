@@ -1817,7 +1817,7 @@ pub(crate) mod tests {
         FixtureArtifact, ObservedClient, Request, ScriptedClient,
         manifest_with_resources as manifest, single_track, write_php_extensions,
     };
-
+    use resources::{ManagedResourceCommandError, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
     use state::testing::{
@@ -2640,6 +2640,57 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn system_install_failure_preserves_unrelated_php_project_application()
+    -> anyhow::Result<()> {
+        let gateway_listeners = test_gateway_listeners()?;
+        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
+        seed_cached_php_pair(&paths)?;
+        seed_installed_caddy(&paths)?;
+        let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
+        let ready = link_named_project(
+            &paths,
+            tempdir.path(),
+            "ready",
+            "serve: false\nphp:\n  version: \"8.5\"\nenv:\n  APP_NAME: applied\n",
+        )?;
+        let failed = link_named_project(&paths, tempdir.path(), "failed", MAILPIT_PROJECT)?;
+        let mut database = Database::open(&paths)?;
+        database.request_managed_resource_install("mailpit", MAILPIT_TEST_TRACK)?;
+        drop(database);
+        let catalog =
+            RuntimeCatalog::new(OFFLINE_MANIFEST_URL, ScriptedClient::serving(manifest, []))?
+                .with_adapter(MailpitRuntimeAdapter);
+        let result = reconcile_system(
+            &paths,
+            &gateway_listeners,
+            &catalog,
+            "system-install-failure-test",
+        )
+        .await;
+
+        let message = installation_failure(result, "failed.test", "mailpit", MAILPIT_TEST_TRACK);
+        assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.0: Managed Resource command failed: artifact manifest does not include Managed Resource `mailpit`; failed.test: Project application stopped after resource installation failed"#);
+        let database = Database::open(&paths)?;
+        assert_eq!(
+            env_status(&database, &ready)?,
+            Some(ProjectEnvObservedStatus::Rendered)
+        );
+        assert_eq!(
+            env_status(&database, &failed)?,
+            Some(ProjectEnvObservedStatus::Failed)
+        );
+        assert!(!failed.path.join(".env").exists());
+        assert_snapshot!(read_dotenv(&ready)?, @r"
+        # >>> PV MANAGED
+        APP_NAME=applied
+        # <<< PV MANAGED
+        "
+        );
+
+        caddy_guard.cleanup().await
+    }
+
+    #[tokio::test]
     async fn system_install_failure_preserves_previous_project_runtime() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
@@ -2904,6 +2955,23 @@ pub(crate) mod tests {
             }
             caddy_guard.cleanup().await?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn system_installation_verification_rejects_missing_active_pointer() -> anyhow::Result<()> {
+        let (_tempdir, paths) = test_home()?;
+        seed_installed_caddy(&paths)?;
+        state::fs::remove_file(&paths.resources().join("caddy/2/current"))?;
+        let catalog = RuntimeCatalog::without_adapters()?;
+
+        assert_matches!(
+            reconciliation(&paths, &catalog, "test_job", "system").verify_resources(None),
+            Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(
+                ResourcesError::InvalidArtifactLayout { resource, .. }
+            ))) if resource == "caddy"
+        );
+        assert!(!paths.resources().join("caddy/2/current").exists());
         Ok(())
     }
 
@@ -3944,6 +4012,18 @@ pub(crate) mod tests {
     // One byte proves the write has begun and leaves the rest blocked.
     async fn wait_for_blocked_write(client: &mut DuplexStream) -> anyhow::Result<()> {
         real::timeout(Duration::from_secs(1), client.read_u8()).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streamed_job_completion_wins_when_heartbeat_write_blocks() -> anyhow::Result<()> {
+        let clock = clock::install_fake_for_test();
+        let (mut reader, _events, job) = StreamingJob::start(1);
+        clock
+            .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
+            .await?;
+        wait_for_blocked_write(reader.get_mut()).await?;
+        assert!(job.complete().await?.is_some());
         Ok(())
     }
 

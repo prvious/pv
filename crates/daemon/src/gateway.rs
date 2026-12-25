@@ -2999,19 +2999,20 @@ fn frankenphp_worker_environment(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use anyhow::Result;
     use camino::Utf8PathBuf;
     use insta::assert_debug_snapshot;
-
-    use state::testing::test_home;
+    use state::Database;
+    use state::testing::{project_input, test_home};
 
     use crate::DaemonError;
 
     use super::{
-        GATEWAY_HTTPS_LISTENER, PhpWorkerRuntimePlan, RuntimeProject,
+        GATEWAY_HTTPS_LISTENER, GatewayScope, PhpWorkerRuntimePlan, RuntimeProject,
         combined_runtime_reconciliation_error, desired_worker_config, enforce_project_bind_policy,
+        plan_gateway_projects,
     };
     use crate::gateway_config::promote_validated_config_tree;
 
@@ -3048,6 +3049,30 @@ mod tests {
             }
             error => anyhow::bail!("expected aggregate runtime failure, got {error:?}"),
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn targeted_runtime_plan_returns_config_error_for_invalid_project() -> Result<()> {
+        let (tempdir, paths) = test_home()?;
+        let project_path = tempdir.path().join("project");
+        let config_path = project_path.join("pv.yml");
+        state::fs::write_sensitive_file(&config_path, "php: [\n")?;
+        let mut database = Database::open(&paths)?;
+        let project = database
+            .link_project(project_input(&project_path, "project.test", Some("8.4")))?
+            .project;
+        drop(database);
+
+        assert!(matches!(
+            plan_gateway_projects(
+                &paths,
+                GatewayScope::Project(&project.id),
+                &mut BTreeSet::new()
+            ),
+            Err(crate::DaemonError::Config(_))
+        ));
 
         Ok(())
     }
