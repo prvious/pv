@@ -6,10 +6,15 @@ use url::Url;
 use crate::{ResourcesError, Result};
 
 const DOWNLOAD_BUFFER_SIZE: usize = 8192;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Covers the TCP connection and the TLS handshake together.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a connection may go without receiving anything. This is an artifact download's only
+/// limit once its body starts, so a slow download finishes as long as bytes keep arriving.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The limit for the whole manifest, which is small. PV can often use its saved copy instead.
 const MANIFEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
-const ARTIFACT_BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Reject backslashes before parsing, since URL parsing can treat them as slashes.
 pub fn parse_https_url(value: &str) -> Option<Url> {
@@ -54,21 +59,25 @@ impl Default for UreqResourceHttpClient {
 
 impl UreqResourceHttpClient {
     pub fn new() -> Self {
+        Self::with_timeouts(RESPONSE_HEADER_TIMEOUT, STALL_TIMEOUT)
+    }
+
+    fn with_timeouts(headers: Duration, stall: Duration) -> Self {
+        let agent = |body| {
+            ureq::Agent::config_builder()
+                .timeout_resolve(Some(RESOLVE_TIMEOUT))
+                .timeout_connect(Some(CONNECT_TIMEOUT))
+                .timeout_recv_response(Some(headers))
+                .timeout_per_read(Some(stall))
+                .timeout_recv_body(body)
+                .build()
+                .into()
+        };
         Self {
-            text_agent: agent(RESPONSE_HEADER_TIMEOUT, MANIFEST_BODY_TIMEOUT),
-            download_agent: agent(RESPONSE_HEADER_TIMEOUT, ARTIFACT_BODY_TIMEOUT),
+            text_agent: agent(Some(MANIFEST_BODY_TIMEOUT)),
+            download_agent: agent(None),
         }
     }
-}
-
-fn agent(headers: Duration, body: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_resolve(Some(CONNECT_TIMEOUT))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_recv_response(Some(headers))
-        .timeout_recv_body(Some(body))
-        .build()
-        .into()
 }
 
 impl ResourceHttpClient for UreqResourceHttpClient {
@@ -134,12 +143,14 @@ fn http_error(url: &str, source: ureq::Error) -> ResourcesError {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
 
     use anyhow::Result;
+    use platform::clock::real;
 
-    use super::{MANIFEST_BODY_TIMEOUT, UreqResourceHttpClient, agent};
+    use super::{RESPONSE_HEADER_TIMEOUT, STALL_TIMEOUT, UreqResourceHttpClient};
     use crate::{ResourceHttpClient, ResourcesError};
 
     #[test]
@@ -148,10 +159,8 @@ mod tests {
         // until the client times out waiting for response headers.
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let url = format!("http://{}/manifest.json", listener.local_addr()?);
-        let client = UreqResourceHttpClient {
-            text_agent: agent(Duration::from_millis(40), MANIFEST_BODY_TIMEOUT),
-            ..UreqResourceHttpClient::new()
-        };
+        let client =
+            UreqResourceHttpClient::with_timeouts(Duration::from_millis(40), STALL_TIMEOUT);
 
         let result = client.get_text(&url);
         listener.set_nonblocking(true)?;
@@ -161,5 +170,68 @@ mod tests {
             "{result:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn ureq_client_finishes_a_body_that_outlasts_the_header_timeout() -> Result<()> {
+        let headers = Duration::from_secs(1);
+        let client = UreqResourceHttpClient::with_timeouts(headers, STALL_TIMEOUT);
+        let mut body = Vec::new();
+
+        let result = serve_body_in_halves(
+            |_| real::sleep_blocking(headers * 3 / 2),
+            |url| client.download(url, &mut body),
+        )?;
+
+        assert_eq!((result, body.as_slice()), (Ok(()), b"data".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn ureq_client_times_out_when_a_download_stalls() -> Result<()> {
+        let client = UreqResourceHttpClient::with_timeouts(
+            RESPONSE_HEADER_TIMEOUT,
+            Duration::from_millis(40),
+        );
+
+        // Send nothing more until the client gives up and closes the connection.
+        let result = serve_body_in_halves(
+            |reader| drop(reader.read_line(&mut String::new())),
+            |url| client.download(url, &mut Vec::new()),
+        )?;
+
+        assert!(
+            matches!(&result, Err(ResourcesError::HttpRequestFailed { reason, .. }) if reason.contains("timeout")),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    /// Serves the headers and half of the body, then the other half once `pause` returns.
+    fn serve_body_in_halves<T>(
+        pause: impl FnOnce(&mut BufReader<&TcpStream>) + Send,
+        request: impl FnOnce(&str) -> T,
+    ) -> Result<T> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let url = format!("http://{}/artifact.tar.gz", listener.local_addr()?);
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| -> Result<()> {
+                let (mut stream, _) = listener.accept()?;
+                let reader = stream.try_clone()?;
+                let mut reader = BufReader::new(&reader);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > "\r\n".len() {
+                    line.clear();
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nda")?;
+                pause(&mut reader);
+                // Fails when the client gave up and closed the connection.
+                let _ = stream.write_all(b"ta");
+                Ok(())
+            });
+            let result = request(&url);
+            server.join().unwrap()?;
+            Ok(result)
+        })
     }
 }
