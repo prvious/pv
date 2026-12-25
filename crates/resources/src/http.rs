@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use url::Url;
@@ -34,15 +34,17 @@ pub trait ResourceHttpClient {
     /// [`ResourcesError::HttpStatusFailed`] for HTTP status responses.
     fn get_text(&self, url: &str) -> Result<String>;
 
-    /// Streams bytes from `url` into `writer`.
+    /// Streams the bytes of `url` that follow the first `offset` into `writer`.
     ///
+    /// When the server can't continue at `offset`, implementations should
+    /// return [`ResourcesError::HttpStatusFailed`] without writing anything.
     /// Implementations should return [`ResourcesError::HttpRequestFailed`] for
     /// transport or response-body read failures and
     /// [`ResourcesError::HttpStatusFailed`] for HTTP status responses.
     /// Destination write failures must use a non-retriable error such as
     /// [`ResourcesError::DownloadWriteFailed`] so the downloader does not retry
     /// local filesystem failures as network failures.
-    fn download(&self, url: &str, writer: &mut dyn Write) -> Result<()>;
+    fn download(&self, url: &str, offset: u64, writer: &mut dyn Write) -> Result<()>;
 }
 
 #[derive(Clone, Debug)]
@@ -97,25 +99,50 @@ impl ResourceHttpClient for UreqResourceHttpClient {
             })
     }
 
-    fn download(&self, url: &str, writer: &mut dyn Write) -> Result<()> {
-        let mut response = self
-            .download_agent
-            .get(url)
-            .call()
-            .map_err(|source| http_error(url, source))?;
+    fn download(&self, url: &str, offset: u64, writer: &mut dyn Write) -> Result<()> {
+        let mut request = self.download_agent.get(url);
+        if offset > 0 {
+            request = request.header("Range", format!("bytes={offset}-"));
+        }
+        let mut response = request.call().map_err(|source| http_error(url, source))?;
+        let range = response
+            .headers()
+            .get("Content-Range")
+            .and_then(|range| range.to_str().ok())
+            .and_then(|range| range.strip_prefix(&format!("bytes {offset}-")))
+            .and_then(|range| range.split_once('/'));
+        let (already_written, more_ranges) = match (response.status().as_u16(), range) {
+            _ if offset == 0 => (0, false),
+            (206, Some((end, total))) => {
+                // A server may cap the range even when we asked for all remaining bytes.
+                let more = matches!(
+                    (end.parse::<u64>(), total.parse::<u64>()),
+                    (Ok(end), Ok(total)) if end < total.saturating_sub(1)
+                );
+                (0, more)
+            }
+            // The server ignored the range and sends the whole file.
+            (200, _) => (offset, false),
+            (status_code, _) => {
+                return Err(ResourcesError::HttpStatusFailed {
+                    url: url.to_string(),
+                    status_code,
+                });
+            }
+        };
+        let read_failed = |source: io::Error| ResourcesError::HttpRequestFailed {
+            url: url.to_string(),
+            reason: source.to_string(),
+        };
         let mut reader = response.body_mut().as_reader();
+        io::copy(&mut reader.by_ref().take(already_written), &mut io::sink())
+            .map_err(read_failed)?;
         let mut buffer = [0_u8; DOWNLOAD_BUFFER_SIZE];
 
         loop {
-            let read =
-                reader
-                    .read(&mut buffer)
-                    .map_err(|source| ResourcesError::HttpRequestFailed {
-                        url: url.to_string(),
-                        reason: source.to_string(),
-                    })?;
+            let read = reader.read(&mut buffer).map_err(read_failed)?;
             if read == 0 {
-                return Ok(());
+                break;
             }
 
             writer.write_all(&buffer[..read]).map_err(|source| {
@@ -125,6 +152,14 @@ impl ResourceHttpClient for UreqResourceHttpClient {
                 }
             })?;
         }
+
+        if more_ranges {
+            return Err(ResourcesError::HttpRequestFailed {
+                url: url.to_string(),
+                reason: "the response covers only part of the remaining file".to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -180,7 +215,7 @@ mod tests {
 
         let result = serve_body_in_halves(
             |_| real::sleep_blocking(headers * 3 / 2),
-            |url| client.download(url, &mut body),
+            |url| client.download(url, 0, &mut body),
         )?;
 
         assert_eq!((result, body.as_slice()), (Ok(()), b"data".as_slice()));
@@ -197,7 +232,7 @@ mod tests {
         // Send nothing more until the client gives up and closes the connection.
         let result = serve_body_in_halves(
             |reader| drop(reader.read_line(&mut String::new())),
-            |url| client.download(url, &mut Vec::new()),
+            |url| client.download(url, 0, &mut Vec::new()),
         )?;
 
         assert!(

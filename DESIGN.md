@@ -1067,11 +1067,11 @@ PV always verifies each downloaded Managed Resource artifact against the manifes
 
 Checksum verification failure is always a hard stop for the current operation. PV deletes the bad download, records expected/actual checksum details in logs, and does not continue past failed checksum verification.
 
-Commands that download artifacts attempt each download up to 2 times with a 300ms backoff before failing. Checksum verification is not retried: a checksum mismatch deletes the bad download and fails the current operation immediately. A download has no overall time limit: a slow one finishes as long as data keeps arriving, and an attempt fails when the connection drops or goes silent.
+When a Managed Resource download is interrupted, PV waits 300ms and asks for the remaining bytes. The checksum covers the whole file, including bytes received before the interruption. When the server sends the whole file again, PV skips the bytes it already has. If the server rejects the range or replies with the wrong starting byte, PV makes one final attempt from scratch. Partial downloads never carry over to another operation.
+
+All requests, including a fresh start, count toward the limit of two attempts that add no bytes or five attempts in total. There is no overall time limit. A slow download finishes as long as data keeps arriving, and an attempt fails when the connection drops or goes silent.
 
 Parallel artifact downloads are limited to 4 concurrent downloads.
-
-PV v1 does not support resumable artifact downloads. Failed partial downloads are deleted and retried from scratch.
 
 PV removes Managed Resource downloads after a successful install and expires leftover archives older than one day. A retry can reuse a leftover archive whose checksum still matches. Reinstalling a valid local release works without downloading it again.
 
