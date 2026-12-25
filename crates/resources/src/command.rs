@@ -983,7 +983,9 @@ impl ManagedResourceCommands {
         let records = database.managed_resource_tracks()?;
         for target in tracks {
             let resource = &target.resource_name;
-            let Some(installed) = ManagedResourceTrackRecord::installed(&records, resource, track)
+            // An uninstall that still waits, such as for a Project PHP serves, can be forced.
+            let Some(installed) = ManagedResourceTrackRecord::find(&records, resource, track)
+                .filter(|record| record.installed_version.is_some())
             else {
                 return Err(ManagedResourceCommandError::TrackNotInstalled {
                     resource: resource.clone(),

@@ -1,6 +1,6 @@
 use std::io;
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use sqlx::MySqlConnection;
 use state::PvPaths;
 use tokio::process::Command;
@@ -11,14 +11,21 @@ use crate::{DaemonError, ProcessSpec, Result};
 pub(super) const ZONEINFO: &str = "/usr/share/zoneinfo";
 pub(super) const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
 
+/// The server's socket, the init file PV writes for it, and the server's lock on the socket.
+pub(super) fn run_files(paths: &PvPaths, track: &str) -> [Utf8PathBuf; 3] {
+    ["sock", "init.sql", "sock.lock"].map(|extension| {
+        paths
+            .run()
+            .join(format!("resources/mysql-{track}.{extension}"))
+    })
+}
+
 pub(super) fn build_process_spec(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
 ) -> Result<ProcessSpec> {
     let mysql_port = context.required_port("mysql")?;
-    let run_dir = paths.run().join("resources");
-    let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
-    let init_file_path = run_dir.join(format!("mysql-{}.init.sql", context.track));
+    let [socket_path, init_file_path, _] = run_files(paths, &context.track);
     write_runtime_config(
         &init_file_path,
         &format!(

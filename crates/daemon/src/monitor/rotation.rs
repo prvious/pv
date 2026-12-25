@@ -93,6 +93,33 @@ fn copy_prefix(log: &std::fs::File, archive: &mut std::fs::File, size: u64) -> R
     Ok(())
 }
 
+/// Deletes the logs in `directory` whose name without `.log` is `selected`, with their archives.
+/// Archives can outlive their log. The caller must first stop the monitors.
+pub(crate) fn remove_logs(directory: &Utf8Path, selected: impl Fn(&str) -> bool) -> Result<()> {
+    for path in fs::read_dir_paths(directory)? {
+        if path.file_name().and_then(log_stem).is_some_and(&selected) {
+            fs::remove_file_if_exists(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The name, without `.log`, of the log that a file is or that it archives.
+fn log_stem(name: &str) -> Option<&str> {
+    let log = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".rotating"))
+        .unwrap_or(name);
+    let stem = log.strip_suffix(".log")?;
+    let archived = stem
+        .len()
+        .checked_sub(STAMP_LENGTH)
+        .and_then(|start| stem.split_at_checked(start))
+        .filter(|(_, stamp)| is_stamp(stamp))
+        .and_then(|(log, _)| log.strip_suffix('-'));
+    Some(archived.unwrap_or(stem))
+}
+
 fn archive_path(parent: &Utf8Path, stem: &str, stamp: OffsetDateTime) -> Result<Utf8PathBuf> {
     let stamp = stamp.format(STAMP_FORMAT)?;
     Ok(parent.join(format!("{stem}-{stamp}.log")))
@@ -144,12 +171,14 @@ fn archives(parent: &Utf8Path, stem: &str) -> Result<Vec<Utf8PathBuf>> {
 fn is_archive(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .and_then(|rest| rest.strip_suffix(".log"))
-        .is_some_and(|stamp| {
-            stamp.len() == STAMP_LENGTH
-                && stamp
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
-        })
+        .is_some_and(is_stamp)
+}
+
+fn is_stamp(value: &str) -> bool {
+    value.len() == STAMP_LENGTH
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
 }
 
 #[cfg(test)]

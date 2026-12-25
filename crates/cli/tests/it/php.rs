@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use cli::run_with_environment;
+use cli::{Answer, run_with_environment};
 use config::ProjectConfigFile;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock::{self, real};
@@ -1015,15 +1015,15 @@ fn php_uninstall_requires_force_for_a_project_track_and_queues_both_removals() -
         (uninstall, records)
     );
 
-    let environment = environment.on_terminal(120).interactive([]);
-    let uninstall = run_pv(
-        &["php:uninstall", "8.4", "--force", "--prune", "--no-color"],
-        &environment,
-    )?;
+    let command = &["php:uninstall", "8.4", "--force", "--prune", "--no-color"];
+    let environment = environment
+        .on_terminal(120)
+        .interactive([Step::Answer(Answer::Confirmed(true))]);
+    let uninstall = run_pv(command, &environment)?;
     let records = resource_records(&database, tempdir.path())?;
     assert_debug_snapshot!(
         "php_uninstall_force_prune_queues_both_removal_intents_for_a_project_track",
-        (uninstall, records)
+        (environment.prompts.transcript(), uninstall, records)
     );
     Ok(())
 }

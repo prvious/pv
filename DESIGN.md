@@ -826,9 +826,11 @@ The canonical Managed Resource name is `postgres` for commands, filesystem paths
 
 Project config, command namespaces, filesystem paths, and internal state use canonical lowercase Managed Resource names: `mysql`, `postgres`, `redis`, `mailpit`, and `rustfs`. Prose may use display names such as MySQL, Postgres, Redis, Mailpit, and RustFS.
 
-Managed Resource uninstall commands remove installed binaries and runtime metadata by default. They delete Managed Resource data only when `--prune` is provided. `--prune` asks for an interactive confirmation that defaults to No, unless `--force` is also provided.
+Managed Resource uninstall commands stop the track and delete its installed binaries. Its data, credentials, settings and logs stay, as does the Composer home, unless `--prune` is provided. PV deletes files only after confirming that none of its services or workers run from them. The daemon does this in the next system reconciliation. A failure is reported, retried by the next one, and doesn't hold up other tracks or Projects. Reinstalling a track before its data is deleted keeps that data whole, never partly deleted.
 
-PV refuses to uninstall a Managed Resource track currently needed by a linked Project unless `--force` is provided. Forced uninstall marks affected Projects failed or pending. Reconciliation preserves explicit removal intent and reports a removed-track error while Project config still demands the track.
+`--prune` asks for an interactive confirmation that defaults to No. `--force` skips it, except when linked Projects still use the track: PV then names them, asks anyway, and refuses without a terminal. RustFS data created after a prune gets a new secret key.
+
+PV refuses to uninstall a Managed Resource track currently needed by a linked Project unless `--force` is provided. Without it, PV also keeps a PHP track that still serves a Project whose switch to another track failed. Forced uninstall stops the track, marks affected Projects failed or pending, and leaves other Projects working. Projects on that PHP track are then no longer served. Reconciliation preserves explicit removal intent and reports a removed-track error while Project config still demands the track.
 
 `pv uninstall` is safe by default. It stops and unregisters the LaunchAgent, removes `/etc/resolver/test`, removes PV local CA trust, removes PV's Linux port setting, deregisters and removes the root helper, removes the PV-managed `PV ENV` shell profile block when present, stops PV-managed processes, and removes PV app binaries, shims, runtime metadata, sockets, generated configs, and installed Managed Resource binaries. Helper removal cleans the exclusively PV-owned system support directory, including interrupted work files. macOS may request administrator authentication when helper artifacts exist; an installation created with `--no-setup` does not prompt merely to remove an absent helper. Before editing a shell profile during uninstall, PV creates a backup.
 
@@ -1954,7 +1956,7 @@ PV prompts only when the command contract permits it, stdin and stderr are both 
 - **Select:** Up/Down (also Left/Right, `j`/`k`, `h`/`l`) move; Enter submits the highlighted choice.
 - **Multi-select:** Up/Down (also Left/Right, `j`/`k`, `h`/`l`) move; Space toggles; Enter submits.
 - **Text:** Enter submits; an empty answer keeps the shown default; an invalid value is explained inline and asked again.
-- **Destructive confirmation** (`pv uninstall --prune`, `pv <resource>:uninstall --prune`, and `pv cleanup:run`): the same confirm prompt, defaulting to No, so Enter alone never deletes data. Declining prints `Prune cancelled.` or `Cleanup cancelled.`, changes nothing, and exits 0. `--force` skips it.
+- **Destructive confirmation** (`pv uninstall --prune`, `pv <resource>:uninstall --prune`, and `pv cleanup:run`): the same confirm prompt, defaulting to No, so Enter alone never deletes data. Declining prints `Prune cancelled.` or `Cleanup cancelled.`, changes nothing, and exits 0. `--force` skips it, unless linked Projects still use the resource track that `pv <resource>:uninstall --prune` would delete.
 - **Cancellation:** Escape or Ctrl-C cancels the prompt, restores the terminal, shows the prompt as cancelled, and exits with status 130 without a panic or backtrace. Steps that completed before the prompt stay completed.
 - **Completed prompt:** once answered, a prompt collapses to its question and the chosen value instead of leaving the full list behind.
 
@@ -2112,7 +2114,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | command                                 | what it does                                                                      |
 | --------------------------------------- | --------------------------------------------------------------------------------- |
 | pv {postgres or pg}:install [version]   | Install a Postgres track. Uses the manifest default track if omitted. |
-| pv {postgres or pg}:uninstall <version> [--prune] [--force] | Uninstalls a Postgres track. `--force` bypasses active-use guards and prune confirmation. |
+| pv {postgres or pg}:uninstall <version> [--prune] [--force] | Uninstalls a Postgres track. `--force` bypasses active-use guards, and prune confirmation if no linked Project uses the track. |
 | pv {postgres or pg}:update              | Update all installed Postgres tracks                                              |
 | pv {postgres or pg}:restart <version>   | Check and apply settings by restarting a running Postgres track                    |
 | pv {postgres or pg}:list [--json]       | List installed Postgres tracks                                                    |
@@ -2122,7 +2124,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | command                      | what it does                                                                   |
 | ---------------------------- | ------------------------------------------------------------------------------ |
 | pv mysql:install [version]   | Install a MySQL track. Uses the manifest default track if omitted. |
-| pv mysql:uninstall <version> [--prune] [--force] | Uninstalls a MySQL track. `--force` bypasses active-use guards and prune confirmation. |
+| pv mysql:uninstall <version> [--prune] [--force] | Uninstalls a MySQL track. `--force` bypasses active-use guards, and prune confirmation if no linked Project uses the track. |
 | pv mysql:update              | Update all installed MySQL tracks                                               |
 | pv mysql:restart <track>    | Restart a running MySQL track and wait for readiness                           |
 | pv mysql:list [--json]       | List installed MySQL tracks                                                     |
@@ -2132,7 +2134,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | command                                  | what it does                                                                     |
 | ---------------------------------------- | -------------------------------------------------------------------------------- |
 | pv {mailpit or mail}:install [version]   | Install a Mailpit track. Uses the manifest default track if omitted. |
-| pv {mailpit or mail}:uninstall <version> [--prune] [--force] | Uninstalls a Mailpit track. `--force` bypasses active-use guards and prune confirmation. |
+| pv {mailpit or mail}:uninstall <version> [--prune] [--force] | Uninstalls a Mailpit track. `--force` bypasses active-use guards, and prune confirmation if no linked Project uses the track. |
 | pv {mailpit or mail}:update              | Update all installed Mailpit tracks                                              |
 | pv {mailpit or mail}:restart <track>     | Restart a running Mailpit track and wait for readiness                            |
 | pv {mailpit or mail}:list [--json]       | List installed Mailpit tracks                                                    |
@@ -2143,7 +2145,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | command                               | what it does                                                                    |
 | ------------------------------------- | ------------------------------------------------------------------------------- |
 | pv {rustfs or s3}:install [version]   | Install a RustFS track. Uses the manifest default track if omitted. |
-| pv {rustfs or s3}:uninstall <version> [--prune] [--force] | Uninstalls a RustFS track. `--force` bypasses active-use guards and prune confirmation. |
+| pv {rustfs or s3}:uninstall <version> [--prune] [--force] | Uninstalls a RustFS track. `--force` bypasses active-use guards, and prune confirmation if no linked Project uses the track. |
 | pv {rustfs or s3}:update              | Update all installed RustFS tracks                                               |
 | pv {rustfs or s3}:restart <track>     | Restart a running RustFS track and wait for readiness                             |
 | pv {rustfs or s3}:list [--json]       | List installed RustFS tracks                                                     |
@@ -2154,7 +2156,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | command                      | what it does                                                                   |
 | ---------------------------- | ------------------------------------------------------------------------------ |
 | pv redis:install [version]   | Install a Redis track. Uses the manifest default track if omitted. |
-| pv redis:uninstall <version> [--prune] [--force] | Uninstalls a Redis track. `--force` bypasses active-use guards and prune confirmation. |
+| pv redis:uninstall <version> [--prune] [--force] | Uninstalls a Redis track. `--force` bypasses active-use guards, and prune confirmation if no linked Project uses the track. |
 | pv redis:update              | Update all installed Redis tracks                                               |
 | pv redis:restart <track>    | Restart a running Redis track and wait for readiness                           |
 | pv redis:list [--json]       | List installed Redis tracks                                                     |

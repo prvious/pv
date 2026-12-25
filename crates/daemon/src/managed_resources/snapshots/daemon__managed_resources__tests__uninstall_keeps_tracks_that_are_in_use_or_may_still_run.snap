@@ -1,0 +1,30 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: "(blocked.map_err(|error| error.to_string()), kept, retried)"
+---
+(
+    Err(
+        "could not finish uninstalling postgres 16: cannot prove Postgres stopped using <tempdir>/home/.pv/resources/postgres/16/data/postmaster.pid; stop the existing Postgres server or restart your computer, then run `pv setup`",
+    ),
+    [
+        [],
+        [
+            "resources/postgres/16",
+            "resources/postgres/16/data",
+            "resources/postgres/16/etc",
+            "resources/postgres/16/releases",
+        ],
+        [
+            "resources/redis/7.2",
+            "resources/redis/7.2/releases",
+        ],
+    ],
+    [
+        [],
+        [],
+        [
+            "resources/redis/7.2",
+            "resources/redis/7.2/releases",
+        ],
+    ],
+)
