@@ -1312,8 +1312,9 @@ async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
     let job = with_gateway(&paths, async |gateway| {
         gateway.start(host).await?;
         real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
-            let initial = daemon::run_job(&paths, "reconcile", "system", &mut ()).await?;
-            wait_for_succeeded_job_id(&paths, &initial.id).await?;
+            daemon::run_job(&paths, "reconcile", "system", &mut ()).await?;
+            // The startup job is the other one. Still running, it could apply the edit below first.
+            wait_for_scope(&paths, 2, "system", JobStatus::Succeeded).await?;
             write_fixture(&target_path.join("pv.yml"), "serve: false\n")?;
             let scope = format!("project:{}", target.id);
             let job = daemon::run_job(&paths, "reconcile", &scope, &mut ()).await?;

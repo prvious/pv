@@ -1078,6 +1078,9 @@ impl Reconciliation<'_> {
             if skip.contains(project.id.as_str()) {
                 continue;
             }
+            // Applying a Project often finishes without waiting for anything. On the daemon's one
+            // thread, a pass over many Projects would then leave every command unanswered.
+            tokio::task::yield_now().await;
             match apply_project_env(paths, database, &project.id, catalog, demand, stage).await {
                 Ok(summary) => report.successes.push((project.id.clone(), summary.message)),
                 Err(error @ DaemonError::ProjectEnvFailureRecordingFailed { .. }) => {
@@ -1799,6 +1802,7 @@ pub(crate) mod tests {
     use pv_fs::set_mode;
     use std::assert_matches;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::future::poll_fn;
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::sync::{Arc, Mutex, mpsc};
@@ -3153,6 +3157,45 @@ pub(crate) mod tests {
                 assert!(resources.is_empty());
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_project_pass_lets_other_work_run_between_projects() -> anyhow::Result<()> {
+        let (tempdir, paths, mut database) = test_database()?;
+        for name in ["first", "second"] {
+            link_named_project(&paths, tempdir.path(), name, "serve: false\n")?;
+        }
+        let projects = database.projects()?;
+        let observer = Database::open(&paths)?;
+        let catalog = RuntimeCatalog::without_adapters()?;
+        let demand = SystemDemand::discover(&paths)?;
+        let job = reconciliation(&paths, &catalog, "test_job", "system");
+        let skip = BTreeSet::new();
+        let pass = job.apply_projects(&mut database, ProjectPass::Apply(&projects, &demand), &skip);
+        tokio::pin!(pass);
+
+        // Each entry is one turn for other work, with the number of Projects applied by then.
+        let mut turns = Vec::new();
+        let report = poll_fn(|context| {
+            let result = pass.as_mut().poll(context);
+            if result.is_pending() {
+                let mut applied = 0;
+                for project in &projects {
+                    applied +=
+                        usize::from(observer.project_env_observed_state(&project.id)?.is_some());
+                }
+                turns.push(applied);
+            }
+            result
+        })
+        .await?;
+
+        assert_eq!(report.successes.len(), 2);
+        assert!(
+            turns.contains(&1),
+            "Projects applied at each pause: {turns:?}"
+        );
         Ok(())
     }
 
