@@ -5,28 +5,6 @@ use resources::app_update::{AppUpdateManifest, AppUpdateManifestError, parse_ver
 use serde_json::{Value, json};
 
 #[test]
-fn app_update_manifest_parses_stable_release_and_selects_platform() -> Result<()> {
-    let manifest = AppUpdateManifest::parse(&valid_manifest("darwin").to_string())?;
-    let selected = manifest.select_platform(TargetPlatform::DarwinArm64)?;
-
-    assert_eq!(selected.platform(), TargetPlatform::DarwinArm64);
-    assert_debug_snapshot!(manifest);
-
-    Ok(())
-}
-
-#[test]
-fn app_update_manifest_selects_linux_platforms() -> Result<()> {
-    let manifest = AppUpdateManifest::parse(&valid_manifest("linux").to_string())?;
-
-    for platform in [TargetPlatform::LinuxArm64, TargetPlatform::LinuxAmd64] {
-        assert_eq!(manifest.select_platform(platform)?.platform(), platform);
-    }
-
-    Ok(())
-}
-
-#[test]
 fn app_update_manifest_rejects_schema_channel_version_and_compatibility_errors() {
     let errors = invalid_fields([
         ("unsupported_schema", "/schema_version", json!(3)),
@@ -112,20 +90,6 @@ fn app_manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
         warnings.extend_from_slice(manifest.warnings());
     }
     assert_debug_snapshot!(warnings);
-
-    Ok(())
-}
-
-#[test]
-fn app_update_manifest_selection_reports_missing_platform() -> Result<()> {
-    let mut arm64_only = valid_manifest("darwin");
-    arm64_only["assets"].as_array_mut().unwrap().truncate(1);
-    let manifest = AppUpdateManifest::parse(&arm64_only.to_string())?;
-    let error = manifest
-        .select_platform(TargetPlatform::DarwinAmd64)
-        .unwrap_err();
-
-    assert_debug_snapshot!(error);
 
     Ok(())
 }

@@ -31,7 +31,6 @@ pub enum EventKind {
         /// The descriptors from 3 up the fake inherited as sockets, like a Gateway's listeners.
         inherited_sockets: Vec<i32>,
     },
-    TcpAccepted,
     TcpReady {
         address: SocketAddr,
     },

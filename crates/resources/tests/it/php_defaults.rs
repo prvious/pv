@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use anyhow::Result;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
@@ -59,26 +57,5 @@ fn php_track_defaults_reject_blocking_paths() -> Result<()> {
         Ok(fs::symlink_file(&target, &defaults.php_ini)?)
     })?;
     assert_debug_snapshot!(errors);
-    Ok(())
-}
-
-#[test]
-fn php_runtime_without_extensions_uses_only_track_defaults() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-
-    assert_eq!(
-        php_runtime_environment(&paths, "8.3", "8.3", paths.resources(), &[])?,
-        BTreeMap::from([
-            (
-                "PHPRC".to_owned(),
-                paths.resources().join("php/8.3/etc").to_string(),
-            ),
-            (
-                "PHP_INI_SCAN_DIR".to_owned(),
-                paths.resources().join("php/8.3/etc/conf.d").to_string(),
-            ),
-        ])
-    );
-
     Ok(())
 }

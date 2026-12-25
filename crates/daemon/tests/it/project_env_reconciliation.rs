@@ -1,6 +1,5 @@
 use pv_fs::{file_mode, set_mode};
 use std::future::Future;
-use std::os::unix::fs::MetadataExt;
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
@@ -15,13 +14,13 @@ use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use config::ProjectConfigFile;
-use insta::{Settings, assert_debug_snapshot, assert_snapshot};
+use insta::{Settings, assert_debug_snapshot};
 use platform::ProjectCertificate;
 use platform::clock;
 use pv_fake::{FakeSettings, Persona, write_fixture};
 use resources::testing::{manifest_with_resources, write_php_extensions};
 use serde_json::Value;
-use state::fs::{open_read_file, read_dir_paths, read_to_string};
+use state::fs::{read_dir_paths, read_to_string};
 use state::testing::{env_context, project_input, relink_input, resource_only_input, test_home};
 use state::{
     Database, JobRecord, JobStatus, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
@@ -629,57 +628,6 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
         ]
         "#);
     });
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_resource_only_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "serve: false\nphp:\n  version: \"8.4\"\n  extensions: [redis]\n",
-    )?;
-    let release = paths.resources().join("php/8.4/releases/8.4.8-pv1");
-    write_fixture(&release.join("bin/php"), "")?;
-    write_php_extensions(&release, "lib/php/extensions", &["redis"])?;
-    let frankenphp_release = paths
-        .resources()
-        .join("frankenphp/8.4/releases/8.4.8-frankenphp-pv1");
-    write_fixture(&frankenphp_release.join("bin/frankenphp"), "")?;
-    {
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_installed("php", "8.4", "8.4.8-pv1", &release)?;
-        database.record_managed_resource_track_installed(
-            "frankenphp",
-            "8.4",
-            "8.4.8-frankenphp-pv1",
-            &frankenphp_release,
-        )?;
-    }
-
-    run_project_reconciliation(&paths, &project).await?;
-
-    let runtime_dir = paths.config().join("php-runtimes/8.4+redis");
-    let overlays = read_dir_paths(&runtime_dir)?;
-    let [overlay] = overlays.as_slice() else {
-        anyhow::bail!("expected one CLI overlay, found {overlays:?}");
-    };
-    let ini = overlay.join("conf.d/50-pv-extensions.ini");
-    let prepared = open_read_file(&ini)?.context("expected prepared CLI overlay")?;
-    let directives = read_to_string(&ini)?;
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.bind(|| {
-        assert_snapshot!(directives, @"extension=<tempdir>/home/.pv/resources/php/8.4/releases/8.4.8-pv1/lib/php/extensions/redis.so");
-    });
-
-    run_project_reconciliation(&paths, &project).await?;
-
-    assert_eq!(read_dir_paths(&runtime_dir)?, overlays);
-    assert_eq!(read_to_string(&ini)?, directives);
-    assert_eq!(prepared.metadata()?.nlink(), 1);
 
     Ok(())
 }

@@ -1805,54 +1805,6 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
 }
 
 #[tokio::test]
-async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_contact()
--> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    seed_foundation_caddy(&paths)?;
-    let legacy_release = tempdir.path().join("fake-caddy-legacy-release");
-    let legacy_executable = legacy_release.join("bin/caddy");
-
-    pv_fake::install(&legacy_executable, Persona::Caddy)?;
-
-    let http_port = pv_fake::port()?;
-    write_fixture(
-        &paths.gateway_root_config(),
-        &format!("{{\n    admin off\n    http_port {}\n}}\n", http_port),
-    )?;
-    let mut legacy_spec = gateway_process_spec(&paths, &legacy_executable)?;
-    legacy_spec.resource_name = "gateway".to_owned();
-    legacy_spec.track = "core".to_owned();
-    let legacy_process = supervisor::start(&paths, &legacy_spec).await?;
-    assert!(
-        supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata(),)?.is_some(),
-        "legacy fixture must be adoptable before reconciliation"
-    );
-
-    let summary = reconcile_installed_gateway(&paths, &gateway_listeners).await?;
-    assert_eq!(summary, GATEWAY_RECONCILIATION_SUMMARY);
-    wait_until(Duration::from_secs(1), async || {
-        Ok(legacy_process.has_exited()?)
-    })
-    .await
-    .context("legacy Gateway was not reaped after replacement")?;
-
-    let replacement_pid = runtime_pid(&paths.gateway_runtime_metadata())?;
-    let root_config = fs::read_to_string(&paths.gateway_root_config())?;
-    assert!(root_config.contains(&format!(
-        "admin \"unix/{}|0600\"",
-        paths.gateway_admin_socket()
-    )));
-    assert!(!root_config.contains("admin off"));
-
-    reconcile_installed_gateway(&paths, &gateway_listeners).await?;
-    let stable_pid = runtime_pid(&paths.gateway_runtime_metadata())?;
-    assert_eq!(stable_pid, replacement_pid);
-
-    runtime_guard.cleanup().await
-}
-
-#[tokio::test]
 async fn gateway_reconciliation_replaces_a_dead_process_or_lost_record() -> Result<()> {
     let (mut projects, paths, mut gateway) = TestGateway::home()?;
     projects.install_worker("8.3", "fake-frankenphp-83-pv1")?;

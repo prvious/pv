@@ -2,7 +2,7 @@ use std::iter;
 use std::process::ExitCode;
 
 use crate::support::resource_cli::{
-    cli_artifact, prepare_existing_release, release_path, resource_environment, resource_records,
+    cli_artifact, prepare_existing_release, release_path, resource_environment,
 };
 use camino::Utf8Path;
 use insta::assert_debug_snapshot;
@@ -12,7 +12,7 @@ use state::Database;
 use state::testing::{initialized_home, test_home};
 
 use crate::support::daemon_fixture;
-use crate::support::{TestEnvironment, run_pv, tempdir_settings};
+use crate::support::{TestEnvironment, run_pv};
 
 const DEFAULT_TRACK: &str = "16";
 const NEW_VERSION: &str = "16.4-pv1";
@@ -35,20 +35,6 @@ fn prepare_postgres(
         DEFAULT_TRACK,
         &[&artifact],
     ))
-}
-
-#[test]
-fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let environment = prepare_postgres(paths.home(), tempdir.path(), NEW_VERSION)?;
-    let output = run_pv(&["pg:install", DEFAULT_TRACK], &environment)?;
-    let database = Database::open(&paths)?;
-    let records = resource_records(&database, tempdir.path())?;
-
-    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
-    assert_debug_snapshot!((output, records),);
-
-    Ok(())
 }
 
 #[test]

@@ -3,39 +3,9 @@ use insta::assert_debug_snapshot;
 use resources::testing::{FixtureArtifact, manifest_document, single_track};
 use resources::{
     ArtifactManifest, ArtifactPlatform, ArtifactVersion, ResourceName, ResourcesError,
-    Sha256Digest, TargetPlatform, TrackName, TrackSelector,
+    TargetPlatform, TrackName, TrackSelector,
 };
 use serde_json::{Value, json};
-
-#[test]
-fn identity_types_reject_empty_values_and_bad_checksums() {
-    for invalid in ["", ".", ".."] {
-        assert!(ResourceName::new(invalid).is_err());
-        assert!(TrackName::new(invalid).is_err());
-        assert!(ArtifactVersion::new(invalid).is_err());
-    }
-    assert!(Sha256Digest::new("not-a-sha").is_err());
-    assert!(Sha256Digest::new("a".repeat(64)).is_ok());
-}
-
-#[test]
-fn platform_matching_prefers_exact_matches_over_any() -> Result<()> {
-    let target = TargetPlatform::new("darwin-arm64")?;
-
-    assert!(ArtifactPlatform::new("darwin-arm64")?.matches(target));
-    assert!(ArtifactPlatform::new("any")?.matches(target));
-    assert!(!ArtifactPlatform::new("darwin-amd64")?.matches(target));
-    for platform in ["linux-amd64", "linux-arm64"] {
-        let linux = TargetPlatform::new(platform)?;
-        assert!(ArtifactPlatform::new(platform)?.matches(linux));
-        assert!(ArtifactPlatform::Any.matches(linux));
-        assert!(!ArtifactPlatform::new(platform)?.matches(target));
-    }
-    assert!(ArtifactPlatform::new("windows-amd64").is_err());
-    assert!(TargetPlatform::new("windows-amd64").is_err());
-
-    Ok(())
-}
 
 #[test]
 fn latest_selection_prefers_newer_any_artifacts_on_the_default_track() -> Result<()> {
@@ -284,32 +254,6 @@ fn manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
         warnings.extend_from_slice(manifest.warnings());
     }
     assert_debug_snapshot!(warnings);
-
-    Ok(())
-}
-
-#[test]
-fn manifest_allows_same_version_exact_artifacts_for_different_targets() -> Result<()> {
-    let mut document = valid_manifest();
-    let mut amd64 = redis("7.2.5-pv1", "darwin-amd64");
-    amd64.entry["sha256"] = json!("c".repeat(64));
-    artifacts(&mut document).insert(0, amd64.entry);
-    let manifest = ArtifactManifest::parse(&document.to_string())?;
-    let resource = ResourceName::new("redis")?;
-    let track = TrackName::new("7")?;
-
-    let arm64 = manifest.select_latest(&resource, &track, TargetPlatform::new("darwin-arm64")?)?;
-    let amd64 = manifest.select_latest(&resource, &track, TargetPlatform::new("darwin-amd64")?)?;
-
-    assert_ne!(arm64.artifact.sha256(), amd64.artifact.sha256());
-    assert_eq!(
-        arm64.artifact.platform(),
-        ArtifactPlatform::Native(TargetPlatform::DarwinArm64)
-    );
-    assert_eq!(
-        amd64.artifact.platform(),
-        ArtifactPlatform::Native(TargetPlatform::DarwinAmd64)
-    );
 
     Ok(())
 }

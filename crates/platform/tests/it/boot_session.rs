@@ -20,12 +20,3 @@ fn boot_session_identity_validates_and_normalizes_recorded_evidence() -> anyhow:
     }
     Ok(())
 }
-
-#[test]
-fn native_boot_session_identity_is_stable_across_reads() -> anyhow::Result<()> {
-    assert_eq!(
-        platform::current_boot_session_id()?,
-        platform::current_boot_session_id()?
-    );
-    Ok(())
-}

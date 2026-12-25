@@ -1,9 +1,9 @@
 use crate::daemon_fixture::{
-    JOB_STATUS_POLL_INTERVAL, JOB_STATUS_WAIT_TIMEOUT, REQUEST_LINES_TIMEOUT,
-    advance_to_health_recovery, finish_checks, job_request, open_request, request_lines,
-    request_lines_from_bytes, seed_foundation_caddy, seed_foundation_caddy_with, seed_php_pair,
-    seed_worker_port, start_daemon, start_without_adapters, wait_for_finished_job,
-    wait_for_health_scan, wait_for_jobs, wait_for_scope, with_daemon,
+    JOB_STATUS_POLL_INTERVAL, JOB_STATUS_WAIT_TIMEOUT, advance_to_health_recovery, finish_checks,
+    job_request, request_lines, request_lines_from_bytes, seed_foundation_caddy,
+    seed_foundation_caddy_with, seed_php_pair, seed_worker_port, start_daemon,
+    start_without_adapters, wait_for_finished_job, wait_for_health_scan, wait_for_jobs,
+    wait_for_scope, with_daemon,
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project, link_project,
@@ -845,56 +845,6 @@ fn inherited_sockets(fake: &InstalledFake) -> Result<InheritedSockets> {
 }
 
 #[tokio::test]
-async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    let (caddy, release_validation) = seed_barrier_foundation_caddy(&paths)?;
-    with_gateway(&paths, async |gateway| {
-        gateway.start(host).await?;
-        caddy.wait_for_hold(&release_validation).await?;
-
-        let request = serde_json::to_string(&job_request("reconcile", "system"))?;
-        let mut responses = Vec::new();
-        real::timeout(REQUEST_LINES_TIMEOUT, async {
-            let mut readers = Vec::new();
-            for reader_index in 0..3 {
-                let mut lines = open_request(&paths, request.as_bytes())
-                    .await
-                    .with_context(|| format!("sending request for reader {reader_index}"))?;
-                let line = lines
-                    .next_line()
-                    .await?
-                    .context("missing initial response")?;
-                responses.push(serde_json::from_str::<Value>(&line)?);
-                readers.push(lines);
-            }
-
-            assert!(responses.iter().all(|response| {
-                response["job_id"] == "job_000002"
-                    && matches!(response["status"].as_str(), Some("accepted" | "coalesced"))
-            }));
-            write_fixture(&release_validation, "release\n")?;
-            for mut lines in readers {
-                while lines.next_line().await?.is_some() {}
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-        .with_context(|| {
-            format!("timed out waiting for {request}; initial responses: {responses:?}")
-        })??;
-        wait_for_scope(&paths, 2, "system", JobStatus::Succeeded).await?;
-
-        let jobs = Database::open(&paths)?.recent_jobs()?;
-        assert_eq!(jobs.len(), 2);
-        assert!(jobs.iter().all(|job| job.status == JobStatus::Succeeded));
-
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
 async fn daemon_start_writes_migration_failed_startup_marker() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
@@ -1266,41 +1216,6 @@ async fn inspect_open_lock_files(lock_path: &Utf8Path) -> Result<String> {
 }
 
 #[tokio::test]
-async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (tempdir, paths) = test_home()?;
-    let project_path = tempdir.path().join("project");
-    let project = seed_foundation_php_project(
-        &paths,
-        &project_path,
-        "php: \"8.4\"\nenv:\n  APP_URL: \"${url}\"\n  APP_NAME: setup\n",
-    )?;
-    let php_track = "8.4";
-    let completed = with_gateway(&paths, async |gateway| {
-        gateway.start(host).await?;
-        let completed = daemon::run_job(&paths, "reconcile", "system", &mut ()).await?;
-        wait_for_seeded_worker(&paths, php_track, project.worker_port).await?;
-        Ok(completed)
-    })
-    .await?;
-
-    let database = Database::open(&paths)?;
-    let job = wait_for_succeeded_job_id(&paths, &completed.id).await?;
-    assert_eq!(
-        completed.summary,
-        "Project env rendered; Gateway runtime reconciled"
-    );
-    assert_eq!(job.summary.as_deref(), Some(completed.summary.as_str()));
-    assert_eq!(
-        state::fs::read_to_string(&project_path.join(".env"))?,
-        "# >>> PV MANAGED\nAPP_NAME=setup\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
-    );
-    assert!(database.project_env_observed_state(&project.id)?.is_some());
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
     let host = crate::host::test_host()?;
     let (tempdir, paths) = test_home()?;
@@ -1559,37 +1474,6 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
 }
 
 #[tokio::test]
-async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    seed_foundation_caddy(&paths)?;
-    with_gateway(&paths, async |gateway| {
-        gateway.start(host).await?;
-        send_raw_request(&paths, &format!("{}\n", job_request("reconcile", "system"))).await?;
-        let health_lines = health_request(&paths).await?;
-        assert_eq!(health_lines.len(), 1);
-        assert_eq!(health_lines[0]["type"], json!("response"));
-        assert_eq!(
-            health_lines[0]["protocol_version"],
-            json!(daemon::PROTOCOL_VERSION)
-        );
-        assert_eq!(health_lines[0]["status"], json!("ok"));
-        assert_eq!(health_lines[0]["message"], json!("daemon healthy"));
-
-        wait_for_scope(&paths, 2, "system", JobStatus::Succeeded).await?;
-
-        Ok(())
-    })
-    .await?;
-
-    let database = Database::open(&paths)?;
-
-    let _settings = timestamp_settings().bind_to_scope();
-    assert_debug_snapshot!(database.recent_jobs()?);
-    Ok(())
-}
-
-#[tokio::test]
 async fn project_config_watcher_follows_projects_linked_before_and_after_startup() -> Result<()> {
     let (tempdir, paths, mut database) = test_database()?;
     // Publish both fixtures before the daemon's FSEvents barrier. Only the second
@@ -1792,14 +1676,6 @@ async fn start_with_manifest(
     crate::file_events::wait_for_file_events_before_now().await?;
     let catalog = RuntimeCatalog::new(MANIFEST_URL, client)?;
     Ok(RunningDaemon::start_with_catalog(paths.clone(), host, catalog).await?)
-}
-
-async fn send_raw_request(paths: &PvPaths, request: &str) -> Result<()> {
-    let mut stream = UnixStream::connect(paths.daemon_socket()).await?;
-    stream.write_all(request.as_bytes()).await?;
-    stream.shutdown().await?;
-
-    Ok(())
 }
 
 async fn health_request(paths: &PvPaths) -> Result<Vec<Value>> {

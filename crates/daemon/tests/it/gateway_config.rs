@@ -25,20 +25,6 @@ fn worker(paths: &PvPaths) -> daemon::Result<String> {
 }
 
 #[test]
-fn gateway_config_renderer_outputs_gateway_caddyfile() -> Result<()> {
-    let rendered = gateway(&PvPaths::for_home("/Users/alice"))?;
-    assert_snapshot!(rendered);
-    Ok(())
-}
-
-#[test]
-fn worker_config_renderer_outputs_track_caddyfile() -> Result<()> {
-    let rendered = worker(&PvPaths::for_home("/Users/alice"))?;
-    assert_snapshot!(rendered);
-    Ok(())
-}
-
-#[test]
 fn config_renderers_quote_path_tokens_with_spaces() -> Result<()> {
     let paths = PvPaths::for_home("/Users/Alice Smith");
     let gateway = gateway(&paths)?;

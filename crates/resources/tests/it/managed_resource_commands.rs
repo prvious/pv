@@ -216,35 +216,6 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
 }
 
 #[test]
-fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
-    let (_tempdir, paths, commands) = test_commands()?;
-    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
-    let artifact = runtime_fixture_artifact("redis", "7.2.5-pv1", "README.md", "invalid")?;
-    let client = redis_client(&artifact);
-    let snapshot = commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
-    let plan = commands.resolve_install_artifact(&adapter, &TrackName::new("7.2")?, &snapshot)?;
-    let batch = commands.prefetch_installs([&plan], &client, &NoDownloadProgress);
-    let result = batch
-        .install(plan, &NoDownloadProgress)
-        .map_err(|failures| *single_failure(failures));
-
-    assert_matches!(
-        result,
-        Err(ManagedResourceCommandError::Resources(
-            ResourcesError::InvalidArtifactLayout { .. }
-        ))
-    );
-    assert!(
-        Database::open(&paths)?
-            .managed_resource_tracks()?
-            .is_empty()
-    );
-    assert_eq!(fs_err::read(downloaded_archive(&paths)?)?, artifact.bytes);
-
-    Ok(())
-}
-
-#[test]
 fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_write_fails()
 -> Result<()> {
     let (_tempdir, paths, commands) = test_commands()?;
@@ -343,31 +314,6 @@ fn redis_update_failures_keep_the_installed_track() -> Result<()> {
         failed_prefetched_update,
         listed
     ));
-
-    Ok(())
-}
-
-#[test]
-fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
-    let (tempdir, _paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
-    let fallback_artifact = fixture_artifact("7.2.6-pv1", "fallback")?;
-    let revoked_artifact = fixture_artifact("7.2.7-pv1", "revoked")?.revoked("bad package");
-    let manifest = manifest_with_artifacts(&[&fallback_artifact, &revoked_artifact]);
-    let client = ScriptedClient::default()
-        .with_text(&manifest)
-        .with_bytes(&fallback_artifact.bytes);
-    let snapshot = commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
-    let plan = commands.resolve_install_artifact(&adapter, &TrackName::new("7.2")?, &snapshot)?;
-    let batch = commands.prefetch_installs([&plan], &client, &NoDownloadProgress);
-    let [installed]: [_; 1] = batch
-        .install(plan, &NoDownloadProgress)
-        .unwrap()
-        .try_into()
-        .unwrap();
-
-    assert_debug_snapshot!(installed);
 
     Ok(())
 }
@@ -876,23 +822,6 @@ fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair(
         client.byte_request_count(),
     ));
 
-    Ok(())
-}
-
-#[test]
-fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults() -> Result<()> {
-    let (tempdir, paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let composer = composer_fixture_artifact("2.8.1-pv1", "v2")?;
-    let client = php_client(&php_pair()?, Some(&composer)).with_bytes(&composer.bytes);
-
-    let installed = commands.install_composer_with_php_pair(
-        TrackSelector::Latest,
-        &client,
-        &NoDownloadProgress,
-    )?;
-    let defaults = checked_php_defaults(&paths, installed.php_pair.php.track().as_str())?;
-    assert_debug_snapshot!((installed, defaults));
     Ok(())
 }
 

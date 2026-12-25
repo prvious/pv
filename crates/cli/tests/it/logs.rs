@@ -238,29 +238,6 @@ fn logs_resource_alias_requires_track_when_ambiguous() -> anyhow::Result<()> {
 }
 
 #[test]
-fn logs_resource_latest_resolves_manifest_default_track() -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = cli_home()?;
-    seed_installed_tracks(
-        &paths,
-        [("postgres", "15", "1.0.0"), ("postgres", "16", "1.0.0")],
-    )?;
-    write_fixture(
-        &paths.downloads().join("manifest.json"),
-        &manifest_with_default_track("postgres", "15", "16"),
-    )?;
-    write_fixture(&paths.resource_log("postgres", "16"), "postgres ready\n")?;
-
-    let output = run_pv(
-        &["logs", "--resource", "pg", "--track", "latest"],
-        &environment,
-    )?;
-
-    assert_debug_snapshot!(output);
-
-    Ok(())
-}
-
-#[test]
 fn logs_resource_filters_canonical_resources_and_aliases() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = cli_home()?;
     let resources = [

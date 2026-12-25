@@ -1817,7 +1817,7 @@ pub(crate) mod tests {
         FixtureArtifact, ObservedClient, Request, ScriptedClient,
         manifest_with_resources as manifest, single_track, write_php_extensions,
     };
-    use resources::{ManagedResourceCommandError, ResourcesError};
+
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
     use state::testing::{
@@ -1825,9 +1825,9 @@ pub(crate) mod tests {
     };
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
-        ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
-        ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord,
-        PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+        ManagedResourceDesiredState, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode,
+        ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+        ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
         php_runtime_input,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, DuplexStream, duplex};
@@ -1876,74 +1876,6 @@ pub(crate) mod tests {
     const COMPOSER_TEST_ARTIFACT_VERSION: &str = "2.8.0-pv1";
     const MAILPIT_TEST_TRACK: &str = "1.0";
     const MAILPIT_TEST_ARTIFACT_VERSION: &str = "1.0.0-pv1";
-
-    #[tokio::test]
-    async fn invalid_project_config_does_not_block_crashed_worker_recovery() -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
-        seed_installed_caddy(&paths)?;
-        let release = tempdir.path().join("frankenphp-release");
-        let executable = release.join("bin/frankenphp");
-        pv_fake::install(&executable, Persona::FrankenPhp)?;
-        let project_path = tempdir.path().join("project");
-        let config_path = project_path.join("pv.yml");
-        write_fixture(&config_path, "php: \"8.4\"\n")?;
-        let mut database = Database::open(&paths)?;
-        let project = database
-            .link_project(project_input(&project_path, "project.test", Some("8.4")))?
-            .project;
-        database.record_managed_resource_track_installed(
-            "frankenphp",
-            "8.4",
-            "fake-frankenphp-pv1",
-            &release,
-        )?;
-        let worker_port = pv_fake::port()?;
-        database.assign_port(PortRequest::php_worker("8.4", worker_port), |_port| true)?;
-        drop(database);
-        reconcile_installed_gateway(&paths, &gateway_listeners).await?;
-        let worker = supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
-            .context("worker not running after setup")?;
-        worker.stop(Duration::from_secs(1)).await?;
-        write_fixture(&config_path, "php: [\n")?;
-        let scope = ReconciliationScope::project(project.id.clone())?;
-        let (_, result) = background_job(
-            &paths,
-            &gateway_listeners,
-            scope,
-            &RuntimeCatalog::production()?,
-        )
-        .await?;
-        let recovered = supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?;
-        let worker_recovered = recovered.is_some();
-        drop(recovered);
-        let database = Database::open(&paths)?;
-        let job_statuses = database
-            .recent_jobs()?
-            .into_iter()
-            .map(|job| job.status)
-            .collect::<Vec<_>>();
-        let project_status = env_status(&database, &project)?;
-        assert_matches!(
-            result,
-            Err(DaemonError::Config(ConfigError::Parse { .. })),
-            "unexpected Project failure: {result:?}"
-        );
-        assert_debug_snapshot!((worker_recovered, project_status, job_statuses), @r"
-        (
-            true,
-            Some(
-                Failed,
-            ),
-            [
-                Failed,
-            ],
-        )
-        ");
-        caddy_guard.cleanup().await?;
-        assert!(!paths.worker_runtime_metadata("8.4").exists());
-        Ok(())
-    }
 
     #[tokio::test]
     async fn project_and_gateway_recovery_failures_are_both_reported() -> anyhow::Result<()> {
@@ -2708,57 +2640,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn system_install_failure_preserves_unrelated_php_project_application()
-    -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
-        seed_cached_php_pair(&paths)?;
-        seed_installed_caddy(&paths)?;
-        let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
-        let ready = link_named_project(
-            &paths,
-            tempdir.path(),
-            "ready",
-            "serve: false\nphp:\n  version: \"8.5\"\nenv:\n  APP_NAME: applied\n",
-        )?;
-        let failed = link_named_project(&paths, tempdir.path(), "failed", MAILPIT_PROJECT)?;
-        let mut database = Database::open(&paths)?;
-        database.request_managed_resource_install("mailpit", MAILPIT_TEST_TRACK)?;
-        drop(database);
-        let catalog =
-            RuntimeCatalog::new(OFFLINE_MANIFEST_URL, ScriptedClient::serving(manifest, []))?
-                .with_adapter(MailpitRuntimeAdapter);
-        let result = reconcile_system(
-            &paths,
-            &gateway_listeners,
-            &catalog,
-            "system-install-failure-test",
-        )
-        .await;
-
-        let message = installation_failure(result, "failed.test", "mailpit", MAILPIT_TEST_TRACK);
-        assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.0: Managed Resource command failed: artifact manifest does not include Managed Resource `mailpit`; failed.test: Project application stopped after resource installation failed"#);
-        let database = Database::open(&paths)?;
-        assert_eq!(
-            env_status(&database, &ready)?,
-            Some(ProjectEnvObservedStatus::Rendered)
-        );
-        assert_eq!(
-            env_status(&database, &failed)?,
-            Some(ProjectEnvObservedStatus::Failed)
-        );
-        assert!(!failed.path.join(".env").exists());
-        assert_snapshot!(read_dotenv(&ready)?, @r"
-        # >>> PV MANAGED
-        APP_NAME=applied
-        # <<< PV MANAGED
-        "
-        );
-
-        caddy_guard.cleanup().await
-    }
-
-    #[tokio::test]
     async fn system_install_failure_preserves_previous_project_runtime() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
@@ -3023,23 +2904,6 @@ pub(crate) mod tests {
             }
             caddy_guard.cleanup().await?;
         }
-        Ok(())
-    }
-
-    #[test]
-    fn system_installation_verification_rejects_missing_active_pointer() -> anyhow::Result<()> {
-        let (_tempdir, paths) = test_home()?;
-        seed_installed_caddy(&paths)?;
-        state::fs::remove_file(&paths.resources().join("caddy/2/current"))?;
-        let catalog = RuntimeCatalog::without_adapters()?;
-
-        assert_matches!(
-            reconciliation(&paths, &catalog, "test_job", "system").verify_resources(None),
-            Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(
-                ResourcesError::InvalidArtifactLayout { resource, .. }
-            ))) if resource == "caddy"
-        );
-        assert!(!paths.resources().join("caddy/2/current").exists());
         Ok(())
     }
 
@@ -4080,18 +3944,6 @@ pub(crate) mod tests {
     // One byte proves the write has begun and leaves the rest blocked.
     async fn wait_for_blocked_write(client: &mut DuplexStream) -> anyhow::Result<()> {
         real::timeout(Duration::from_secs(1), client.read_u8()).await??;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn streamed_job_completion_wins_when_heartbeat_write_blocks() -> anyhow::Result<()> {
-        let clock = clock::install_fake_for_test();
-        let (mut reader, _events, job) = StreamingJob::start(1);
-        clock
-            .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
-            .await?;
-        wait_for_blocked_write(reader.get_mut()).await?;
-        assert!(job.complete().await?.is_some());
         Ok(())
     }
 

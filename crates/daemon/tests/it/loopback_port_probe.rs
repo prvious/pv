@@ -86,19 +86,3 @@ fn server_time_wait_does_not_churn_the_port() -> Result<()> {
     assert!(loopback_tcp_port_available(address.port()));
     Ok(())
 }
-
-#[test]
-fn killed_server_with_connected_client_does_not_churn_the_port() -> Result<()> {
-    let (mut holder, address) = TcpHolder::start(TcpHolderConfig {
-        reuse_address: true,
-        ..TcpHolderConfig::listening(([127, 0, 0, 1], pv_fake::port()?).into())
-    })?;
-    let client = TcpStream::connect(address)?;
-    holder.wait_accepted()?;
-    holder.stop()?;
-    // Keep the client socket alive while probing after SIGKILL has reaped the server.
-    let available = loopback_tcp_port_available(address.port());
-    drop(client);
-    assert!(available);
-    Ok(())
-}

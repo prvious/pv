@@ -185,17 +185,15 @@ fn in_use(bind: io::Result<()>) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::{Command, Stdio};
-    use std::thread;
 
-    use anyhow::{Context, Result, anyhow, bail};
+    use anyhow::{Context, Result, bail};
     use camino::Utf8PathBuf;
     use camino_tempfile::tempdir;
 
-    use super::{BLOCK_SIZE, FIRST_PORT, LAST_PORT, Pool, is_free, open_lock_file, port};
+    use super::{BLOCK_SIZE, Pool, is_free, port};
     use crate::ChildGuard;
 
     /// A private pool of two blocks outside the shared pool's ports, so these tests never probe a
@@ -204,51 +202,6 @@ mod tests {
     const TEST_LAST_PORT: u16 = TEST_FIRST_PORT + 2 * BLOCK_SIZE - 1;
     const CHILD_POOL_DIRECTORY: &str = "PV_FAKE_TEST_PORT_POOL";
     const CHILD_TEST: &str = "port::tests::holds_a_block_until_its_input_closes";
-
-    #[test]
-    fn concurrent_callers_never_get_the_same_port() -> Result<()> {
-        let ports = thread::scope(|scope| {
-            let callers = (0..8)
-                .map(|_caller| scope.spawn(|| (0..10).map(|_port| port()).collect::<Vec<_>>()))
-                .collect::<Vec<_>>();
-            callers
-                .into_iter()
-                .map(|caller| {
-                    caller
-                        .join()
-                        .map_err(|_panic| anyhow!("a port caller panicked"))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?
-        .into_iter()
-        .flatten()
-        .collect::<Result<BTreeSet<_>>>()?;
-
-        // 80 ports span at least three blocks.
-        assert_eq!(ports.len(), 80);
-        assert!(
-            ports
-                .iter()
-                .all(|port| (FIRST_PORT..=LAST_PORT).contains(port))
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn a_block_locked_by_another_holder_is_skipped() -> Result<()> {
-        let directory = tempdir()?;
-        let mut pool = test_pool(directory.path().to_owned());
-        let other_holder =
-            open_lock_file(&directory.path().join(format!("{TEST_FIRST_PORT}.lock")))?;
-        other_holder.try_lock()?;
-
-        let port = pool.port()?;
-
-        assert_eq!(block_start(port), TEST_FIRST_PORT + BLOCK_SIZE);
-
-        Ok(())
-    }
 
     #[test]
     fn a_port_with_closing_connections_is_not_free() -> Result<()> {

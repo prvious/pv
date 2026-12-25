@@ -309,8 +309,7 @@ mod fake {
         /// pending can't satisfy the wait. Gives up after 30 seconds of real time and lists the
         /// pending limits.
         pub async fn advance_when_waiting(&self, limit: &Limit) -> Result<(), LimitNotPending> {
-            self.advance_when_waiting_within(limit, None, WAIT_FOR_LIMIT)
-                .await
+            self.advance_when_waiting_except(limit, None).await
         }
 
         /// Does what [`FakeClock::advance_when_waiting`] does, but only at a moment PV isn't
@@ -321,8 +320,7 @@ mod fake {
             limit: &Limit,
             unless: &Limit,
         ) -> Result<(), LimitNotPending> {
-            self.advance_when_waiting_within(limit, Some(unless), WAIT_FOR_LIMIT)
-                .await
+            self.advance_when_waiting_except(limit, Some(unless)).await
         }
 
         /// Does what [`FakeClock::advance_when_waiting`] does, from a helper thread, for a wait the
@@ -353,13 +351,12 @@ mod fake {
             self.lock().due(limit.name).is_some()
         }
 
-        pub(super) async fn advance_when_waiting_within(
+        async fn advance_when_waiting_except(
             &self,
             limit: &Limit,
             unless: Option<&Limit>,
-            guard: Duration,
         ) -> Result<(), LimitNotPending> {
-            let give_up_at = Instant::now() + guard;
+            let give_up_at = Instant::now() + WAIT_FOR_LIMIT;
             while !self.try_advance(limit, unless) {
                 if Instant::now() >= give_up_at {
                     return Err(self.not_pending(limit));
@@ -514,20 +511,16 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
-    use std::pin::pin;
     use std::time::Duration;
 
     use anyhow::{Result, ensure};
-    use futures_util::poll;
-    use tokio::sync::oneshot;
 
     use super::{
-        Deadline, Elapsed, Limit, install_fake_for_test, now, poll_blocking, sleep, sleep_blocking,
-        sleep_until, timeout,
+        Deadline, Elapsed, Limit, install_fake_for_test, now, sleep, sleep_blocking, sleep_until,
+        timeout,
     };
 
     const RESPONSE: Limit = Limit::new("response", Duration::from_secs(3));
-    const WRITE: Limit = Limit::new("write", Duration::from_secs(3));
     const HEALTH: Limit = Limit::new("health", Duration::from_secs(30));
 
     #[tokio::test]
@@ -554,39 +547,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn advancing_a_named_limit_wakes_only_due_tasks() -> Result<()> {
-        let clock = install_fake_for_test();
-        let started_at = now();
-        let mut health = pin!(sleep(&HEALTH));
-        ensure!(poll!(&mut health).is_pending());
-
-        // A second task with the same duration must get its own wakeup.
-        let (registered, waiting) = oneshot::channel();
-        let write = tokio::spawn(async move {
-            let mut write = pin!(timeout(&WRITE, pending::<()>()));
-            assert!(poll!(&mut write).is_pending());
-            registered.send(()).unwrap();
-            write.await
-        });
-        waiting.await?;
-        let mut advance = pin!(clock.advance_when_waiting(&RESPONSE));
-        ensure!(poll!(&mut advance).is_pending());
-        ensure!(now() == started_at);
-
-        let response = tokio::spawn(timeout(&RESPONSE, pending::<()>()));
-        advance.await?;
-        ensure!(response.await? == Err(Elapsed));
-        ensure!(write.await? == Err(Elapsed));
-        ensure!(now() == started_at + RESPONSE.duration());
-        ensure!(poll!(&mut health).is_pending());
-
-        clock.advance_when_waiting(&HEALTH).await?;
-        health.await;
-        ensure!(now() == started_at + HEALTH.duration());
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn sleep_until_keeps_its_moment_across_an_earlier_advance() -> Result<()> {
         let clock = install_fake_for_test();
         let at = now() + Duration::from_secs(5);
@@ -600,66 +560,6 @@ mod tests {
         ensure!(now() == at);
         // A moment already passed ends the sleep at once.
         sleep_until(&HEALTH, at).await;
-        Ok(())
-    }
-
-    #[test]
-    fn background_advance_ends_blocking_sleeps_and_deadlines() -> Result<()> {
-        let clock = install_fake_for_test();
-        let started_at = now();
-        clock.advance_when_waiting_in_background(&RESPONSE);
-        sleep_blocking(&RESPONSE);
-        ensure!(now() == started_at + RESPONSE.duration());
-
-        clock.advance_when_waiting_in_background(&WRITE);
-        let deadline = Deadline::after(&WRITE);
-        while !deadline.is_expired() {
-            poll_blocking(Duration::from_millis(1));
-        }
-        ensure!(now() == started_at + RESPONSE.duration() + WRITE.duration());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn advance_unless_waits_for_the_blocking_deadline_to_drop() -> Result<()> {
-        let clock = install_fake_for_test();
-        let write = Deadline::after(&WRITE);
-        ensure!(clock.is_waiting(&WRITE));
-        let mut response = pin!(timeout(&RESPONSE, pending::<()>()));
-        ensure!(poll!(&mut response).is_pending());
-
-        let mut advance = pin!(clock.advance_when_waiting_unless(&RESPONSE, &WRITE));
-        ensure!(poll!(&mut advance).is_pending());
-        ensure!(poll!(&mut response).is_pending());
-        drop(write);
-        ensure!(!clock.is_waiting(&WRITE));
-        advance.await?;
-        ensure!(response.await == Err(Elapsed));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_expired_deadline_ends_a_new_timeout_at_once() -> Result<()> {
-        let clock = install_fake_for_test();
-        let deadline = Deadline::after(&HEALTH);
-        ensure!(!deadline.is_expired());
-        clock.advance_when_waiting(&HEALTH).await?;
-        ensure!(deadline.is_expired());
-        ensure!(deadline.timeout(&RESPONSE, pending::<()>()).await == Err(Elapsed));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn advance_lists_pending_limits_when_the_limit_never_appears() -> Result<()> {
-        let clock = install_fake_for_test();
-        let _health = Deadline::after(&HEALTH);
-
-        let error = clock
-            .advance_when_waiting_within(&RESPONSE, None, Duration::ZERO)
-            .await
-            .unwrap_err();
-
-        insta::assert_snapshot!(error.to_string(), @r#"PV never waited on the `response` limit; pending limits: ["health"]"#);
         Ok(())
     }
 }

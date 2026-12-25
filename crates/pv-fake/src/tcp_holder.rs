@@ -76,12 +76,6 @@ impl TcpHolder {
         self.child.0.id()
     }
 
-    pub fn wait_accepted(&mut self) -> Result<()> {
-        self.child.wait_for_event(&self.fake, |event| {
-            matches!(event, EventKind::TcpAccepted).then_some(())
-        })
-    }
-
     pub fn stop(&mut self) -> Result<()> {
         Ok(self.child.stop()?)
     }
@@ -114,9 +108,7 @@ pub(crate) async fn start(settings: &FakeSettings, events: &EventLog) -> Result<
     let _client = if config.listen {
         socket.set_nonblocking(true)?;
         let listener = TcpListener::from_std(StdTcpListener::from(socket.try_clone()?))?;
-        let client = crate::accept(&listener).await;
-        events.record(EventKind::TcpAccepted)?;
-        Some(client)
+        Some(crate::accept(&listener).await)
     } else {
         None
     };

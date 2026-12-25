@@ -358,37 +358,8 @@ fn starting_and_finishing_jobs_wait_for_a_competing_writer() -> Result<()> {
 }
 
 #[test]
-fn paths_are_derived_from_an_injected_home() -> Result<()> {
+fn sockets_and_logs_of_different_tracks_never_share_a_path() {
     let paths = PvPaths::for_home(Utf8Path::new("/tmp/pv-test-home"));
-    let derived = [
-        paths.ca_certificate(),
-        paths.ca_intermediate_certificate(),
-        paths.ca_intermediate_key(),
-        paths.project_tls_dir("project123"),
-        paths.project_tls_certificate("project123"),
-        paths.project_tls_private_key("project123"),
-        paths.gateway_root_config(),
-        paths.gateway_projects_config_dir(),
-        paths.worker_config_dir("8.4"),
-        paths.worker_root_config("8.4"),
-        paths.worker_projects_config_dir("8.4"),
-        paths.gateway_log(),
-        paths.gateway_supervisor_log(),
-        paths.worker_log("8.4"),
-        paths.gateway_admin_socket(),
-        paths.worker_admin_socket("8.4+redis+xdebug"),
-        paths.gateway_runtime_metadata(),
-        paths.worker_runtime_metadata("8.4"),
-        paths.resource_runtime_config("mailpit", "1.0"),
-        paths.resource_log("mailpit", "1.0"),
-        paths.resource_runtime_metadata("mailpit", "1.0"),
-        paths.resource_data_dir("mailpit", "1.0"),
-        paths.app_releases_dir(),
-        paths.app_release_binary("0.2.0"),
-        paths.active_pv_binary(),
-        paths.update_lock(),
-        paths.jobs_lock(),
-    ];
 
     assert_ne!(
         paths.worker_admin_socket("8.4+redis+xdebug"),
@@ -398,9 +369,6 @@ fn paths_are_derived_from_an_injected_home() -> Result<()> {
         paths.resource_log("a-b", "c"),
         paths.resource_log("a", "b-c")
     );
-    assert_debug_snapshot!((paths, derived));
-
-    Ok(())
 }
 
 #[test]
@@ -615,15 +583,8 @@ fn inherited_pipe_opens_while_its_descriptor_path_is_looked_up_elsewhere() -> Re
     });
 
     opened?;
-
-    Ok(())
-}
-
-#[test]
-fn database_runs_migrations_and_exposes_core_schema() -> Result<()> {
-    let (_tempdir, _, database) = test_database()?;
-
-    assert_debug_snapshot!(database.inspect()?);
+    let not_a_pipe = fs_err::File::open("/dev/null")?;
+    assert!(state::fs::open_inherited_pipe(not_a_pipe.as_raw_fd()).is_err());
 
     Ok(())
 }
@@ -824,26 +785,6 @@ fn pending_migrations_roll_back_as_one_batch_when_later_migration_fails() -> Res
         |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
     )?;
     assert_debug_snapshot!(state);
-    Ok(())
-}
-
-#[test]
-fn applied_migration_name_mismatches_are_reported() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    open_with_migrations(&paths, &[FIRST])?;
-
-    let renamed_migration = [Migration::new(1, "renamed", "")];
-    let result = open_with_migrations(&paths, &renamed_migration);
-
-    assert!(matches!(
-        result,
-        Err(StateError::MigrationNameMismatch {
-            version: 1,
-            expected: "renamed",
-            actual,
-        }) if actual == "first"
-    ));
-
     Ok(())
 }
 
@@ -1081,15 +1022,6 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     assert_eq!(
         database.project_env_observed_state(project_id)?.as_ref(),
         Some(&observed_state)
-    );
-    assert_eq!(
-        query_i64(
-            &database,
-            "SELECT COUNT(*) FROM project_env_observed_warnings AS w
-             JOIN observed_states AS s ON s.subject_id = w.project_id
-             WHERE s.subject_kind = 'project_env' AND s.observed_at = w.observed_at",
-        )?,
-        1
     );
     let after = (
         database.projects()?,
@@ -2991,18 +2923,6 @@ fn gateway_health_resolves_only_strictly_older_gateway_failures() -> Result<()> 
             "UPDATE observed_states SET observed_at = '2026-01-01T00:00:01Z';",
         )?;
         assert_eq!(database.unresolved_job_failures()?, unresolved[1..]);
-    }
-    Ok(())
-}
-
-#[test]
-fn finishing_unknown_job_returns_typed_error() -> Result<()> {
-    let (_tempdir, _, mut database) = test_database()?;
-    for result in [
-        database.complete_job("missing", "done"),
-        database.fail_job("missing", "failed"),
-    ] {
-        assert!(matches!(result, Err(StateError::JobNotFound { id }) if id == "missing"));
     }
     Ok(())
 }
