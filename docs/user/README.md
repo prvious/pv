@@ -350,7 +350,11 @@ mailpit:
 
 `${smtp_username}` is the Project's slug, and Mailpit tags each message with it. Every worktree has its own slug, so it gets its own tag. The password is a dummy value because Mailpit accepts any. `pv init` writes these mappings when it configures Mailpit.
 
-Projects that don't send a username keep working without changes. Their mail arrives untagged. If an app already sends its own SMTP username, Mailpit accepts it and uses it as the tag.
+Run `pv mail:open` inside the Project or worktree to see the mail with its tag. Anywhere else, it opens the shared inbox. If you add text around `${smtp_username}`, such as a prefix, the tag no longer matches the slug and `pv mail:open` opens the shared inbox.
+
+Tags help you find mail; they don't keep Projects apart. Clear Mailpit's search to see everything, including mail sent before you added the mappings. Mailpit also tags mail by plus-address, so `reader+acme@example.test` gets the `acme` tag. It keeps mail after you unlink a Project, so a later Project with the same slug sees that mail too.
+
+Projects that don't send a username keep working without changes. Their mail arrives untagged, and `pv mail:open` shows them the shared inbox. If an app already sends its own SMTP username, Mailpit accepts it and uses it as the tag.
 
 ### PostgreSQL settings
 

@@ -1786,7 +1786,7 @@ An explicit resource-only Project target returns a clear non-zero error and neve
 
 `pv open` is Project-focused and does not open Managed Resource dashboards.
 
-`pv mailpit:open` / `pv mail:open` opens the Mailpit dashboard only when Mailpit is already running. It does not start Mailpit or change desired state.
+`pv mailpit:open` / `pv mail:open` opens the Mailpit dashboard only when Mailpit is already running. It does not start Mailpit or change desired state. When the current Project's SMTP username is exactly `${smtp_username}`, on its own or in a mail URL, and its Mailpit track is running, the dashboard opens filtered by the Project's tag. The tag is a search label, not proof of which Project sent a message. Otherwise it opens the shared inbox, including outside a Project or when Project config is invalid. Filtering a Project whose mail isn't tagged would show an empty inbox.
 
 `pv rustfs:open` / `pv s3:open` opens the RustFS console only when RustFS is already running. It does not start RustFS or change desired state.
 
@@ -2142,7 +2142,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv {mailpit or mail}:update              | Update all installed Mailpit tracks                                              |
 | pv {mailpit or mail}:restart <track>     | Restart a running Mailpit track and wait for readiness                            |
 | pv {mailpit or mail}:list [--json]       | List installed Mailpit tracks                                                    |
-| pv {mailpit or mail}:open                | Open the running Mailpit dashboard                                               |
+| pv {mailpit or mail}:open                | Open the running Mailpit dashboard, filtered by the current Project's tag when its mail is tagged |
 
 ## Rustfs (Alias: s3)
 

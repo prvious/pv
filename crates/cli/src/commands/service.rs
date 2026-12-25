@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+use config::ProjectConfigFile;
 use daemon::{DaemonError, block_on};
 use resources::{
     ManagedResourceCommandError, ManagedResourceTrack, ManagedResourceUninstallOptions,
@@ -11,7 +12,8 @@ use serde::Serialize;
 use state::{Database, PortAssignment, RuntimeObservedStatus, RuntimeSubject};
 
 use super::{
-    PhpAction, daemon_is_unavailable, download_resource, php, pv_paths, resource_commands,
+    PhpAction, current_dir, daemon_is_unavailable, download_resource, php, pv_paths,
+    resource_commands,
 };
 use crate::args::{ListArgs, ServiceAction};
 use crate::error::{CliError, ExecuteError, ExecuteResult};
@@ -413,7 +415,7 @@ fn restart(
 pub(super) fn open_mailpit(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let database = Database::open(&pv_paths(context.environment)?)?;
     let statuses = track_statuses(&database, MAILPIT.name())?;
-    let url = database
+    let dashboards = database
         .managed_resource_tracks()?
         .into_iter()
         .filter(|track| {
@@ -421,7 +423,24 @@ pub(super) fn open_mailpit(context: &mut CommandContext<'_>) -> ExecuteResult<()
                 && track.usage_count != 0
                 && statuses.get(&track.track) == Some(&RuntimeObservedStatus::Running)
         })
-        .find_map(|mut track| track.env.remove("dashboard_url"));
+        .filter_map(|mut track| Some((track.track, track.env.remove("dashboard_url")?)))
+        .collect::<BTreeMap<_, _>>();
+    // Filtering a Project whose mail isn't tagged would show an empty inbox. When PV can't tell,
+    // such as with an invalid Project config, it opens the shared inbox too.
+    let url = if let Ok(directory) = current_dir(context.environment)
+        && let Ok(Some(project)) = database.nearest_project_for_path(&directory)
+        && let Ok(file) = ProjectConfigFile::read_from_root(&project.path)
+        && file.config.tags_mail()
+        && let Some(dashboard) = database
+            .project_managed_resources(&project.id)?
+            .iter()
+            .find(|resource| resource.resource_name == MAILPIT.name())
+            .and_then(|resource| dashboards.get(&resource.track))
+    {
+        Some(format!("{dashboard}/search?q=tag:{}", project.slug))
+    } else {
+        dashboards.into_values().next()
+    };
     open(MAILPIT, "dashboard", url, context)
 }
 

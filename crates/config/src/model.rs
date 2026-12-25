@@ -173,6 +173,19 @@ impl ProjectConfig {
                 .env_values()
                 .any(|value| value_uses_serving_placeholder(value, false))
     }
+
+    /// Whether an env value sends exactly the Project's slug as the SMTP username, on its own or
+    /// in a mail URL. Any text around it, such as a prefix, makes Mailpit tag mail differently.
+    pub fn tags_mail(&self) -> bool {
+        const USERNAME: &str = "${smtp_username}";
+        self.env_values().any(|value| {
+            value == USERNAME
+                || value
+                    .split_once("://")
+                    .and_then(|(_, rest)| rest.strip_prefix(USERNAME))
+                    .is_some_and(|rest| rest.starts_with([':', '@']))
+        })
+    }
 }
 
 const fn is_true(value: &bool) -> bool {
