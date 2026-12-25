@@ -29,6 +29,8 @@ static INTERRUPTED_WORK: LazyLock<Regex> = LazyLock::new(|| {
         r"(?x)^(?:
             # An artifact being unpacked: version, process ID and counter.
             \.installing-.+-\d+-\d+
+            # A directory that `pv_fs` was deleting.
+            | \.removing-.+
             # An application download. A failed rollback keeps `pv-helper-rollback-*` for repair.
             | pv-(?:app|helper)-\d.*-\d+-\d+\.tmp
             # Gateway or worker configuration being replaced.
@@ -83,8 +85,9 @@ fn remove_unneeded_php_overlays(paths: &PvPaths) -> Result<()> {
                 fs::remove_dir_all_if_exists(&overlay)?;
             }
         }
-        if !runtime_is_needed && fs::read_dir_paths(&runtime)?.is_empty() {
-            fs::remove_dir_all_if_exists(&runtime)?;
+        // A shim may be writing an overlay there right now.
+        if !runtime_is_needed {
+            pv_fs::remove_dir_if_empty(&runtime)?;
         }
     }
     Ok(())
@@ -167,6 +170,7 @@ fn remove_interrupted_work(paths: &PvPaths) -> Result<()> {
     // An interrupted install leaves its archive cached until the next download.
     ArtifactDownloader::new(paths.downloads()).remove_stale_downloads();
     for resource in directories(paths.resources())? {
+        remove_interrupted_work_in(&resource, false)?;
         for track in directories(&resource)? {
             remove_interrupted_work_in(&track, false)?;
         }

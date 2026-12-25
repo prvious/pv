@@ -25,8 +25,11 @@ async fn daemon_start_removes_expired_leftovers_of_interrupted_work() -> Result<
     let (tempdir, paths) = initialized_home()?;
     let root = paths.root();
     let leftover_directories = [
+        ".removing-composer",
         "config/gateway/projects.previous.123.4.tmp",
+        "resources/postgres/.removing-17",
         "resources/redis/8.2/.installing-8.2.1-pv1-123-0",
+        "resources/redis/8.2/.removing-releases",
     ];
     let leftover_files = [
         "bin/releases/1.2.3/pv.a1B2c3.tmp",
