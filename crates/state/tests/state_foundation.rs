@@ -29,13 +29,15 @@ use state::testing::{
     resource_only_input, test_database, test_home, worktree_input,
 };
 use state::{
-    Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
-    ManagedResourceDesiredState, ManagedResourceTrackInstallInput, MonitorReservation, PortOwner,
-    PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
-    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
-    ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock, RuntimeSubject, StateError,
-    UpdateLock, app_release, php_runtime_input,
+    CleanupDelay, CleanupReason, Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus,
+    JobsLock, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackInstallInput,
+    MonitorReservation, PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
+    ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
+    ResourceAllocationRecord, ResourceTrack, RestoredData, RuntimeLifecycleLock, RuntimeSubject,
+    StateError, UNLINKED_CLEANUP_DELAY, UnlinkedProject, UpdateLock, app_release,
+    php_runtime_input,
 };
+use time::Duration;
 
 #[test]
 fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> {
@@ -189,6 +191,53 @@ fn hook_approvals_match_exact_commands_per_folder() -> Result<()> {
 }
 
 #[test]
+fn hook_approvals_expire_after_their_last_project_is_unlinked() -> Result<()> {
+    let (temporary, paths, mut database) = test_database()?;
+    let connection = Connection::open(paths.db())?;
+    let acme = temporary.path().join("acme");
+    let unrelated = temporary.path().join("unrelated");
+    let commands = ["composer install".to_owned()];
+    // `pv hooks:trust` approves folders without a linked Project too.
+    for folder in [&acme, &unrelated] {
+        database.approve_hook_commands(folder, &commands)?;
+    }
+    let approved = |database: &Database, folder: &Utf8Path| -> Result<bool> {
+        Ok(database
+            .unapproved_hook_commands(folder, &commands)?
+            .is_empty())
+    };
+    let wait = |minutes: i64| -> Result<()> {
+        connection.execute(
+            "UPDATE hook_approvals
+            SET unlinked_at = strftime('%Y-%m-%dT%H:%M:%SZ', unlinked_at, ?1)",
+            [format!("-{minutes} minutes")],
+        )?;
+        Ok(())
+    };
+
+    let project = link_test_project(&mut database, temporary.path(), "acme")?;
+    database.unlink_project(&project.id)?;
+    wait(29)?;
+    assert!(approved(&database, &acme)?);
+    // Linking in time keeps the approval for good, and the next unlink starts a new period.
+    let project = link_test_project(&mut database, temporary.path(), "acme")?;
+    wait(29)?;
+    assert!(approved(&database, &acme)?);
+    database.unlink_project(&project.id)?;
+    wait(29)?;
+    assert!(approved(&database, &acme)?);
+    wait(1)?;
+    assert!(!approved(&database, &acme)?);
+    // Linking a repository there later asks again, and approving again counts.
+    link_test_project(&mut database, temporary.path(), "acme")?;
+    assert!(!approved(&database, &acme)?);
+    database.approve_hook_commands(&acme, &commands)?;
+    assert!(approved(&database, &acme)?);
+    assert!(approved(&database, &unrelated)?);
+    Ok(())
+}
+
+#[test]
 fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<()> {
     let (temporary, _, mut database) = test_database()?;
     let source = link_test_project(&mut database, temporary.path(), "source")?;
@@ -221,7 +270,9 @@ fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<
         Ok("hooks completed"),
         &[JobDiagnosticSubject::hooks(&project_scope)],
     )?;
-    assert_eq!(database.unresolved_job_failures()?.len(), 1);
+    let reconcile = database.start_job("reconcile", &project_scope)?;
+    database.fail_job(&reconcile.id, "folder is missing")?;
+    assert_eq!(database.unresolved_job_failures()?.len(), 2);
     database.unlink_project(&source.id)?;
     assert!(database.unresolved_job_failures()?.is_empty());
     assert!(database.job(&project.id)?.is_some());
@@ -1293,7 +1344,12 @@ fn resource_allocation_track_switches_retire_previous_track_objects() -> Result<
         .unwrap();
     assert_eq!(unchanged.track, "5.7");
 
+    // Unlinking keeps the names until PV deletes the objects.
     database.unlink_project(&project.id)?;
+    assert_reserved(&mut database, "8.4");
+    for cleanup in database.pending_cleanups()? {
+        database.complete_cleanup(&cleanup)?;
+    }
     for track in ["8.4", "8.0"] {
         claim(&mut database, track)?;
     }
@@ -1565,6 +1621,9 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
 
     database.remove_discovered_project(&feat.id)?;
     let listed = database.pending_cleanups()?;
+    let mut settings = Settings::clone_current();
+    settings.add_filter(r"queued_at: .*", "queued_at: <timestamp>,");
+    let _settings = settings.bind_to_scope();
     assert_debug_snapshot!(listed);
     let recreated = database.link_discovered_project(feature("w3"))?;
     assert_eq!(recreated.slug, "acme-feat-1");
@@ -1592,9 +1651,171 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
     database.replace_project_resource_allocations(&other.id, "mysql", "9.0", &app_db)?;
     connection.execute_batch("INSERT INTO pending_cleanups SELECT * FROM saved;")?;
     database.forget_reclaimed_cleanups()?;
-    assert_eq!(database.pending_cleanups()?, after_progress[..1]);
+    assert_eq!(database.pending_cleanups()?, after_progress[1..]);
 
     Ok(())
+}
+
+#[test]
+fn a_cleanup_sees_the_other_names_recorded_on_its_track() -> Result<()> {
+    let (tempdir, _, mut database) = test_database()?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
+    let feat = database.link_discovered_project(worktree_input(
+        &source,
+        "w1",
+        &tempdir.path().join("worktrees/feat"),
+        Served,
+    ))?;
+    let mut record = |project: &ProjectRecord, resource, track, name| {
+        database.replace_project_resource_allocations(&project.id, resource, track, name)
+    };
+    // `acme_app` stays on 8.4 as a retired allocation, and `other_app` is current there.
+    record(&source, "mysql", "8.4", &[("app", "acme_app")])?;
+    record(&source, "mysql", "9.0", &[("app", "acme_app")])?;
+    record(&other, "mysql", "8.4", &[("app", "other_app")])?;
+    record(&other, "postgres", "8.4", &[("app", "other_postgres")])?;
+    let queued = [("app", "acme_feat_app"), ("jobs", "acme_feat_jobs")];
+    record(&feat, "mysql", "8.4", &queued)?;
+    database.remove_discovered_project(&feat.id)?;
+
+    let [app, jobs] = database.pending_cleanups()?.try_into().unwrap();
+    assert_eq!(
+        database.other_recorded_names(&app)?,
+        ["acme_app", "acme_feat_jobs", "other_app"]
+    );
+    database.complete_cleanup(&app)?;
+    assert_eq!(
+        database.other_recorded_names(&jobs)?,
+        ["acme_app", "other_app"]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn cleanups_come_due_by_reason_and_period() -> Result<()> {
+    let (tempdir, paths, mut database) = test_database()?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let path = tempdir.path().join("worktrees/feat");
+    let feat = database.link_discovered_project(worktree_input(&source, "w1", &path, Served))?;
+    let caches = [("cache", "acme-feat.cache."), ("queue", "acme-feat.queue.")];
+    database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &caches)?;
+    database.remove_discovered_project(&feat.id)?;
+    Connection::open(paths.db())?.execute(
+        "UPDATE pending_cleanups SET reason = 'unlinked' WHERE allocation_name = 'queue'",
+        [],
+    )?;
+
+    // Whether the removed worktree's and the unlinked Project's objects are due.
+    let due = |database: &Database, waited: Duration| -> Result<[bool; 2]> {
+        let delay = database.cleanup_delay()?;
+        let [removed, unlinked] = database
+            .pending_cleanups()?
+            .try_into()
+            .expect("two cleanups");
+        assert_eq!(removed.reason, CleanupReason::WorktreeRemoved);
+        assert_eq!(unlinked.reason, CleanupReason::Unlinked);
+        Ok([removed, unlinked].map(|cleanup| cleanup.is_due(delay, cleanup.queued_at + waited)))
+    };
+    let second = Duration::SECOND;
+    for (delay, waited, expected) in [
+        (None, Duration::minutes(5) - second, [false, false]),
+        (None, Duration::minutes(5), [true, false]),
+        (None, Duration::minutes(30) - second, [true, false]),
+        (None, Duration::minutes(30), [true, true]),
+        (Some("1h"), Duration::minutes(30), [false, true]),
+        (Some("0"), Duration::ZERO, [true, false]),
+        (Some("never"), Duration::days(3650), [false, false]),
+    ] {
+        if let Some(delay) = delay {
+            database.record_cleanup_delay(delay.parse().map_err(anyhow::Error::msg)?)?;
+        }
+        assert_eq!(
+            due(&database, waited)?,
+            expected,
+            "{delay:?} after {waited}"
+        );
+    }
+
+    // `pv cleanup:run` applies even while automatic deletion is off, but only to what it listed: one
+    // entry was queued again while the user was asked.
+    let listed = database.pending_cleanups()?;
+    database.record_cleanup_failure(&listed[0], "redis stopped")?;
+    // What failed is tried last.
+    assert_eq!(
+        database.pending_cleanups()?[1].generated_name,
+        listed[0].generated_name
+    );
+    let mut requeued = listed.clone();
+    requeued[1].queued_at += second;
+    assert_eq!(database.request_cleanups(&requeued)?, 1);
+    assert_eq!(due(&database, Duration::ZERO)?, [true, false]);
+    assert_eq!(database.pending_cleanups()?[0].last_error, None);
+    assert_eq!(database.request_cleanups(&listed)?, 2);
+    assert_eq!(due(&database, Duration::ZERO)?, [true, true]);
+    Ok(())
+}
+
+#[test]
+fn a_cleanup_is_claimed_only_while_it_is_still_due() -> Result<()> {
+    let (tempdir, paths, mut database) = test_database()?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let path = tempdir.path().join("worktrees/feat");
+    let feat = database.link_discovered_project(worktree_input(&source, "w1", &path, Served))?;
+    let cache = [("cache", "acme-feat.cache.")];
+    database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &cache)?;
+    database.remove_discovered_project(&feat.id)?;
+    let [read] = database
+        .pending_cleanups()?
+        .try_into()
+        .expect("one cleanup");
+    let due = read.queued_at + Duration::minutes(5);
+    assert!(database.begin_cleanup(&read, due)?);
+    // A failed deletion is claimed again by the next attempt.
+    assert!(database.begin_cleanup(&read, due)?);
+
+    // What was read is still due by the period it was read with.
+    database.record_cleanup_delay(CleanupDelay::Never)?;
+    assert!(!database.begin_cleanup(&read, due)?);
+    database.record_cleanup_delay(CleanupDelay::default())?;
+    // Queued again since it was read.
+    Connection::open(paths.db())?.execute(
+        "UPDATE pending_cleanups SET created_at = '2099-01-01T00:00:00Z'",
+        [],
+    )?;
+    assert!(!database.begin_cleanup(&read, due)?);
+    database.complete_cleanup(&read)?;
+    assert!(!database.begin_cleanup(&read, due)?);
+    Ok(())
+}
+
+#[test]
+fn cleanup_delays_parse_and_print_in_their_largest_unit() {
+    for (typed, printed) in [
+        ("30m", Some("30m")),
+        ("90m", Some("90m")),
+        ("120m", Some("2h")),
+        ("12h", Some("12h")),
+        ("24h", Some("1d")),
+        ("7d", Some("7d")),
+        ("0", Some("0")),
+        ("0h", Some("0")),
+        ("never", Some("never")),
+        ("12", None),
+        ("h", None),
+        ("-1h", None),
+        ("1.5h", None),
+        ("1w", None),
+        ("4294967295d", None),
+        ("", None),
+    ] {
+        let parsed = typed
+            .parse::<CleanupDelay>()
+            .map(|delay| delay.to_string())
+            .ok();
+        assert_eq!(parsed.as_deref(), printed, "{typed:?}");
+    }
 }
 
 #[test]
@@ -1616,7 +1837,7 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
     database.replace_project_resource_allocations(&unlinked.id, "redis", "8.8", &cache)?;
     database.unlink_project(&unlinked.id)?;
     database.remove_discovered_project(&removed.id)?;
-    assert!(database.pending_cleanups()?.is_empty());
+    assert_eq!(waiting_names(&database)?, ["acme-w1.cache."]);
     let after_unlinks = database.worktree_opt_outs()?;
     database.forget_worktree_opt_out(&source.id, "w1")?;
     let after_forget = database.worktree_opt_outs()?;
@@ -1624,7 +1845,8 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
     // Unlinking the source unlinks its remaining worktree and drops the opt-outs.
     let kept = database.link_discovered_project(input("w3"))?;
     let gone = database.link_discovered_project(input("w4"))?;
-    database.replace_project_resource_allocations(&kept.id, "redis", "8.8", &cache)?;
+    let kept_cache = [("cache", "acme-w3.cache.")];
+    database.replace_project_resource_allocations(&kept.id, "redis", "8.8", &kept_cache)?;
     database.unlink_project(&gone.id)?;
     database.record_project_env_observed_snapshot(
         &kept.id,
@@ -1639,12 +1861,470 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
         [(source.id.clone(), ["w1".to_owned()].into())].into()
     );
     assert!(after_forget.is_empty());
-    assert!(database.pending_cleanups()?.is_empty());
+    assert_eq!(
+        waiting_names(&database)?,
+        ["acme-w1.cache.", "acme-w3.cache."]
+    );
     assert!(database.project_by_id(&kept.id)?.is_none());
     assert!(database.project_env_observed_state(&kept.id)?.is_none());
     assert!(database.discovered_projects(&source.id)?.is_empty());
     assert!(database.worktree_opt_outs()?.is_empty());
 
+    Ok(())
+}
+
+#[test]
+fn linking_an_unlinked_project_again_takes_back_its_slug_and_data() -> Result<()> {
+    let (tempdir, _, mut database) = test_database()?;
+    // The first Project keeps `acme`, so only a kept slug explains `acme-1` after the relink.
+    let first = link_test_project(&mut database, &tempdir.path().join("first"), "acme")?;
+    let path = tempdir.path().join("second/acme");
+    let input = project_input(&path, "second.test", None);
+    let project = database.link_project(input.clone())?.project;
+    let app = [("app", "acme_1_app")];
+    // An old-track database, a current one, and an allocation removed from config.
+    database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &app)?;
+    database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &app)?;
+    let cache = [("cache", "acme-1.cache.")];
+    database.replace_project_resource_allocations(&project.id, "redis", "8.8", &cache)?;
+    database.replace_project_resource_allocations(&project.id, "redis", "8.8", &[])?;
+    let mysql = ResourceTrack::new("mysql", "8.4");
+    database.replace_project_managed_resources(&project.id, [&mysql])?;
+
+    let unlinked = database.unlink_project(&project.id)?;
+    // Waiting data never keeps a track in use, so the user can still uninstall it.
+    assert_eq!(
+        database.managed_resource_track("mysql", "8.4")?.usage_count,
+        0
+    );
+    assert_eq!(
+        unlinked,
+        [UnlinkedProject {
+            project: project.clone(),
+            objects: 3
+        }]
+    );
+    assert!(
+        database
+            .pending_cleanups()?
+            .iter()
+            .all(|cleanup| cleanup.reason == CleanupReason::Unlinked)
+    );
+    database.unlink_project(&first.id)?;
+
+    let relinked = database.link_project(input.clone())?;
+    assert_eq!(relinked.status, Created);
+    assert_eq!(relinked.project.slug, "acme-1");
+    assert_eq!(
+        relinked.restored,
+        Some(RestoredData {
+            path: path.clone(),
+            objects: 3
+        })
+    );
+    assert!(database.pending_cleanups()?.is_empty());
+    let id = relinked.project.id;
+    let owned = |database: &Database, resource: &str| -> Result<Vec<_>> {
+        Ok(database
+            .resource_allocations(&id, resource)?
+            .into_iter()
+            .map(|allocation| {
+                (
+                    allocation.track,
+                    allocation.allocation_name,
+                    allocation.generated_name,
+                    allocation.status,
+                )
+            })
+            .collect())
+    };
+    let allocation = |track: &str, name: &str, generated: &str, status| {
+        vec![(track.into(), name.into(), generated.into(), status)]
+    };
+    assert_eq!(
+        owned(&database, "mysql")?,
+        allocation("8.4", "app", "acme_1_app", Inactive)
+    );
+    assert_eq!(
+        owned(&database, "redis")?,
+        allocation("8.8", "cache", "acme-1.cache.", Inactive)
+    );
+
+    // Going back to the previous track also finds the object left there.
+    database.replace_project_resource_allocations(&id, "mysql", "8.0", &app)?;
+    assert_eq!(
+        owned(&database, "mysql")?,
+        allocation("8.0", "app", "acme_1_app", Desired)
+    );
+    assert_eq!(database.link_project(input.clone())?.restored, None);
+    assert_eq!(database.unlink_project(&id)?[0].objects, 3);
+
+    // The object left on a previous track comes back even when the current one is deleted already.
+    let waiting = database.pending_cleanups()?;
+    let current = waiting.iter().find(|cleanup| cleanup.track == "8.0");
+    database.complete_cleanup(current.expect("the database on 8.0 waits"))?;
+    let relinked = database.link_project(input)?.project;
+    database.replace_project_resource_allocations(&relinked.id, "mysql", "8.4", &app)?;
+    assert_eq!(database.unlink_project(&relinked.id)?[0].objects, 2);
+    Ok(())
+}
+
+#[test]
+fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
+    let (tempdir, _, mut database) = test_database()?;
+    let path = tempdir.path().join("acme");
+    let input = project_input(&path, "acme.test", None);
+    let project = database.link_project(input.clone())?.project;
+    let caches = [("cache", "acme.cache."), ("queue", "acme.queue.")];
+    database.replace_project_resource_allocations(&project.id, "redis", "8.8", &caches)?;
+    database.unlink_project(&project.id)?;
+    let begun = database.pending_cleanups()?[0].clone();
+    let due = begun.queued_at + UNLINKED_CLEANUP_DELAY;
+    assert!(database.begin_cleanup(&begun, due)?);
+    // An object that only waits for its deletion still comes back.
+    database.request_cleanups(&database.pending_cleanups()?)?;
+
+    let relinked = database.link_project(input)?;
+    // The begun deletion still holds the old slug, so nothing new can take its generated name.
+    assert_eq!(relinked.project.slug, "acme-1");
+    assert_eq!(relinked.restored.map(|restored| restored.objects), Some(1));
+    assert_eq!(waiting_names(&database)?, ["acme.cache."]);
+    Ok(())
+}
+
+#[test]
+fn a_linked_project_follows_its_folder_only_when_the_match_is_certain() -> Result<()> {
+    type Doubt = fn(&Utf8Path, &mut Database) -> Result<()>;
+    // Links another folder with the name while the first one is there, then deletes both.
+    fn link_other(root: &Utf8Path, database: &mut Database) -> Result<ProjectRecord> {
+        let folders = ["old/acme", "other/acme"].map(|folder| root.join(folder));
+        for folder in &folders {
+            state::fs::ensure_user_dir(folder)?;
+        }
+        let linked = database.link_project(resource_only_input(&folders[1], None))?;
+        for folder in &folders {
+            state::fs::delete_dir_all(folder)?;
+        }
+        Ok(linked.project)
+    }
+    let doubts: [(&str, Option<Doubt>); 6] = [
+        ("moved", None),
+        (
+            "the old folder still exists",
+            Some(|root, _| Ok(state::fs::ensure_user_dir(&root.join("old/acme"))?)),
+        ),
+        (
+            "another branch may have the folder",
+            Some(|root, _| Ok(state::fs::ensure_user_dir(&root.join("old/.git"))?)),
+        ),
+        (
+            "the drive isn't mounted",
+            Some(|root, database| {
+                state::fs::ensure_user_dir(&root.join("old"))?;
+                let update = format!("UPDATE projects SET mount_point = '{root}/old'");
+                Ok(execute_batch(database, &update)?)
+            }),
+        ),
+        (
+            "another linked Project with the name is gone too",
+            Some(|root, database| {
+                link_other(root, database)?;
+                Ok(())
+            }),
+        ),
+        (
+            "an unlinked Project with the name waits",
+            Some(|root, database| {
+                let project = link_other(root, database)?;
+                let cache = [("cache", "other.")];
+                database.replace_project_resource_allocations(
+                    &project.id,
+                    "redis",
+                    "8.8",
+                    &cache,
+                )?;
+                database.unlink_project(&project.id)?;
+                Ok(())
+            }),
+        ),
+    ];
+    let commands = ["composer install".to_owned()];
+    for (name, doubt) in doubts {
+        let (tempdir, _, mut database) = test_database()?;
+        let old = tempdir.path().join("old/acme");
+        let new = tempdir.path().join("new/acme");
+        for folder in [&old, &new] {
+            state::fs::ensure_user_dir(folder)?;
+        }
+        let project = database
+            .link_project(resource_only_input(&old, None))?
+            .project;
+        database.approve_hook_commands(&old, &commands)?;
+        state::fs::delete_dir_all(&tempdir.path().join("old"))?;
+        if let Some(doubt) = doubt {
+            doubt(tempdir.path(), &mut database)?;
+        }
+
+        let store = tempdir.path().join("new/store");
+        assert_eq!(database.moved_project(&store)?, None, "{name}");
+        let moved_from = database
+            .link_project(resource_only_input(&new, None))?
+            .moved_from;
+
+        assert_eq!(moved_from, doubt.is_none().then(|| old.clone()), "{name}");
+        let path = database.require_project(&project.id)?.path;
+        assert_eq!(
+            path,
+            if doubt.is_none() { new } else { old.clone() },
+            "{name}"
+        );
+        // The approvals of the old folder end with the move.
+        execute_batch(
+            &mut database,
+            "UPDATE hook_approvals SET unlinked_at = '2000-01-01T00:00:00Z'
+            WHERE unlinked_at IS NOT NULL",
+        )?;
+        let expired = !database
+            .unapproved_hook_commands(&old, &commands)?
+            .is_empty();
+        assert_eq!(expired, doubt.is_none(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_moved_project_takes_back_its_data_only_when_the_match_is_certain() -> Result<()> {
+    struct Case {
+        name: &'static str,
+        unlinked: &'static [&'static str],
+        still_on_disk: &'static [&'static str],
+        linked: &'static str,
+        restored_from: Option<&'static str>,
+    }
+    for case in [
+        Case {
+            name: "moved",
+            unlinked: &["old/acme"],
+            still_on_disk: &[],
+            linked: "new/acme",
+            restored_from: Some("old/acme"),
+        },
+        Case {
+            name: "the old folder still exists",
+            unlinked: &["old/acme"],
+            still_on_disk: &["old/acme"],
+            linked: "new/acme",
+            restored_from: None,
+        },
+        Case {
+            name: "two Projects with the name wait",
+            unlinked: &["old/acme", "other/acme"],
+            still_on_disk: &["other/acme"],
+            linked: "new/acme",
+            restored_from: None,
+        },
+        Case {
+            name: "another folder name",
+            unlinked: &["old/acme"],
+            still_on_disk: &[],
+            linked: "new/store",
+            restored_from: None,
+        },
+        Case {
+            name: "the linked path has its own data",
+            unlinked: &["old/acme", "new/acme"],
+            still_on_disk: &[],
+            linked: "new/acme",
+            restored_from: Some("new/acme"),
+        },
+    ] {
+        let (tempdir, _, mut database) = test_database()?;
+        for (index, folder) in case.unlinked.iter().enumerate() {
+            let input = resource_only_input(&tempdir.path().join(folder), None);
+            let project = database.link_project(input)?.project;
+            let generated = format!("{}.cache{index}.", project.slug);
+            let cache = [("cache", generated.as_str())];
+            database.replace_project_resource_allocations(&project.id, "redis", "8.8", &cache)?;
+            database.unlink_project(&project.id)?;
+        }
+        for folder in case.still_on_disk {
+            state::fs::ensure_user_dir(&tempdir.path().join(folder))?;
+        }
+        // A removed worktree's folder name never makes the match uncertain.
+        let repo = link_test_project(&mut database, tempdir.path(), "repo")?;
+        let path = tempdir.path().join("worktrees/acme");
+        let worktree =
+            database.link_discovered_project(worktree_input(&repo, "w1", &path, Served))?;
+        let cache = [("cache", "repo-acme.cache.")];
+        database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+        database.remove_discovered_project(&worktree.id)?;
+
+        let linked =
+            database.link_project(resource_only_input(&tempdir.path().join(case.linked), None))?;
+        assert_eq!(
+            linked.restored.map(|restored| restored.path),
+            case.restored_from.map(|folder| tempdir.path().join(folder)),
+            "{}",
+            case.name
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn worktree_projects_take_back_their_data_after_their_source_is_linked_again() -> Result<()> {
+    let (tempdir, _, mut database) = test_database()?;
+    let worktrees = tempdir.path().join("worktrees");
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    for (id, folder) in [("w1", "feat"), ("w2", "fix"), ("w3", "gone")] {
+        let input = worktree_input(&source, id, &worktrees.join(folder), Served);
+        let project = database.link_discovered_project(input)?;
+        let generated = format!("{}.cache.", project.slug);
+        let cache = [("cache", generated.as_str())];
+        database.replace_project_resource_allocations(&project.id, "redis", "8.8", &cache)?;
+        if id == "w3" {
+            database.remove_discovered_project(&project.id)?;
+        }
+    }
+    let unlinked = database.unlink_project(&source.id)?;
+    assert_eq!(
+        unlinked
+            .iter()
+            .map(|unlinked| (unlinked.project.slug.as_str(), unlinked.objects))
+            .collect::<Vec<_>>(),
+        [("acme", 0), ("acme-feat", 1), ("acme-fix", 1)]
+    );
+
+    execute_batch(
+        &mut database,
+        "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+    )?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    // A worktree has as long as ever to come back, but not one that Git removed.
+    let restarted = database.pending_cleanups()?.into_iter();
+    assert_eq!(
+        restarted
+            .map(|cleanup| (cleanup.generated_name, cleanup.queued_at.year() > 2000))
+            .collect::<Vec<_>>(),
+        [
+            ("acme-feat.cache.".to_owned(), true),
+            ("acme-fix.cache.".to_owned(), true),
+            ("acme-gone.cache.".to_owned(), false),
+        ]
+    );
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
+    // The user linked the worktree's folder by hand in the meantime.
+    let by_hand = link_test_project(&mut database, &worktrees, "moved")?;
+    let cache = [("cache", "moved.cache.")];
+    database.replace_project_resource_allocations(&by_hand.id, "redis", "8.8", &cache)?;
+    database.unlink_project(&by_hand.id)?;
+    let mut discover = |source, id, folder: &str| -> Result<(String, Vec<String>)> {
+        let input = worktree_input(source, id, &worktrees.join(folder), Served);
+        let project = database.link_discovered_project(input)?;
+        let owned = database.resource_allocations(&project.id, "redis")?;
+        let names = owned.into_iter().map(|owned| owned.generated_name);
+        Ok((project.slug, names.collect()))
+    };
+    // A Project in another folder of the repository shares the worktree, but not its data.
+    assert_eq!(
+        discover(&other, "w1", "feat/other")?,
+        ("other-other".into(), vec![])
+    );
+    // Git's registration identifies a worktree, even one that moved while it was unlinked.
+    assert_eq!(
+        discover(&source, "w1", "moved")?,
+        ("acme-feat".into(), vec!["acme-feat.cache.".into()])
+    );
+    // Another worktree at the same path gets nothing, whatever the reason the data waits.
+    assert_eq!(
+        discover(&source, "w4", "fix")?,
+        ("acme-fix-1".into(), vec![])
+    );
+    assert_eq!(
+        discover(&source, "w5", "gone")?,
+        ("acme-gone-1".into(), vec![])
+    );
+    assert_eq!(
+        waiting_names(&database)?,
+        ["acme-fix.cache.", "acme-gone.cache.", "moved.cache."]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_removed_worktree_takes_back_its_data_only_by_its_id() -> Result<()> {
+    let caches = [("cache", "acme-feat.cache."), ("queue", "acme-feat.queue.")];
+    // What happens to the waiting data, the worktree ID discovery finds at the path, or `None` when
+    // the user links the path by hand, and the Project that comes out of it.
+    for (name, change, linked_as, slug, objects) in [
+        ("the same worktree", "", Some("w1"), "acme-feat", 2),
+        ("another worktree", "", Some("w2"), "acme-feat-1", 0),
+        ("linked by hand", "", None, "feat", 0),
+        (
+            "one deletion began",
+            "UPDATE pending_cleanups SET started = 1 WHERE allocation_name = 'cache'",
+            Some("w1"),
+            "acme-feat-1",
+            1,
+        ),
+        (
+            "listed before PV recorded the worktree",
+            "UPDATE pending_cleanups SET worktree_id = NULL, project_path = NULL",
+            Some("w1"),
+            "acme-feat-1",
+            0,
+        ),
+    ] {
+        let (tempdir, _, mut database) = test_database()?;
+        let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+        let path = tempdir.path().join("worktrees/feat");
+        let feat =
+            database.link_discovered_project(worktree_input(&source, "w1", &path, Served))?;
+        database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &caches)?;
+        database.remove_discovered_project(&feat.id)?;
+        execute_batch(&mut database, change)?;
+
+        let project = match linked_as {
+            Some(id) => {
+                database.link_discovered_project(worktree_input(&source, id, &path, Served))?
+            }
+            None => {
+                let linked = database.link_project(resource_only_input(&path, None))?;
+                assert_eq!(linked.restored, None, "{name}");
+                linked.project
+            }
+        };
+        assert_eq!(project.slug, slug, "{name}");
+        assert_eq!(
+            database.resource_allocations(&project.id, "redis")?.len(),
+            objects,
+            "{name}"
+        );
+        assert_eq!(waiting_names(&database)?.len(), 2 - objects, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_worktree_linked_by_hand_and_by_discovery_is_the_same_project() -> Result<()> {
+    let (tempdir, _, mut database) = test_database()?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let path = tempdir.path().join("worktrees/feat");
+    let discovered =
+        database.link_discovered_project(worktree_input(&source, "w1", &path, Served))?;
+    let cache = [("cache", "acme-feat.cache.")];
+    database.replace_project_resource_allocations(&discovered.id, "redis", "8.8", &cache)?;
+    database.unlink_project(&discovered.id)?;
+
+    let by_hand = database.link_project(resource_only_input(&path, None))?;
+    assert_eq!(by_hand.project.slug, "acme-feat");
+    assert_eq!(by_hand.restored.map(|restored| restored.objects), Some(1));
+    database.unlink_project(&by_hand.project.id)?;
+
+    let discovered =
+        database.link_discovered_project(worktree_input(&source, "w1", &path, Served))?;
+    assert_eq!(discovered.slug, "acme-feat");
+    assert!(database.pending_cleanups()?.is_empty());
     Ok(())
 }
 
@@ -2239,9 +2919,10 @@ fn only_matching_coverage_resolves_failures_and_preserves_history() -> Result<()
 
 #[test]
 fn project_failures_follow_completion_order_and_can_recur() -> Result<()> {
-    let (_tempdir, _, mut database) = test_database()?;
-    let scope = "project:project_1";
-    let project = Project("project_1".into());
+    let (tempdir, _, mut database) = test_database()?;
+    let id = link_test_project(&mut database, tempdir.path(), "acme")?.id;
+    let scope = &format!("project:{id}");
+    let project = Project(id);
     let failure = database.start_job("reconcile", scope)?;
     database.fail_job(&failure.id, "failed")?;
     reconcile(&mut database, scope, &[project.clone(), GatewayRuntime])?;
@@ -2263,10 +2944,10 @@ fn project_failures_follow_completion_order_and_can_recur() -> Result<()> {
 
 #[test]
 fn a_late_success_outside_recent_jobs_resolves_only_its_own_subject() -> Result<()> {
-    let (_tempdir, _, mut database) = test_database()?;
+    let (tempdir, _, mut database) = test_database()?;
     let slow = database.start_job("reconcile", "system")?;
     let failure = database.start_job("reconcile", "system")?;
-    let project = Project("project_1".into());
+    let project = Project(link_test_project(&mut database, tempdir.path(), "acme")?.id);
     database.finish_job(
         &failure.id,
         Err("failed"),
@@ -2333,6 +3014,14 @@ fn link_test_project(
 ) -> Result<ProjectRecord> {
     let input = project_input(&root.join(name), &format!("{name}.test"), None);
     Ok(database.link_project(input)?.project)
+}
+
+fn waiting_names(database: &Database) -> Result<Vec<String>> {
+    Ok(database
+        .pending_cleanups()?
+        .into_iter()
+        .map(|cleanup| cleanup.generated_name)
+        .collect())
 }
 
 fn migration_backup_table_counts(paths: &PvPaths) -> Result<Vec<i64>> {

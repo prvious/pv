@@ -23,6 +23,7 @@ use crate::{
         reconcile_persisted_resource_track, reconcile_project_resources,
         reconcile_system_resources,
         redis::RedisRuntimeAdapter,
+        remove_uninstalled_tracks,
         rustfs::RustfsRuntimeAdapter,
         sql::{SqlEngine, sql_env},
         stop_undemanded_system_resource_runtimes,
@@ -38,7 +39,7 @@ use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use futures_util::{StreamExt, TryFutureExt};
 use insta::{Settings, assert_debug_snapshot};
-use platform::clock::{self, real};
+use platform::clock::{self, Limit, real};
 use protocol::{DaemonResponse, ResponseStatus};
 use pv_fake::{
     EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Persona, write_fixture,
@@ -56,7 +57,7 @@ use sqlx::postgres::PgPool;
 use state::RuntimeObservedStatus::{Failed, Running, Stopped};
 use state::testing::{execute_batch, test_home};
 use state::{
-    Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
+    CleanupDelay, Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
     ManagedResourceDesiredState, PortOwner, ProjectEnvObservedStateRecord,
     ProjectEnvObservedStatus, ProjectRecord, PvPaths, ReleaseChannel, ResourceAllocationRecord,
     ResourceAllocationStatus, ResourceTrack, RuntimeSubject, StateError,
@@ -254,10 +255,32 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
     // The fake keeps a file per database so the allocation survives the stop.
     let database_file = data_dir.join("databases/project_app_db");
     assert!(state::fs::path_entry_exists(&database_file)?);
+    // Two copies from a parallel test run. The second is also another Project's own database.
+    let copies = ["project_app_db_test_1", "project_app_db_1"]
+        .map(|name| data_dir.join("databases").join(name));
+    for copy in &copies {
+        write_fixture(copy, "")?;
+    }
+    let other = link_project(&paths, &tempdir.path().join("other"), "other.test", "{}")?;
+    database.replace_project_resource_allocations(
+        &other.id,
+        "postgres",
+        POSTGRES_TRACK,
+        &[("app-db-1", "project_app_db_1")],
+    )?;
     database.remove_discovered_project(&project.id)?;
     stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_entry_exists(&database_file)?);
     reserve_postgres_port(&paths)?;
+
+    // Until the period has passed, PV keeps the database and doesn't start its track.
+    let clock = clock::install_fake_for_test();
+    clean_up_removed_allocations(&paths, &catalog).await?;
+    assert_eq!(database.pending_cleanups()?.len(), 1);
+    assert_eq!(postgres_lifecycle(&fake)?, ["started", "clean exit"]);
+    let period = Limit::new("cleanup period", Duration::from_secs(5 * 60));
+    let (_, passed) = tokio::join!(clock::sleep(&period), clock.advance_when_waiting(&period));
+    passed?;
     clean_up_removed_allocations(&paths, &catalog).await?;
 
     assert_eq!(database.pending_cleanups()?, []);
@@ -266,6 +289,20 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
         ["started", "clean exit", "started", "clean exit"]
     );
     assert!(!state::fs::path_entry_exists(&database_file)?);
+    assert!(!state::fs::path_entry_exists(&copies[0])?);
+    assert!(state::fs::path_entry_exists(&copies[1])?);
+    let logged = state::fs::read_to_string(&paths.daemon_log())?
+        .lines()
+        .filter(|line| line.contains("allocation_deleted"))
+        .map(|line| {
+            let line = serde_json::from_str::<Value>(line)?;
+            Ok(["resource", "track", "name"].map(|field| line[field].clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        logged,
+        [["postgres", POSTGRES_TRACK, "project_app_db"].map(Value::from)]
+    );
     assert_eq!(
         RuntimeSubject::resource("postgres", POSTGRES_TRACK)
             .status_in(&database.runtime_observed_states()?),
@@ -440,19 +477,69 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
         &[("app-db", "project_app_db")],
     )?;
     database.remove_discovered_project(&project.id)?;
+    database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
     let data_dir = paths.resource_data_dir("postgres", "17");
     state::fs::ensure_user_dir(&data_dir)?;
 
     clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
     let waiting = Database::open(&paths)?.pending_cleanups()?;
-    // `--prune` deletes the data directory, and the database with it.
-    state::fs::delete_dir_all(&data_dir)?;
+    // `--prune` deletes the data directory, and the database with it, whatever the period.
+    database.record_cleanup_delay(CleanupDelay::Never)?;
+    Database::open(&paths)?.record_managed_resource_tracks_removal_intent(
+        &[ResourceTrack::new("postgres", "17")],
+        true,
+        false,
+    )?;
+    remove_uninstalled_tracks(&paths, true).await?;
     clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
 
-    assert_debug_snapshot!(waiting);
+    let mut settings = Settings::clone_current();
+    settings.add_filter(r"queued_at: .*", "queued_at: <timestamp>,");
+    settings.bind(|| assert_debug_snapshot!(waiting));
     assert_eq!(Database::open(&paths)?.pending_cleanups()?, []);
 
     Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_spares_data_the_user_keeps_while_its_track_starts() -> Result<()> {
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    let catalog = RuntimeCatalog::production()?;
+    let (project, fake, _) = postgres_fixture(&paths, tempdir.path())?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+    let mut database = Database::open(&paths)?;
+    database.remove_discovered_project(&project.id)?;
+    database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
+    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+    reserve_postgres_port(&paths)?;
+    let gate = tempdir.path().join("start-postgres");
+    let fake = pv_fake::install_with_settings(
+        fake.executable(),
+        Persona::Postgres,
+        FakeSettings {
+            start_hold_until: Some(gate.clone()),
+            ..FakeSettings::default()
+        },
+    )?;
+
+    let user = async {
+        fake.wait_for_hold(&gate).await?;
+        database.record_cleanup_delay(CleanupDelay::Never)?;
+        write_fixture(&gate, "")
+    };
+    tokio::try_join!(
+        clean_up_removed_allocations(&paths, &catalog).map_err(anyhow::Error::from),
+        user
+    )?;
+
+    let database_file = paths
+        .resource_data_dir("postgres", POSTGRES_TRACK)
+        .join("databases/project_app_db");
+    assert!(state::fs::path_entry_exists(&database_file)?);
+    let waiting = Database::open(&paths)?.pending_cleanups()?;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].last_error, None);
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -855,26 +942,181 @@ async fn job_events(
     events
 }
 
-#[tokio::test]
-async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
-    let mut database = Database::open(&paths)?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres);
-    stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
-    assert!(state::fs::path_is_file(&config)?);
+/// The names left in a track's directory and beside its log.
+fn track_files(paths: &PvPaths, resource: &str, track: &str) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for directory in [
+        paths.resource_track_dir(resource, track),
+        paths.resources().join(resource),
+        paths.logs().join("resources").join(resource),
+    ] {
+        for path in state::fs::read_dir_paths(&directory)? {
+            files.push(path.strip_prefix(paths.root())?.to_string());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
 
+#[tokio::test]
+async fn forced_uninstall_stops_a_used_track_and_prunes_only_when_asked() -> Result<()> {
     for prune in [false, true] {
+        let (tempdir, paths, mut runtimes, project) =
+            runtime_project(&format!("serve: false\n{RUSTFS_BUCKET}"))?;
+        let unaffected = link_project(
+            &paths,
+            &tempdir.path().join("unaffected"),
+            "unaffected.test",
+            &format!("serve: false\n{MAILPIT_ENV}"),
+        )?;
+        pv_fake::seed_local_ca(&paths)?;
+        let (caddy, track, version) = DEFAULT_CADDY;
+        seed_release(&paths, caddy, track, version, |release| {
+            pv_fake::install(&release.join("bin/caddy"), Persona::Caddy)
+        })?;
+        seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
+        let [api, console] = reserve_available_rustfs_ports(&paths)?;
+        seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
+        let catalog = offline_catalog()?;
+        let listeners = test_gateway_listeners()?;
+        let reconcile = async || {
+            background_job(&paths, &listeners, ReconciliationScope::System, &catalog).await
+        };
+        reconcile().await?.1?;
+
+        let mut database = Database::open(&paths)?;
+        let credentials = |database: &Database| -> Result<_> {
+            let env = database.managed_resource_track("rustfs", RUSTFS_TRACK)?.env;
+            Ok(["access_key", "secret_key"].map(|name| env[name].clone()))
+        };
+        let original_credentials = credentials(&database)?;
+        let metadata = |resource| paths.resource_runtime_metadata(resource, "1.0");
+        let rustfs_pid = runtime_pid(&metadata("rustfs"))?;
+        let mailpit_pid = runtime_pid(&metadata("mailpit"))?;
+        let track_dir = paths.resource_track_dir("rustfs", RUSTFS_TRACK);
+        let saved = paths
+            .resource_data_dir("rustfs", RUSTFS_TRACK)
+            .join("saved");
+        let logs = paths.logs().join("resources/rustfs");
+        for file in [
+            &saved,
+            &track_dir.join(".installing-1.0.1-pv1-1-1/partial"),
+            &logs.join("1.0-20260101-000000-000.log"),
+            &logs.join(".1.0.log.rotating"),
+            // Another track's log starts with the same name.
+            &logs.join("1.0-rc.log"),
+        ] {
+            write_fixture(file, "")?;
+        }
+
         database.record_managed_resource_tracks_removal_intent(
-            &[ResourceTrack::new("postgres", POSTGRES_TRACK)],
+            &[ResourceTrack::new("rustfs", RUSTFS_TRACK)],
             prune,
             true,
         )?;
-        stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
-        assert_eq!(state::fs::path_is_file(&config)?, !prune);
+        let (job, _) = reconcile().await?;
+        let removed = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
+        let files = track_files(&paths, "rustfs", RUSTFS_TRACK)?;
+        let messages = [&project, &unaffected]
+            .map(|project| database.project_env_observed_state(&project.id))
+            .into_iter()
+            .map(|observed| Ok(observed?.map(|observed| (observed.status, observed.message))))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(platform::inspect_process_start_identity(rustfs_pid)?.is_none());
+        assert_eq!(runtime_pid(&metadata("mailpit"))?, mailpit_pid);
+        runtime_settings(
+            tempdir.path(),
+            &[(api, "<api_port>"), (console, "<console_port>")],
+        )
+        .bind(|| {
+            assert_debug_snapshot!(
+                format!("forced_uninstall_of_a_used_track_with_prune_{prune}"),
+                (job.error, &removed, &files, messages)
+            );
+        });
+
+        // Repeating it changes nothing, and nothing brings the service back.
+        reconcile().await?.1.unwrap_err();
+        assert_eq!(track_files(&paths, "rustfs", RUSTFS_TRACK)?, files);
+        database.record_default_managed_resource_track("rustfs", "2.0")?;
+        assert_eq!(
+            database
+                .managed_resource_tracks()?
+                .iter()
+                .filter(|record| record.resource_name == "rustfs")
+                .count(),
+            1
+        );
+
+        seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
+        database.request_managed_resource_install("rustfs", RUSTFS_TRACK)?;
+        reconcile().await?.1?;
+        assert_eq!(credentials(&database)? == original_credentials, !prune);
+        assert_eq!(state::fs::path_is_file(&saved)?, !prune);
+        runtimes.cleanup().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn uninstall_keeps_tracks_that_are_in_use_or_may_still_run() -> Result<()> {
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
+    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
+    resources::ensure_postgres_user_config(&paths, POSTGRES_TRACK)?;
+    // This process stands in for a Postgres whose stop PV can't prove.
+    write_postgres_lock(
+        &paths,
+        std::process::id(),
+        platform::current_boot_time_secs()?,
+    )?;
+    let mut database = Database::open(&paths)?;
+    database.record_managed_resource_tracks_removal_intent(
+        &[
+            ResourceTrack::new("mailpit", FAKE_MAILPIT_TRACK),
+            ResourceTrack::new("postgres", POSTGRES_TRACK),
+            ResourceTrack::new("redis", REDIS_TRACK),
+        ],
+        true,
+        false,
+    )?;
+    // The Project started using Redis after its uninstall was accepted.
+    let project = link_project(
+        &paths,
+        &tempdir.path().join("project"),
+        "acme.test",
+        REDIS_PROJECT,
+    )?;
+    database.replace_project_managed_resources(
+        &project.id,
+        &[ResourceTrack::new("redis", REDIS_TRACK)],
+    )?;
+    let files = || -> Result<Vec<_>> {
+        [
+            ("mailpit", FAKE_MAILPIT_TRACK),
+            ("postgres", POSTGRES_TRACK),
+            ("redis", REDIS_TRACK),
+        ]
+        .into_iter()
+        .map(|(resource, track)| track_files(&paths, resource, track))
+        .collect()
+    };
+
+    let blocked = remove_uninstalled_tracks(&paths, true).await;
+    let kept = files()?;
+    state::fs::remove_file(
+        &paths
+            .resource_data_dir("postgres", POSTGRES_TRACK)
+            .join("postmaster.pid"),
+    )?;
+    remove_uninstalled_tracks(&paths, true).await?;
+    let retried = files()?;
+
+    runtime_settings(tempdir.path(), &[]).bind(|| {
+        assert_debug_snapshot!((blocked.map_err(|error| error.to_string()), kept, retried));
+    });
+    runtimes.cleanup().await
 }
 
 /// PostgreSQL's SIGTERM is its smart shutdown, which waits until every client disconnects, so PV

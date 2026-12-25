@@ -1,0 +1,42 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: "(job.error, &removed, &files, messages)"
+---
+(
+    Some(
+        "System reconciliation failed: Managed Resource default installs failed: rustfs 1.0: Managed Resource runtime `rustfs` track `1.0` is marked removed; acme.test: Project application stopped after resource installation failed",
+    ),
+    ManagedResourceTrackRecord {
+        resource_name: "rustfs",
+        track: "1.0",
+        desired_state: Removed,
+        installed_version: None,
+        current_artifact_path: None,
+        env: {},
+        usage_count: 1,
+        removal_prune: false,
+        removal_force: true,
+        updated_at: "<timestamp>",
+    },
+    [
+        "logs/resources/rustfs/1.0-rc.log",
+    ],
+    [
+        Some(
+            (
+                Failed,
+                Some(
+                    "Managed Resource runtime `rustfs` track `1.0` is marked removed",
+                ),
+            ),
+        ),
+        Some(
+            (
+                Rendered,
+                Some(
+                    "rendered Project env",
+                ),
+            ),
+        ),
+    ],
+)

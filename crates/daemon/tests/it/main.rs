@@ -16,6 +16,7 @@ use resources::{
 use serde_json::Value;
 
 mod caddy_admin;
+mod cleanup;
 mod daemon_fixture;
 mod daemon_foundation;
 mod gateway_config;

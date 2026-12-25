@@ -603,6 +603,142 @@ async fn php_restart_refuses_or_skips_a_pair_pending_removal() -> Result<()> {
 }
 
 #[tokio::test]
+async fn forced_php_uninstall_stops_every_worker_and_keeps_other_projects_serving() -> Result<()> {
+    with_php_restart_daemon(async |paths, database, _| {
+        let removed = ["8.4", "8.4+redis"];
+        let pids = removed
+            .map(|key| runtime_pid(&paths.worker_runtime_metadata(key)))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let unaffected = paths.worker_runtime_metadata("8.5");
+        let unaffected_pid = runtime_pid(&unaffected)?;
+        let project = |slug: &str| -> Result<_> {
+            database
+                .projects()?
+                .into_iter()
+                .find(|project| project.slug == slug)
+                .context("missing Project")
+        };
+        let (base, other) = (project("base")?, project("other")?);
+        for file in [
+            php_track_defaults(paths, "8.4")?.php_ini,
+            paths
+                .resource_track_dir("php", "8.4")
+                .join("releases/8.4.8-pv1/bin/php"),
+            paths
+                .resource_track_dir("composer", "2")
+                .join("releases/2.8.0-pv1/composer.phar"),
+            paths.composer().join("auth.json"),
+            paths
+                .logs()
+                .join("workers/php-8.4-20260101-000000-000.log"),
+            paths.logs().join("workers/.php-8.4.log.rotating"),
+            paths
+                .logs()
+                .join("workers/php-8.4+redis-20260101-000000-000.log"),
+            paths
+                .config()
+                .join("php-runtimes/8.4+redis/digest/conf.d/50-pv-extensions.ini"),
+        ] {
+            write_fixture(&file, "")?;
+        }
+        // Archives can outlive their log.
+        fs::remove_file(&paths.worker_log("8.4"))?;
+        database.record_managed_resource_tracks_removal_intent(
+            &[
+                ResourceTrack::new("php", "8.4"),
+                ResourceTrack::new("frankenphp", "8.4"),
+                ResourceTrack::new("composer", "2"),
+            ],
+            true,
+            true,
+        )?;
+
+        // While another worker's failure keeps the Gateway on its old configuration, that still
+        // routes to the removed track.
+        let executable = database
+            .managed_resource_track("frankenphp", "8.5")?
+            .current_artifact_path
+            .context("missing FrankenPHP release")?
+            .join("bin/frankenphp");
+        let hidden = executable.with_extension("hidden");
+        fs::rename(&executable, &hidden)?;
+        let job = daemon::submit_job(paths, "reconcile", "system").await?;
+        wait_for_finished_job(paths, &job).await?;
+        for &pid in &pids {
+            assert!(process_is_alive(pid)?);
+        }
+        fs::rename(&hidden, &executable)?;
+
+        let job = daemon::submit_job(paths, "reconcile", "system").await?;
+        let job = wait_for_finished_job(paths, &job).await?;
+        for pid in pids {
+            assert!(!process_is_alive(pid)?);
+        }
+        let mut left = Vec::new();
+        for directory in [
+            paths.resources().join("php"),
+            paths.resources().join("frankenphp"),
+            paths.resources().join("composer"),
+            paths.composer().to_path_buf(),
+            paths.logs().join("workers"),
+            paths.config().join("php-runtimes"),
+            paths.gateway_projects_config_dir(),
+        ] {
+            for path in fs::read_dir_paths(&directory)? {
+                left.push(
+                    path.strip_prefix(paths.root())?
+                        .as_str()
+                        .replace(&other.id, "<other>"),
+                );
+            }
+        }
+        left.sort();
+        let base_state = database
+            .project_env_observed_state(&base.id)?
+            .map(|state| state.message);
+        assert_debug_snapshot!((job.error, base_state, left), @r#"
+        (
+            Some(
+                "System reconciliation failed: Managed Resource default installs failed: frankenphp 8.4: Managed Resource runtime `frankenphp` track `8.4` is marked removed; base.test: Project application stopped after resource installation failed; extended.test: Project application stopped after resource installation failed",
+            ),
+            Some(
+                Some(
+                    "Managed Resource runtime `php` track `8.4` is marked removed",
+                ),
+            ),
+            [
+                "config/gateway/projects/<other>.Caddyfile",
+                "logs/workers/php-8.5.log",
+                "resources/php/8.5",
+            ],
+        )
+        "#);
+
+        // The shell still points other Composer installations at this directory. A finished prune
+        // must not delete what they write there.
+        let auth = paths.composer().join("auth.json");
+        write_fixture(&auth, "")?;
+        let job = daemon::submit_job(paths, "reconcile", "system").await?;
+        wait_for_finished_job(paths, &job).await?;
+        assert!(fs::path_is_file(&auth)?);
+
+        // A later change to an unaffected Project doesn't need the uninstalled track.
+        daemon::run_job(
+            paths,
+            "reconcile",
+            &format!("project:{}", other.id),
+            &mut (),
+        )
+        .await?;
+        assert_eq!(runtime_pid(&unaffected)?, unaffected_pid);
+        assert!(process_is_alive(unaffected_pid)?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn gateway_reconciliation_stops_before_workers_if_caddy_two_is_missing_or_invalid()
 -> Result<()> {
     let listeners = crate::host::test_gateway_listeners()?;
@@ -2028,23 +2164,29 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
     assert!(process_is_alive(runtime_pid(&sql_metadata)?)?);
     assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
 
+    // The Project's switch to another track failed, so only its saved route uses this one. That
+    // still protects the track, unless the uninstall is forced.
     projects
         .database
-        .record_managed_resource_tracks_removal_intent(
-            &[ResourceTrack::new("frankenphp", "8.4")],
-            false,
-            true,
-        )?;
+        .replace_project_php_runtime(&sql_project.id, &php_runtime_input("8.3", &[]))?;
+    let removed = [ResourceTrack::new("frankenphp", "8.4")];
+    projects
+        .database
+        .record_managed_resource_tracks_removal_intent(&removed, false, false)?;
+    gateway.reconcile().await?;
+    assert!(process_is_alive(runtime_pid(&sql_metadata)?)?);
+    assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
+
+    projects
+        .database
+        .record_managed_resource_tracks_removal_intent(&removed, false, true)?;
     stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
-    assert_matches!(
-        gateway.reconcile_promoted_project(&peer_project.id).await,
-        Err(DaemonError::UnexpectedProtocolResponse { reason })
-            if reason == "FrankenPHP is not installed for PHP track `8.4`"
-    );
+    gateway.reconcile_promoted_project(&peer_project.id).await?;
     let peer_after_removal = runtime_pid(&peer_metadata)?;
     assert_ne!(peer_after_removal, restarted_peer);
     assert!(process_is_alive(peer_after_removal)?);
-    assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
+    assert!(!fs::path_entry_exists(&sql_route)?);
+    assert!(!fs::path_entry_exists(&sql_metadata)?);
     gateway.guard.cleanup().await
 }
 

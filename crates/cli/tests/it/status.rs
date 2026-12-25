@@ -1,16 +1,17 @@
 #![cfg(target_os = "macos")]
 
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use crate::support::diagnostics::diagnostic_home;
 use crate::support::resource_cli::{REPORT_TRACKS, seed_installed_tracks};
 use crate::support::{diagnostic_settings, seed_worktree_discovery};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_fake::write_fixture;
-use state::testing::project_input;
+use state::testing::{execute_batch, project_input, worktree_input};
 use state::{
     Database, JobDiagnosticSubject, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
-    PvPaths, RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryStatus,
+    ProjectMode, PvPaths, RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryStatus,
 };
 
 #[test]
@@ -31,6 +32,22 @@ fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
         "status_reports_disabled_daemon_without_setup_on_a_terminal",
         terminal_output.stdout
     );
+
+    Ok(())
+}
+
+/// As after an update while the daemon is disabled.
+#[test]
+fn status_reads_a_database_the_daemon_has_yet_to_migrate() -> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = diagnostic_home()?;
+    let mut database = Database::open(&paths)?;
+    let current = environment.run_read_only(&["status"])?;
+
+    execute_batch(
+        &mut database,
+        "DROP TABLE cleanup_delay; DELETE FROM pv_migrations WHERE version >= 21;",
+    )?;
+    assert_eq!(environment.run_read_only(&["status"])?, current);
 
     Ok(())
 }
@@ -70,7 +87,7 @@ fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()>
     let (tempdir, paths, environment) = diagnostic_home()?;
 
     let mut database = Database::open(&paths)?;
-    let job = database.start_job("reconcile", "project:acme")?;
+    let job = database.start_job("reconcile", "system")?;
     database.fail_job(&job.id, "Gateway failed to start")?;
 
     let failed = environment.run_read_only(&["status"])?;
@@ -79,14 +96,11 @@ fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()>
     database.finish_job(
         &repair.id,
         Ok("System reconciled"),
-        &[
-            JobDiagnosticSubject::SystemReconciliation,
-            JobDiagnosticSubject::Project("acme".to_owned()),
-        ],
+        &[JobDiagnosticSubject::SystemReconciliation],
     )?;
     let healthy = environment.run_read_only(&["status"])?;
 
-    let recurrence = database.start_job("reconcile", "project:acme")?;
+    let recurrence = database.start_job("reconcile", "system")?;
     database.fail_job(&recurrence.id, "Gateway failed to start")?;
     let recurring = environment.run_read_only(&["status"])?;
 
@@ -178,6 +192,50 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
             });
         }
     }
+
+    Ok(())
+}
+
+#[test]
+fn status_says_when_a_missing_project_is_removed() -> anyhow::Result<()> {
+    let (tempdir, paths, environment) = diagnostic_home()?;
+    let mut database = Database::open(&paths)?;
+    let source = database
+        .link_project(project_input(
+            &tempdir.path().join("acme"),
+            "acme.test",
+            None,
+        ))?
+        .project;
+    let path = tempdir.path().join("worktrees/feat");
+    let input = worktree_input(&source, "w1", &path, ProjectMode::Served);
+    let worktree = database.link_discovered_project(input)?;
+    for project in [&source, &worktree] {
+        database.record_missing_since(&project.id, Some(SystemTime::UNIX_EPOCH.into()))?;
+        database.record_project_env_observed_snapshot(
+            &project.id,
+            ProjectEnvObservedStatus::Failed,
+            Some("No such file or directory"),
+            &[],
+        )?;
+    }
+
+    let missing = environment.run_read_only(&["status"])?;
+    let json = environment.run_read_only(&["status", "--json"])?;
+    let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
+    let message = json["projects"][1]["message"].as_str().unwrap();
+    assert!(
+        message.contains(" after 1970-01-01T00:15:00Z "),
+        "{message}"
+    );
+    // The daemon hasn't looked again yet, but the folders are back.
+    for project in [&source, &worktree] {
+        state::fs::ensure_user_dir(&project.path)?;
+    }
+    let returned = environment.run_read_only(&["status"])?;
+
+    let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((missing, returned));
 
     Ok(())
 }

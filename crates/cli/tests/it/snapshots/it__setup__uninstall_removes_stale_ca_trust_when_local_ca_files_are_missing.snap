@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/setup.rs
-expression: "(uninstall, fixture.environment.operations())"
+expression: "(uninstall, fixture.operations())"
 ---
 (
     RunOutput {
@@ -9,7 +9,7 @@ expression: "(uninstall, fixture.environment.operations())"
                 0,
             ),
         ),
-        stdout: "PV uninstall\nDaemon disabled\nLaunchAgent removed: <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist\nRemoved PV-owned system resolver config: <tempdir>/etc/resolver/test\nRemoved stale PV local CA trust from the System keychain: <fingerprint>\nPrivileged helper removed\nShell profile integration not inspected because $SHELL is not set.\nRemoved PV app binaries and shims: <tempdir>/home/.pv/bin\nRemoved runtime metadata: <tempdir>/home/.pv/run\nRemoved generated configs: <tempdir>/home/.pv/config\nRemoved download cache: <tempdir>/home/.pv/downloads\nPreserved logs, pv.db, certificates, Composer home/cache, and resources data.\nPV uninstall complete\n",
+        stdout: "PV uninstall\nDaemon disabled\nLaunchAgent removed: <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist\nRemoved PV-owned system resolver config: <tempdir>/etc/resolver/test\nRemoved stale PV local CA trust from the System keychain: <fingerprint>\nPrivileged helper removed\nShell profile integration not inspected because $SHELL is not set.\nManaged Resource binaries removed\nRemoved PV app binaries and shims: <tempdir>/home/.pv/bin\nRemoved runtime metadata: <tempdir>/home/.pv/run\nRemoved generated configs: <tempdir>/home/.pv/config\nRemoved download cache: <tempdir>/home/.pv/downloads\nPreserved logs, pv.db, certificates, Composer home/cache, and Managed Resource data and settings.\nPV uninstall complete\n",
         stderr: "",
     },
     [

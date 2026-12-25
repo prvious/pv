@@ -4,6 +4,7 @@ mod mysql;
 mod mysql_tests;
 mod postgres;
 mod redis;
+mod removal;
 #[cfg(test)]
 mod runtime_contracts;
 mod rustfs;
@@ -12,6 +13,7 @@ mod sql;
 mod tests;
 
 pub(crate) use mailpit::MailpitRuntimeAdapter;
+pub(crate) use removal::remove_uninstalled_tracks;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -44,6 +46,7 @@ use crate::supervisor::{
     RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
 };
+use crate::worktrees::returning_worktrees;
 use crate::{DaemonError, ProcessSpec, ReadinessCheck, Result, supervisor};
 
 const RESOURCE_HOST: &str = "127.0.0.1";
@@ -56,7 +59,11 @@ pub(crate) const RESOURCE_READINESS_TIMEOUT: Limit =
 const RESOURCE_STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const RESOURCE_PROCESS_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESOURCE_START_ATTEMPTS: usize = 10;
+const UNDEMANDED_RUNTIME: &str = "Managed Resource runtime stopped; no Projects require this track";
 const RESERVED_RESOURCE_PORT_NAME: &str = "default";
+/// How many allocation objects one job deletes, so unlinking many Projects at once can't hold up
+/// other jobs. The next health scan requests a job for the rest.
+const CLEANUPS_PER_JOB: usize = 50;
 /// Nothing listens on loopback port 9, so a test daemon's manifest fetch fails at once. The
 /// compiled default is a `.test` host, which a Mac with PV installed resolves to its own Gateway.
 pub(crate) const OFFLINE_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
@@ -191,12 +198,15 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
         Ok(())
     }
 
-    /// Deletes the object behind one Resource allocation: a database, the keys under a prefix, or
-    /// a bucket and its contents. Deleting an object that is already gone succeeds.
+    /// Deletes the object behind one Resource allocation: a database and its test copies, the keys
+    /// under a prefix, or a bucket and its contents. Keeps whatever belongs to one of
+    /// `other_names`, the other objects recorded on the track. Deleting an object that is already
+    /// gone succeeds.
     async fn delete_allocation(
         &self,
         _context: &ManagedResourceRuntimeContext,
         _generated_name: &str,
+        _other_names: &[String],
     ) -> Result<()> {
         let resource = self.resource_name().to_string();
 
@@ -206,7 +216,8 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
 
 pub struct RuntimeCatalog {
     adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>>,
-    // Initializers can run together, but the server must drain them before cancelling jobs.
+    // Initializers can run together, but the server must drain them, and the deletion of
+    // uninstalled tracks, before cancelling jobs.
     pub(crate) initializers: RwLock<()>,
     manifest_url: Option<String>,
     pub(crate) target_platform: resources::TargetPlatform,
@@ -363,7 +374,7 @@ pub(crate) async fn reconcile_persisted_resource_track(
                 )));
             }
             if catalog.has_adapter(resource_name) {
-                stop_resource_runtime(paths, database, track_record).await?;
+                stop_resource_runtime(paths, database, track_record, UNDEMANDED_RUNTIME).await?;
             }
         }
 
@@ -683,18 +694,83 @@ pub(crate) fn verify_system_resource_installations(
     Ok(())
 }
 
-/// Deletes the allocation objects that removed worktree Projects left in `pending_cleanups`. Runs
-/// after the Gateway has reloaded without their routes. An installed track that isn't running is
-/// started for this and stopped again if no Project uses it. A failure stays on its row, and the
-/// next system reconciliation tries again.
+/// Whether a worktree takes the object back once PV links it, however long its prepare hook runs.
+/// Only `pv cleanup:run` still deletes the object then.
+fn worktree_may_return(
+    cleanup: &PendingCleanupRecord,
+    returning: &BTreeSet<(Option<String>, String)>,
+) -> bool {
+    !cleanup.requested
+        && cleanup
+            .worktree
+            .as_ref()
+            .is_some_and(|(worktree_id, source_slug)| {
+                [Some(worktree_id.clone()), None]
+                    .into_iter()
+                    .any(|id| returning.contains(&(id, source_slug.clone())))
+            })
+}
+
+/// The cleanups the running daemon still has to try. One that failed waits for the next system
+/// reconciliation, so an object PV can't delete doesn't make it reconcile again and again.
+pub(crate) fn untried_due_cleanups(database: &Database) -> Result<Vec<PendingCleanupRecord>> {
+    let delay = database.cleanup_delay()?;
+    let now = clock::system_time().into();
+    let mut cleanups = database.pending_cleanups()?;
+    cleanups.retain(|cleanup| cleanup.last_error.is_none() && cleanup.is_due(delay, now));
+    if cleanups.iter().any(|cleanup| cleanup.worktree.is_some()) {
+        let returning = returning_worktrees(database)?;
+        cleanups.retain(|cleanup| !worktree_may_return(cleanup, &returning));
+    }
+    Ok(cleanups)
+}
+
+/// Deletes the allocation objects in `pending_cleanups` whose period has passed, at most
+/// [`CLEANUPS_PER_JOB`] of them. Runs after the Gateway has reloaded without their Projects' routes.
+/// An installed track that isn't running is started for this and stopped again if no Project uses
+/// it. A failure stays on its row, and the next system reconciliation tries again.
 pub(crate) async fn clean_up_removed_allocations(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
 ) -> Result<()> {
     let mut database = Database::open(paths)?;
     database.forget_reclaimed_cleanups()?;
-    let mut cleanups_by_track = BTreeMap::<ResourceTrack, Vec<PendingCleanupRecord>>::new();
+    let delay = database.cleanup_delay()?;
+    let now = clock::system_time().into();
+    let tracks = database.managed_resource_tracks()?;
+    let returning = returning_worktrees(&database)?;
+    let mut due = Vec::new();
     for cleanup in database.pending_cleanups()? {
+        let (resource, track) = (&cleanup.resource_name, &cleanup.track);
+        // Uninstalling a track with --prune deletes its data directory, and every object with it.
+        // A directory PV can't inspect may still hold them.
+        let data_dir = paths.resource_data_dir(resource, track);
+        if matches!(state::fs::path_entry_exists(&data_dir), Ok(false)) {
+            database.complete_cleanup(&cleanup)?;
+            continue;
+        }
+        if !cleanup.is_due(delay, now) || worktree_may_return(&cleanup, &returning) {
+            continue;
+        }
+        if ManagedResourceTrackRecord::find(&tracks, resource, track)
+            .is_some_and(ManagedResourceTrackRecord::has_desired_artifact)
+        {
+            due.push(cleanup);
+            continue;
+        }
+        let error = DaemonError::CleanupTrackNotInstalled {
+            resource: resource.clone(),
+            track: track.clone(),
+        };
+        database.record_cleanup_failure(&cleanup, &error.to_string())?;
+    }
+    if due.is_empty() {
+        return Ok(());
+    }
+
+    due.truncate(CLEANUPS_PER_JOB);
+    let mut cleanups_by_track = BTreeMap::<ResourceTrack, Vec<PendingCleanupRecord>>::new();
+    for cleanup in due {
         cleanups_by_track
             .entry(ResourceTrack::new(
                 cleanup.resource_name.clone(),
@@ -703,10 +779,6 @@ pub(crate) async fn clean_up_removed_allocations(
             .or_default()
             .push(cleanup);
     }
-    if cleanups_by_track.is_empty() {
-        return Ok(());
-    }
-
     for (resource, cleanups) in cleanups_by_track {
         if let Err(error) =
             clean_up_track(paths, &mut database, catalog, &resource, &cleanups).await
@@ -727,24 +799,6 @@ async fn clean_up_track(
     resource: &ResourceTrack,
     cleanups: &[PendingCleanupRecord],
 ) -> Result<()> {
-    // Uninstalling a track with --prune deletes its data directory, and every object with it.
-    if !state::fs::path_entry_exists(
-        &paths.resource_data_dir(&resource.resource_name, &resource.track),
-    )? {
-        for cleanup in cleanups {
-            database.complete_cleanup(cleanup)?;
-        }
-        return Ok(());
-    }
-    let records = database.managed_resource_tracks()?;
-    if !ManagedResourceTrackRecord::find(&records, &resource.resource_name, &resource.track)
-        .is_some_and(ManagedResourceTrackRecord::has_desired_artifact)
-    {
-        return Err(DaemonError::CleanupTrackNotInstalled {
-            resource: resource.resource_name.clone(),
-            track: resource.track.clone(),
-        });
-    }
     let Some(adapter) = catalog.adapter(&resource.resource_name) else {
         return Err(resources::ResourcesError::UnsupportedResourceAllocation {
             resource: resource.resource_name.clone(),
@@ -757,11 +811,25 @@ async fn clean_up_track(
         .expect("only resources without a runtime adapter skip preparation");
 
     for cleanup in cleanups {
+        // Starting the track and earlier deletions take time, so check again.
+        if !database.begin_cleanup(cleanup, clock::system_time().into())? {
+            continue;
+        }
+        // Read for each cleanup: the previous one may have just given up its name.
+        let other_names = database.other_recorded_names(cleanup)?;
         match adapter
-            .delete_allocation(&context, &cleanup.generated_name)
+            .delete_allocation(&context, &cleanup.generated_name, &other_names)
             .await
         {
-            Ok(()) => database.complete_cleanup(cleanup)?,
+            Ok(()) => {
+                crate::structured_log::allocation_deleted(
+                    paths,
+                    &cleanup.resource_name,
+                    &cleanup.track,
+                    &cleanup.generated_name,
+                );
+                database.complete_cleanup(cleanup)?;
+            }
             Err(error) => database.record_cleanup_failure(cleanup, &error.to_string())?,
         }
     }
@@ -1405,23 +1473,14 @@ async fn stop_undemanded_catalog_runtimes(
         if !catalog.has_adapter(&track.resource_name) {
             continue;
         }
-        let prune_postgres_config = track.resource_name == "postgres"
-            && track.desired_state == ManagedResourceDesiredState::Removed
-            && track.removal_prune;
-        if !prune_postgres_config && (track.usage_count > 0 || demanded.contains(&track.key())) {
+        if track.usage_count > 0 || demanded.contains(&track.key()) {
             continue;
         }
 
         if track.resource_name == "postgres" && track.has_desired_artifact() {
             resources::ensure_postgres_user_config(paths, &track.track)?;
         }
-        stop_resource_runtime(paths, database, &track).await?;
-        if prune_postgres_config {
-            state::fs::remove_file_if_exists(&resources::postgres_user_config(
-                paths,
-                &track.track,
-            ))?;
-        }
+        stop_resource_runtime(paths, database, &track, UNDEMANDED_RUNTIME).await?;
     }
 
     Ok(())
@@ -1431,6 +1490,7 @@ async fn stop_resource_runtime(
     paths: &PvPaths,
     database: &mut Database,
     track: &ManagedResourceTrackRecord,
+    reason: &str,
 ) -> Result<()> {
     supervisor::stop_subject(
         paths,
@@ -1440,7 +1500,7 @@ async fn stop_resource_runtime(
     database.record_runtime_observed_snapshot(
         RuntimeSubject::resource(track.resource_name.clone(), track.track.clone()),
         RuntimeObservedStatus::Stopped,
-        Some("Managed Resource runtime stopped; no Projects require this track"),
+        Some(reason),
     )?;
     cleanup_resource_runtime(paths, database, &track.resource_name, &track.track)
 }

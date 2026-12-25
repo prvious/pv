@@ -68,9 +68,23 @@ pub enum CliError {
     },
 
     #[error(
+        "Refusing to prune {label} track {track} without an interactive confirmation, because linked Projects still use it: {projects}.\nRun the command in a terminal to confirm, or leave out `--prune` to keep the data."
+    )]
+    ResourcePruneInUseRequiresTerminal {
+        label: String,
+        track: String,
+        projects: String,
+    },
+
+    #[error(
         "Refusing to prune Composer data without an interactive confirmation.\nRerun with `pv composer:uninstall --prune --force` to prune non-interactively."
     )]
     ComposerPruneRequiresTerminal,
+
+    #[error(
+        "Refusing to delete data without an interactive confirmation.\nRerun with `pv cleanup:run --force` to delete it non-interactively."
+    )]
+    CleanupRequiresTerminal,
 
     #[error("could not detect the current shell; pass --shell zsh, --shell bash, or --shell fish")]
     MissingShell,

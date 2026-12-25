@@ -28,8 +28,9 @@ use rustix::process::test_kill_process_group;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use state::{
-    Database, JobDiagnosticSubject, PortAssignment, PortOwner, ProjectMode, ProjectRecord, PvPaths,
-    ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, fs, installed_release,
+    Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
+    PortAssignment, PortOwner, ProjectMode, ProjectRecord, PvPaths, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject, StateError, fs, installed_release,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -662,10 +663,9 @@ pub(crate) fn require_php_restart_eligible(
         })?;
 
     let mut running = Vec::new();
-    for runtime_key in runtime_worker_tracks(paths)? {
-        if runtime_key.split('+').next() == Some(track)
-            && let Some(worker) =
-                supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(&runtime_key))?
+    for runtime_key in php_track_worker_keys(paths, track)? {
+        if let Some(worker) =
+            supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(&runtime_key))?
         {
             if worker.has_unapplied_config_change() {
                 return Err(DaemonError::PhpWorkerConfigNotApplied {
@@ -1323,6 +1323,7 @@ fn plan_gateway_projects(
         }
         let root = resolve_project_root(&project.path, &config)?;
         append_runtime_project(
+            paths,
             &mut database,
             &mut workers,
             runtime.selection.track,
@@ -1407,6 +1408,10 @@ fn complete_targeted_runtime_plan(
         let Some((track, runtime_key)) = persisted_project_runtime(&project)? else {
             return Ok(false);
         };
+        if !fs::path_entry_exists(&gateway_path)? && php_track_is_retired(paths, &database, &track)?
+        {
+            continue;
+        }
         // Peers must already have a worker port. This pass only reuses assignments.
         let ports = match &assigned_ports {
             Some(ports) => ports,
@@ -1438,6 +1443,7 @@ fn complete_targeted_runtime_plan(
             return Ok(false);
         }
         append_runtime_project(
+            paths,
             &mut database,
             &mut targeted.workers,
             track,
@@ -1743,6 +1749,7 @@ fn append_persisted_runtime_project(
         (track, runtime_key)
     };
     append_runtime_project(
+        paths,
         database,
         projects_by_runtime_key,
         track,
@@ -1832,7 +1839,20 @@ fn generated_gateway_upstream(gateway_fragment: &str) -> Option<GatewayUpstream>
     })
 }
 
+/// Whether an uninstalled PHP track serves no Project any more, even before its files are deleted.
+/// Without `--force` it still serves the Projects that couldn't leave its workers yet.
+fn php_track_is_retired(paths: &PvPaths, database: &Database, track: &str) -> Result<bool> {
+    let records = database.managed_resource_tracks()?;
+    let Some(record) = ManagedResourceTrackRecord::find(&records, "frankenphp", track)
+        .filter(|record| record.desired_state == ManagedResourceDesiredState::Removed)
+    else {
+        return Ok(false);
+    };
+    Ok(record.removal_force || php_track_worker_keys(paths, track)?.is_empty())
+}
+
 fn append_runtime_project(
+    paths: &PvPaths,
     database: &mut Database,
     projects_by_runtime_key: &mut BTreeMap<String, PhpWorkerRuntimePlan>,
     track: String,
@@ -1844,6 +1864,10 @@ fn append_runtime_project(
             entry.get_mut().projects.push(runtime_project);
         }
         btree_map::Entry::Vacant(entry) => {
+            // Its Projects report the removed track. The others still need the rest of the plan.
+            if php_track_is_retired(paths, database, &track)? {
+                return Ok(());
+            }
             let port_assignment =
                 database.assign_php_worker_port(&runtime_key, loopback_tcp_port_available)?;
 
@@ -2745,6 +2769,32 @@ async fn stop_stale_worker(paths: &PvPaths, runtime_key: &str, reason: &str) -> 
     Ok(())
 }
 
+/// Stops every worker of a PHP track, whichever extensions it loads.
+pub(crate) async fn stop_php_track_workers(paths: &PvPaths, track: &str) -> Result<()> {
+    for runtime_key in php_track_worker_keys(paths, track)? {
+        stop_stale_worker(
+            paths,
+            &runtime_key,
+            "PHP worker stopped; its PHP track was uninstalled",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn php_track_worker_keys(paths: &PvPaths, track: &str) -> Result<Vec<String>> {
+    let mut keys = Vec::from_iter(runtime_worker_tracks(paths)?);
+    keys.retain(|runtime_key| worker_php_track(runtime_key) == track);
+    Ok(keys)
+}
+
+/// The PHP track of a worker, whose runtime key can also name extensions.
+pub(crate) fn worker_php_track(runtime_key: &str) -> &str {
+    runtime_key
+        .split_once('+')
+        .map_or(runtime_key, |(track, _)| track)
+}
+
 fn project_config_file_name(project_id: &str) -> String {
     format!("{project_id}.Caddyfile")
 }
@@ -2833,7 +2883,10 @@ fn installed_gateway_spec(paths: &PvPaths) -> Result<Option<ProcessSpec>> {
 
 fn installed_worker_release(database: &Database, track: &str) -> Result<Option<Utf8PathBuf>> {
     let tracks = database.managed_resource_tracks()?;
-    let Some(release) = installed_release(&tracks, "frankenphp", track) else {
+    // An uninstalled track keeps its release until its last worker may stop.
+    let Some(release) = ManagedResourceTrackRecord::find(&tracks, "frankenphp", track)
+        .and_then(|record| record.current_artifact_path.as_deref())
+    else {
         return Ok(None);
     };
     frankenphp_adapter()?.validate_installation(release)?;

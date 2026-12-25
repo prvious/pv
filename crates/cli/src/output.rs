@@ -542,6 +542,16 @@ impl<'writer> Output<'writer> {
         }
     }
 
+    /// A line under a section row, indented once more in plain text.
+    pub(crate) fn section_detail(&mut self, line: impl Into<Line>) -> io::Result<()> {
+        let line = line.into();
+        if self.surface.decorated {
+            self.detail(line)
+        } else {
+            self.line(&format!("    {}", line.plain()))
+        }
+    }
+
     /// Opens a multi-step flow: the badge, then `┌  title  ·  subtitle`.
     /// A plain surface gets only the title.
     pub(crate) fn flow_start(

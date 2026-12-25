@@ -1,8 +1,11 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(uninstall, records,)"
+expression: "(environment.prompts.transcript(), uninstall, records)"
 ---
 (
+    [
+        "Linked Projects still use PHP/FrankenPHP track 8.4: acme.test. Prune its data? -> Confirmed(true)",
+    ],
     RunOutput {
         exit_code: ExitCode(
             unix_exit_status(

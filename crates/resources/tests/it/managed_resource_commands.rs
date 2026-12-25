@@ -17,7 +17,7 @@ use resources::{
     ManifestPolicy::{AllowCached, LatestOnly},
     NoDownloadProgress, PHP_TRACK_DEFAULT_INI, PhpTrackDefaults, ResourceAdapter, ResourceName,
     ResourcesError, TargetPlatform, TrackName, TrackSelector, caddy_adapter, composer_adapter,
-    frankenphp_adapter, php_adapter, php_track_defaults,
+    frankenphp_adapter, php_adapter, php_track_defaults, remove_all_releases,
 };
 use serde_json::json;
 use state::testing::{execute, execute_batch, test_home};
@@ -26,6 +26,19 @@ use state::{Database, ManagedResourceDesiredState, PvPaths, ReleaseChannel, fs};
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
 const TARGET: TargetPlatform = TargetPlatform::DarwinArm64;
+
+#[test]
+fn releases_are_never_deleted_through_a_symlink() -> Result<()> {
+    let (tempdir, paths) = test_home()?;
+    let release = tempdir.path().join("other/app/web/releases/1");
+    fs::ensure_user_dir(&release)?;
+    fs::ensure_user_dir(paths.root())?;
+    fs::symlink_file(&tempdir.path().join("other"), paths.resources())?;
+
+    remove_all_releases(paths.resources())?;
+    assert!(fs::path_is_directory(&release)?);
+    Ok(())
+}
 
 #[test]
 fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -> Result<()> {
@@ -1356,13 +1369,12 @@ fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> 
     let track = TrackName::new("7.2")?;
 
     commands.install(&adapter, TrackSelector::Latest, &client)?;
+    // Projects started using the track before the daemon got to an accepted uninstall.
+    let unforced = ManagedResourceUninstallOptions::default();
+    commands.uninstall(&resource_name, &track, unforced)?;
     set_usage_count(&paths, "redis", "7.2", 2)?;
 
-    let rejected = commands.uninstall(
-        &resource_name,
-        &track,
-        ManagedResourceUninstallOptions::default(),
-    );
+    let rejected = commands.uninstall(&resource_name, &track, unforced);
     commands.uninstall(
         &resource_name,
         &track,

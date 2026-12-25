@@ -136,12 +136,31 @@ pv list
 pv list --json
 ```
 
-Unlinking removes the Project from PV desired state without deleting the Project directory or data:
+Unlink a Project. PV never deletes the Project directory, and it takes its own
+values out of the env file:
 
 ```shell
 pv unlink
 pv unlink acme.test
 ```
+
+PV deletes the Project's databases, Redis keys, and buckets 30 minutes later.
+Until then, `pv link` in the same folder brings them back, and says so. That also
+works after you moved the folder, but not after you renamed it. `pv unlink` and
+`pv status` show what is waiting. To keep it longer, run `pv cleanup:delay never`; to
+delete it now, run `pv cleanup:run`.
+
+If you delete a Project's folder without unlinking it, PV unlinks the Project
+after 2 hours, and its data waits another 30 minutes. `pv status` shows when. PV
+leaves the Project alone while its drive is unplugged, if the parent folder is
+gone too, or if the folder was inside a Git checkout, where another branch may
+still have it.
+
+If you moved or renamed a folder above the Project, run `pv link` in the new place
+within that time. PV recognizes the Project by its folder name and keeps its data.
+If you rename the Project's own folder, PV can't recognize it. Rename it back within
+the 2 hours and nothing changes. During the 30 minutes after that, rename it back and
+run `pv link` there, or PV deletes its data.
 
 ## HTTPS certificate trust
 
@@ -288,7 +307,7 @@ Aliases are available for common resource names:
 - `mail:*` aliases `mailpit:*`.
 - `s3:*` aliases `rustfs:*`.
 
-Resource uninstall preserves data by default. Use `--prune` to delete resource data and `--force` to bypass active-use guards or non-interactive prune confirmation:
+Resource uninstall preserves data by default. Use `--prune` to delete resource data and `--force` to bypass active-use guards and the prune confirmation. If linked Projects still use the track, `--prune` always asks first and names them:
 
 ```shell
 pv mysql:uninstall 8.4 --prune --force
@@ -400,8 +419,21 @@ git -C '/path/to/source' worktree prune --dry-run --verbose
 Git can list a surviving checkout if its registration's `gitdir` is missing or
 incomplete. Prune only after confirming that every listed checkout was
 deliberately deleted. Once PV confirms a discovered Project's registration is
-gone, cleanup deletes its PV-owned databases, Redis keys, and RustFS buckets
-and their contents.
+gone, it keeps that Project's data for 5 minutes. Then it deletes the PV-owned
+databases and their numbered parallel-test copies, Redis keys, and RustFS
+buckets and their contents. `pv status` shows what is waiting and when it goes.
+
+If you delete a worktree's folder without telling Git, PV treats the worktree as
+removed after 15 minutes, but not while its drive is unplugged. `pv status` shows
+when. To keep it anyway, run `git worktree lock '/path/to/checkout'`. If the
+folder comes back later, PV links it again and gives back the data it hasn't
+deleted yet.
+
+```shell
+pv cleanup:delay        # show the period
+pv cleanup:delay 7d     # set it: 30m, 12h, 7d, 0 to delete at once, or never
+pv cleanup:run          # delete everything that is waiting now
+```
 
 Targeted commands are also available for specific system integrations:
 
@@ -437,7 +469,7 @@ Safe uninstall preserves user data:
 pv uninstall
 ```
 
-By default, PV removes the daemon registration, DNS resolver config, local CA trust, registered root helper, PV app binaries, shims, runtime metadata, sockets, generated config, and download cache. macOS may request administrator authentication to remove the helper. PV preserves logs, `pv.db`, certificates, Composer home/cache, Managed Resource data, and Project `.env` blocks.
+By default, PV removes the daemon registration, DNS resolver config, local CA trust, registered root helper, PV app binaries, installed Managed Resource binaries, shims, runtime metadata, sockets, generated config, and download cache. macOS may request administrator authentication to remove the helper. PV preserves logs, `pv.db`, certificates, Composer home/cache, Managed Resource data and settings, and Project `.env` blocks. If you install PV again, `pv setup` downloads the same services and they use the data that was kept.
 
 Remove all PV-owned state:
 

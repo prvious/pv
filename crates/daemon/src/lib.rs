@@ -23,6 +23,7 @@ mod sweep;
 #[cfg(test)]
 #[path = "../tests/it/host.rs"]
 mod test_host;
+mod unlink;
 mod watcher;
 mod worktrees;
 #[cfg(test)]
@@ -73,7 +74,7 @@ pub use structured_log::ReconciliationPhaseLog;
 pub use supervisor::{
     ManagedProcess, OwnedRuntime, ProcessSpec, READINESS_PROBE_TIMEOUT, ReadinessCheck, StopSignal,
 };
-pub use worktrees::hook_approval_folder;
+pub use unlink::unlink_project;
 
 fn random_hex() -> std::result::Result<String, getrandom::Error> {
     let mut bytes = [0; 16];

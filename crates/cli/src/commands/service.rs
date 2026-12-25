@@ -173,8 +173,35 @@ impl Service {
             }
             Self::Composer | Self::Backing(..) => self.display_name(),
         };
-        if prune && !force {
+        // `--force` stands in for the usual confirmation, but not when linked Projects lose their data.
+        let dependents = if prune && force {
+            let database = Database::open(&paths)?;
+            match self {
+                Self::Php => php::projects_on_track(&paths, &database, track.as_str())?,
+                Self::Composer | Self::Backing(..) => database
+                    .projects_demanding_managed_resource_track(self.name(), track.as_str())?,
+            }
+        } else {
+            Vec::new()
+        };
+        if prune && (!force || !dependents.is_empty()) {
+            let projects = dependents
+                .iter()
+                .map(super::project_display_name)
+                .collect::<Vec<_>>()
+                .join(", ");
             let (refusal, message) = match self {
+                _ if !dependents.is_empty() => {
+                    let message = format!(
+                        "Linked Projects still use {label} track {track}: {projects}. Prune its data?"
+                    );
+                    let refusal = CliError::ResourcePruneInUseRequiresTerminal {
+                        label: label.to_owned(),
+                        track: track.to_string(),
+                        projects,
+                    };
+                    (refusal, message)
+                }
                 Self::Composer => (
                     CliError::ComposerPruneRequiresTerminal,
                     "Prune PV-owned Composer home and cache?".to_owned(),
@@ -189,7 +216,7 @@ impl Service {
                 ),
             };
             if !prompt::confirm_or(context, refusal, &message, false)? {
-                super::write_prune_cancelled(&mut context.out)?;
+                super::write_cancelled(&mut context.out, "Prune")?;
                 return Ok(());
             }
         }

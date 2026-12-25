@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 
+use platform::clock;
 use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState as Registration,
     ResolverConfig, ResolverFileState, TrustDomainState,
 };
 use serde::{Serialize, Serializer};
 use state::{
-    Database, JobRecord, PendingCleanupRecord, ProjectEnvObservedStatus, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
+    CleanupReason, Database, JobRecord, ProjectEnvObservedStatus, PvPaths, RuntimeObservedStatus,
+    RuntimeSubject, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, format_timestamp,
 };
 
+use super::cleanup::{WAITING_TITLE, objects};
 use super::daemon::{SocketHealth, inspect_daemon};
 use super::pv_paths;
 use crate::args::StatusArgs;
@@ -48,7 +50,7 @@ struct StatusSnapshot {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     worktree_discovery: Vec<WorktreeDiscoveryDiagnostic>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    worktree_cleanups: Vec<PendingCleanupRecord>,
+    pending_cleanups: Vec<CleanupStatus>,
     recent_errors: Vec<RecentError>,
     log_directory: String,
 }
@@ -64,7 +66,10 @@ impl StatusSnapshot {
             database.map_or(Ok(Default::default()), runtime_statuses)?;
         let projects = database.map_or(Ok(Vec::new()), project_statuses)?;
         let worktree_discovery = WorktreeDiscoveryDiagnostic::read(database)?;
-        let worktree_cleanups = database.map_or(Ok(Vec::new()), Database::pending_cleanups)?;
+        // A database the daemon has yet to migrate has no cleanup schedule.
+        let pending_cleanups = Database::open_current_read_only(&paths)?
+            .as_ref()
+            .map_or(Ok(Vec::new()), cleanup_statuses)?;
         let recent_errors = database
             .map_or(Ok(Vec::new()), Database::unresolved_job_failures)?
             .into_iter()
@@ -92,7 +97,7 @@ impl StatusSnapshot {
             runtimes,
             projects,
             worktree_discovery,
-            worktree_cleanups,
+            pending_cleanups,
             recent_errors,
             log_directory: paths.logs().to_string(),
         })
@@ -174,23 +179,7 @@ impl StatusSnapshot {
         }
 
         self.write_worktree_discovery(output)?;
-        if !self.worktree_cleanups.is_empty() {
-            output.section("Worktree cleanup")?;
-            for cleanup in &self.worktree_cleanups {
-                let mark = if cleanup.last_error.is_some() {
-                    Mark::Warning
-                } else {
-                    Mark::Idle
-                };
-                let separator = if decorated { "  " } else { " " };
-                let row = Line::from(format!(
-                    "{} {}{separator}",
-                    cleanup.resource_name, cleanup.track
-                ))
-                .value(cleanup.generated_name.as_str());
-                write_observation(output, mark, row, cleanup.last_error.as_deref(), "pending")?;
-            }
-        }
+        self.write_pending_cleanups(output)?;
 
         output.section("Recent errors")?;
         if self.recent_errors.is_empty() {
@@ -273,11 +262,7 @@ impl StatusSnapshot {
                 )),
             )?;
             if let Some(detail) = report.detail() {
-                if decorated {
-                    output.detail(detail)?;
-                } else {
-                    output.line(&format!("    {detail}"))?;
-                }
+                output.section_detail(detail)?;
             }
         }
         if !decorated {
@@ -319,6 +304,36 @@ impl StatusSnapshot {
                 ))?;
                 if let Some(message) = &resource.message {
                     output.line(&format!("    {message}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One row per Project and deletion time, so many unlinked Projects stay readable.
+    fn write_pending_cleanups(&self, output: &mut Output<'_>) -> ExecuteResult<()> {
+        if self.pending_cleanups.is_empty() {
+            return Ok(());
+        }
+        let mut rows = BTreeMap::<_, Vec<_>>::new();
+        for cleanup in &self.pending_cleanups {
+            rows.entry((&cleanup.project, cleanup.deletion()))
+                .or_default()
+                .push(cleanup);
+        }
+        output.section(WAITING_TITLE)?;
+        for ((project, deletion), cleanups) in rows {
+            let failed = cleanups.iter().any(|cleanup| cleanup.error.is_some());
+            let mark = if failed { Mark::Warning } else { Mark::Idle };
+            let count = objects(cleanups.len());
+            output.section_row(mark, format!("{project}: {count}, {deletion}"))?;
+            for cleanup in cleanups {
+                if let Some(error) = &cleanup.error {
+                    output.section_detail(
+                        Line::from(format!("{} {} ", cleanup.resource, cleanup.track))
+                            .value(cleanup.name.as_str())
+                            .text(format!(": {error}")),
+                    )?;
                 }
             }
         }
@@ -555,6 +570,32 @@ impl ProjectStatus {
 }
 
 #[derive(Serialize)]
+struct CleanupStatus {
+    project: String,
+    resource: String,
+    track: String,
+    name: String,
+    reason: CleanupReason,
+    queued_at: String,
+    /// When PV deletes it, or `None` while it waits for `pv cleanup:run`.
+    delete_at: Option<String>,
+    #[serde(skip)]
+    due: bool,
+    /// Why the last attempt failed.
+    error: Option<String>,
+}
+
+impl CleanupStatus {
+    fn deletion(&self) -> String {
+        match &self.delete_at {
+            None => "kept until you run `pv cleanup:run`".to_owned(),
+            Some(_) if self.due => "due now".to_owned(),
+            Some(at) => format!("will be deleted at {at}"),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct RecentError(#[serde(with = "JobStatusSummary")] JobRecord);
 
 // Keep status JSON limited to the diagnostic fields, even if jobs gain new fields.
@@ -613,7 +654,29 @@ fn runtime_statuses(
     Ok((resources, runtimes))
 }
 
-fn project_statuses(database: &Database) -> ExecuteResult<Vec<ProjectStatus>> {
+fn cleanup_statuses(database: &Database) -> state::Result<Vec<CleanupStatus>> {
+    let delay = database.cleanup_delay()?;
+    let now = clock::system_time().into();
+    database
+        .pending_cleanups()?
+        .into_iter()
+        .map(|cleanup| {
+            Ok(CleanupStatus {
+                queued_at: format_timestamp(cleanup.queued_at)?,
+                delete_at: cleanup.due_at(delay).map(format_timestamp).transpose()?,
+                due: cleanup.is_due(delay, now),
+                project: cleanup.project_slug,
+                resource: cleanup.resource_name,
+                track: cleanup.track,
+                name: cleanup.generated_name,
+                reason: cleanup.reason,
+                error: cleanup.last_error,
+            })
+        })
+        .collect()
+}
+
+fn project_statuses(database: &Database) -> state::Result<Vec<ProjectStatus>> {
     let mut statuses = Vec::new();
     for project in database.project_env_issues()? {
         let observed = project.observed;
@@ -646,6 +709,22 @@ fn project_statuses(database: &Database) -> ExecuteResult<Vec<ProjectStatus>> {
                 Some("Project env has not been observed yet".to_owned()),
                 None,
             ),
+        };
+        let message = match project.removal_at {
+            // The daemon may not have noticed yet that the folder is back.
+            Some(removal_at) if !state::fs::path_entry_exists(&project.path).unwrap_or(true) => {
+                let removal_at = format_timestamp(removal_at)?;
+                Some(if project.is_worktree {
+                    format!(
+                        "folder is missing; PV treats the worktree as removed after {removal_at} unless the folder comes back. To keep it, run `git worktree lock <worktree>` in its repository"
+                    )
+                } else {
+                    format!(
+                        "folder is missing; PV unlinks the Project after {removal_at} unless the folder comes back"
+                    )
+                })
+            }
+            _ => message,
         };
         statuses.push(ProjectStatus {
             mode: project.mode.as_str(),
@@ -692,6 +771,20 @@ mod tests {
     use super::*;
     use crate::output::Surface;
 
+    fn pending_cleanup(project: &str, resource: &str, name: &str) -> CleanupStatus {
+        CleanupStatus {
+            project: project.to_string(),
+            resource: resource.to_string(),
+            track: "1".to_string(),
+            name: name.to_string(),
+            reason: CleanupReason::WorktreeRemoved,
+            queued_at: "2026-09-26T12:00:00Z".to_string(),
+            delete_at: Some("2026-09-27T00:00:00Z".to_string()),
+            due: false,
+            error: None,
+        }
+    }
+
     #[test]
     fn running_status_shows_gateway_ports_and_project_attention() -> anyhow::Result<()> {
         let mut settings = insta::Settings::clone_current();
@@ -732,22 +825,23 @@ mod tests {
                 mark: Mark::Warning,
             }],
             worktree_discovery: Vec::new(),
-            worktree_cleanups: vec![
-                PendingCleanupRecord {
-                    resource_name: "mysql".to_string(),
+            pending_cleanups: vec![
+                CleanupStatus {
                     track: "8.0".to_string(),
-                    generated_name: "acme_feat_app".to_string(),
-                    last_error: Some(
+                    delete_at: Some("2026-09-26T12:00:00Z".to_string()),
+                    due: true,
+                    error: Some(
                         "`mysql` track `8.0` isn't installed, so PV can't delete this object; \
-                         reinstall the track, or uninstall it with --prune to delete its data"
+                         run `pv mysql:install 8.0` and PV deletes it"
                             .to_string(),
                     ),
+                    ..pending_cleanup("acme-feat", "mysql", "acme_feat_app")
                 },
-                PendingCleanupRecord {
-                    resource_name: "redis".to_string(),
-                    track: "8.8".to_string(),
-                    generated_name: "acme-feat.cache.".to_string(),
-                    last_error: None,
+                pending_cleanup("acme-feat", "redis", "acme-feat.cache."),
+                pending_cleanup("acme-feat", "rustfs", "acme-feat-uploads"),
+                CleanupStatus {
+                    delete_at: None,
+                    ..pending_cleanup("shop", "redis", "shop.cache.")
                 },
             ],
             recent_errors: Vec::new(),

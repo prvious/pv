@@ -93,6 +93,17 @@ fn copy_prefix(log: &std::fs::File, archive: &mut std::fs::File, size: u64) -> R
     Ok(())
 }
 
+/// Deletes the logs in `directory` whose name without `.log` is `selected`, with their archives.
+/// Archives can outlive their log. The caller must first stop the monitors.
+pub(crate) fn remove_logs(directory: &Utf8Path, selected: impl Fn(&str) -> bool) -> Result<()> {
+    for path in fs::read_dir_paths(directory)? {
+        if log_stem(&path).is_some_and(&selected) {
+            fs::remove_file_if_exists(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn archive_path(parent: &Utf8Path, stem: &str, stamp: OffsetDateTime) -> Result<Utf8PathBuf> {
     let stamp = stamp.format(STAMP_FORMAT)?;
     Ok(parent.join(format!("{stem}-{stamp}.log")))

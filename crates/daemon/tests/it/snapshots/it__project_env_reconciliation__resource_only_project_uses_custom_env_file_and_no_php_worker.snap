@@ -1,6 +1,6 @@
 ---
 source: crates/daemon/tests/it/project_env_reconciliation.rs
-expression: snapshot
+expression: "(lines, reconciled, database.project_env_observed_state(&project.id)?,)"
 ---
 (
     [
@@ -76,6 +76,7 @@ expression: snapshot
             ignored_extensions: [],
         },
         worktree: None,
+        removal_at: None,
         created_at: "<timestamp>",
         updated_at: "<timestamp>",
     },
