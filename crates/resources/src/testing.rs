@@ -250,9 +250,9 @@ impl<F: Fn(Request<'_>)> ResourceHttpClient for ObservedClient<F> {
         (self.before)(Request::Text);
         self.client.get_text(url)
     }
-    fn download(&self, url: &str, writer: &mut dyn Write) -> Result<()> {
+    fn download(&self, url: &str, offset: u64, writer: &mut dyn Write) -> Result<()> {
         (self.before)(Request::Download(url));
-        self.client.download(url, writer)
+        self.client.download(url, offset, writer)
     }
 }
 
@@ -273,7 +273,7 @@ impl ResourceHttpClient for ScriptedClient {
             })
     }
 
-    fn download(&self, url: &str, writer: &mut dyn Write) -> Result<()> {
+    fn download(&self, url: &str, offset: u64, writer: &mut dyn Write) -> Result<()> {
         let bytes = {
             let mut responses = self.responses();
             responses.byte_requests += 1;
@@ -303,7 +303,7 @@ impl ResourceHttpClient for ScriptedClient {
             }
         };
         writer
-            .write_all(&bytes)
+            .write_all(&bytes[offset as usize..])
             .map_err(|source| ResourcesError::DownloadWriteFailed {
                 url: url.to_owned(),
                 reason: source.to_string(),

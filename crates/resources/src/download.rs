@@ -13,9 +13,12 @@ use crate::fs::write_atomically_with;
 use crate::http::ResourceHttpClient;
 use crate::{ManifestArtifact, ResourcesError, Result};
 
-const DOWNLOAD_ATTEMPTS: usize = 2;
+/// An attempt that receives nothing new uses up the one retry, so a dead host fails after two.
+const MAX_EMPTY_DOWNLOAD_ATTEMPTS: usize = 2;
+/// Attempts that do receive data are free up to this total.
+const MAX_DOWNLOAD_ATTEMPTS: usize = 5;
 const DOWNLOAD_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long a download waits after a transient failure before its second attempt.
+/// How long a download waits after a transient failure before its next attempt.
 pub const DOWNLOAD_RETRY_BACKOFF: Limit =
     Limit::new("download retry backoff", Duration::from_millis(300));
 const MAX_PARALLEL_ARTIFACT_DOWNLOADS: usize = 4;
@@ -96,8 +99,9 @@ impl<'a> ResourceOperation<'a> {
 pub trait DownloadProgress {
     /// Receives synchronous download updates on the calling thread.
     ///
-    /// Cache hits emit no [`DownloadProgressEvent`] through this callback. Retried downloads emit a
-    /// new [`DownloadProgressEvent::Started`] event for each attempt.
+    /// Cache hits emit no [`DownloadProgressEvent`] through this callback. A download that resumes
+    /// keeps counting where it stopped. One that starts over emits a new
+    /// [`DownloadProgressEvent::Started`] event.
     fn report(&self, artifact: &ManifestArtifact, event: DownloadProgressEvent);
 
     /// Receives a synchronous event immediately before each overall manifest, download, or install
@@ -246,16 +250,24 @@ impl ArtifactDownloader {
         path: &Utf8Path,
         progress: &(impl DownloadProgress + ?Sized),
     ) -> Result<()> {
-        for _ in 1..DOWNLOAD_ATTEMPTS {
-            match write_download(artifact, client, path, progress) {
-                Err(error) if is_retriable_download_error(&error) => {
-                    clock::sleep_blocking(&DOWNLOAD_RETRY_BACKOFF)
-                }
-                result => return result,
-            }
+        let mut resumed = false;
+        let result = write_download(
+            artifact,
+            client,
+            path,
+            progress,
+            MAX_DOWNLOAD_ATTEMPTS,
+            &mut resumed,
+        );
+        match result {
+            // The server refused to continue the file, or the file changed between attempts. Only
+            // the whole file in one response shows whether the server's copy is good.
+            Err(
+                ResourcesError::HttpStatusFailed { .. }
+                | ResourcesError::ArtifactChecksumMismatch { .. },
+            ) if resumed => write_download(artifact, client, path, progress, 1, &mut resumed),
+            result => result,
         }
-
-        write_download(artifact, client, path, progress)
     }
 
     fn cache_path(&self, artifact: &ManifestArtifact) -> Result<Utf8PathBuf> {
@@ -387,17 +399,41 @@ fn artifact_file_name(url: &str) -> Result<&str> {
     Ok(file_name)
 }
 
+/// Downloads the file from its start. An attempt after a dropped connection asks for the rest, and
+/// `resumed` tells whether the last one did.
 fn write_download(
     artifact: &ManifestArtifact,
     client: &(impl ResourceHttpClient + ?Sized),
     path: &Utf8Path,
     progress: &(impl DownloadProgress + ?Sized),
+    max_attempts: usize,
+    resumed: &mut bool,
 ) -> Result<()> {
     progress.report(artifact, DownloadProgressEvent::Started);
     let downloaded_bytes = write_atomically_with(path, |writer| {
-        let stats = download_and_hash(client, artifact.url(), writer, |downloaded_bytes| {
+        let mut writer = HashingWriter::new(writer, |downloaded_bytes| {
             progress.report(artifact, DownloadProgressEvent::Advanced(downloaded_bytes));
-        })?;
+        });
+        let mut attempts = 0;
+        let mut empty_attempts = 0;
+        loop {
+            let offset = writer.size;
+            *resumed = offset > 0;
+            let result = client.download(artifact.url(), offset, &mut writer);
+            attempts += 1;
+            empty_attempts += usize::from(writer.size == offset);
+            match result {
+                Err(error)
+                    if is_retriable_download_error(&error)
+                        && attempts < max_attempts
+                        && empty_attempts < MAX_EMPTY_DOWNLOAD_ATTEMPTS =>
+                {
+                    clock::sleep_blocking(&DOWNLOAD_RETRY_BACKOFF);
+                }
+                result => break result?,
+            }
+        }
+        let stats = writer.finish();
         verify_checksum(artifact, &stats.sha256)?;
         Ok(stats.size)
     })?;
@@ -431,7 +467,7 @@ pub fn download_and_hash(
     report: impl Fn(u64),
 ) -> Result<DownloadStats> {
     let mut writer = HashingWriter::new(destination, report);
-    client.download(url, &mut writer)?;
+    client.download(url, 0, &mut writer)?;
     Ok(writer.finish())
 }
 

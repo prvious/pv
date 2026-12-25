@@ -1,0 +1,40 @@
+---
+source: crates/resources/tests/it/artifact_cache_download.rs
+expression: "rows.join(\"\\n\")"
+---
+one drop: verified after waiting 300ms
+  asked for everything, bytes=10-
+  reported [Started, Advanced(10), Advanced(22), Finished(22)]
+two drops: verified after waiting 600ms
+  asked for everything, bytes=10-, bytes=15-
+  reported [Started, Advanced(10), Advanced(15), Advanced(22), Finished(22)]
+two drops, the second before any data: verified after waiting 600ms
+  asked for everything, bytes=10-, bytes=10-
+  reported [Started, Advanced(10), Advanced(22), Finished(22)]
+no data at all: connection failed after waiting 300ms
+  asked for everything, everything
+  reported [Started]
+no data after a drop: connection failed after waiting 600ms
+  asked for everything, bytes=10-, bytes=10-
+  reported [Started, Advanced(10)]
+endless drops: connection failed after waiting 1.2s
+  asked for everything, bytes=1-, bytes=2-, bytes=3-, bytes=4-
+  reported [Started, Advanced(1), Advanced(2), Advanced(3), Advanced(4), Advanced(5)]
+range ignored: verified after waiting 300ms
+  asked for everything, bytes=10-
+  reported [Started, Advanced(10), Advanced(22), Finished(22)]
+wrong Content-Range: verified after waiting 300ms
+  asked for everything, bytes=10-, everything
+  reported [Started, Advanced(10), Started, Advanced(22), Finished(22)]
+range refused: verified after waiting 300ms
+  asked for everything, bytes=10-, everything
+  reported [Started, Advanced(10), Started, Advanced(22), Finished(22)]
+wrong rest: verified after waiting 300ms
+  asked for everything, bytes=10-, everything
+  reported [Started, Advanced(10), Advanced(22), Started, Advanced(22), Finished(22)]
+wrong rest, then a wrong whole file: checksum mismatch after waiting 300ms
+  asked for everything, bytes=10-, everything
+  reported [Started, Advanced(10), Advanced(22), Started, Advanced(8)]
+wrong rest, then a drop: connection failed after waiting 300ms
+  asked for everything, bytes=10-, everything
+  reported [Started, Advanced(10), Advanced(22), Started, Advanced(10)]

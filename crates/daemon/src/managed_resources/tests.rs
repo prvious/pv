@@ -195,7 +195,12 @@ impl resources::ResourceHttpClient for GatedArtifactClient {
         self.inner.get_text(url)
     }
 
-    fn download(&self, url: &str, writer: &mut dyn std::io::Write) -> resources::Result<()> {
+    fn download(
+        &self,
+        url: &str,
+        offset: u64,
+        writer: &mut dyn std::io::Write,
+    ) -> resources::Result<()> {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(active, Ordering::SeqCst);
         // The test holds the first batch. Closing its receiver frees later downloads.
@@ -208,7 +213,7 @@ impl resources::ResourceHttpClient for GatedArtifactClient {
                 "held download was not released"
             );
         }
-        let result = self.inner.download(url, writer);
+        let result = self.inner.download(url, offset, writer);
         self.active.fetch_sub(1, Ordering::SeqCst);
         result
     }
