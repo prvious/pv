@@ -1,4 +1,5 @@
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino_tempfile::Utf8TempDir;
@@ -174,6 +175,50 @@ fn data_outlasts_the_prepare_hook_of_the_link_that_takes_it_back() -> anyhow::Re
                 .all(|cleanup| cleanup.queued_at.year() > 2000)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn link_follows_a_project_whose_folder_moved_while_it_was_linked() -> anyhow::Result<()> {
+    let (root, paths, path) = acme_project("php: 8.4\n")?;
+    let environment = TestEnvironment::new(paths.home(), root.path());
+    run_pv(
+        &["link", path.as_str(), "--hostname", "shop.test"],
+        &environment,
+    )?;
+    let mut database = Database::open(&paths)?;
+    let linked = database.projects()?.remove(0);
+    let cache = [("cache", "acme.cache.")];
+    database.replace_project_resource_allocations(&linked.id, "redis", "8.8", &cache)?;
+    database.record_missing_since(&linked.id, Some(SystemTime::UNIX_EPOCH.into()))?;
+
+    // The folder that held the Project was renamed.
+    let moved = root.path().join("renamed/acme");
+    state::fs::ensure_user_dir(&root.path().join("renamed"))?;
+    state::fs::rename(&path, &moved)?;
+
+    // A failed prepare hook leaves the Project where it was.
+    let config_path = moved.join("pv.yml");
+    let failing = "php: 8.4\nhooks:\n  prepare:\n    - exit 1\n";
+    state::fs::write_sensitive_file(&config_path, failing)?;
+    let folder = state::fs::canonicalize(&moved)?;
+    database.approve_hook_commands(&folder, &["exit 1".to_owned()])?;
+    let failed = run_pv(&["link", moved.as_str()], &environment)?;
+    assert_ne!(failed.exit_code, ExitCode::SUCCESS);
+    assert_eq!(database.projects()?[0].path, linked.path);
+    assert!(database.projects()?[0].removal_at.is_some());
+
+    state::fs::write_sensitive_file(&config_path, "php: 8.4\n")?;
+    let output = run_pv(&["link", moved.as_str()], &environment)?;
+
+    let [followed] = database.projects()?.try_into().unwrap();
+    assert_eq!(followed.id, linked.id);
+    assert_eq!(followed.slug, linked.slug);
+    assert_eq!(followed.primary_hostname, linked.primary_hostname);
+    assert_eq!(followed.path, folder);
+    assert_eq!(followed.removal_at, None);
+    assert_eq!(database.resource_allocations(&linked.id, "redis")?.len(), 1);
+    tempdir_settings(root.path()).bind(|| assert_debug_snapshot!(output));
     Ok(())
 }
 

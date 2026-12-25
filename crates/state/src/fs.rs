@@ -12,6 +12,8 @@ pub use pv_fs::{
 };
 use pv_fs::{file_mode, metadata, optional, set_mode};
 use rustix::fs::OFlags;
+#[cfg(target_os = "linux")]
+use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 
 use crate::{PvPaths, Result, StateError, backup};
 
@@ -345,6 +347,29 @@ pub fn git_checkout_root(path: &Utf8Path) -> Result<Option<&Utf8Path>> {
     }
 
     Ok(None)
+}
+
+/// The folder where the drive holding `path` is mounted, or `None` when PV can't look `path` up.
+pub fn mount_point(path: &Utf8Path) -> Option<&Utf8Path> {
+    let own = mount_id(path)?;
+
+    path.ancestors()
+        .take_while(|ancestor| mount_id(ancestor) == Some(own))
+        .last()
+}
+
+#[cfg(target_os = "macos")]
+fn mount_id(path: &Utf8Path) -> Option<u64> {
+    metadata(path).ok().map(|entry| entry.dev())
+}
+
+/// A bind mount can show a folder of the drive it is mounted on, so the device doesn't tell.
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Utf8Path) -> Option<u64> {
+    let flags = StatxFlags::MNT_ID;
+    let entry = statx(CWD, path.as_std_path(), AtFlags::empty(), flags).ok()?;
+    // Linux before 5.8 doesn't fill it in.
+    (entry.stx_mask & flags.bits() != 0).then_some(entry.stx_mnt_id)
 }
 
 /// Resolves `.` and `..` without touching the filesystem, since the path may be gone.

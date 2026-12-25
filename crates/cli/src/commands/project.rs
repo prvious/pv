@@ -1,10 +1,7 @@
 use std::thread;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use config::{
-    ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext, ProjectHooks,
-    RenderedProjectEnv,
-};
+use config::{ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext, ProjectHooks};
 use daemon::DaemonError;
 use resources::TrackSelector;
 use serde::Serialize;
@@ -49,7 +46,10 @@ pub(crate) fn link(
         Some(TrackSelector::Track(track)) => Some(track.to_string()),
     };
     let mut database = Database::open(&paths)?;
-    let existing = database.project_by_path(&project_path)?;
+    let existing = match database.project_by_path(&project_path)? {
+        Some(project) => Some(project),
+        None => database.moved_project(&project_path)?,
+    };
     if let Some(port) = config_file.config.active_proxy_port() {
         let project_id = existing.as_ref().map_or("", |project| project.id.as_str());
         database.validate_project_proxy_port(project_id, port)?;
@@ -155,6 +155,12 @@ pub(crate) fn link(
             mark,
             Line::field(&format!("{verb} {project_name} -> "), &result.project.path),
         )?;
+    }
+    if let Some(moved_from) = &result.moved_from {
+        output.detail(Line::field(
+            "Kept its data and settings from the Project linked at ",
+            moved_from,
+        ))?;
     }
     if let Some(restored) = &result.restored {
         output.detail(Line::field(
@@ -299,23 +305,7 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
     let paths = pv_paths(context.environment)?;
     let mut database = Database::open(&paths)?;
     let project = resolve_project(&database, args.hostname.as_deref(), context, false)?;
-    // Unlinking a source also unlinks the worktree Projects PV discovered for it.
-    let project_id = project.id.clone();
-    let mut unlinked = vec![project];
-    unlinked.extend(database.discovered_projects(&project_id)?);
-    for project in &unlinked {
-        state::fs::remove_dir_all_if_exists(&paths.project_tls_dir(&project.id))?;
-    }
-    let unlinked = database.unlink_project(&project_id)?;
-    // Clear the env files only now. The daemon never writes one for a Project that isn't linked, so
-    // nothing brings the values back.
-    let env_failures = unlinked
-        .iter()
-        .filter_map(|UnlinkedProject { project, .. }| {
-            let error = clear_managed_env(&project.path).err()?;
-            Some((project, error))
-        })
-        .collect::<Vec<_>>();
+    let unlinked = daemon::unlink_project(&paths, &mut database, &project.id)?;
     let deletion = match database.cleanup_delay()? {
         CleanupDelay::Never => "is kept until you run `pv cleanup:run`".to_owned(),
         CleanupDelay::Minutes(_) => format!(
@@ -324,7 +314,7 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
         ),
     };
     let output = &mut context.out;
-    for UnlinkedProject { project, objects } in &unlinked {
+    for (UnlinkedProject { project, objects }, _) in &unlinked {
         let name = project_display_name(project);
         if output.surface.decorated {
             output.success(Line::field("Unlinked ", name))?;
@@ -339,46 +329,29 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
             ))?;
         }
     }
-    if let Some(selected) = unlinked.first()
-        && unlinked.iter().any(|unlinked| unlinked.objects > 0)
-    {
-        let ProjectRecord {
-            path,
-            primary_hostname,
-            ..
-        } = &selected.project;
-        let mut command = format!("pv link {}", shell_quote(path.as_str()));
+    if unlinked.iter().any(|(unlinked, _)| unlinked.objects > 0) {
+        let mut command = format!("pv link {}", shell_quote(project.path.as_str()));
         // Without the option, linking picks the hostname from the folder name.
-        if let Some(hostname) = primary_hostname
-            && config::hostname_from_project_path(path).ok().as_ref() != Some(hostname)
+        if let Some(hostname) = &project.primary_hostname
+            && config::hostname_from_project_path(&project.path)
+                .ok()
+                .as_ref()
+                != Some(hostname)
         {
             command.push_str(&format!(" --hostname {hostname}"));
         }
         output.hint("get the data back", &command)?;
     }
-    for (project, error) in env_failures {
-        context.err.warning(&format!(
-            "Couldn't clear PV's values from the env file of {}: {error}",
-            project_display_name(project)
-        ))?;
+    for (UnlinkedProject { project, .. }, env_error) in &unlinked {
+        if let Some(error) = env_error {
+            context.err.warning(&format!(
+                "Couldn't clear PV's values from the env file of {}: {error}",
+                project_display_name(project)
+            ))?;
+        }
     }
     super::request_system_reconciliation(&paths, context)?;
 
-    Ok(())
-}
-
-/// Empties PV's block in the configured env file and restores the lines PV commented out, as
-/// removing the last env mapping does. A Project without a config or an env file has nothing to
-/// clear.
-fn clear_managed_env(project_path: &Utf8Path) -> Result<(), ConfigError> {
-    if !state::fs::path_entry_exists(project_path)? {
-        return Ok(());
-    }
-    let config_file = ProjectConfigFile::read_from_root(project_path)?;
-    if config_file.exists {
-        let env_file = config::resolve_project_env_file_path(project_path, &config_file.config)?;
-        config::write_project_env_file(&env_file, &RenderedProjectEnv::default())?;
-    }
     Ok(())
 }
 

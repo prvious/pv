@@ -676,7 +676,7 @@ fn cleanup_statuses(database: &Database) -> state::Result<Vec<CleanupStatus>> {
         .collect()
 }
 
-fn project_statuses(database: &Database) -> ExecuteResult<Vec<ProjectStatus>> {
+fn project_statuses(database: &Database) -> state::Result<Vec<ProjectStatus>> {
     let mut statuses = Vec::new();
     for project in database.project_env_issues()? {
         let observed = project.observed;
@@ -709,6 +709,22 @@ fn project_statuses(database: &Database) -> ExecuteResult<Vec<ProjectStatus>> {
                 Some("Project env has not been observed yet".to_owned()),
                 None,
             ),
+        };
+        let message = match project.removal_at {
+            // The daemon may not have noticed yet that the folder is back.
+            Some(removal_at) if !state::fs::path_entry_exists(&project.path).unwrap_or(true) => {
+                let removal_at = format_timestamp(removal_at)?;
+                Some(if project.is_worktree {
+                    format!(
+                        "folder is missing; PV treats the worktree as removed after {removal_at} unless the folder comes back. To keep it, run `git worktree lock <worktree>` in its repository"
+                    )
+                } else {
+                    format!(
+                        "folder is missing; PV unlinks the Project after {removal_at} unless the folder comes back"
+                    )
+                })
+            }
+            _ => message,
         };
         statuses.push(ProjectStatus {
             mode: project.mode.as_str(),

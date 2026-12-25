@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use self::ManagedResourceDesiredState::{Installed, Removed};
+use crate::cleanup::{MISSING_PROJECT_PERIOD, MISSING_WORKTREE_PERIOD};
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
 use crate::{
     CleanupDelay, CleanupReason, PendingCleanupRecord, PvPaths, Result, StateError,
@@ -408,6 +409,8 @@ pub struct DiscoveredWorktree {
 pub struct LinkProjectResult {
     pub status: LinkProjectStatus,
     pub project: ProjectRecord,
+    /// Where the Project was linked, if this link followed its moved folder.
+    pub moved_from: Option<Utf8PathBuf>,
     /// The data an unlinked Project left behind, if this link took it back.
     pub restored: Option<RestoredData>,
 }
@@ -426,13 +429,15 @@ pub struct UnlinkedProject {
     pub objects: usize,
 }
 
-/// An unlinked Project whose data PV can still give back. Its slug stays reserved, so the slug
-/// identifies it.
+/// A Project that is no longer linked and whose data PV can still give back. Its slug stays
+/// reserved, so the slug identifies it.
 struct WaitingProject {
     slug: String,
     path: Utf8PathBuf,
     /// The Git worktree and source slug of a discovered Project.
     worktree: Option<(String, String)>,
+    /// The user unlinked it, rather than PV removing its worktree.
+    unlinked: bool,
 }
 
 struct WaitingObject {
@@ -485,6 +490,8 @@ pub struct ProjectRecord {
     pub config_path: Utf8PathBuf,
     pub php_runtime: ProjectPhpRuntimeRecord,
     pub worktree: Option<DiscoveredWorktree>,
+    /// When PV removes the Project unless its missing folder comes back.
+    pub removal_at: Option<OffsetDateTime>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -666,6 +673,10 @@ pub struct ProjectEnvIssue {
     pub mode: ProjectMode,
     pub slug: String,
     pub primary_hostname: Option<String>,
+    pub path: Utf8PathBuf,
+    pub is_worktree: bool,
+    /// When PV removes the Project unless its missing folder comes back.
+    pub removal_at: Option<OffsetDateTime>,
     pub observed: Option<ProjectEnvObservedStateRecord>,
 }
 
@@ -741,7 +752,8 @@ macro_rules! select_projects {
                 projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port,
                 projects.desired_php_requested_extensions_json, projects.desired_php_loaded_extensions_json,
                 projects.desired_php_ignored_extensions_json,
-                projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL
+                projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL,
+                projects.missing_since
              FROM projects ",
             $clause
         )
@@ -1093,7 +1105,7 @@ impl Database {
             let (kind, id) = subject.database_identity();
             if !success.exists(params![kind, id, sequence.unwrap_or(0)])?
                 && !self.has_newer_healthy_observation(&job, &subject, &runtime_states)?
-                && self.hook_failure_is_linked(&subject)?
+                && self.failed_project_is_linked(&subject)?
             {
                 unresolved.push(UnresolvedJobFailure { job, subject });
             }
@@ -1101,7 +1113,12 @@ impl Database {
         Ok(unresolved)
     }
 
-    fn hook_failure_is_linked(&self, subject: &JobDiagnosticSubject) -> Result<bool> {
+    /// Whether the Project a failure is about is still linked. After it is unlinked, no later job
+    /// could resolve the failure.
+    fn failed_project_is_linked(&self, subject: &JobDiagnosticSubject) -> Result<bool> {
+        if let JobDiagnosticSubject::Project(project_id) = subject {
+            return Ok(self.project_by_id(project_id)?.is_some());
+        }
         if let JobDiagnosticSubject::Other { kind, scope } = subject
             && kind == "hooks"
         {
@@ -1168,7 +1185,21 @@ impl Database {
         validate_link_project_input(&input)?;
         let transaction = self.begin_write()?;
         renew_hook_approvals(&transaction, &input.path)?;
-        let existing = project_by_path_in_connection(&transaction, &input.path)?;
+        let mut existing = project_by_path_in_connection(&transaction, &input.path)?;
+        let path = input.path.clone();
+        let mut moved_from = None;
+        if existing.is_none() {
+            existing = moved_project_in_connection(&transaction, &path)?;
+            if let Some(project) = &existing {
+                transaction.execute(
+                    "UPDATE projects SET path = ?1 WHERE id = ?2",
+                    [path.as_str(), &project.id],
+                )?;
+                // A repository put at the old path later must be approved again.
+                expire_hook_approvals(&transaction, [&project.path])?;
+                moved_from = Some(project.path.clone());
+            }
+        }
         let (project_id, status, restored) = if let Some(project) = existing {
             let status = update_project_link(&transaction, &project, input, None)?;
             (project.id, status, None)
@@ -1187,12 +1218,18 @@ impl Database {
             });
             (id, LinkProjectStatus::Created, restored)
         };
+        // The folder is there now, whichever drive held it before.
+        transaction.execute(
+            "UPDATE projects SET mount_point = ?1, missing_since = NULL WHERE id = ?2",
+            params![fs::mount_point(&path).map(Utf8Path::as_str), project_id],
+        )?;
         let project = require_project(&transaction, &project_id)?;
         transaction.commit()?;
 
         Ok(LinkProjectResult {
             status,
             project,
+            moved_from,
             restored,
         })
     }
@@ -1234,7 +1271,8 @@ impl Database {
             unlinked.push(UnlinkedProject { project, objects });
         }
         delete_project(&transaction, project_id)?;
-        expire_hook_approvals(&transaction, &unlinked)?;
+        let paths = unlinked.iter().map(|unlinked| &unlinked.project.path);
+        expire_hook_approvals(&transaction, paths)?;
         transaction.commit()?;
 
         Ok(unlinked)
@@ -1262,7 +1300,8 @@ impl Database {
     /// Links a Git worktree of a source Project as its own Project. The slug is
     /// `<source-slug>-<worktree-name>` with the first numeric suffix that leaves both the slug and
     /// `<slug>.test` free, and a served Project's hostname is that `<slug>.test`. A worktree whose
-    /// Project was unlinked with its source takes back its slug and data instead.
+    /// Project was unlinked with its source, or removed while its checkout was missing, takes back
+    /// its slug and data instead.
     pub fn link_discovered_project(
         &mut self,
         input: LinkDiscoveredProjectInput,
@@ -1275,7 +1314,8 @@ impl Database {
         let project_id = generate_project_id(&transaction)?;
         let base = discovered_project_slug_base(&source, &input.worktree_name);
         let waiting = waiting_projects(&transaction)?;
-        // Git can register another worktree at a removed one's path, but never with its ID.
+        // Git can register another worktree at a removed one's path, but never with its ID: Git
+        // deletes the ID with the entry.
         let registered = |previous: &&WaitingProject| {
             previous
                 .worktree
@@ -1323,11 +1363,13 @@ impl Database {
     ) -> Result<()> {
         validate_project_path("path", path)?;
         validate_project_path("config path", config_path)?;
+        // The new folder may be on another drive.
         let moved = self.connection.execute(
             "UPDATE projects
             SET path = ?1,
                 original_path = ?1,
                 config_path = ?2,
+                mount_point = NULL,
                 updated_at = ?3
             WHERE id = ?4 AND source_project_id IS NOT NULL",
             params![
@@ -1338,6 +1380,46 @@ impl Database {
             ],
         )?;
         require_project_match(project_id, moved != 0)
+    }
+
+    /// The linked Project whose folder moved to `path`, which linking `path` follows.
+    pub fn moved_project(&self, path: &Utf8Path) -> Result<Option<ProjectRecord>> {
+        moved_project_in_connection(&self.connection, path)
+    }
+
+    /// Records when a Project's folder went missing, or `None` once that no longer holds.
+    pub fn record_missing_since(
+        &mut self,
+        project_id: &str,
+        since: Option<OffsetDateTime>,
+    ) -> Result<()> {
+        let recorded = self.connection.execute(
+            "UPDATE projects SET missing_since = ?1 WHERE id = ?2",
+            params![since.map(format_timestamp).transpose()?, project_id],
+        )?;
+        require_project_match(project_id, recorded != 0)
+    }
+
+    /// Remembers where the drive holding a Project's folder is mounted. While the folder is missing
+    /// or that drive isn't mounted, the last known place stays: a Project at the top of a drive may
+    /// leave an empty mount folder at its path.
+    pub fn record_mount_point(&mut self, project: &ProjectRecord) -> Result<()> {
+        if let Some(mount_point) = fs::mount_point(&project.path) {
+            let mounted = drive_is_mounted_in_connection(&self.connection, &project.id)?;
+            self.connection.execute(
+                "UPDATE projects SET mount_point = ?1
+                WHERE id = ?2 AND mount_point IS NOT ?1 AND (mount_point IS NULL OR ?3)",
+                params![mount_point.as_str(), project.id, mounted],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Whether the drive that held a Project's folder is mounted, so a missing folder was deleted or
+    /// moved. PV can't tell for a Project whose folder it never saw.
+    pub fn drive_is_mounted(&self, project_id: &str) -> Result<bool> {
+        drive_is_mounted_in_connection(&self.connection, project_id)
     }
 
     pub fn discovered_projects(&self, source_project_id: &str) -> Result<Vec<ProjectRecord>> {
@@ -2361,7 +2443,8 @@ impl Database {
     pub fn project_env_issues(&self) -> Result<Vec<ProjectEnvIssue>> {
         let mut statement = self.connection.prepare(
             "SELECT env.subject_id, env.status, env.message, env.observed_at,
-                    projects.serves_http, projects.project_slug, projects.primary_hostname
+                    projects.serves_http, projects.project_slug, projects.primary_hostname,
+                    projects.path, projects.missing_since, projects.source_project_id IS NOT NULL
              FROM projects LEFT JOIN observed_states AS env
                 ON env.subject_kind = ?1 AND env.subject_id = projects.id
              WHERE env.status IS NULL OR env.status != ?2
@@ -2381,6 +2464,9 @@ impl Database {
                 mode: ProjectMode::from_database(row.get(4)?)?,
                 slug: row.get(5)?,
                 primary_hostname: public_project_hostname(row.get(6)?),
+                path: Utf8PathBuf::from(row.get::<_, String>(7)?),
+                removal_at: removal_at(row.get(8)?, row.get(9)?)?,
+                is_worktree: row.get(9)?,
                 observed,
             });
         }
@@ -3148,6 +3234,55 @@ fn discovered_projects_in_connection(
         .collect()
 }
 
+/// The linked Project whose folder moved to `path`. Only the folder name tells, so exactly one
+/// Project with that name may be gone, whether it is linked or its data waits.
+fn moved_project_in_connection(
+    connection: &Connection,
+    path: &Utf8Path,
+) -> Result<Option<ProjectRecord>> {
+    let same_name = |other: &Utf8Path| other.file_name() == path.file_name();
+    if waiting_projects(connection)?
+        .iter()
+        .any(|waiting| waiting.unlinked && same_name(&waiting.path))
+    {
+        return Ok(None);
+    }
+    let projects = connection
+        .prepare(select_projects!("WHERE source_project_id IS NULL"))?
+        .query_and_then([], project_from_row)?
+        .collect::<Result<Vec<_>>>()?;
+    let mut gone = Vec::new();
+    for project in projects {
+        // A folder PV can't look up may still be there, and another branch may still have one inside
+        // a Git checkout.
+        if same_name(&project.path)
+            && matches!(fs::path_entry_exists(&project.path), Ok(false))
+            && matches!(fs::git_checkout_root(&project.path), Ok(None))
+            && drive_is_mounted_in_connection(connection, &project.id)?
+        {
+            gone.push(project);
+        }
+    }
+
+    Ok(gone.pop().filter(|_| gone.is_empty()))
+}
+
+fn drive_is_mounted_in_connection(connection: &Connection, project_id: &str) -> Result<bool> {
+    let mount_point = query_optional(
+        connection,
+        "SELECT mount_point FROM projects WHERE id = ?1",
+        [project_id],
+        |row| Ok(row.get::<_, Option<String>>(0)?),
+    )?
+    .flatten();
+
+    Ok(mount_point.is_some_and(|mount_point| {
+        let mount_point = Utf8Path::new(&mount_point);
+        // The folder it was mounted on may still be there, but it is part of another drive then.
+        fs::mount_point(mount_point) == Some(mount_point)
+    }))
+}
+
 fn cleanup_delay_in_connection(connection: &Connection) -> Result<CleanupDelay> {
     let minutes: Option<Option<u32>> = connection
         .query_row(
@@ -3617,15 +3752,15 @@ fn queue_cleanups(
     )?)
 }
 
-/// Unlinked Projects with data PV can still give back, the last unlinked first. PV never gives back
-/// an object once its deletion began, nor the data of a worktree Git removed.
+/// Projects with data PV can still give back, the last one first. PV never gives back an object once
+/// its deletion began, nor a removed worktree's data listed before PV recorded worktree IDs.
 fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
     connection
         .prepare(
-            "SELECT project_slug, project_path, worktree_id, source_slug
+            "SELECT project_slug, project_path, worktree_id, source_slug, reason = ?1
             FROM pending_cleanups
-            WHERE reason = ?1 AND started = 0
-            GROUP BY project_slug
+            WHERE (reason = ?1 OR worktree_id IS NOT NULL) AND started = 0
+            GROUP BY project_slug, worktree_id
             ORDER BY MAX(created_at) DESC, MAX(rowid) DESC",
         )?
         .query_and_then([CleanupReason::Unlinked.as_str()], |row| {
@@ -3633,6 +3768,7 @@ fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
                 slug: row.get(0)?,
                 path: Utf8PathBuf::from(row.get::<_, String>(1)?),
                 worktree: row.get::<_, Option<_>>(2)?.zip(row.get(3)?),
+                unlinked: row.get(4)?,
             })
         })?
         .collect()
@@ -3640,18 +3776,18 @@ fn waiting_projects(connection: &Connection) -> Result<Vec<WaitingProject>> {
 
 /// The unlinked Project whose data linking `path` takes back: the one unlinked there, or one whose
 /// folder moved there. Only the folder name tells that, so exactly one Project with that name may be
-/// waiting, and its old folder must be gone.
+/// waiting, and its old folder must be gone. Only discovery can tell that a folder is a removed
+/// worktree's.
 fn waiting_project_at<'a>(
     waiting: &'a [WaitingProject],
     path: &Utf8Path,
 ) -> Option<&'a WaitingProject> {
-    let unlinked_there = waiting.iter().find(|previous| previous.path == path);
+    let unlinked = waiting.iter().filter(|previous| previous.unlinked);
+    let unlinked_there = unlinked.clone().find(|previous| previous.path == path);
     if unlinked_there.is_some() {
         return unlinked_there;
     }
-    let mut same_name = waiting
-        .iter()
-        .filter(|previous| previous.path.file_name() == path.file_name());
+    let mut same_name = unlinked.filter(|previous| previous.path.file_name() == path.file_name());
     let previous = same_name.next()?;
     // A folder PV can't look up may still be there.
     let exists = fs::path_entry_exists(&previous.path).unwrap_or(true);
@@ -3670,8 +3806,8 @@ fn restart_cleanup_period(transaction: &Transaction<'_>, slug: &str) -> Result<(
     Ok(())
 }
 
-/// Takes what an unlinked Project left off the cleanup list, and picks the new Project's slug: the
-/// unlinked Project's own, or else the first free one from `base`.
+/// Takes what a previous Project left off the cleanup list, and picks the new Project's slug: the
+/// previous Project's own, or else the first free one from `base`.
 fn take_back(
     transaction: &Transaction<'_>,
     previous: Option<&WaitingProject>,
@@ -3682,23 +3818,24 @@ fn take_back(
         let slug = generate_project_slug(transaction, base, hostname_free)?;
         return Ok((slug, Vec::new()));
     };
+    let worktree_id = previous
+        .worktree
+        .as_ref()
+        .map(|(worktree_id, _)| worktree_id);
     let objects = transaction
         .prepare(
             "DELETE FROM pending_cleanups
-            WHERE project_slug = ?1 AND reason = ?2 AND started = 0
+            WHERE project_slug = ?1 AND worktree_id IS ?2 AND started = 0
             RETURNING resource_name, track, generated_name, allocation_name",
         )?
-        .query_and_then(
-            params![previous.slug, CleanupReason::Unlinked.as_str()],
-            |row| {
-                Ok(WaitingObject {
-                    resource_name: row.get(0)?,
-                    track: row.get(1)?,
-                    generated_name: row.get(2)?,
-                    allocation_name: row.get(3)?,
-                })
-            },
-        )?
+        .query_and_then(params![previous.slug, worktree_id], |row| {
+            Ok(WaitingObject {
+                resource_name: row.get(0)?,
+                track: row.get(1)?,
+                generated_name: row.get(2)?,
+                allocation_name: row.get(3)?,
+            })
+        })?
         .collect::<Result<_>>()?;
     // An object whose deletion began still holds the slug and its generated name, so the Project
     // gets the next slug instead of waiting for that name.
@@ -3774,14 +3911,14 @@ fn renew_hook_approvals(transaction: &Transaction<'_>, path: &Utf8Path) -> Resul
     Ok(())
 }
 
-/// Starts the expiry of approvals that only the unlinked Projects used.
-fn expire_hook_approvals(
+/// Starts the expiry of approvals that no Project uses now that these paths have none.
+fn expire_hook_approvals<'a>(
     transaction: &Transaction<'_>,
-    unlinked: &[UnlinkedProject],
+    unlinked: impl IntoIterator<Item = &'a Utf8PathBuf>,
 ) -> Result<()> {
     let mut folders = unlinked
-        .iter()
-        .map(|unlinked| hook_approval_folder(&unlinked.project.path))
+        .into_iter()
+        .map(|path| hook_approval_folder(path))
         .collect::<BTreeSet<_>>();
     let linked = transaction
         .prepare("SELECT path FROM projects")?
@@ -4256,9 +4393,22 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord> {
             }),
             None => None,
         },
+        removal_at: removal_at(row.get(17)?, row.get::<_, Option<String>>(14)?.is_some())?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
     })
+}
+
+fn removal_at(missing_since: Option<String>, is_worktree: bool) -> Result<Option<OffsetDateTime>> {
+    let period = if is_worktree {
+        MISSING_WORKTREE_PERIOD
+    } else {
+        MISSING_PROJECT_PERIOD
+    };
+    Ok(missing_since
+        .map(|since| parse_timestamp(&since))
+        .transpose()?
+        .and_then(|since| since.checked_add(period)))
 }
 
 fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result<()> {
