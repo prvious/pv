@@ -29,12 +29,12 @@ wrong Content-Range: verified after waiting 300ms
 range refused: verified after waiting 300ms
   asked for everything, bytes=10-, everything
   reported [Started, Advanced(10), Started, Advanced(22), Finished(22)]
-wrong rest: verified after waiting 300ms
-  asked for everything, bytes=10-, everything
-  reported [Started, Advanced(10), Advanced(22), Started, Advanced(22), Finished(22)]
-wrong rest, then a wrong whole file: checksum mismatch after waiting 300ms
-  asked for everything, bytes=10-, everything
-  reported [Started, Advanced(10), Advanced(22), Started, Advanced(8)]
-wrong rest, then a drop: connection failed after waiting 300ms
-  asked for everything, bytes=10-, everything
-  reported [Started, Advanced(10), Advanced(22), Started, Advanced(10)]
+wrong rest: checksum mismatch after waiting 300ms
+  asked for everything, bytes=10-
+  reported [Started, Advanced(10), Advanced(22)]
+gone after a drop: not found after waiting 300ms
+  asked for everything, bytes=10-
+  reported [Started, Advanced(10)]
+refuses the last range: range refused after waiting 1.2s
+  asked for everything, bytes=1-, bytes=2-, bytes=3-, bytes=4-
+  reported [Started, Advanced(1), Advanced(2), Advanced(3), Advanced(4)]

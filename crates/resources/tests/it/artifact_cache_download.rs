@@ -366,12 +366,19 @@ fn artifact_downloader_resumes_interrupted_downloads() -> Result<()> {
         ),
         ("wrong rest", vec![first(10), tampered(), whole()]),
         (
-            "wrong rest, then a wrong whole file",
-            vec![first(10), tampered(), reply("200 OK", 8, b"tampered")],
+            "gone after a drop",
+            vec![first(10), reply("404 Not Found", 0, b""), whole()],
         ),
         (
-            "wrong rest, then a drop",
-            vec![first(10), tampered(), first(10)],
+            "refuses the last range",
+            vec![
+                first(1),
+                part(1, 2),
+                part(2, 3),
+                part(3, 4),
+                reply("416 Range Not Satisfiable", 0, b""),
+                whole(),
+            ],
         ),
     ];
 
@@ -414,6 +421,12 @@ fn artifact_downloader_resumes_interrupted_downloads() -> Result<()> {
                 match error {
                     ResourcesError::HttpRequestFailed { .. } => "connection failed",
                     ResourcesError::ArtifactChecksumMismatch { .. } => "checksum mismatch",
+                    ResourcesError::HttpStatusFailed {
+                        status_code: 404, ..
+                    } => "not found",
+                    ResourcesError::HttpStatusFailed {
+                        status_code: 416, ..
+                    } => "range refused",
                     error => return Err(error.into()),
                 }
             }
