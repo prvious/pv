@@ -13,6 +13,9 @@ pub(crate) const HEALTH_PATH: &str = "/__pv/health";
 const LOG_ROLL_KEEP: u8 = 5;
 const LOG_ROLL_KEEP_FOR: &str = "720h";
 const LOG_ROLL_SIZE: &str = "10MiB";
+/// Caddy can't renew certificates while PV is off, and its renewal timer stops while the machine
+/// sleeps. Its default 12 hours is too short for either.
+const CERTIFICATE_LIFETIME: &str = "365d";
 
 pub(crate) const GATEWAY_HEALTH_RESPONSE: &str = "pv-gateway-health-v2";
 /// Caddy serves the Gateway from the listeners the daemon passes it at these descriptors.
@@ -30,12 +33,6 @@ pub enum GatewayUpstream<Worker = u16> {
     Proxy(u16),
 }
 
-const LOCAL_TLS: &str = "    tls {
-        issuer internal {
-            ca local
-        }
-    }";
-
 pub fn render_gateway_config(
     paths: &PvPaths,
     storage_path: &Utf8Path,
@@ -49,6 +46,7 @@ pub fn render_gateway_config(
     let key = quoted_caddyfile_token(paths.ca_intermediate_key().as_str())?;
     let access_log = file_log(&paths.gateway_access_log())?;
     let health = format!(r#"    respond {HEALTH_PATH} "{GATEWAY_HEALTH_RESPONSE}" 200"#);
+    let tls = local_tls();
     let import = project_import(projects_dir)?;
 
     // Inherited listeners can't serve HTTP/3, and Caddy adds no automatic HTTPS redirect.
@@ -88,7 +86,7 @@ http://{GATEWAY_HEALTH_HOSTNAME} {{
 https://{GATEWAY_HEALTH_HOSTNAME} {{
     bind {GATEWAY_HTTPS_LISTENER}
 {access_log}
-{LOCAL_TLS}
+{tls}
 {health}
 }}
 
@@ -139,6 +137,7 @@ pub fn render_gateway_project_config(
 ) -> Result<String> {
     let sites = gateway_sites(primary_hostname, upstream)?;
     let log = file_log(&paths.gateway_access_log())?;
+    let tls = local_tls();
     let handler = match upstream {
         // An explicit transport lets Caddy close idle worker connections on reload.
         GatewayUpstream::Php(port) => format!(
@@ -158,7 +157,7 @@ pub fn render_gateway_project_config(
         ),
     };
     Ok(format!(
-        "{sites} {{\n    bind {GATEWAY_HTTPS_LISTENER}\n{log}\n{LOCAL_TLS}\n{handler}\n}}\n"
+        "{sites} {{\n    bind {GATEWAY_HTTPS_LISTENER}\n{log}\n{tls}\n{handler}\n}}\n"
     ))
 }
 
@@ -494,6 +493,17 @@ fn quoted_caddyfile_token(value: &str) -> Result<String> {
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
 
     Ok(format!("\"{escaped}\""))
+}
+
+fn local_tls() -> String {
+    format!(
+        "    tls {{
+        issuer internal {{
+            ca local
+            lifetime {CERTIFICATE_LIFETIME}
+        }}
+    }}"
+    )
 }
 
 fn file_log(path: &Utf8Path) -> Result<String> {

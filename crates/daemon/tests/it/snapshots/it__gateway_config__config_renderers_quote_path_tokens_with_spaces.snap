@@ -65,6 +65,7 @@ https://pv.test {
     tls {
         issuer internal {
             ca local
+            lifetime 365d
         }
     }
     respond /__pv/health "pv-gateway-health-v2" 200

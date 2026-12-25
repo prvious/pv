@@ -4,6 +4,7 @@
 //! fakes can't drift from what PV actually depends on.
 
 use std::net::{Ipv4Addr, TcpStream};
+use std::process::Command;
 use std::time::Duration;
 
 use crate::host::{install_latest, runtime_log};
@@ -49,7 +50,22 @@ async fn real_caddy_satisfies_the_gateway_contract() -> Result<()> {
     let caddy = install_latest(&commands, "caddy")?;
     let executable = caddy_adapter()?.executable_path(caddy.current_artifact_path());
 
-    gateway_contract(&paths, &executable).await
+    gateway_contract(&paths, &executable).await?;
+
+    // The fake issues no certificates, so only the real Caddy shows that it accepts the lifetime.
+    let certificate = paths
+        .certificates()
+        .join("caddy/certificates/local/pv.test/pv.test.crt");
+    let output = Command::new("/usr/bin/openssl")
+        .args(["x509", "-noout", "-enddate", "-checkend"])
+        .arg((364 * 24 * 60 * 60).to_string())
+        .args(["-in", certificate.as_str()])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "Caddy's certificate expires within 364 days: {output:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
