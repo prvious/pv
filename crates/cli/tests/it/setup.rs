@@ -437,7 +437,7 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
         state::fs::read_optional_to_string(&fixture.paths.downloads().join("manifest.json"))?
             .is_some()
     );
-    let executable = &fixture.current_exe;
+    let executable = &fixture.paths.active_pv_binary();
     fs_err::write(executable, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 37\n")?;
     fs_err::set_permissions(executable, Permissions::from_mode(0o700))?;
     for shim in ["php", "composer"] {

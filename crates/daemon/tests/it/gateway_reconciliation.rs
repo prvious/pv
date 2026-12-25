@@ -1889,6 +1889,18 @@ async fn gateway_reconciliation_replaces_a_dead_process_or_lost_record() -> Resu
         assert_ne!(gateway.pid()?, pid);
         assert!(!process_is_alive(pid)?);
     }
+
+    // After a computer restart, another program can have the pid in the Gateway's record.
+    let monitor_record = paths.monitor_dir("gateway").join("monitor.json");
+    let mut monitor = runtime_metadata(&monitor_record)?;
+    let mut runtime = runtime_metadata(&metadata)?;
+    supervisor::stop_subject(&paths, &metadata).await?;
+    monitor["boot_session_id"] = json!("00000000-0000-0000-0000-000000000001");
+    runtime["pid"] = json!(std::process::id());
+    write_fixture(&monitor_record, &monitor.to_string())?;
+    write_fixture(&metadata, &runtime.to_string())?;
+    assert_eq!(gateway.reconcile().await?, GATEWAY_RECONCILIATION_SUMMARY);
+    assert_ne!(gateway.pid()?, std::process::id());
     gateway.guard.cleanup().await
 }
 

@@ -54,7 +54,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket, UnixListener, UnixStream};
 use tokio::sync::mpsc::unbounded_channel;
-#[cfg(target_os = "linux")]
 use tokio::task::spawn_blocking;
 
 const EXPECTED_DNS_TTL_SECONDS: u32 = 5;
@@ -1465,7 +1464,6 @@ async fn health_survives_a_stale_socket_and_an_idle_client() -> Result<()> {
 }
 
 #[tokio::test]
-#[cfg(target_os = "linux")]
 async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
