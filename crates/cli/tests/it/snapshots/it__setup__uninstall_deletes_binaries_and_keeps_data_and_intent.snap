@@ -1,0 +1,54 @@
+---
+source: crates/cli/tests/it/setup.rs
+expression: "(track_files()?, resource_records(&database, paths.root())?)"
+---
+(
+    [
+        "mailpit/1/data",
+        "mailpit/1/etc",
+        "redis/7/data",
+        "redis/7/etc",
+        "rustfs/1/data",
+        "rustfs/1/etc",
+    ],
+    [
+        ManagedResourceTrackRecord {
+            resource_name: "mailpit",
+            track: "1",
+            desired_state: Removed,
+            installed_version: None,
+            current_artifact_path: None,
+            env: {},
+            usage_count: 0,
+            removal_prune: false,
+            removal_force: false,
+            updated_at: "",
+        },
+        ManagedResourceTrackRecord {
+            resource_name: "redis",
+            track: "7",
+            desired_state: Installed,
+            installed_version: None,
+            current_artifact_path: None,
+            env: {},
+            usage_count: 0,
+            removal_prune: false,
+            removal_force: false,
+            updated_at: "",
+        },
+        ManagedResourceTrackRecord {
+            resource_name: "rustfs",
+            track: "1",
+            desired_state: Installed,
+            installed_version: None,
+            current_artifact_path: None,
+            env: {
+                "secret_key": "generated",
+            },
+            usage_count: 0,
+            removal_prune: false,
+            removal_force: false,
+            updated_at: "",
+        },
+    ],
+)

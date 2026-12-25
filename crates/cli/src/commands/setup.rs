@@ -303,6 +303,7 @@ pub(crate) fn uninstall(
     edit_shell_integration(None, &paths, context)?;
 
     run_required_step("PV state removal", context, &mut replay, |context| {
+        ::daemon::require_runtimes_stopped(&paths)?;
         if args.prune {
             prune_state(&paths, context)
         } else {
@@ -739,6 +740,16 @@ fn remove_default_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> Ex
     state::fs::remove_daemon_socket(paths)?;
 
     let output = &mut context.out;
+    // These go before PV's own binary, so a failed uninstall can run again. The next setup
+    // installs every wanted track that has no recorded release.
+    let mut database = Database::open(paths)?;
+    for record in database.managed_resource_tracks()? {
+        let (name, track) = record.key();
+        database.forget_managed_resource_track_release(name, track)?;
+    }
+    drop(database);
+    resources::remove_all_releases(paths.resources())?;
+    output.success("Managed Resource binaries removed")?;
     for (label, path) in [
         ("PV app binaries and shims", paths.bin()),
         ("runtime metadata", paths.run()),
@@ -751,13 +762,12 @@ fn remove_default_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> Ex
             output.note(Line::field(&format!("{label} already absent: "), path))?;
         }
     }
-    output.note("Preserved logs, pv.db, certificates, Composer home/cache, and resources data.")?;
+    output.note("Preserved logs, pv.db, certificates, Composer home/cache, and Managed Resource data and settings.")?;
 
     Ok(())
 }
 
 fn prune_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
-    ::daemon::require_runtimes_stopped(paths)?;
     state::fs::remove_daemon_socket(paths)?;
     let output = &mut context.out;
 

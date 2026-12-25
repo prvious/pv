@@ -34,10 +34,11 @@ expression: uninstall.stdout
 ◇  Removed shell profile integration: <tempdir>/home/.zprofile
 │
 ✓  PV state removal
+│  ✓ Managed Resource binaries removed
 │  ✓ Removed PV app binaries and shims: <tempdir>/home/.pv/bin
 │  ✓ Removed runtime metadata: <tempdir>/home/.pv/run
 │  ✓ Removed generated configs: <tempdir>/home/.pv/config
 │  ✓ Removed download cache: <tempdir>/home/.pv/downloads
-│  ○ Preserved logs, pv.db, certificates, Composer home/cache, and resources data.
+│  ○ Preserved logs, pv.db, certificates, Composer home/cache, and Managed Resource data and settings.
 │
 └  PV uninstall complete
