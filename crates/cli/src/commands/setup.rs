@@ -56,7 +56,7 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
         Mark::Done,
         Line::field("Ensured PV state layout: ", paths.root()),
     )?;
-    install_command_shims(environment, &paths)?;
+    install_command_shims(&paths)?;
     let channel = args
         .channel
         .map_or_else(|| ReleaseChannel::load(&paths), Ok)?;
@@ -214,8 +214,9 @@ fn resolve_plan(
     })
 }
 
-fn install_command_shims(environment: &dyn Environment, paths: &PvPaths) -> ExecuteResult<()> {
-    let executable = shell_quote(current_executable(environment)?.as_str());
+fn install_command_shims(paths: &PvPaths) -> ExecuteResult<()> {
+    // The link that updates move to the new release, not a path that goes with the old one.
+    let executable = shell_quote(paths.active_pv_binary().as_str());
     for name in ["php", "composer"] {
         let path = paths.bin().join(name);
         pv_fs::write_creating_parents(

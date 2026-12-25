@@ -2427,6 +2427,10 @@ impl RuntimeActivation<'_> {
 
         fs::remove_file_if_exists(&readiness.admin_endpoint).map_err(DaemonError::from)?;
         let checkpoint = gateway.and_then(|(_, desired)| GatewayStart::checkpoint(paths, desired));
+        if stopped_own_runtime {
+            // It names a pid that another program can have by now, so it can't block the start.
+            fs::remove_file_if_exists(&spec.metadata_path).map_err(DaemonError::from)?;
+        }
         let process = match gateway {
             // Bound only now, once the previous Gateway has released the ports.
             Some((holder, _)) => {
