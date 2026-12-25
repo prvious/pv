@@ -1065,13 +1065,13 @@ PV saves the last valid artifact manifest. Setup, installs, and Project starts c
 
 PV always verifies each downloaded Managed Resource artifact against the manifest-provided SHA-256 before unpacking or installing. If verification fails, PV deletes the bad download, fails the job, surfaces the error, and does not perform install/unpack side effects for that artifact.
 
-Checksum verification failure is always a hard stop for the current operation. PV deletes the bad download, records expected/actual checksum details in logs, and does not continue past failed checksum verification.
+Checksum verification failure is a hard stop for the current operation, except that PV first downloads a resumed file again in one piece, as described below. PV deletes the bad download, records expected/actual checksum details in logs, and does not continue past failed checksum verification.
 
-Commands that download artifacts attempt each download up to 2 times with a 300ms backoff before failing. Checksum verification is not retried: a checksum mismatch deletes the bad download and fails the current operation immediately. A download has no overall time limit: a slow one finishes as long as data keeps arriving, and an attempt fails when the connection drops or goes silent.
+Commands that download artifacts wait 300ms after a failed attempt and try again. A download fails after 2 attempts that received nothing new, or 5 attempts in all. A download has no overall time limit: a slow one finishes as long as data keeps arriving, and an attempt fails when the connection drops or goes silent.
 
 Parallel artifact downloads are limited to 4 concurrent downloads.
 
-PV v1 does not support resumable artifact downloads. Failed partial downloads are deleted and retried from scratch.
+An attempt after a dropped connection resumes the download: it asks only for the rest of the file, and progress continues where it stopped. The checksum always covers the whole file. If the server refuses to continue the file, or the checksum of a resumed file doesn't match, PV downloads the file once more from the start in a single attempt, whose result is final. A partial download is deleted when its operation ends, so PV never resumes one from an earlier run.
 
 PV removes Managed Resource downloads after a successful install and expires leftover archives older than one day. A retry can reuse a leftover archive whose checksum still matches. Reinstalling a valid local release works without downloading it again.
 
