@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/project_unlink.rs
-expression: "(link, unlink, env_before)"
+expression: "(link, unlink, env_before, env_after)"
 ---
 (
     RunOutput {
@@ -21,5 +21,6 @@ expression: "(link, unlink, env_before)"
         stdout: "Unlinked acme -> <tempdir>/acme\n",
         stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
-    "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_NAME=acme\n# <<< PV MANAGED\n",
+    "USER_VALUE=kept\n# pv: APP_NAME=user\n# >>> PV MANAGED\nAPP_NAME=acme\n# <<< PV MANAGED\n",
+    "USER_VALUE=kept\nAPP_NAME=user\n# >>> PV MANAGED\n# <<< PV MANAGED\n",
 )

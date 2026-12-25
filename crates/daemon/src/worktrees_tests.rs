@@ -5,19 +5,19 @@ use pv_fake::register_worktree;
 use state::WorktreeDiscoveryIssueKind::{
     GitdirMissing, GitdirUnreadable, InvalidPvId, RegistrationDirectoryUnreadable, RepeatedPvId,
 };
-use state::testing::project_input;
+use state::testing::{execute_batch, project_input};
 use state::{
-    Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus, fs,
+    Database, PendingCleanupRecord, ProjectRecord, PvPaths, WorktreeDiscoveryIssue,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, fs, hook_approval_folder,
 };
 
-#[cfg(target_os = "macos")]
 use crate::hooks::DaemonHooks;
+use crate::managed_resources::{
+    RuntimeCatalog, clean_up_removed_allocations, untried_due_cleanups,
+};
 #[cfg(target_os = "macos")]
 use crate::test_host::test_gateway_listeners;
-use crate::worktrees::{
-    WorktreeChange, discover_worktrees, hook_approval_folder, plan_worktree_changes,
-};
+use crate::worktrees::{WorktreeChange, discover_worktrees, plan_worktree_changes};
 
 /// A discovered Project's worktree ID, slug, hostname, and path under the fixture root.
 type Discovered = (String, String, Option<String>, String);
@@ -651,6 +651,100 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
     Ok(())
 }
 
+#[tokio::test]
+async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Result<()> {
+    type Hold = fn(&Utf8Path, &Utf8Path) -> state::Result<()>;
+    let catalog = RuntimeCatalog::without_adapters()?;
+    // What keeps PV from linking the worktree, given its checkout and its Git entry, and whether
+    // that also leaves open if another source's worktree in the repository returns.
+    let holds: [(&str, bool, Hold); 4] = [
+        ("prepare hook pending", false, |checkout, _| {
+            let config = "hooks:\n  prepare:\n    - echo pending\n";
+            fs::write_sensitive_file(&checkout.join("pv.yml"), config)
+        }),
+        ("entry can't be read", true, |_, entry| {
+            fs::write_sensitive_file(&entry.join("gitdir"), "")
+        }),
+        ("entries can't be read", true, |_, entry| {
+            let registrations = entry.parent().expect("an entry has a parent");
+            fs::rename(registrations, &registrations.with_extension("moved"))?;
+            fs::write_sensitive_file(registrations, "")
+        }),
+        ("source folder missing", true, |_, entry| {
+            let repo = entry
+                .ancestors()
+                .nth(3)
+                .expect("an entry is in its repository");
+            Ok(fs::rename(repo, &repo.with_extension("moved"))?)
+        }),
+    ];
+    for (name, holds_other, hold) in holds {
+        let fixture = Fixture::new()?;
+        let source = fixture.link("repo", "repo.test")?;
+        fixture.link("repo/api", "api.test")?;
+        let entry = fixture.add_worktree("feat")?;
+        let checkout = fixture.root.join("worktrees/feat");
+        fs::ensure_user_dir(&checkout.join("api"))?;
+        fixture.discover()?;
+        let mut database = Database::open(&fixture.paths)?;
+        for slug in ["repo-feat", "api-feat"] {
+            let worktree = database.project_by_slug(slug)?.context("not discovered")?;
+            let prefix = format!("{slug}.");
+            let cache = [("cache", prefix.as_str())];
+            database.replace_project_resource_allocations(&worktree.id, "redis", "8.8", &cache)?;
+            if slug == "api-feat" {
+                database.unlink_project(&worktree.id)?;
+            }
+        }
+        // PV drops a cleanup whose track has no data left.
+        fs::ensure_user_dir(&fixture.paths.resource_data_dir("redis", "8.8"))?;
+        database.unlink_project(&source.id)?;
+        // PV tries to delete data that nothing takes back, but fails without the track. The health
+        // scan asks for no more than that.
+        let tried = async || -> Result<Vec<String>> {
+            let slugs = |cleanups: Vec<PendingCleanupRecord>| {
+                let slugs = cleanups.into_iter().map(|cleanup| cleanup.project_slug);
+                slugs.collect::<Vec<_>>()
+            };
+            let database = Database::open(&fixture.paths)?;
+            let untried = slugs(untried_due_cleanups(&database)?);
+            clean_up_removed_allocations(&fixture.paths, &catalog).await?;
+            assert!(untried_due_cleanups(&database)?.is_empty());
+            let mut tried = database.pending_cleanups()?;
+            tried.retain(|cleanup| cleanup.last_error.is_some());
+            let tried = slugs(tried);
+            assert!(untried.iter().all(|slug| tried.contains(slug)));
+            assert_eq!(untried.is_empty(), tried.is_empty());
+            Ok(tried)
+        };
+
+        fixture.link("repo", "repo.test")?;
+        execute_batch(
+            &mut database,
+            "UPDATE pending_cleanups SET created_at = '2000-01-01T00:00:00Z'",
+        )?;
+        database.approve_hook_commands(&fixture.repo, &["echo pending".to_owned()])?;
+        hold(&checkout, &entry)?;
+        let hooks = DaemonHooks::new(fixture.paths.clone());
+        discover_worktrees(&fixture.paths, Some(&hooks))?;
+        assert!(fixture.discovered()?.is_empty(), "{name}");
+        let expected: &[&str] = if holds_other { &[] } else { &["api-feat"] };
+        assert_eq!(tried().await?, expected, "{name}");
+
+        fs::delete_dir_all(&checkout)?;
+        let moved = fixture.repo.with_extension("moved");
+        if fs::path_is_directory(&moved)? {
+            fs::rename(&moved, &fixture.repo)?;
+        }
+        fs::remove_file_if_exists(&fixture.repo.join(".git/worktrees"))
+            .or_else(|_| fs::delete_dir_all(&fixture.repo.join(".git/worktrees")))?;
+        let mut all = tried().await?;
+        all.sort();
+        assert_eq!(all, ["api-feat", "repo-feat"], "{name}");
+    }
+    Ok(())
+}
+
 #[test]
 fn hook_approvals_use_the_folder_in_the_main_checkout() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -669,6 +763,11 @@ fn hook_approvals_use_the_folder_in_the_main_checkout() -> Result<()> {
     assert_eq!(
         hook_approval_folder(&worktree_web),
         fs::canonicalize(&fixture.repo)?.join("apps/web")
+    );
+    // Approvals match the folder's text, so a trailing slash would make it another folder.
+    assert_eq!(
+        hook_approval_folder(&fixture.root.join("elsewhere/feat")).as_str(),
+        fs::canonicalize(&fixture.repo)?.as_str()
     );
     // A hand-made `.git` file that Git's entry doesn't point back at keeps its own folder.
     let impostor = fixture.root.join("impostor");

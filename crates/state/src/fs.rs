@@ -3,7 +3,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 pub(crate) use pv_fs::create_dir_all;
 pub use pv_fs::{
     delete_dir_all, path_entry_exists, path_is_file, read_bytes, read_optional_to_string,
@@ -345,6 +345,22 @@ pub fn git_checkout_root(path: &Utf8Path) -> Result<Option<&Utf8Path>> {
     }
 
     Ok(None)
+}
+
+/// Resolves `.` and `..` without touching the filesystem, since the path may be gone.
+pub fn normalize(path: &Utf8Path) -> Utf8PathBuf {
+    let mut normalized = Utf8PathBuf::new();
+    for component in path.components() {
+        match component {
+            Utf8Component::CurDir => {}
+            Utf8Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component),
+        }
+    }
+
+    normalized
 }
 
 pub fn path_is_directory(path: &Utf8Path) -> Result<bool> {

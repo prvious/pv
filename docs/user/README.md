@@ -136,12 +136,18 @@ pv list
 pv list --json
 ```
 
-Unlinking removes the Project from PV desired state without deleting the Project directory or data:
+Unlink a Project. PV never deletes the Project directory, and it takes its own
+values out of the env file:
 
 ```shell
 pv unlink
 pv unlink acme.test
 ```
+
+PV deletes the Project's databases, Redis keys, and buckets 30 minutes later.
+Until then, `pv link` in the same folder brings them back, also after you moved
+the folder. `pv unlink` and `pv status` show what is waiting. To keep it longer, run
+`pv cleanup:delay never`; to delete it now, run `pv cleanup:run`.
 
 ## HTTPS certificate trust
 

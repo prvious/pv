@@ -1295,7 +1295,7 @@ Empty allocation configs such as `app: {}` are valid; the allocation name alone 
 
 If a Resource allocation is removed from Project config, PV stops reconciling it but leaves the underlying database, bucket, prefix, credentials, or other resource-specific objects in place.
 
-PV never deletes the data of a linked Project on its own, including an allocation removed from Project config or left on a previous track. The only automatic deletion is the delayed cleanup described in Git Worktrees, which covers Projects that are no longer linked.
+PV never deletes the data of a linked Project on its own, including an allocation removed from Project config or left on a previous track. The only automatic deletion is the delayed cleanup described in Project Unlinking and Git Worktrees, which covers Projects that are no longer linked.
 
 PV uses readable Project-slug-based generated names for user-visible Resource allocation objects. SQL database names use `<project_slug>_<allocation_name>`, RustFS bucket names use `<project-slug>-<allocation_name>`, and Redis prefixes use `<project-slug>.<allocation>.`. These names are generated at first allocation creation and stored in `pv.db`; reconciliation always reuses the persisted `generated_name` and never renames an existing database, bucket, or prefix.
 
@@ -1497,7 +1497,7 @@ The Project slug is the stable readable namespace for all newly generated Resour
 
 Persisted Project state records serving mode and Project slug additively. Where the current database hostname invariants require a non-null unique value for a newly linked resource-only Project, PV stores a unique internal `.invalid` hostname. This compatibility value is storage-only and must never appear in user-facing text or JSON, selectors, Gateway or TLS planning, env rendering, Resource allocation names, status, or logs.
 
-If a Project directory moves and is linked again at the new path, PV v1 treats it as a new Project. Path-move semantics may be added later if needed. A discovered worktree Project instead follows `git worktree move`, as described in Git Worktrees.
+If a Project directory moves and is linked again at the new path, PV v1 treats it as a new Project, unless the old one was unlinked first and its data can still come back, as described in Project Unlinking. A discovered worktree Project instead follows `git worktree move`, as described in Git Worktrees.
 
 If a linked Project path no longer exists, PV marks the Project failed or missing in observed state but keeps desired state. PV does not auto-unlink missing Projects. A discovered worktree Project is unlinked only when Git no longer registers its worktree.
 
@@ -1527,13 +1527,19 @@ If `pv link` is run for an already linked Project without `--hostname`, PV prese
 
 If a bare selector could resolve both an exact Project slug and a normalized hostname belonging to different Projects, PV fails clearly and suggests using the full `.test` hostname to select the served Project.
 
-`pv unlink <selector>` does not require confirmation in v1 because unlink is non-destructive, but output must make the resolved Project explicit.
+`pv unlink` asks for no confirmation, because its data waits 30 minutes and `pv link` brings it back until then, but output must make the resolved Project explicit.
 
 `pv unlink` exits non-zero if the target cannot be resolved to a linked Project.
 
-`pv unlink` removes the Project from desired state, stops its queued and running daemon hooks (including discovered children when unlinking a source), and requests reconciliation. It never deletes the Project directory. Resource allocations, databases, Redis data, RustFS data, and other managed service data remain unless a separate destructive command is introduced. PV stops reconciling and watching them for that Project. This also applies to discovered worktree Projects; Git Worktrees describes the separate cleanup that follows Git removing a worktree.
+`pv unlink` removes the Project from desired state, stops its queued and running daemon hooks, deletes their logs, and requests reconciliation. PV stops reconciling and watching the Project. Unlinking a source does the same for its discovered Projects. PV never deletes the Project directory.
 
-If PV previously generated a Project `.env` block, `pv unlink` leaves the block and any `# pv: ` lines in place and stops updating them.
+**Its data is deleted after 30 minutes.** That covers the databases, Redis keys, and buckets PV made for the Project on any track, including allocations no longer in its config. Until then they wait on the cleanup list described in Git Worktrees, so `never` keeps them and `pv cleanup:run` deletes them at once. For each unlinked Project with data, output says how many objects will be deleted and when, and gives the `pv link` command that brings them back. Waiting data doesn't count as use of a track, so the track can still be uninstalled.
+
+**Linking the same path again takes the data back** until PV starts to delete it. The Project gets its old slug and stored generated names, so it reconnects to the same objects, and a Managed Resource without a `version` returns to the track that holds its data. `pv link` says how many objects it took back and from which path. An object whose deletion has started never comes back. While it is still on the list, the Project gets a new slug, and PV creates that object anew under a new name. A `prepare` hook runs before the Project is linked, so starting it from `pv link` starts the 30 minutes over. After a source is linked again, each worktree Project gets its data back when PV discovers it, and the 30 minutes start over for that data. PV never deletes that data while the worktree is there and waits to be linked, such as while its `prepare` hook runs or its config can't be read, or while the source's folder is missing or PV can't read the Git entry that could be the worktree's; only `pv cleanup:run` does. PV recognizes the worktree by its ID in Git and by its source, so another worktree at the same path gets nothing, and neither does another Project in the same repository.
+
+**A moved folder also gets its data back**, but only when the match is certain: nothing waits for the linked path itself, exactly one unlinked Project with the same folder name waits, and its old folder no longer exists. Otherwise PV links a new Project and leaves the waiting data alone.
+
+`pv unlink` clears PV's values from the configured env file, as removing the last env mapping does, and restores the `# pv: ` lines. PV doesn't write them back, even if a reconciliation was already running. A missing folder, Project config, or env file leaves nothing to clear. A Project config PV can't read or damaged markers cause a warning, and the unlink still succeeds.
 
 ## Git Worktrees
 
@@ -1575,7 +1581,7 @@ Only a missing entry directory counts as removal. A missing source directory or 
 
 System reconciliation records the source and its skipped entries or blocked registration directory. It logs new skipped entries as warnings and a newly blocked directory as an error. The read-only health scan requests reconciliation when the findings change or clear. A scan that cannot reach the source keeps its last observation. Git can list a registration with a missing or incomplete `gitdir` for pruning even when the checkout still exists. From the source repository's main checkout, run `git worktree repair '/path/to/checkout'` first with the surviving checkout's current path, even if it never moved. For deliberately deleted checkouts, preview with `git -C '/path/to/source' worktree prune --dry-run --verbose`. Prune only after confirming that every listed checkout was deliberately deleted. Pruning a discovered worktree's registration starts the period after which PV deletes its databases, Redis keys, and buckets.
 
-`pv unlink` on a discovered Project keeps its data and stops PV from discovering that worktree again until Git removes it. After that, running `pv link` on its path links it as an ordinary Project. Running `pv link` on a discovered Project that is still linked updates it like any relink, and it stays discovered. Unlinking a source also unlinks its discovered Projects, keeps their data, and lists them in its output. When Git later removes a worktree whose Project was unlinked, PV deletes nothing.
+`pv unlink` on a discovered Project stops PV from discovering that worktree again until Git removes it. Its data waits 30 minutes, like that of any unlinked Project. Running `pv link` on its path links it as an ordinary Project and takes the data back. Running `pv link` on a discovered Project that is still linked updates it like any relink, and it stays discovered. Unlinking a source also unlinks its discovered Projects and lists them in its output. When Git later removes a worktree whose Project was unlinked, the data still waits out its 30 minutes.
 
 ## Project Hooks
 
@@ -1600,6 +1606,7 @@ PV runs a hook command only after the user has approved its exact text for the P
 - **Approval folder.** It is the Project's folder in the repository's main checkout. For a Project inside a linked Git worktree, PV reads the worktree's `.git` file and that entry's `commondir` to find the main checkout, and keeps the Project's path relative to the worktree, so `<worktree>/apps/web` uses `<main>/apps/web`. The entry must sit inside that repository's `.git/worktrees/`, and the checkout folder its `gitdir` names must be the folder being linked once symlinks are resolved, so neither a hand-made `.git` file nor a `.git` symlinked to a real worktree's lets a folder claim a repository it doesn't belong to. A worktree anywhere on disk therefore shares its main checkout's approvals. Anything else, including a submodule, a bare repository's worktree or an entry PV can't read, uses the Project's own folder, which means PV asks again.
 - **Exact commands.** Each approval is one command's exact text. A changed or new command needs approval; removing or reordering commands doesn't.
 - **All or nothing.** Hooks run only when every command in both lists is approved. Otherwise PV skips both lists.
+- **Approvals end with the Project.** When the last linked Project that uses an approval folder is unlinked, the folder's approvals expire after 30 minutes, so PV asks again about a repository put at that path later. Linking it again within that time keeps them. `pv cleanup:delay` doesn't change this. Approving a folder without a linked Project isn't affected. Neither are the approvals of a worktree linked by hand whose checkout was deleted before the unlink, because PV can no longer tell which main checkout it belonged to.
 - **Linking never waits for approval.** A Project whose hooks aren't approved is linked and provisioned as if it had no hooks.
 - **Terminal approval.** `pv link` and `pv hooks:trust` list the unapproved commands with their phase on stderr, next to the prompt, showing every character outside printable ASCII as an escape such as `\u{1b}` or `\u{200b}` and backslashes doubled, so control sequences, invisible characters and look-alike letters can't make two commands look the same, and ask once with default No. The exact text is still what's approved and run. There is no `--yes`. With `pv link`, Yes approves them and runs the hooks. No, or no terminal, links the Project without hooks, warns which commands were skipped and that `pv hooks:trust` in a terminal reviews them, and exits zero.
 - **Trust without execution.** `pv hooks:trust` reads and validates config in the current Project directory, using the same canonical Project root and approval folder as `pv link`. It needs neither a linked Project nor a running daemon. Yes saves approvals only; No or no terminal saves none, reports the skipped approval, and exits zero. Escape or Ctrl-C cancels with status 130. Empty hooks and already-approved hooks succeed without prompting. It does not capture the login-shell environment, run hooks, link or reconcile a Project, provision resources, or run framework setup/migrations. It uses the normal mutation lifecycle/update preflight. Saving approval does not retry a previously skipped hook run: use `pv link` when ready to run hooks. Independently scheduled discovery may still use newly approved commands under the existing lifecycle below.
@@ -1736,7 +1743,7 @@ The serving gate is unchanged. A worktree's route appears once its first reconci
 
 **Logs:**
 - Each daemon run writes its commands' interleaved stdout and stderr to one log per subject, replaced at each run: `~/.pv/logs/hooks/project-<project-id>.log` for a linked Project, or `~/.pv/logs/hooks/worktree-<source-project-id>-<worktree-id>.log` for a pre-link `prepare`. The directory is `0700` and each file `0600`, because command output can contain secrets.
-- Worktree cleanup deletes that worktree's logs. There is no pruning sweep and no promise that logs and retained job records have the same lifetime. Historical job paths refer to the subject's latest log.
+- Unlinking a Project and worktree cleanup delete its logs. There is no promise that logs and retained job records have the same lifetime. Historical job paths refer to the subject's latest log.
 - `pv link` runs write no log; their output went to the terminal.
 
 ## Opening Projects

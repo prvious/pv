@@ -891,7 +891,7 @@ fn run_approved(args: &[&str], project: &Utf8Path, home: &Utf8Path) -> Result<Co
 fn approve_project_hooks(project: &Utf8Path, home: &Utf8Path) -> Result<()> {
     if let Ok(config_file) = ProjectConfigFile::read_from_root(project) {
         let hooks = &config_file.config.hooks;
-        let folder = daemon::hook_approval_folder(&state::fs::canonicalize(project)?);
+        let folder = state::hook_approval_folder(&state::fs::canonicalize(project)?);
         Database::open(&PvPaths::for_home(home))?
             .approve_hook_commands(&folder, hooks.commands())?;
     }

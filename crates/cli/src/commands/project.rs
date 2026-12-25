@@ -1,21 +1,26 @@
 use std::thread;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use config::{ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext, ProjectHooks};
+use config::{
+    ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext, ProjectHooks,
+    RenderedProjectEnv,
+};
 use daemon::DaemonError;
 use resources::TrackSelector;
 use serde::Serialize;
 use state::{
-    Database, LinkProjectInput, LinkProjectStatus, ProjectEnvObservedStateRecord,
+    CleanupDelay, Database, LinkProjectInput, LinkProjectStatus, ProjectEnvObservedStateRecord,
     ProjectEnvObservedStatus, ProjectMode, ProjectRecord, ResourceTrack, RuntimeLifecycleLock,
+    UNLINKED_CLEANUP_DELAY, UnlinkedProject,
 };
 
 use super::project_hooks::{self, LinkHookRun};
-use super::{current_dir, project_display_name, pv_paths, resolve_project_path};
+use super::{cleanup, current_dir, project_display_name, pv_paths, resolve_project_path};
 use crate::args::{LinkArgs, ListArgs, OpenArgs, ProjectEnvArgs, UnlinkArgs};
 use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::output::{CommandContext, Line, Mark, Table, Tone};
 use crate::prompt::{self, Choice};
+use crate::shell::shell_quote;
 
 pub(crate) fn link(
     args: LinkArgs,
@@ -79,10 +84,13 @@ pub(crate) fn link(
         (None, Some(project)) => project.hostname_or_default(),
         (None, None) => config::hostname_from_project_path(&project_path)?,
     };
+    let prepare = hooks_enabled && !hooks.prepare.is_empty();
+    if prepare && existing.is_none() {
+        database.restart_cleanup_period(&project_path)?;
+    }
     drop(database);
     let mut hook_run =
         LinkHookRun::new(&paths, &project_path, source_path, runtime_lifecycle_lock)?;
-    let prepare = hooks_enabled && !hooks.prepare.is_empty();
     let setup = hooks_enabled && !hooks.setup.is_empty();
     if prepare && let Err(error) = hook_run.run("prepare", &hooks.prepare, context)? {
         return match &existing {
@@ -148,6 +156,15 @@ pub(crate) fn link(
             Line::field(&format!("{verb} {project_name} -> "), &result.project.path),
         )?;
     }
+    if let Some(restored) = &result.restored {
+        output.detail(Line::field(
+            &format!(
+                "Took back its data ({}) from the Project unlinked at ",
+                cleanup::objects(restored.objects)
+            ),
+            &restored.path,
+        ))?;
+    }
     let submitted = hook_run.request_reconciliation(&result.project, context, hooks_enabled);
     let setup_skipped = setup && matches!(submitted, Ok(None));
     let outcome = match submitted {
@@ -210,7 +227,7 @@ fn approve_hooks(
     context: &mut CommandContext<'_>,
     question: &str,
 ) -> ExecuteResult<bool> {
-    let folder = daemon::hook_approval_folder(project_path);
+    let folder = state::hook_approval_folder(project_path);
     let unapproved = database.unapproved_hook_commands(&folder, hooks.commands())?;
     if unapproved.is_empty() {
         return Ok(true);
@@ -289,9 +306,25 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
     for project in &unlinked {
         state::fs::remove_dir_all_if_exists(&paths.project_tls_dir(&project.id))?;
     }
-    database.unlink_project(&project_id)?;
+    let unlinked = database.unlink_project(&project_id)?;
+    // Clear the env files only now. The daemon never writes one for a Project that isn't linked, so
+    // nothing brings the values back.
+    let env_failures = unlinked
+        .iter()
+        .filter_map(|UnlinkedProject { project, .. }| {
+            let error = clear_managed_env(&project.path).err()?;
+            Some((project, error))
+        })
+        .collect::<Vec<_>>();
+    let deletion = match database.cleanup_delay()? {
+        CleanupDelay::Never => "is kept until you run `pv cleanup:run`".to_owned(),
+        CleanupDelay::Minutes(_) => format!(
+            "will be deleted in {} minutes",
+            UNLINKED_CLEANUP_DELAY.whole_minutes()
+        ),
+    };
     let output = &mut context.out;
-    for project in &unlinked {
+    for UnlinkedProject { project, objects } in &unlinked {
         let name = project_display_name(project);
         if output.surface.decorated {
             output.success(Line::field("Unlinked ", name))?;
@@ -299,9 +332,53 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
         } else {
             output.success(Line::field(&format!("Unlinked {name} -> "), &project.path))?;
         }
+        if *objects > 0 {
+            output.detail(format!(
+                "Its data ({}) {deletion}",
+                cleanup::objects(*objects)
+            ))?;
+        }
+    }
+    if let Some(selected) = unlinked.first()
+        && unlinked.iter().any(|unlinked| unlinked.objects > 0)
+    {
+        let ProjectRecord {
+            path,
+            primary_hostname,
+            ..
+        } = &selected.project;
+        let mut command = format!("pv link {}", shell_quote(path.as_str()));
+        // Without the option, linking picks the hostname from the folder name.
+        if let Some(hostname) = primary_hostname
+            && config::hostname_from_project_path(path).ok().as_ref() != Some(hostname)
+        {
+            command.push_str(&format!(" --hostname {hostname}"));
+        }
+        output.hint("get the data back", &command)?;
+    }
+    for (project, error) in env_failures {
+        context.err.warning(&format!(
+            "Couldn't clear PV's values from the env file of {}: {error}",
+            project_display_name(project)
+        ))?;
     }
     super::request_system_reconciliation(&paths, context)?;
 
+    Ok(())
+}
+
+/// Empties PV's block in the configured env file and restores the lines PV commented out, as
+/// removing the last env mapping does. A Project without a config or an env file has nothing to
+/// clear.
+fn clear_managed_env(project_path: &Utf8Path) -> Result<(), ConfigError> {
+    if !state::fs::path_entry_exists(project_path)? {
+        return Ok(());
+    }
+    let config_file = ProjectConfigFile::read_from_root(project_path)?;
+    if config_file.exists {
+        let env_file = config::resolve_project_env_file_path(project_path, &config_file.config)?;
+        config::write_project_env_file(&env_file, &RenderedProjectEnv::default())?;
+    }
     Ok(())
 }
 

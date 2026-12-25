@@ -72,7 +72,6 @@ pub use structured_log::ReconciliationPhaseLog;
 pub use supervisor::{
     ManagedProcess, OwnedRuntime, ProcessSpec, READINESS_PROBE_TIMEOUT, ReadinessCheck, StopSignal,
 };
-pub use worktrees::hook_approval_folder;
 
 fn random_hex() -> std::result::Result<String, getrandom::Error> {
     let mut bytes = [0; 16];
