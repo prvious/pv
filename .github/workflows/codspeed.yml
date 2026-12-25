@@ -8,6 +8,12 @@ on:
   # performance analysis in order to generate initial data.
   workflow_dispatch:
 
+# A newer push to a pull request replaces its older run. Each commit on main keeps its own run, which
+# pull requests are compared with.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   id-token: write # for OpenID Connect authentication with CodSpeed
@@ -23,6 +29,13 @@ jobs:
 
       - name: Install Rust
         run: rustc --version
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-codspeed
         uses: taiki-e/install-action@v2
