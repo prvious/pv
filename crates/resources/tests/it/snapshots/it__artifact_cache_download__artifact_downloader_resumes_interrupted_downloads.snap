@@ -8,6 +8,9 @@ one drop: verified after waiting 300ms
 two drops: verified after waiting 600ms
   asked for everything, bytes=10-, bytes=15-
   reported [Started, Advanced(10), Advanced(15), Advanced(22), Finished(22)]
+server caps the range: verified after waiting 600ms
+  asked for everything, bytes=10-, bytes=15-
+  reported [Started, Advanced(10), Advanced(15), Advanced(22), Finished(22)]
 two drops, the second before any data: verified after waiting 600ms
   asked for everything, bytes=10-, bytes=10-
   reported [Started, Advanced(10), Advanced(22), Finished(22)]

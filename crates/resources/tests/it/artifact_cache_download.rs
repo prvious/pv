@@ -339,6 +339,14 @@ fn artifact_downloader_resumes_interrupted_downloads() -> Result<()> {
         ("one drop", vec![first(10), part(10, size)]),
         ("two drops", vec![first(10), part(10, 15), part(15, size)]),
         (
+            "server caps the range",
+            vec![
+                first(10),
+                rest_as("10-14", &ARTIFACT_BYTES[10..15], 5),
+                part(15, size),
+            ],
+        ),
+        (
             "two drops, the second before any data",
             vec![first(10), nothing(), part(10, size)],
         ),
