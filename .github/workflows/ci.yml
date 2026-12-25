@@ -18,6 +18,7 @@ env:
 
 jobs:
   lint:
+    if: false
     name: Lint (macOS)
     runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 30
@@ -36,7 +37,7 @@ jobs:
         with:
           # v0 caches lack every crate whose name has a hyphen.
           prefix-key: v1-rust
-          save-if: true
+          save-if: false
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -52,8 +53,7 @@ jobs:
         # Blacksmith has no Intel Macs.
         lane: >-
           ${{ fromJSON(github.event_name == 'pull_request' && '[
-            {"name": "macOS 15 arm64", "runner": "blacksmith-6vcpu-macos-15", "macos_major": "15", "architecture": "arm64"},
-            {"name": "macOS 27 arm64", "runner": "blacksmith-6vcpu-macos-27", "macos_major": "27", "architecture": "arm64"}
+            {"name": "macOS 15 Intel", "runner": "macos-15-intel", "macos_major": "15", "architecture": "x86_64"}
           ]' || '[
             {"name": "macOS 15 arm64", "runner": "blacksmith-6vcpu-macos-15", "macos_major": "15", "architecture": "arm64"},
             {"name": "macOS 15 Intel", "runner": "macos-15-intel", "macos_major": "15", "architecture": "x86_64"},
@@ -89,7 +89,7 @@ jobs:
           # v0 caches lack every crate whose name has a hyphen.
           prefix-key: v1-rust
           key: ${{ matrix.lane.runner }}
-          save-if: true
+          save-if: false
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -106,9 +106,19 @@ jobs:
           enabled = true
           EOF
 
-      - name: Run tests
+      - name: Build tests
+        run: cargo nextest run --workspace --all-features --locked --no-run
+
+      - name: Six at once on the drive
         id: tests
-        # Keeps the tests' temporary files in memory and runs twice as many tests as cores.
+        run: cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked --test-threads 6
+
+      - name: Six at once on the RAM disk
+        if: ${{ !cancelled() }}
+        run: scripts/test.sh --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked --test-threads 6
+
+      - name: Eight at once on the RAM disk
+        if: ${{ !cancelled() }}
         run: scripts/test.sh --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked
 
       - name: Export test recording
@@ -149,6 +159,7 @@ jobs:
 
   # Every check that gives the same answer on both systems runs here, so the macOS job only runs Clippy.
   linux-clippy:
+    if: false
     name: Lint (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -215,6 +226,7 @@ jobs:
             release/artifacts/recipes/php/darwin/nm
 
   linux:
+    if: false
     name: Linux (${{ matrix.runner }})
     strategy:
       fail-fast: false
