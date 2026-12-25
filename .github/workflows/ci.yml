@@ -52,10 +52,8 @@ jobs:
         # Blacksmith has no Intel Macs.
         lane: >-
           ${{ fromJSON(github.event_name == 'pull_request' && '[
-            {"name": "GitHub macOS 15", "runner": "macos-15", "macos_major": "15", "architecture": "arm64", "save": false},
-            {"name": "GitHub macOS 27", "runner": "xcode-27", "macos_major": "27", "architecture": "arm64", "save": false},
-            {"name": "Blacksmith macOS 15", "runner": "blacksmith-6vcpu-macos-15", "macos_major": "15", "architecture": "arm64", "save": true},
-            {"name": "Blacksmith macOS 27", "runner": "blacksmith-6vcpu-macos-27", "macos_major": "27", "architecture": "arm64", "save": true}
+            {"name": "macOS 15 arm64", "runner": "blacksmith-6vcpu-macos-15", "macos_major": "15", "architecture": "arm64"},
+            {"name": "macOS 27 arm64", "runner": "blacksmith-6vcpu-macos-27", "macos_major": "27", "architecture": "arm64"}
           ]' || '[
             {"name": "macOS 15 arm64", "runner": "blacksmith-6vcpu-macos-15", "macos_major": "15", "architecture": "arm64"},
             {"name": "macOS 15 Intel", "runner": "macos-15-intel", "macos_major": "15", "architecture": "x86_64"},
@@ -79,6 +77,9 @@ jobs:
           test "$(sw_vers -productVersion | cut -d. -f1)" = "$EXPECTED_MACOS_MAJOR"
           test "$(uname -m)" = "$EXPECTED_ARCHITECTURE"
 
+      - name: Show /etc/zshenv
+        run: cat /etc/zshenv || true
+
       - name: Install Rust
         run: rustc --version
 
@@ -88,8 +89,7 @@ jobs:
           # v0 caches lack every crate whose name has a hyphen.
           prefix-key: v1-rust
           key: ${{ matrix.lane.runner }}
-          save-if: ${{ matrix.lane.save }}
-          cache-on-failure: true
+          save-if: true
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -106,20 +106,10 @@ jobs:
           enabled = true
           EOF
 
-      - name: Build tests
-        run: cargo nextest run --workspace --all-features --locked --no-run
-
-      - name: Run tests on the drive
+      - name: Run tests
         id: tests
-        run: cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked --test-threads 6
-
-      - name: Run tests on the RAM disk
-        if: ${{ !cancelled() }}
+        # Keeps the tests' temporary files in memory and runs twice as many tests as cores.
         run: scripts/test.sh --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked
-
-      - name: Run tests on the drive again
-        if: ${{ !cancelled() }}
-        run: cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked --test-threads 6
 
       - name: Export test recording
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
