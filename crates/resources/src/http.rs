@@ -105,17 +105,25 @@ impl ResourceHttpClient for UreqResourceHttpClient {
             request = request.header("Range", format!("bytes={offset}-"));
         }
         let mut response = request.call().map_err(|source| http_error(url, source))?;
-        let continues = response
+        let range = response
             .headers()
             .get("Content-Range")
             .and_then(|range| range.to_str().ok())
-            .is_some_and(|range| range.starts_with(&format!("bytes {offset}-")));
-        let already_written = match response.status().as_u16() {
-            _ if offset == 0 => 0,
-            206 if continues => 0,
+            .and_then(|range| range.strip_prefix(&format!("bytes {offset}-")))
+            .and_then(|range| range.split_once('/'));
+        let (already_written, more_ranges) = match (response.status().as_u16(), range) {
+            _ if offset == 0 => (0, false),
+            (206, Some((end, total))) => {
+                // A server may cap the range even when we asked for all remaining bytes.
+                let more = matches!(
+                    (end.parse::<u64>(), total.parse::<u64>()),
+                    (Ok(end), Ok(total)) if end < total.saturating_sub(1)
+                );
+                (0, more)
+            }
             // The server ignored the range and sends the whole file.
-            200 => offset,
-            status_code => {
+            (200, _) => (offset, false),
+            (status_code, _) => {
                 return Err(ResourcesError::HttpStatusFailed {
                     url: url.to_string(),
                     status_code,
@@ -134,7 +142,7 @@ impl ResourceHttpClient for UreqResourceHttpClient {
         loop {
             let read = reader.read(&mut buffer).map_err(read_failed)?;
             if read == 0 {
-                return Ok(());
+                break;
             }
 
             writer.write_all(&buffer[..read]).map_err(|source| {
@@ -144,6 +152,14 @@ impl ResourceHttpClient for UreqResourceHttpClient {
                 }
             })?;
         }
+
+        if more_ranges {
+            return Err(ResourcesError::HttpRequestFailed {
+                url: url.to_string(),
+                reason: "the response covers only part of the remaining file".to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
