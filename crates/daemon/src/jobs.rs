@@ -4882,7 +4882,8 @@ pub(crate) mod tests {
             }
             anyhow::Ok((job_id, collect_foreground_events(reader, download).await?))
         };
-        let (written, read) = real::timeout(Duration::from_secs(10), async {
+        // Only catches a hang. A whole job takes over ten seconds on a busy drive.
+        let (written, read) = real::timeout(Duration::from_secs(60), async {
             tokio::join!(stream, read)
         })
         .await?;

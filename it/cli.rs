@@ -497,7 +497,8 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
             "setup_only_submission" => "setup:\n    - printf setup > setup",
             "reconciliation" => "prepare:\n    - exit 0",
             _ => {
-                "prepare:\n    - touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done"
+                // Replaces the shell, which would report a killed child on stderr if it outlived it.
+                "prepare:\n    - touch ready; exec sleep 150"
             }
         };
         write_fixture(

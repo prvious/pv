@@ -194,7 +194,7 @@ async fn start_persona(
             gateway::start(argv, settings, events, inherited).await
         }
         Persona::RedisServer => redis::start(argv).await,
-        Persona::Mailpit => mailpit::start(argv, settings.mailpit_after_response, events).await,
+        Persona::Mailpit => mailpit::start(argv, settings.mailpit_after_response).await,
         Persona::Rustfs => rustfs::start(argv, settings).await,
         Persona::Initdb => postgres::initdb(argv).map(Started::Exited),
         Persona::Postgres => postgres::start(argv, settings).await,

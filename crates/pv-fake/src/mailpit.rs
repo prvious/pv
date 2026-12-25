@@ -14,10 +14,10 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
+use rustix::process::{Signal, getpid, kill_process};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 
-use crate::events::{EventKind, EventLog};
 use crate::{MailpitAfterResponse, accept, fake::Started, response};
 
 /// Mailpit greets with the machine's hostname; PV never reads it.
@@ -30,7 +30,6 @@ const DASHBOARD_PAGE: &str = "<!DOCTYPE html>\n<html><head><title>Mailpit</title
 pub(crate) async fn start(
     argv: &[String],
     after_response: MailpitAfterResponse,
-    events: &EventLog,
 ) -> Result<Started> {
     let (mut smtp, mut listen, mut database) = (None, None, None);
     let mut arguments = argv.iter().skip(1);
@@ -67,7 +66,7 @@ pub(crate) async fn start(
         return Ok(Started::Exited(1));
     };
     tokio::spawn(greet(smtp));
-    tokio::spawn(serve_http(dashboard, after_response, events.clone()));
+    tokio::spawn(serve_http(dashboard, after_response));
     Ok(Started::Serving)
 }
 
@@ -115,16 +114,16 @@ async fn greet(listener: TcpListener) {
     }
 }
 
-async fn serve_http(listener: TcpListener, after_response: MailpitAfterResponse, events: EventLog) {
+async fn serve_http(listener: TcpListener, after_response: MailpitAfterResponse) {
     let answered = Arc::new(AtomicBool::new(false));
     loop {
         let stream = accept(&listener).await;
+        if after_response == MailpitAfterResponse::Exit {
+            tokio::spawn(answer_and_die(stream));
+            continue;
+        }
         let answered = Arc::clone(&answered);
-        let events = events.clone();
         tokio::spawn(async move {
-            // The peer can open another connection before this response is flushed.
-            // Only the connection that handled the request can trigger an exit.
-            let exit = AtomicBool::new(false);
             let service = service_fn(|request: Request<Incoming>| {
                 let already_answered = answered.swap(true, Ordering::Relaxed);
                 let response = match after_response {
@@ -133,20 +132,25 @@ async fn serve_http(listener: TcpListener, after_response: MailpitAfterResponse,
                     }
                     _ => mailpit_route(request.uri().path()),
                 };
-                if after_response == MailpitAfterResponse::Exit {
-                    exit.store(true, Ordering::Relaxed);
-                    let _record_result = events.record(EventKind::Exit { code: 0 });
-                }
                 async move { Ok::<_, Infallible>(response) }
             });
             let _connection_result = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
-            if exit.load(Ordering::Relaxed) {
-                std::process::exit(0);
-            }
         });
     }
+}
+
+/// PV looks for an exit 25 ms after a healthy reply. A normal exit can take longer on a busy
+/// machine, so this one follows the reply in the next system call.
+async fn answer_and_die(mut stream: TcpStream) -> io::Result<()> {
+    if stream.read(&mut [0; 1024]).await? > 0 {
+        stream.writable().await?;
+        stream.try_write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
+        kill_process(getpid(), Signal::KILL)?;
+    }
+
+    Ok(())
 }
 
 fn print_error(line: &str) {

@@ -9,7 +9,7 @@ expression: outputs
             code: Some(
                 1,
             ),
-            stdout: "Running prepare: touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done\n",
+            stdout: "Running prepare: touch ready; exec sleep 150\n",
             stderr: "error: prepare: hook run interrupted\n",
         },
         [
@@ -28,7 +28,7 @@ expression: outputs
             code: Some(
                 1,
             ),
-            stdout: "Running prepare: touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done\n",
+            stdout: "Running prepare: touch ready; exec sleep 150\n",
             stderr: "error: prepare: hook run interrupted; cannot resume after hooks: PV self-update/daemon mutation coordination is active; the OS lock is held on <tempdir>/disable/home/.pv-runtime-lifecycle.lock\n",
         },
         [],
@@ -39,7 +39,7 @@ expression: outputs
             code: Some(
                 1,
             ),
-            stdout: "Running prepare: touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done\n",
+            stdout: "Running prepare: touch ready; exec sleep 150\n",
             stderr: "error: prepare: hook run interrupted; cannot resume after hooks: PV database disappeared while Project hooks were running, possibly after `pv uninstall --prune`; aborting without recreating PV state\n",
         },
         [],

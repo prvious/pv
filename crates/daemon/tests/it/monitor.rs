@@ -233,7 +233,11 @@ async fn only_the_gateway_receives_an_admin_stop_and_its_reply_cannot_prove_exit
             harness.start_for(fake.executable(), &["run", "--config", config.as_str()])?;
         start.subject = subject.to_owned();
         harness.start(start).await?;
-        wait_until(WAIT_TIMEOUT, async || Ok(socket.exists())).await?;
+        // The socket file appears before the fake listens on it.
+        wait_until(WAIT_TIMEOUT, async || {
+            Ok(UnixStream::connect(&socket).await.is_ok())
+        })
+        .await?;
 
         let (stopped, ()) = tokio::try_join!(
             async {
