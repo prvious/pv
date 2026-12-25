@@ -145,6 +145,13 @@ impl PvPaths {
             .join(format!("{}.lock", short_digest(subject)))
     }
 
+    /// The file every process of `subject`'s Postgres keeps locked while it runs. It is no `.lock`,
+    /// which the monitor reservations use.
+    pub fn postgres_process_lock(&self, subject: &str) -> Utf8PathBuf {
+        self.monitors()
+            .join(format!("{}.processes", short_digest(subject)))
+    }
+
     pub fn project_hook_log(&self, project_id: &str) -> Utf8PathBuf {
         self.logs().join(format!("hooks/project-{project_id}.log"))
     }

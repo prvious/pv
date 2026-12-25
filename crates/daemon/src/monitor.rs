@@ -23,9 +23,9 @@ use crate::StopSignal;
 use crate::supervisor::PrivateEnvironmentDebug;
 
 pub use unix::{
-    live_runtime, monitor_from_earlier_boot, monitor_state, recorded_monitor_instance,
-    recorded_monitor_subjects, recover_monitor, release_monitor, run_monitor_blocking,
-    run_monitor_gate, start_monitor, stop_monitor,
+    live_runtime, monitor_state, recorded_monitor_instance, recorded_monitor_subjects,
+    recover_monitor, release_monitor, run_monitor_blocking, run_monitor_gate, start_monitor,
+    stop_monitor,
 };
 
 /// A monitor's runtime that is still running; see [`live_runtime`].

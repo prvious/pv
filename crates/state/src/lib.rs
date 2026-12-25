@@ -36,6 +36,7 @@ pub use hook_approvals::{hook_approval_folder, linked_worktree};
 pub use paths::PvPaths;
 pub use update_lock::{
     HelperLifecycleLock, JobsLock, MonitorReservation, RuntimeLifecycleLock, UpdateLock,
+    lock_is_held, lock_through_exec,
 };
 
 const TIMESTAMP_FORMAT: &[BorrowedFormatItem<'_>] =

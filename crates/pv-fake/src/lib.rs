@@ -228,6 +228,9 @@ pub struct FakeSettings {
     pub postgres_ignore_sigint: bool,
     /// Simulates PostgreSQL stalling during immediate shutdown.
     pub postgres_ignore_sigquit: bool,
+    /// Starts one child in a process group of its own, as PostgreSQL's backends are. Like one in the
+    /// middle of a query, it outlives a killed fake and ignores every signal but SIGKILL.
+    pub postgres_busy_backend: bool,
     /// Socket options and address for the TCP holder persona.
     pub tcp_holder: Option<TcpHolderConfig>,
 }

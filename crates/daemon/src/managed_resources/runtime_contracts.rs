@@ -3,14 +3,16 @@
 //! MySQL transactions that the fakes cannot reproduce.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::retry::{RetryPartition, TokenBucket};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
-use pv_fake::{FakeSettings, Lifeline, Persona};
+use pv_fake::{FakeSettings, Persona};
 use resources::testing::real_artifact_home;
+use rustix::process::{Pid, Signal, kill_process};
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
 use state::testing::initialized_home;
@@ -18,7 +20,7 @@ use state::{Database, PvPaths};
 
 use super::sql::{self, DatabaseAction, SqlAdmin, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
-use crate::test_host::{RuntimeGuard, install_latest, runtime_log};
+use crate::test_host::{RuntimeGuard, install_latest, runtime_log, wait_until};
 use crate::{DaemonError, supervisor};
 
 enum Artifact {
@@ -75,22 +77,21 @@ async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
     .await
 }
 
-fn fake_postgres_artifact(paths: &PvPaths) -> Result<(Utf8PathBuf, Lifeline)> {
+fn fake_postgres_artifact(paths: &PvPaths, settings: FakeSettings) -> Result<Utf8PathBuf> {
     let artifact_path = paths.resources().join("postgres/18/releases/fake");
-    let lifeline = Lifeline::new()?;
-    lifeline.install(
+    pv_fake::install_with_settings(
         &artifact_path.join("bin/postgres"),
         Persona::Postgres,
-        Default::default(),
+        settings,
     )?;
     pv_fake::install(&artifact_path.join("bin/initdb"), Persona::Initdb)?;
-    Ok((artifact_path, lifeline))
+    Ok(artifact_path)
 }
 
 #[tokio::test]
 async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = initialized_home()?;
-    let (artifact_path, _lifeline) = fake_postgres_artifact(&paths)?;
+    let artifact_path = fake_postgres_artifact(&paths, FakeSettings::default())?;
 
     postgres_contract(&paths, &artifact_path, "18", Artifact::Fake).await
 }
@@ -113,34 +114,33 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
 }
 
 #[tokio::test]
-async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
+async fn fake_postgres_starts_again_after_a_crash() -> Result<()> {
     let (_tempdir, paths) = initialized_home()?;
-    let (artifact_path, lifeline) = fake_postgres_artifact(&paths)?;
-    let adapter = SqlEngine::Postgres;
-    run_contract(&paths, &adapter, &artifact_path, "18", async |_| {
-        let metadata = paths.resource_runtime_metadata("postgres", "18");
-        let postmaster = supervisor::adopt_recorded(&paths, &metadata)?
-            .context("Postgres ownership was not verified")?;
-        lifeline.close_and_wait(postmaster.pid()).await?;
+    let artifact_path = fake_postgres_artifact(
+        &paths,
+        FakeSettings {
+            postgres_busy_backend: true,
+            ..FakeSettings::default()
+        },
+    )?;
 
-        let stopped = crate::stop_recorded_runtimes(&paths).await;
-        ensure!(
-            matches!(&stopped, Err(DaemonError::RuntimeStopFailures { failures })
-                if failures.iter().any(|(_, error)| matches!(error,
-                    DaemonError::RuntimeCleanupUnproven { pid, .. } if *pid == postmaster.pid()))),
-            "forced Postgres exit did not block cleanup: {stopped:?}"
-        );
-        let subject = "resources/postgres/18";
-        ensure!(crate::recorded_monitor_subjects(&paths)? == [subject]);
-        ensure!(state::fs::path_entry_exists(&metadata)?);
-        ensure!(state::fs::path_entry_exists(
-            &artifact_path.join("bin/postgres")
-        )?);
+    postgres_crash_contract(&paths, &artifact_path, "18", Artifact::Fake).await
+}
 
-        // This fake has no backend processes outside the group we just verified was gone.
-        crate::release_monitor(&paths, subject).await?;
-        Ok(())
-    })
+#[tokio::test]
+#[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
+async fn real_postgres_starts_again_after_a_crash() -> Result<()> {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
+        return Ok(());
+    };
+    let postgres = install_latest(&commands, "postgres")?;
+
+    postgres_crash_contract(
+        &paths,
+        postgres.current_artifact_path(),
+        postgres.track().as_str(),
+        Artifact::Real,
+    )
     .await
 }
 
@@ -384,6 +384,73 @@ async fn postgres_contract(
             );
         }
         Ok(pool)
+    })
+    .await
+}
+
+/// Kills the postmaster while a backend is busy. A backend is outside the postmaster's process
+/// group and doesn't notice that it died until its query ends.
+async fn postgres_crash_contract(
+    paths: &PvPaths,
+    artifact_path: &Utf8Path,
+    track: &str,
+    artifact: Artifact,
+) -> Result<()> {
+    let adapter = SqlEngine::Postgres;
+    run_contract(paths, &adapter, artifact_path, track, async |context| {
+        let server = context.sql_endpoint()?;
+        let database = "pv_contract";
+        SqlEngine::Postgres
+            .execute(&server, DatabaseAction::Create, database)
+            .await?;
+        if let Artifact::Real = artifact {
+            let pool = PgPool::connect_with(sql::postgres_options(server.port)).await?;
+            let mut backend = pool.acquire().await?;
+            tokio::spawn(async move {
+                let _killed = sqlx::raw_sql("DO $$ BEGIN LOOP END LOOP; END $$")
+                    .execute(&mut *backend)
+                    .await;
+            });
+            wait_until(Duration::from_secs(10), async || {
+                let busy = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                    WHERE state = 'active' AND query LIKE 'DO %')";
+                Ok(sqlx::query_scalar(busy).fetch_one(&pool).await?)
+            })
+            .await?;
+        }
+        let spec = adapter.build_process_spec(paths, context)?;
+        let postmaster = supervisor::adopt_recorded(paths, &spec.metadata_path)?
+            .context("Postgres ownership was not verified")?
+            .pid();
+        let lock = paths.postgres_process_lock(&format!("resources/postgres/{track}"));
+        let postmaster_pid = Pid::from_raw(i32::try_from(postmaster)?).context("invalid pid")?;
+        kill_process(postmaster_pid, Signal::KILL)?;
+        // Every idle process exits by itself.
+        wait_until(Duration::from_secs(10), async || {
+            Ok(platform::processes_with_open_file(&lock)?.len() == 1)
+        })
+        .await?;
+        let backend = platform::processes_with_open_file(&lock)?;
+        ensure!(!platform::process_group_has_live_members(postmaster)?);
+
+        start_or_adopt_runtime(
+            paths,
+            spec,
+            adapter.readiness(context)?,
+            adapter.prepare_runtime(paths, context),
+        )
+        .await?
+        .await?;
+
+        let running = platform::processes_with_open_file(&lock)?;
+        ensure!(!running.is_empty() && !running.contains(&backend[0]));
+        ensure!(
+            SqlEngine::Postgres
+                .databases(&server)
+                .await?
+                .contains(&database.to_owned())
+        );
+        Ok(())
     })
     .await
 }
