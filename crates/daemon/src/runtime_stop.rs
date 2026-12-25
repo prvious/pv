@@ -190,7 +190,9 @@ pub async fn stop_recorded_runtimes(paths: &PvPaths) -> Result<()> {
             &metadata_path,
             &subject,
             stopped_subjects.contains(&subject),
-        ) {
+        )
+        .await
+        {
             failures.push((metadata_path.to_string(), error));
         }
     }
@@ -211,10 +213,19 @@ pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<()> {
         return Err(DaemonError::RuntimeStillStarting);
     }
     for track in fs::read_dir_paths(&paths.resources().join("postgres"))? {
-        if fs::path_is_directory(&track)?
-            && let Some(PostgresLock::Live(path)) = read_postgres_lock(&track.join("data"))?
-        {
+        if !fs::path_is_directory(&track)? {
+            continue;
+        }
+        let data = track.join("data");
+        if let Some(PostgresLock::Live(path)) = read_postgres_lock(&data)? {
             return Err(DaemonError::PostgresDataMayBeInUse { path });
+        }
+        if let Some(track) = track.file_name()
+            && state::lock_is_held(
+                &paths.postgres_process_lock(&format!("resources/postgres/{track}")),
+            )?
+        {
+            return Err(DaemonError::PostgresDataMayBeInUse { path: data });
         }
     }
     Ok(())
@@ -254,10 +265,10 @@ pub async fn stop_recorded_gateway(paths: &PvPaths) -> Result<()> {
         }
     }
 
-    remove_record_without_monitor(paths, &metadata_path, &subject, stop_proven)
+    remove_record_without_monitor(paths, &metadata_path, &subject, stop_proven).await
 }
 
-fn remove_record_without_monitor(
+async fn remove_record_without_monitor(
     paths: &PvPaths,
     metadata_path: &Utf8Path,
     subject: &str,
@@ -272,7 +283,7 @@ fn remove_record_without_monitor(
         return Ok(());
     }
     if !stop_proven {
-        supervisor::require_no_unmonitored_runtime(paths, metadata_path, subject)?;
+        supervisor::require_no_unmonitored_runtime(paths, metadata_path, subject).await?;
     }
     if let Some(track) = subject.strip_prefix("resources/mysql/") {
         remove_mysql_run_files(paths, track)?;

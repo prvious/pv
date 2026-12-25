@@ -20,6 +20,7 @@ pub use implementation::inspect_process_comm;
 pub use implementation::{
     ProcessExitWatch, current_boot_session_id, current_boot_time_secs, inspect_process_identity,
     inspect_process_start_identity, process_group_has_live_members, process_is_zombie,
+    processes_with_open_file,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]

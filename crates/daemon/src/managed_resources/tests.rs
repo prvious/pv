@@ -1,5 +1,5 @@
 use crate::test_host::{
-    RuntimeGuard, install_postgres_fakes, link_named_project, link_project, read_dotenv,
+    RuntimeGuard, install_postgres_fakes, link_named_project, link_project, pid_of, read_dotenv,
     read_optional_dotenv, runtime_log, runtime_metadata, runtime_pid, test_gateway_listeners,
     timestamp_settings, wait_until, write_project_certificate, write_project_config,
 };
@@ -38,7 +38,7 @@ use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use futures_util::{StreamExt, TryFutureExt};
-use insta::{Settings, assert_debug_snapshot};
+use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::clock::{self, Limit, real};
 use protocol::{DaemonResponse, ResponseStatus};
 use pv_fake::{
@@ -51,6 +51,7 @@ use resources::testing::{
 };
 use resources::{ManagedResourceCommandError, ResourcesError};
 use rusqlite::{Connection, TransactionBehavior};
+use rustix::process::{Signal, kill_process};
 use serde_json::Value;
 
 use sqlx::postgres::PgPool;
@@ -454,6 +455,71 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
     }
 
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_starts_again_when_its_monitor_died_with_it() -> Result<()> {
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    let (project, fake, _) = postgres_fixture(&paths, tempdir.path())?;
+    let fake = pv_fake::install_with_settings(
+        fake.executable(),
+        Persona::Postgres,
+        FakeSettings {
+            postgres_busy_backend: true,
+            ..FakeSettings::default()
+        },
+    )?;
+    let catalog = RuntimeCatalog::production()?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+    let backend = fake
+        .wait_for_event(Duration::from_secs(10), |event| match event.kind {
+            EventKind::DescendantSpawned { descendant_pid } => Some(descendant_pid),
+            _ => None,
+        })
+        .await?;
+    let subject = format!("resources/postgres/{POSTGRES_TRACK}");
+    let monitor = crate::monitor_state(&paths, &subject).await?;
+    for pid in [monitor.monitor_pid, monitor.runtime_pid] {
+        kill_process(pid_of(pid)?, Signal::KILL)?;
+        wait_until(Duration::from_secs(10), async || {
+            Ok(platform::inspect_process_start_identity(pid)?.is_none())
+        })
+        .await?;
+    }
+    assert!(platform::inspect_process_start_identity(backend)?.is_some());
+
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+
+    assert!(platform::inspect_process_start_identity(backend)?.is_none());
+    assert_eq!(postgres_lifecycle(&fake)?, ["started", "started"]);
+    runtimes.cleanup().await
+}
+
+#[tokio::test]
+async fn postgres_starts_once_the_cause_of_a_failed_start_is_fixed() -> Result<()> {
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+    let (project, fake, _) = postgres_fixture(&paths, tempdir.path())?;
+    let catalog = RuntimeCatalog::production()?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+    crate::stop_recorded_runtimes(&paths).await?;
+    // The fake reads this only once it runs, so its start fails as with a missing library.
+    let needed = paths
+        .resource_data_dir("postgres", POSTGRES_TRACK)
+        .join("initdb.password");
+    let held = needed.with_extension("held");
+
+    state::fs::rename(&needed, &held)?;
+    let failed = reconcile_project_env(&paths, &project.id, &catalog).await;
+    state::fs::rename(&held, &needed)?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+
+    runtime_settings(tempdir.path(), &[])
+        .bind(|| assert_snapshot!(failed.unwrap_err().to_string()));
+    assert_eq!(
+        postgres_lifecycle(&fake)?,
+        ["started", "clean exit", "started", "started"]
+    );
+    runtimes.cleanup().await
 }
 
 fn write_postgres_lock(paths: &PvPaths, pid: u32, started_at: u64) -> Result<()> {

@@ -33,6 +33,13 @@ const MONITOR_STOP_MARGIN: Duration = Duration::from_secs(5);
 /// Time for the PostgreSQL postmaster to terminate its own backends after SIGQUIT.
 const POSTGRES_IMMEDIATE_SHUTDOWN_GRACE: Limit =
     Limit::new("PostgreSQL immediate shutdown", Duration::from_secs(10));
+/// Time for the processes of a Postgres that ended to exit by themselves. Idle ones do so within
+/// milliseconds.
+pub const POSTGRES_LEFTOVER_GRACE: Limit =
+    Limit::new("Postgres leftover exit", Duration::from_secs(1));
+/// Time for them to exit after SIGKILL.
+const POSTGRES_LEFTOVER_KILL_TIMEOUT: Limit =
+    Limit::new("Postgres leftover kill", Duration::from_secs(5));
 /// How long a process group gets to exit after SIGKILL.
 const PROCESS_GROUP_KILL_TIMEOUT: Limit = Limit::new("process group kill", Duration::from_secs(1));
 /// Use the remaining stop margin for late exit evidence, reserving time for the last reply.
@@ -44,7 +51,6 @@ pub const MONITOR_CLEANUP_VERIFICATION: Limit = Limit::new(
 );
 const PRIVATE_ENVIRONMENT_REDACTION: &str = "<redacted>";
 const PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX: &str = "sha256:v1:";
-const POSTGRES_RECOVERY: &str = "Restart your computer, then run this command again.";
 // ponytail: A forward clock step larger than this margin can still misclassify a live lock.
 // Record the boot session ID beside the data directory when PV starts Postgres to remove that limit.
 const POSTGRES_BOOT_TIME_MARGIN_SECS: u64 = 10 * 60;
@@ -314,9 +320,7 @@ pub(crate) fn subject_runtime_is_live(paths: &PvPaths, metadata_path: &Utf8Path)
     Ok(monitor::live_runtime(paths, &subject)?.is_some())
 }
 
-/// Stops `subject`'s monitored runtime for disable or uninstall, by its usual stop. Postgres
-/// counts as stopped only once it has exited 0: its backends can leave its process group,
-/// and the postmaster exits successfully only after they have.
+/// Stops `subject`'s monitored runtime for disable or uninstall, by its usual stop.
 pub(crate) async fn stop_monitored_for_shutdown(paths: &PvPaths, subject: &str) -> Result<bool> {
     let Some(instance) = monitor::recorded_monitor_instance(paths, subject)? else {
         return Ok(false);
@@ -350,7 +354,7 @@ pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<b
                 instance,
             }));
         }
-        require_no_unmonitored_runtime(paths, metadata_path, &subject)?;
+        require_no_unmonitored_runtime(paths, metadata_path, &subject).await?;
         reservation
             .finish_check()
             .map_err(|error| blocked(error.into()))?;
@@ -381,11 +385,13 @@ pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<b
     Ok(true)
 }
 
-pub(crate) fn require_no_unmonitored_runtime(
+/// Fails while a runtime without a monitor may still run. The caller holds `subject`'s reservation.
+pub(crate) async fn require_no_unmonitored_runtime(
     paths: &PvPaths,
     metadata_path: &Utf8Path,
     subject: &str,
 ) -> Result<()> {
+    stop_postgres_leftovers(paths, subject).await?;
     if let Some(PostgresLock::Live(path)) = postgres_lock(paths, subject)? {
         return Err(DaemonError::UnprovenPostgresLock { path });
     }
@@ -1040,34 +1046,58 @@ async fn stop_monitored_runtime(
     grace_period: Option<Duration>,
     log_exit: fn(&PvPaths, &str, &str),
 ) -> Result<()> {
-    let postgres = subject_resource_name(subject) == "postgres";
     match stop_monitor_instance(paths, subject, instance, grace_period).await? {
-        MonitorStopped::Stopped(state) if postgres && state.exit != Some(MonitorExit::Code(0)) => {
-            Err(DaemonError::RuntimeCleanupUnproven {
-                pid: state.runtime_pid,
-                reason: format!(
-                    "Postgres ended with {}, so PV kept its records. {POSTGRES_RECOVERY}",
-                    exit_description(state.exit)
-                ),
-            })
-        }
         MonitorStopped::Stopped(state) => {
+            stop_postgres_leftovers(paths, subject).await?;
             log_exit(paths, subject, &exit_description(state.exit));
             monitor::release_monitor(paths, subject).await
         }
-        MonitorStopped::Unavailable
-            if postgres && !monitor::monitor_from_earlier_boot(paths, subject)? =>
-        {
-            Err(DaemonError::MonitorUnavailable {
-                subject: subject.to_owned(),
-                reason: format!(
-                    "PV could not confirm that Postgres shut down cleanly, so it kept its records. {POSTGRES_RECOVERY}"
-                ),
-            })
+        MonitorStopped::Unavailable => {
+            monitor::recover_monitor(paths, subject).await?;
+            stop_postgres_leftovers(paths, subject).await
         }
-        MonitorStopped::Unavailable => monitor::recover_monitor(paths, subject).await,
         MonitorStopped::Gone => Ok(()),
     }
+}
+
+/// Stops the processes that a Postgres which has ended left running. Each is in a session of its
+/// own, so stopping the process group misses them, and one that is busy with a query still writes
+/// to the data. All of them hold the track's process lock until they exit.
+///
+/// SIGKILL loses nothing Postgres had committed: the next start replays its WAL, as after any
+/// crash.
+async fn stop_postgres_leftovers(paths: &PvPaths, subject: &str) -> Result<()> {
+    if subject_resource_name(subject) != "postgres" {
+        return Ok(());
+    }
+    let lock = paths.postgres_process_lock(subject);
+    if wait_for_lock_release(&lock, &POSTGRES_LEFTOVER_GRACE).await? {
+        return Ok(());
+    }
+    let pids = platform::processes_with_open_file(&lock)?;
+    for &pid in &pids {
+        match kill_process(process_group_pid(pid)?, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+    }
+    if wait_for_lock_release(&lock, &POSTGRES_LEFTOVER_KILL_TIMEOUT).await? {
+        return Ok(());
+    }
+
+    Err(DaemonError::PostgresLeftovers { pids })
+}
+
+async fn wait_for_lock_release(lock: &Utf8Path, limit: &Limit) -> Result<bool> {
+    let deadline = Deadline::after(limit);
+    while state::lock_is_held(lock)? {
+        if deadline.is_expired() {
+            return Ok(false);
+        }
+        clock::poll(READINESS_POLL_INTERVAL).await;
+    }
+
+    Ok(true)
 }
 
 enum MonitorStopped {

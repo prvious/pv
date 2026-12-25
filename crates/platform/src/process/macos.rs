@@ -1,3 +1,4 @@
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::io;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
@@ -7,7 +8,7 @@ use std::ptr;
 use std::str;
 use std::time::Duration;
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use nix::errno::Errno;
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 use thiserror::Error;
@@ -18,6 +19,20 @@ use crate::{PlatformError, Result, clock};
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
 const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
 const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(1);
+/// `PROC_ALL_PIDS` from `<sys/proc_info.h>`.
+const PROC_ALL_PIDS: u32 = 1;
+
+// From `<libproc.h>`. The `libc` crate doesn't declare it.
+unsafe extern "C" {
+    fn proc_listpidspath(
+        kind: u32,
+        kind_info: u32,
+        path: *const c_char,
+        path_flags: u32,
+        buffer: *mut c_void,
+        buffer_size: c_int,
+    ) -> c_int;
+}
 
 pub fn current_boot_session_id() -> Result<BootSessionId> {
     read_boot_session_id().map_err(PlatformError::BootSessionInspection)
@@ -255,6 +270,45 @@ fn inspect_group_members(process_group: u32) -> InspectionResult<bool> {
         previous_zombies = stable.then_some(zombies);
     }
     Err(InspectionError::GroupSnapshotIncomplete { process_group })
+}
+
+/// This account's processes that have `path` open. It can miss one that is starting or exiting.
+pub fn processes_with_open_file(path: &Utf8Path) -> Result<Vec<u32>> {
+    let search_error = |source| PlatformError::ProcessIdentityInspection {
+        source: Box::new(InspectionError::OpenFileSearch {
+            path: path.to_owned(),
+            source,
+        }),
+    };
+    let native_path =
+        CString::new(path.as_str()).map_err(|error| search_error(io::Error::other(error)))?;
+    let mut pids = vec![0_i32; 64];
+    loop {
+        let buffer_size = c_int::try_from(mem::size_of_val(pids.as_slice()))
+            .map_err(|error| search_error(io::Error::other(error)))?;
+        // SAFETY: `native_path` is NUL-terminated and outlives the call, and `pids` is initialized
+        // writable storage for `buffer_size` bytes. The returned byte count is checked against
+        // the buffer before any element is used.
+        let written = unsafe {
+            proc_listpidspath(
+                PROC_ALL_PIDS,
+                0,
+                native_path.as_ptr(),
+                0,
+                pids.as_mut_ptr().cast(),
+                buffer_size,
+            )
+        };
+        let written = usize::try_from(written)
+            .map_err(|_negative| search_error(io::Error::last_os_error()))?;
+        let count = written / mem::size_of::<libc::pid_t>();
+        if count < pids.len() {
+            pids.truncate(count);
+            return Ok(pids.into_iter().map(i32::unsigned_abs).collect());
+        }
+        // A full buffer may have left some out.
+        pids.resize(pids.len() * 2, 0);
+    }
 }
 
 pub fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
@@ -561,6 +615,13 @@ enum InspectionError {
     #[error("could not inspect process group {process_group}: {source}")]
     GroupEnumeration {
         process_group: u32,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("could not find the processes that have {path} open: {source}")]
+    OpenFileSearch {
+        path: Utf8PathBuf,
         #[source]
         source: io::Error,
     },

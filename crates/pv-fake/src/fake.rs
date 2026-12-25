@@ -1,4 +1,5 @@
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
@@ -97,8 +98,9 @@ async fn run_persona(
         lifeline_armed,
         inherited_sockets,
     })?;
-    let descendant = if scenario.settings.descendant {
-        Some(spawn_descendant(&argv, &events)?)
+    let busy_backend = scenario.settings.postgres_busy_backend;
+    let descendant = if scenario.settings.descendant || busy_backend {
+        Some(spawn_descendant(&argv, &events, busy_backend)?)
     } else {
         None
     };
@@ -214,6 +216,7 @@ fn record_signal(received: &str, events: &EventLog) -> Result<u8> {
 struct Descendant {
     process: Child,
     pipe: OwnedFd,
+    busy_backend: bool,
 }
 
 impl Descendant {
@@ -221,6 +224,9 @@ impl Descendant {
     /// zombie where nothing reaps orphans.
     fn stop(mut self) -> Result<()> {
         drop(self.pipe);
+        if self.busy_backend {
+            self.process.kill()?;
+        }
         self.process.wait()?;
 
         Ok(())
@@ -228,21 +234,26 @@ impl Descendant {
 }
 
 /// Starts this fake again as a descendant in its process group. The descendant watches the read
-/// end of a pipe whose write end only this process holds, so it exits when this process does.
+/// end of a pipe whose write end only this process holds, so it exits when this process does. A
+/// busy backend gets its own process group and doesn't watch the pipe.
 #[expect(
     clippy::disallowed_methods,
     reason = "the fake closes its descendant pipe and waits for the child on shutdown"
 )]
-fn spawn_descendant(argv: &[String], events: &EventLog) -> Result<Descendant> {
+fn spawn_descendant(argv: &[String], events: &EventLog, busy_backend: bool) -> Result<Descendant> {
     let Some(executable) = argv.first() else {
         bail!("started without an argv[0]");
     };
     let Lifeline { read, write } = Lifeline::new()?;
-    let process = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args([DESCENDANT_FLAG, &read.as_raw_fd().to_string()])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()?;
+        .stdout(Stdio::null());
+    if busy_backend {
+        command.process_group(0);
+    }
+    let process = command.spawn()?;
     events.record(EventKind::DescendantSpawned {
         descendant_pid: process.id(),
     })?;
@@ -250,6 +261,7 @@ fn spawn_descendant(argv: &[String], events: &EventLog) -> Result<Descendant> {
     Ok(Descendant {
         process,
         pipe: write,
+        busy_backend,
     })
 }
 
@@ -268,6 +280,11 @@ async fn run_descendant(scenario: Scenario, parent_fd: i32, events: EventLog) ->
     }
     if let Some(fd) = scenario.lifeline_fd {
         lifeline::arm(fd, events.clone(), EventKind::LifelineFired);
+    }
+    if scenario.settings.postgres_busy_backend {
+        loop {
+            signals.next().await;
+        }
     }
     lifeline::arm(parent_fd, events, EventKind::ParentExited);
     signals.next().await;
