@@ -85,15 +85,19 @@ pub(crate) struct Worktree {
 impl Worktree {
     /// Whether `git worktree add` is still checking the worktree out, when its Project config may
     /// not exist yet. Git locks a new entry first and writes its index after every other file.
-    /// `--lock` keeps the lock and `--no-checkout` writes no index, so neither tells alone.
+    /// `--lock` keeps the lock and `--no-checkout` writes no index, so neither tells alone. PV gives
+    /// a worktree its ID only after this, so one with an ID is returning and must link: its data
+    /// would be deleted otherwise.
     fn is_being_checked_out(&self) -> bool {
-        matches!(
-            state::fs::path_entry_exists(&self.entry_dir.join("locked")),
-            Ok(true)
-        ) && matches!(
-            state::fs::path_entry_exists(&self.entry_dir.join("index")),
-            Ok(false)
-        )
+        self.worktree_id.is_none()
+            && matches!(
+                state::fs::path_entry_exists(&self.entry_dir.join("locked")),
+                Ok(true)
+            )
+            && matches!(
+                state::fs::path_entry_exists(&self.entry_dir.join("index")),
+                Ok(false)
+            )
     }
 
     fn matches(&self, id: &str, path: &Utf8Path) -> bool {

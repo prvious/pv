@@ -218,7 +218,7 @@ fn discovery_links_a_worktree_once_git_has_checked_it_out() -> Result<()> {
         ("--lock", true, false),
         ("--no-checkout", false, true),
     ] {
-        let (fixture, _, entry) = Fixture::with_worktree()?;
+        let (fixture, source, entry) = Fixture::with_worktree()?;
         let locked = entry.join("locked");
         fs::write_sensitive_file(&locked, "initializing")?;
         fixture.discover_only(&[])?;
@@ -231,7 +231,15 @@ fn discovery_links_a_worktree_once_git_has_checked_it_out() -> Result<()> {
             fs::remove_file(&locked)?;
         }
         fixture.discover()?;
-        assert_eq!(fixture.discovered()?.len(), 1, "{option}");
+        let linked = fixture.discovered()?;
+        assert_eq!(linked.len(), 1, "{option}");
+
+        // `git worktree lock` on a worktree PV already knows doesn't stop it from coming back.
+        fs::write_sensitive_file(&locked, "")?;
+        Database::open(&fixture.paths)?.unlink_project(&source.id)?;
+        fixture.link("repo", "repo.test")?;
+        fixture.discover()?;
+        assert_eq!(fixture.discovered()?, linked, "{option}");
     }
 
     Ok(())
