@@ -83,6 +83,19 @@ pub(crate) struct Worktree {
 }
 
 impl Worktree {
+    /// Whether `git worktree add` is still checking the worktree out, when its Project config may
+    /// not exist yet. Git locks a new entry first and writes its index after every other file.
+    /// `--lock` keeps the lock and `--no-checkout` writes no index, so neither tells alone.
+    fn is_being_checked_out(&self) -> bool {
+        matches!(
+            state::fs::path_entry_exists(&self.entry_dir.join("locked")),
+            Ok(true)
+        ) && matches!(
+            state::fs::path_entry_exists(&self.entry_dir.join("index")),
+            Ok(false)
+        )
+    }
+
     fn matches(&self, id: &str, path: &Utf8Path) -> bool {
         match &self.worktree_id {
             Some(registered) => registered == id,
@@ -445,7 +458,10 @@ fn plan_source_changes(
             registered.insert(ignored.as_str());
             continue;
         }
-        if !path_is_free(database, &worktree.path)? || !worktree.owns_checkout() {
+        if worktree.is_being_checked_out()
+            || !path_is_free(database, &worktree.path)?
+            || !worktree.owns_checkout()
+        {
             continue;
         }
         if let (Some(hooks), Some(id)) = (hooks, &worktree.worktree_id)

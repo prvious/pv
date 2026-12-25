@@ -52,8 +52,9 @@ pub(crate) type ConfigModifiedTimes = [Option<SystemTime>; 2];
 /// modified times of its `gitdir` file, which Git rewrites when it moves the worktree, and its
 /// `locked` file, which Git deletes once `git worktree add` has checked the worktree out. Git
 /// rewrites an entry's other files, such as its index, for every command run in that worktree,
-/// and FSEvents reports the entry directory itself with them.
-type WorktreeEntries = BTreeMap<Utf8PathBuf, [Option<SystemTime>; 2]>;
+/// and FSEvents reports the entry directory itself with them. So only whether the index exists
+/// counts: it completes the checkout of a worktree that `git worktree add --lock` keeps locked.
+type WorktreeEntries = BTreeMap<Utf8PathBuf, ([Option<SystemTime>; 2], bool)>;
 
 impl ProjectConfigWatcher {
     /// Watches the Projects linked in `database`. The daemon calls this before it serves, so the
@@ -305,7 +306,8 @@ fn worktree_entries(directory: &Utf8Path) -> WorktreeEntries {
         .map(|entry| {
             let times = [entry.join("gitdir"), entry.join("locked")]
                 .map(|path| fs::modified_at(&path).ok().flatten());
-            (entry, times)
+            let has_index = fs::path_entry_exists(&entry.join("index")).unwrap_or(false);
+            (entry, (times, has_index))
         })
         .collect()
 }
@@ -762,10 +764,13 @@ mod tests {
         assert_eq!(watcher.requested().await?, system);
         watcher.watcher.reload();
         assert_eq!(watcher.settle().await, Vec::<String>::new());
-        // Every Git command run in the worktree rewrites its index.
+        // The checkout is complete, even if `--lock` keeps the entry locked.
         write(&entry.join("index"), "index\n")?;
+        assert_eq!(watcher.requested().await?, system);
+        // Every Git command run in the worktree rewrites its index.
+        write(&entry.join("index"), "rewritten\n")?;
         assert_eq!(watcher.settle().await, Vec::<String>::new());
-        // `git worktree add` has checked the worktree out.
+        // `git worktree add` without `--lock`, or `git worktree unlock`.
         state::fs::remove_file(&entry.join("locked"))?;
         assert_eq!(watcher.requested().await?, system);
         // `git worktree move`.
