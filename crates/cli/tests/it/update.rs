@@ -10,7 +10,7 @@ mod update_tests {
     use std::process::ExitCode;
 
     use crate::support::daemon_fixture::{self, Exchange, health_response};
-    use crate::support::{RunOutput, run_pv, trust_certificate};
+    use crate::support::{RunOutput, launch_agent_without_process_type, run_pv, trust_certificate};
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::Utf8TempDir;
     use cli::{Environment, HelperReleaseMetadata, Terminals, run_with_environment};
@@ -1075,17 +1075,33 @@ mod update_tests {
     #[test]
     fn internal_managed_resource_continuation_skips_app_phase_and_submits_update_job()
     -> anyhow::Result<()> {
-        for (name, terminal) in [
+        for (name, terminal, stale_registration) in [
             (
                 "internal_managed_resource_continuation_skips_app_phase_and_submits_update_job",
+                false,
                 false,
             ),
             (
                 "internal_managed_resource_continuation_on_a_terminal_resumes_the_flow",
                 true,
+                false,
+            ),
+            // The previous release restarted the daemon from its own LaunchAgent.
+            (
+                "internal_managed_resource_continuation_skips_app_phase_and_submits_update_job",
+                false,
+                true,
             ),
         ] {
             let (_tempdir, paths) = installed_app()?;
+            let registration = daemon_registration_path(&paths);
+            let current = state::fs::read_to_string(&registration)?;
+            if stale_registration {
+                state::fs::write_sensitive_file(
+                    &registration,
+                    &launch_agent_without_process_type(&paths)?,
+                )?;
+            }
             let environment = TestEnvironment::new(&paths, ScriptedClient::default());
             let mut arguments = vec!["internal:update-managed-resources"];
             if terminal {
@@ -1095,13 +1111,21 @@ mod update_tests {
 
             let output = environment.run_with_daemon(
                 &arguments,
-                [job_response(
-                    "updated 2 artifact(s); reconciled: Gateway runtime skipped",
-                )],
+                stale_registration
+                    .then(health_response)
+                    .into_iter()
+                    .chain([job_response(
+                        "updated 2 artifact(s); reconciled: Gateway runtime skipped",
+                    )]),
             )?;
 
             assert_shell_files(&paths)?;
-            assert!(environment.operations().is_empty(), "{name}");
+            if stale_registration {
+                assert_eq!(environment.operations(), restart_operations(&paths));
+            } else {
+                assert!(environment.operations().is_empty(), "{name}");
+            }
+            assert_eq!(state::fs::read_to_string(&registration)?, current);
             environment.assert_no_requests();
             assert_update_snapshot(name, output);
         }

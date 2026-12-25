@@ -12,7 +12,8 @@ use crate::support::daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
 use crate::support::resource_cli::resource_records;
 use crate::support::{
-    RunOutput, check_rotated_ca_cleanup, run_pv, tempdir_settings, trust_certificate,
+    RunOutput, check_rotated_ca_cleanup, launch_agent_without_process_type, run_pv,
+    tempdir_settings, trust_certificate,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -149,6 +150,7 @@ struct Fixture {
     operations: RefCell<Vec<String>>,
     client: ScriptedClient,
     helper_status: RefCell<Option<PrivilegedHelperStatus>>,
+    low_ports_available: bool,
     terminals: (bool, bool),
     prompts: Option<ScriptedPrompts>,
 }
@@ -172,6 +174,7 @@ impl Fixture {
                 protocol_version: HELPER_PROTOCOL_VERSION,
                 owner_uid: 501,
             })),
+            low_ports_available: true,
             terminals: (false, false),
             prompts: None,
             tempdir,
@@ -215,6 +218,14 @@ impl Fixture {
 }
 
 impl Environment for Fixture {
+    fn daemon_process_for_stop(
+        &self,
+        _paths: &PvPaths,
+    ) -> daemon::Result<Option<daemon::DaemonProcess>> {
+        // The protocol fixture has no separate daemon process to unload.
+        Ok(None)
+    }
+
     fn var_os(&self, key: &str) -> Option<OsString> {
         match key {
             "SHELL" => self.shell.clone(),
@@ -307,7 +318,10 @@ impl Environment for Fixture {
 
     fn inspect_low_ports(&self) -> platform::Result<LowPortInspection> {
         Ok(LowPortInspection {
-            ports: vec![LowPortState::new(80, true), LowPortState::new(443, true)],
+            ports: vec![
+                LowPortState::new(80, self.low_ports_available),
+                LowPortState::new(443, self.low_ports_available),
+            ],
         })
     }
 
@@ -1246,6 +1260,38 @@ fn setup_stops_at_a_failed_required_step_on_both_surfaces() -> anyhow::Result<()
             "setup_stops_at_a_failed_required_step_stderr",
             format!("plain:\n{}decorated:\n{}", plain.stderr, decorated.stderr)
         );
+    });
+
+    Ok(())
+}
+
+/// launchd holds ports 80 and 443 for any loaded LaunchAgent that declares them, so setup may only
+/// blame another program when the registered one doesn't.
+#[test]
+fn setup_replaces_a_stale_launch_agent_that_holds_the_low_ports() -> anyhow::Result<()> {
+    let mut fixture = Fixture::online()?;
+    fixture.low_ports_available = false;
+    let registration = fixture.daemon_registration_path.clone();
+    let previous = launch_agent_without_process_type(&fixture.paths)?;
+    let (before_sockets, _) = previous.split_once("\t<key>Sockets</key>").unwrap();
+    write_fixture(&registration, &format!("{before_sockets}</dict>\n</plist>"))?;
+
+    let without_sockets = run_pv(&["setup", "--no-path"], &fixture)?;
+
+    assert_eq!(without_sockets.exit_code, ExitCode::FAILURE);
+    write_fixture(&registration, &previous)?;
+    fixture.operations.borrow_mut().clear();
+    script_setup_manifest(&fixture);
+
+    let with_sockets = fixture.setup(&["setup", "--no-path"])?;
+
+    assert_eq!(with_sockets.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        DaemonRegistrationConfig::parse(&state::fs::read_to_string(&registration)?),
+        Some(DaemonRegistrationConfig::for_paths(&fixture.paths))
+    );
+    fixture.snapshot(|| {
+        assert_debug_snapshot!((without_sockets, with_sockets, fixture.operations()));
     });
 
     Ok(())

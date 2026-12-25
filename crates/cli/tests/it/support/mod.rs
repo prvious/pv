@@ -68,6 +68,18 @@ pub(crate) fn seed_worktree_discovery(
     Ok(())
 }
 
+/// The LaunchAgent as PV wrote it before it set `ProcessType`.
+#[cfg(target_os = "macos")]
+pub(crate) fn launch_agent_without_process_type(paths: &PvPaths) -> anyhow::Result<String> {
+    let current = platform::DaemonRegistrationConfig::for_paths(paths).render()?;
+    let previous = current.replace(
+        "\t<key>ProcessType</key>\n\t<string>Interactive</string>\n",
+        "",
+    );
+    anyhow::ensure!(previous != current);
+    Ok(previous)
+}
+
 /// What `pv` printed and returned. The app version reads `<version>`, so
 /// snapshots don't change with every release.
 #[derive(Debug, PartialEq)]
