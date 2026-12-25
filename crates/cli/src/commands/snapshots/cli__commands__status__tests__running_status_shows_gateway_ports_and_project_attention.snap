@@ -20,11 +20,12 @@ PROJECTS
 ⚠  acme.test  env warning
    APP_URL already exists outside the PV block
 
-WORKTREE CLEANUP
-⚠  mysql 8.0  acme_feat_app
-   `mysql` track `8.0` isn't installed, so PV can't delete this object; reinstall the track, or
-   uninstall it with --prune to delete its data
-○  redis 8.8  acme-feat.cache.
+WAITING FOR DELETION
+⚠  acme-feat: 1 object, due now
+   mysql 8.0 acme_feat_app: `mysql` track `8.0` isn't installed, so PV can't delete this object; run
+   `pv mysql:install 8.0` and PV deletes it
+○  acme-feat: 2 objects, will be deleted at 2026-09-27T00:00:00Z
+○  shop: 1 object, kept until you run `pv cleanup:run`
 
 RECENT ERRORS
 ○  none

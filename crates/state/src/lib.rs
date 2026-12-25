@@ -1,5 +1,6 @@
 pub mod app_release;
 mod backup;
+mod cleanup;
 mod database;
 mod error;
 pub mod fs;
@@ -8,21 +9,26 @@ mod migrations;
 mod paths;
 mod update_lock;
 
+use time::format_description::BorrowedFormatItem;
+use time::macros::format_description;
+use time::{OffsetDateTime, PlainDateTime};
+
 pub use app_release::version_components;
+pub use cleanup::{CleanupDelay, CleanupReason, PendingCleanupRecord, UNLINKED_CLEANUP_DELAY};
 pub use database::{
     DNS_PREFERRED_PORT, Database, DatabaseInspection, DiscoveredWorktree, EnvContextValues,
     JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput,
     LinkProjectResult, LinkProjectStatus, ManagedResourceDesiredState,
-    ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PendingCleanupRecord,
-    PortAssignment, PortOwner, PortRequest, ProjectConfigWatch, ProjectEnvAllocationContext,
-    ProjectEnvIssue, ProjectEnvObservedStateRecord, ProjectEnvObservedStatus,
-    ProjectEnvResourceContext, ProjectEnvStateContext, ProjectEnvWarning, ProjectMode,
-    ProjectPhpRuntimeInput, ProjectPhpRuntimeRecord, ProjectReconciliationStateInput,
-    ProjectRecord, RUNTIME_PORTS, ReleaseChannel, ResourceAllocationRecord,
-    ResourceAllocationStatus, ResourceTrack, RuntimeObservedStateRecord, RuntimeObservedStatus,
-    RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, installed_release, php_runtime_input,
-    php_runtime_key, validate_worktree_id,
+    ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PortAssignment, PortOwner,
+    PortRequest, ProjectConfigWatch, ProjectEnvAllocationContext, ProjectEnvIssue,
+    ProjectEnvObservedStateRecord, ProjectEnvObservedStatus, ProjectEnvResourceContext,
+    ProjectEnvStateContext, ProjectEnvWarning, ProjectMode, ProjectPhpRuntimeInput,
+    ProjectPhpRuntimeRecord, ProjectReconciliationStateInput, ProjectRecord, RUNTIME_PORTS,
+    ReleaseChannel, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
+    RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure,
+    WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation,
+    WorktreeDiscoveryStatus, installed_release, php_runtime_input, php_runtime_key,
+    validate_worktree_id,
 };
 pub use error::{Result, StateError};
 pub use paths::PvPaths;
@@ -30,11 +36,21 @@ pub use update_lock::{
     HelperLifecycleLock, JobsLock, MonitorReservation, RuntimeLifecycleLock, UpdateLock,
 };
 
+const TIMESTAMP_FORMAT: &[BorrowedFormatItem<'_>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
+
 /// UTC to the second, shared by database rows, runtime metadata and daemon logs.
 pub fn timestamp() -> std::result::Result<String, time::error::Format> {
-    time::OffsetDateTime::now_utc().format(time::macros::format_description!(
-        "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
-    ))
+    format_timestamp(OffsetDateTime::now_utc())
+}
+
+/// Formats a UTC moment like [`timestamp`].
+pub fn format_timestamp(at: OffsetDateTime) -> std::result::Result<String, time::error::Format> {
+    at.format(TIMESTAMP_FORMAT)
+}
+
+fn parse_timestamp(value: &str) -> std::result::Result<OffsetDateTime, time::error::Parse> {
+    Ok(PlainDateTime::parse(value, TIMESTAMP_FORMAT)?.assume_utc())
 }
 
 #[cfg(any(test, feature = "test-support"))]

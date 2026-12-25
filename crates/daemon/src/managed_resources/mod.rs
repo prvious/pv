@@ -57,6 +57,9 @@ const RESOURCE_STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const RESOURCE_PROCESS_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESOURCE_START_ATTEMPTS: usize = 10;
 const RESERVED_RESOURCE_PORT_NAME: &str = "default";
+/// How many allocation objects one job deletes, so unlinking many Projects at once can't hold up
+/// other jobs. The next health scan requests a job for the rest.
+const CLEANUPS_PER_JOB: usize = 50;
 /// Nothing listens on loopback port 9, so a test daemon's manifest fetch fails at once. The
 /// compiled default is a `.test` host, which a Mac with PV installed resolves to its own Gateway.
 pub(crate) const OFFLINE_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
@@ -686,18 +689,61 @@ pub(crate) fn verify_system_resource_installations(
     Ok(())
 }
 
-/// Deletes the allocation objects that removed worktree Projects left in `pending_cleanups`. Runs
-/// after the Gateway has reloaded without their routes. An installed track that isn't running is
-/// started for this and stopped again if no Project uses it. A failure stays on its row, and the
-/// next system reconciliation tries again.
+/// The cleanups the running daemon still has to try. One that failed waits for the next system
+/// reconciliation, so an object PV can't delete doesn't make it reconcile again and again.
+pub(crate) fn untried_due_cleanups(database: &Database) -> Result<Vec<PendingCleanupRecord>> {
+    let delay = database.cleanup_delay()?;
+    let now = clock::system_time().into();
+    let mut cleanups = database.pending_cleanups()?;
+    cleanups.retain(|cleanup| cleanup.last_error.is_none() && cleanup.is_due(delay, now));
+    Ok(cleanups)
+}
+
+/// Deletes the allocation objects in `pending_cleanups` whose period has passed, at most
+/// [`CLEANUPS_PER_JOB`] of them. Runs after the Gateway has reloaded without their Projects' routes.
+/// An installed track that isn't running is started for this and stopped again if no Project uses
+/// it. A failure stays on its row, and the next system reconciliation tries again.
 pub(crate) async fn clean_up_removed_allocations(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
 ) -> Result<()> {
     let mut database = Database::open(paths)?;
     database.forget_reclaimed_cleanups()?;
-    let mut cleanups_by_track = BTreeMap::<ResourceTrack, Vec<PendingCleanupRecord>>::new();
+    let delay = database.cleanup_delay()?;
+    let now = clock::system_time().into();
+    let tracks = database.managed_resource_tracks()?;
+    let mut due = Vec::new();
     for cleanup in database.pending_cleanups()? {
+        let (resource, track) = (&cleanup.resource_name, &cleanup.track);
+        // Uninstalling a track with --prune deletes its data directory, and every object with it.
+        // A directory PV can't inspect may still hold them.
+        let data_dir = paths.resource_data_dir(resource, track);
+        if matches!(state::fs::path_entry_exists(&data_dir), Ok(false)) {
+            database.complete_cleanup(&cleanup)?;
+            continue;
+        }
+        if !cleanup.is_due(delay, now) {
+            continue;
+        }
+        if ManagedResourceTrackRecord::find(&tracks, resource, track)
+            .is_some_and(ManagedResourceTrackRecord::has_desired_artifact)
+        {
+            due.push(cleanup);
+            continue;
+        }
+        let error = DaemonError::CleanupTrackNotInstalled {
+            resource: resource.clone(),
+            track: track.clone(),
+        };
+        database.record_cleanup_failure(&cleanup, &error.to_string())?;
+    }
+    if due.is_empty() {
+        return Ok(());
+    }
+
+    due.truncate(CLEANUPS_PER_JOB);
+    let mut cleanups_by_track = BTreeMap::<ResourceTrack, Vec<PendingCleanupRecord>>::new();
+    for cleanup in due {
         cleanups_by_track
             .entry(ResourceTrack::new(
                 cleanup.resource_name.clone(),
@@ -706,10 +752,6 @@ pub(crate) async fn clean_up_removed_allocations(
             .or_default()
             .push(cleanup);
     }
-    if cleanups_by_track.is_empty() {
-        return Ok(());
-    }
-
     for (resource, cleanups) in cleanups_by_track {
         if let Err(error) =
             clean_up_track(paths, &mut database, catalog, &resource, &cleanups).await
@@ -730,24 +772,6 @@ async fn clean_up_track(
     resource: &ResourceTrack,
     cleanups: &[PendingCleanupRecord],
 ) -> Result<()> {
-    // Uninstalling a track with --prune deletes its data directory, and every object with it.
-    if !state::fs::path_entry_exists(
-        &paths.resource_data_dir(&resource.resource_name, &resource.track),
-    )? {
-        for cleanup in cleanups {
-            database.complete_cleanup(cleanup)?;
-        }
-        return Ok(());
-    }
-    let records = database.managed_resource_tracks()?;
-    if !ManagedResourceTrackRecord::find(&records, &resource.resource_name, &resource.track)
-        .is_some_and(ManagedResourceTrackRecord::has_desired_artifact)
-    {
-        return Err(DaemonError::CleanupTrackNotInstalled {
-            resource: resource.resource_name.clone(),
-            track: resource.track.clone(),
-        });
-    }
     let Some(adapter) = catalog.adapter(&resource.resource_name) else {
         return Err(resources::ResourcesError::UnsupportedResourceAllocation {
             resource: resource.resource_name.clone(),
@@ -760,13 +784,25 @@ async fn clean_up_track(
         .expect("only resources without a runtime adapter skip preparation");
 
     for cleanup in cleanups {
+        // Starting the track and earlier deletions take time, so check again.
+        if !database.begin_cleanup(cleanup, clock::system_time().into())? {
+            continue;
+        }
         // Read for each cleanup: the previous one may have just given up its name.
         let other_names = database.other_recorded_names(cleanup)?;
         match adapter
             .delete_allocation(&context, &cleanup.generated_name, &other_names)
             .await
         {
-            Ok(()) => database.complete_cleanup(cleanup)?,
+            Ok(()) => {
+                crate::structured_log::allocation_deleted(
+                    paths,
+                    &cleanup.resource_name,
+                    &cleanup.track,
+                    &cleanup.generated_name,
+                );
+                database.complete_cleanup(cleanup)?;
+            }
             Err(error) => database.record_cleanup_failure(cleanup, &error.to_string())?,
         }
     }

@@ -14,8 +14,8 @@ use platform::clock::{self, real};
 use pv_fake::{FakeSettings, InstalledFake, Persona, register_worktree};
 use state::testing::{resource_only_input, worktree_input};
 use state::{
-    Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
-    WorktreeDiscoveryIssueKind,
+    CleanupDelay, Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectMode,
+    ProjectRecord, PvPaths, WorktreeDiscoveryIssueKind,
 };
 use std::collections::BTreeMap;
 
@@ -578,6 +578,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
         .join("postgres/18/releases/18.0-pv1");
     install_postgres_fakes(&release, Persona::Postgres)?;
     let mut database = Database::open(&fixture.paths)?;
+    database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
     database.record_managed_resource_track_installed("postgres", "18", "18.0-pv1", &release)?;
     pv_fake::seed_resource_port(&mut database, "postgres", "18", "postgres")?;
     let setup = format!(

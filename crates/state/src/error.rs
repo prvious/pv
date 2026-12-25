@@ -210,6 +210,9 @@ pub enum StateError {
     #[error("time formatting failed: {0}")]
     TimeFormat(#[from] time::error::Format),
 
+    #[error("time parsing failed: {0}")]
+    TimeParse(#[from] time::error::Parse),
+
     #[error("could not allocate a unique migration backup name under {path:?}")]
     BackupNameExhausted { path: Utf8PathBuf },
 }

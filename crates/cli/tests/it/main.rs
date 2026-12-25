@@ -5,6 +5,7 @@
 use pv_fake::file_events;
 
 mod ca;
+mod cleanup;
 mod composer;
 mod daemon;
 mod dns;

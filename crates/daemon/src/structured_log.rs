@@ -443,14 +443,17 @@ event!(
     "file watcher could not follow a path"
 );
 
-// Records a cleanup run for removed worktrees that stopped early. The cleanup list keeps every
-// object it didn't delete for the next system reconciliation.
+// Records data PV deleted, so a user can find out later what went and when.
 event!(
-    worktree_cleanup_failed(error),
-    "warn",
-    "worktrees",
-    "worktree cleanup failed"
+    allocation_deleted(resource, track, name),
+    "info",
+    "cleanup",
+    "deleted data of a removed Project"
 );
+
+// Records a cleanup that stopped early. The cleanup list keeps every object it didn't delete for
+// the next system reconciliation.
+event!(cleanup_failed(error), "warn", "cleanup", "cleanup failed");
 
 /// Records how a monitored runtime exited before its monitor is released and forgets it.
 pub(crate) fn runtime_exited(paths: &PvPaths, subject: &str, exit: &str) {

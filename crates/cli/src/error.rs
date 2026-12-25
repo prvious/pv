@@ -72,6 +72,11 @@ pub enum CliError {
     )]
     ComposerPruneRequiresTerminal,
 
+    #[error(
+        "Refusing to delete data without an interactive confirmation.\nRerun with `pv cleanup:run --force` to delete it non-interactively."
+    )]
+    CleanupRequiresTerminal,
+
     #[error("could not detect the current shell; pass --shell zsh, --shell bash, or --shell fish")]
     MissingShell,
 

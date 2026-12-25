@@ -29,13 +29,14 @@ use state::testing::{
     resource_only_input, test_database, test_home, worktree_input,
 };
 use state::{
-    Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
-    ManagedResourceDesiredState, ManagedResourceTrackInstallInput, MonitorReservation, PortOwner,
-    PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
-    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
+    CleanupDelay, CleanupReason, Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus,
+    JobsLock, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackInstallInput,
+    MonitorReservation, PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
+    ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock, RuntimeSubject, StateError,
     UpdateLock, app_release, php_runtime_input,
 };
+use time::Duration;
 
 #[test]
 fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> {
@@ -1565,6 +1566,9 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
 
     database.remove_discovered_project(&feat.id)?;
     let listed = database.pending_cleanups()?;
+    let mut settings = Settings::clone_current();
+    settings.add_filter(r"queued_at: .*", "queued_at: <timestamp>,");
+    let _settings = settings.bind_to_scope();
     assert_debug_snapshot!(listed);
     let recreated = database.link_discovered_project(feature("w3"))?;
     assert_eq!(recreated.slug, "acme-feat-1");
@@ -1592,7 +1596,7 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
     database.replace_project_resource_allocations(&other.id, "mysql", "9.0", &app_db)?;
     connection.execute_batch("INSERT INTO pending_cleanups SELECT * FROM saved;")?;
     database.forget_reclaimed_cleanups()?;
-    assert_eq!(database.pending_cleanups()?, after_progress[..1]);
+    assert_eq!(database.pending_cleanups()?, after_progress[1..]);
 
     Ok(())
 }
@@ -1632,6 +1636,131 @@ fn a_cleanup_sees_the_other_names_recorded_on_its_track() -> Result<()> {
     );
 
     Ok(())
+}
+
+#[test]
+fn cleanups_come_due_by_reason_and_period() -> Result<()> {
+    let (tempdir, paths, mut database) = test_database()?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let path = tempdir.path().join("worktrees/feat");
+    let feat = database.link_discovered_project(worktree_input(&source, "w1", &path, Served))?;
+    let caches = [("cache", "acme-feat.cache."), ("queue", "acme-feat.queue.")];
+    database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &caches)?;
+    database.remove_discovered_project(&feat.id)?;
+    Connection::open(paths.db())?.execute(
+        "UPDATE pending_cleanups SET reason = 'unlinked' WHERE allocation_name = 'queue'",
+        [],
+    )?;
+
+    // Whether the removed worktree's and the unlinked Project's objects are due.
+    let due = |database: &Database, waited: Duration| -> Result<[bool; 2]> {
+        let delay = database.cleanup_delay()?;
+        let [removed, unlinked] = database
+            .pending_cleanups()?
+            .try_into()
+            .expect("two cleanups");
+        assert_eq!(removed.reason, CleanupReason::WorktreeRemoved);
+        assert_eq!(unlinked.reason, CleanupReason::Unlinked);
+        Ok([removed, unlinked].map(|cleanup| cleanup.is_due(delay, cleanup.queued_at + waited)))
+    };
+    let second = Duration::SECOND;
+    for (delay, waited, expected) in [
+        (None, Duration::minutes(5) - second, [false, false]),
+        (None, Duration::minutes(5), [true, false]),
+        (None, Duration::minutes(30) - second, [true, false]),
+        (None, Duration::minutes(30), [true, true]),
+        (Some("1h"), Duration::minutes(30), [false, true]),
+        (Some("0"), Duration::ZERO, [true, false]),
+        (Some("never"), Duration::days(3650), [false, false]),
+    ] {
+        if let Some(delay) = delay {
+            database.record_cleanup_delay(delay.parse().map_err(anyhow::Error::msg)?)?;
+        }
+        assert_eq!(
+            due(&database, waited)?,
+            expected,
+            "{delay:?} after {waited}"
+        );
+    }
+
+    // `pv cleanup:run` applies even while automatic deletion is off, but only to what it listed: one
+    // entry was queued again while the user was asked.
+    let listed = database.pending_cleanups()?;
+    database.record_cleanup_failure(&listed[0], "redis stopped")?;
+    // What failed is tried last.
+    assert_eq!(
+        database.pending_cleanups()?[1].generated_name,
+        listed[0].generated_name
+    );
+    let mut requeued = listed.clone();
+    requeued[1].queued_at += second;
+    assert_eq!(database.request_cleanups(&requeued)?, 1);
+    assert_eq!(due(&database, Duration::ZERO)?, [true, false]);
+    assert_eq!(database.pending_cleanups()?[0].last_error, None);
+    assert_eq!(database.request_cleanups(&listed)?, 2);
+    assert_eq!(due(&database, Duration::ZERO)?, [true, true]);
+    Ok(())
+}
+
+#[test]
+fn a_cleanup_is_claimed_only_while_it_is_still_due() -> Result<()> {
+    let (tempdir, paths, mut database) = test_database()?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let path = tempdir.path().join("worktrees/feat");
+    let feat = database.link_discovered_project(worktree_input(&source, "w1", &path, Served))?;
+    let cache = [("cache", "acme-feat.cache.")];
+    database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &cache)?;
+    database.remove_discovered_project(&feat.id)?;
+    let [read] = database
+        .pending_cleanups()?
+        .try_into()
+        .expect("one cleanup");
+    let due = read.queued_at + Duration::minutes(5);
+    assert!(database.begin_cleanup(&read, due)?);
+    // A failed deletion is claimed again by the next attempt.
+    assert!(database.begin_cleanup(&read, due)?);
+
+    // What was read is still due by the period it was read with.
+    database.record_cleanup_delay(CleanupDelay::Never)?;
+    assert!(!database.begin_cleanup(&read, due)?);
+    database.record_cleanup_delay(CleanupDelay::default())?;
+    // Queued again since it was read.
+    Connection::open(paths.db())?.execute(
+        "UPDATE pending_cleanups SET created_at = '2099-01-01T00:00:00Z'",
+        [],
+    )?;
+    assert!(!database.begin_cleanup(&read, due)?);
+    database.complete_cleanup(&read)?;
+    assert!(!database.begin_cleanup(&read, due)?);
+    Ok(())
+}
+
+#[test]
+fn cleanup_delays_parse_and_print_in_their_largest_unit() {
+    for (typed, printed) in [
+        ("30m", Some("30m")),
+        ("90m", Some("90m")),
+        ("120m", Some("2h")),
+        ("12h", Some("12h")),
+        ("24h", Some("1d")),
+        ("7d", Some("7d")),
+        ("0", Some("0")),
+        ("0h", Some("0")),
+        ("never", Some("never")),
+        ("12", None),
+        ("h", None),
+        ("-1h", None),
+        ("1.5h", None),
+        ("1w", None),
+        ("4294967295d", None),
+        ("", None),
+    ] {
+        let parsed = typed
+            .parse::<CleanupDelay>()
+            .map(|delay| delay.to_string())
+            .ok();
+        assert_eq!(parsed.as_deref(), printed, "{typed:?}");
+    }
 }
 
 #[test]
