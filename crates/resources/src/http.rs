@@ -213,10 +213,13 @@ mod tests {
         request: impl FnOnce(&str) -> T,
     ) -> Result<T> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let url = format!("http://{}/artifact.tar.gz", listener.local_addr()?);
+        let address = listener.local_addr()?;
+        let url = format!("http://{address}/artifact.tar.gz");
         std::thread::scope(|scope| {
             let server = scope.spawn(|| -> Result<()> {
                 let (mut stream, _) = listener.accept()?;
+                // A client that never gives up must fail the test, not hang it.
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
                 let reader = stream.try_clone()?;
                 let mut reader = BufReader::new(&reader);
                 let mut line = String::new();
@@ -230,6 +233,8 @@ mod tests {
                 Ok(())
             });
             let result = request(&url);
+            // Unblocks the server if the request never reached it, for example behind a proxy.
+            drop(TcpStream::connect(address));
             server.join().unwrap()?;
             Ok(result)
         })
