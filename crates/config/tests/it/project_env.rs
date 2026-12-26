@@ -364,6 +364,7 @@ pub(super) fn project_context<const N: usize>(
     ProjectEnvContext::for_project(
         &PvPaths::for_home("/Users/alice"),
         "project123",
+        "acme",
         Some("acme.test"),
         BTreeMap::from(resources.map(|(name, resource)| (name.to_owned(), resource))),
     )

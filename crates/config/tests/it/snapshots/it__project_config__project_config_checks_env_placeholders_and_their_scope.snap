@@ -40,6 +40,10 @@ expression: rejected
         "unknown Project config env placeholder `smtp_host` in `mysql.env.MAIL_HOST`",
     ),
     (
+        "env:\n  MAIL_USERNAME: \"${smtp_username}\"\n",
+        "unknown Project config env placeholder `smtp_username` in `env.MAIL_USERNAME`",
+    ),
+    (
         "redis:\n  allocations:\n    app:\n      env:\n        S3_BUCKET: \"${bucket}\"\n",
         "unknown Project config env placeholder `bucket` in `redis.allocations.app.env.S3_BUCKET`",
     ),

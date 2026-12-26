@@ -1131,7 +1131,7 @@ Backing Managed Resources use TCP connectivity only in v1. PV does not expose Un
 
 For backing Managed Resource env placeholders, `${host}` renders `127.0.0.1` in v1.
 
-For Mailpit, SMTP host placeholders render `127.0.0.1`, while dashboard URL placeholders render a full HTTP URL using the assigned Mailpit UI port, such as `http://127.0.0.1:<ui_port>`.
+For Mailpit, SMTP host placeholders render `127.0.0.1`, while dashboard URL placeholders render a full HTTP URL using the assigned Mailpit UI port, such as `http://127.0.0.1:<ui_port>`. `${smtp_username}` renders the Project's slug, and `${smtp_password}` renders a dummy value because Mailpit accepts any password.
 
 For RustFS/S3 env placeholders, `${endpoint}` renders the S3 API endpoint as a full URL such as `http://127.0.0.1:<port>`. `${url}` renders the browser/public object base URL when RustFS exposes one cleanly. Separate `${host}` and `${port}` placeholders may still exist when needed.
 
@@ -1272,6 +1272,8 @@ Redis Resource allocations create generated key prefixes only in v1. PV does not
 For Redis prefixes, allocation names are normalized the same way as RustFS bucket allocation segments: underscores are converted to hyphens.
 
 Mailpit does not support Resource allocations in v1. It is a shared capture service that may expose resource-level env values such as SMTP host, SMTP port, and dashboard URL.
+
+Mailpit tags each message with the SMTP username that sent it. A Project that maps `${smtp_username}` therefore gets its mail tagged with its slug, and each worktree gets its own tag because it has its own slug. Authentication is optional: a Project that sends no SMTP credentials needs no config change, and its mail arrives untagged in the same inbox. `pv init` maps both credentials when it configures Mailpit.
 
 RustFS uses one randomly generated PV-managed root/access credential per Managed Resource instance/track so PV can manage and access the local RustFS instance. RustFS Resource allocations create per-Project buckets and render the shared instance access credentials plus bucket name. PV v1 does not create dedicated per-allocation RustFS access keys.
 
@@ -1784,7 +1786,7 @@ An explicit resource-only Project target returns a clear non-zero error and neve
 
 `pv open` is Project-focused and does not open Managed Resource dashboards.
 
-`pv mailpit:open` / `pv mail:open` opens the Mailpit dashboard only when Mailpit is already running. It does not start Mailpit or change desired state.
+`pv mailpit:open` / `pv mail:open` opens the Mailpit dashboard only when Mailpit is already running. It does not start Mailpit or change desired state. When the current Project's SMTP username is exactly `${smtp_username}`, on its own or in a mail URL, and its Mailpit track is running, the dashboard opens filtered by the Project's tag. The tag is a search label, not proof of which Project sent a message. Otherwise it opens the shared inbox, including outside a Project or when Project config is invalid. Filtering a Project whose mail isn't tagged would show an empty inbox.
 
 `pv rustfs:open` / `pv s3:open` opens the RustFS console only when RustFS is already running. It does not start RustFS or change desired state.
 
@@ -2140,7 +2142,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv {mailpit or mail}:update              | Update all installed Mailpit tracks                                              |
 | pv {mailpit or mail}:restart <track>     | Restart a running Mailpit track and wait for readiness                            |
 | pv {mailpit or mail}:list [--json]       | List installed Mailpit tracks                                                    |
-| pv {mailpit or mail}:open                | Open the running Mailpit dashboard                                               |
+| pv {mailpit or mail}:open                | Open the running Mailpit dashboard, filtered by the current Project's tag when its mail is tagged |
 
 ## Rustfs (Alias: s3)
 

@@ -45,6 +45,10 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
                 "--database".to_string(),
                 context.data_dir.join("mailpit.db").to_string(),
                 "--disable-version-check".to_string(),
+                // Tag mail with the SMTP username, and keep accepting mail sent without one.
+                "--smtp-auth-accept-any".to_string(),
+                "--smtp-auth-allow-insecure".to_string(),
+                "--tags-username".to_string(),
             ],
         )
     }
