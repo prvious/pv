@@ -24,7 +24,7 @@ Per-project versions are supported too — add a pv.yml file with php: "8.4" in 
 
 ## Platform Scope
 
-PV v1 targets macOS 14 and newer and Linux only. Windows builds are out of scope. Stabilizing the macOS application remains the immediate product priority.
+PV currently supports macOS 14 and newer and Linux. [Native Windows x64 support](docs/windows-support.md) is in development. The Windows release must run Projects and Managed Resources directly under the installing account, with the same Project URLs and PHP selection as on macOS and Linux.
 
 The published beta test covers Apple Silicon and Intel macOS, plus these Linux distribution/CPU pairs.
 
