@@ -36,8 +36,6 @@ expression: "(installed, reinstalled, progress.events(), update, check)"
         "manifest Succeeded",
         "manifest Started",
         "manifest Fallback { reason: \"HTTP status 503 for `https://artifacts.example.test/manifest.json`\" }",
-        "install redis:7.2:7.2.5-pv1 Started",
-        "install redis:7.2:7.2.5-pv1 Skipped",
         "download redis:7.2:7.2.5-pv1 Started",
         "Started redis 7.2 7.2.5-pv1 total=125",
         "Advanced(125) redis 7.2 7.2.5-pv1 total=125",

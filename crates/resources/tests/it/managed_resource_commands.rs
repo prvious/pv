@@ -1,4 +1,5 @@
 use std::assert_matches;
+use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 
@@ -21,9 +22,12 @@ use resources::{
 };
 use serde_json::json;
 use state::testing::{execute, execute_batch, test_home};
-use state::{Database, ManagedResourceDesiredState, PvPaths, ReleaseChannel, fs};
+use state::{
+    Database, JobsLock, ManagedResourceDesiredState, PvPaths, ReleaseChannel, StateError,
+    UpdateLock, fs,
+};
 
-use crate::download::{RecordingDownloadProgress, ScriptedClient};
+use crate::download::{OnWaiting, RecordingDownloadProgress, ScriptedClient};
 
 const TARGET: TargetPlatform = TargetPlatform::DarwinArm64;
 
@@ -287,6 +291,168 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
         fs::read_dir_paths(paths.downloads())?,
         [paths.downloads().join("manifest.json")]
     );
+
+    Ok(())
+}
+
+#[test]
+fn direct_changes_leave_the_jobs_lock_free_until_their_downloads_are_done() -> Result<()> {
+    let [php, frankenphp] = php_pair()?;
+    let composer = composer_fixture_artifact("2.8.1-pv1", "v2")?;
+    let old_redis = fixture_artifact("7.2.5-pv1", "old")?;
+    let redis = fixture_artifact("7.2.6-pv1", "new")?;
+    let manifest = manifest_with_resources(&[
+        single_track("php", "8.4", &[&php]),
+        single_track("frankenphp", "8.4", &[&frankenphp]),
+        single_track("composer", "2", &[&composer]),
+        single_track("redis", "7.2", &[&redis]),
+    ]);
+    let archives = [&php, &frankenphp, &composer, &redis].map(|artifact| {
+        let url = artifact.entry["url"].as_str().unwrap();
+        (url.to_owned(), artifact.bytes.clone())
+    });
+
+    for command in [
+        "redis:install",
+        "redis:update",
+        "php:install",
+        "php:use",
+        "composer:install",
+    ] {
+        let (_tempdir, paths, commands) = test_commands()?;
+        let adapter = ResourceAdapter::for_target("redis", TARGET)?;
+        if command == "redis:update" {
+            commands.install(&adapter, TrackSelector::Latest, &redis_client(&old_redis))?;
+        }
+        let tracks_before = Database::open(&paths)?.managed_resource_tracks()?;
+        // A daemon job starts during the download and ends once the command waits for it.
+        let job = RefCell::new(None);
+        let client = ObservedClient {
+            client: ScriptedClient::serving(manifest.clone(), archives.clone()),
+            before: |request: Request<'_>| {
+                if let Request::Download(_) = request {
+                    job.borrow_mut()
+                        .get_or_insert_with(|| JobsLock::acquire(&paths).unwrap());
+                    // The job must not find anything new to install.
+                    let database = Database::open(&paths).unwrap();
+                    assert_eq!(
+                        database.managed_resource_tracks().unwrap(),
+                        tracks_before,
+                        "{command}"
+                    );
+                }
+            },
+        };
+        let progress = OnWaiting(|| drop(job.take()));
+        let latest = TrackSelector::Latest;
+        let mut returned_lock = None;
+        match command {
+            "redis:install" => {
+                commands.install_with_progress(&adapter, latest, &client, &progress)?;
+            }
+            "redis:update" => {
+                commands.update(&adapter, &client, &progress)?;
+            }
+            "php:install" => {
+                commands.install_php_pair(latest, &client, &progress)?;
+            }
+            "php:use" => {
+                let (_pair, lock) = commands.use_php_pair(latest, &client, &progress)?;
+                assert_matches!(
+                    JobsLock::acquire(&paths),
+                    Err(StateError::CoordinationLockHeld { .. })
+                );
+                returned_lock = Some(lock);
+            }
+            _ => {
+                commands.install_composer_with_php_pair(latest, &client, &progress)?;
+            }
+        }
+        drop(returned_lock);
+
+        drop(JobsLock::acquire(&paths)?);
+        let installed: Vec<_> = commands
+            .list(None)?
+            .into_iter()
+            .map(|track| format!("{} {}", track.resource_name, track.installed_version))
+            .collect();
+        let expected: &[&str] = match command {
+            "redis:install" | "redis:update" => &["redis 7.2.6-pv1"],
+            "composer:install" => &[
+                "composer 2.8.1-pv1",
+                "frankenphp 8.4.8-pv1",
+                "php 8.4.8-pv1",
+            ],
+            _ => &["frankenphp 8.4.8-pv1", "php 8.4.8-pv1"],
+        };
+        assert_eq!(installed, expected, "{command}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn redis_update_keeps_a_track_uninstalled_during_its_download() -> Result<()> {
+    let (_tempdir, paths, commands) = test_commands()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
+    let old = fixture_artifact("7.2.5-pv1", "old")?;
+    let new = fixture_artifact("7.2.6-pv1", "new")?;
+    let installed = commands.install(&adapter, TrackSelector::Latest, &redis_client(&old))?;
+    let client = ObservedClient {
+        client: redis_client(&new),
+        before: |request: Request<'_>| {
+            if let Request::Download(_) = request {
+                commands
+                    .uninstall(
+                        adapter.resource_name(),
+                        installed.track(),
+                        ManagedResourceUninstallOptions::default(),
+                    )
+                    .unwrap();
+            }
+        },
+    };
+
+    let update = commands.update(&adapter, &client, &NoDownloadProgress)?;
+
+    assert!(update.installs.is_empty());
+    let record = Database::open(&paths)?.managed_resource_track("redis", "7.2")?;
+    assert_eq!(record.desired_state, ManagedResourceDesiredState::Removed);
+    assert!(!release_exists(&paths, "7.2", &new)?);
+
+    Ok(())
+}
+
+#[test]
+fn redis_install_stops_for_a_pv_update_and_keeps_its_download() -> Result<()> {
+    let (_tempdir, paths, commands) = test_commands()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
+    let artifact = fixture_artifact("7.2.5-pv1", "first")?;
+    let update = RefCell::new(None);
+    let client = ObservedClient {
+        client: redis_client(&artifact).with_text(&manifest_with_artifacts(&[&artifact])),
+        before: |request: Request<'_>| {
+            if let Request::Download(_) = request {
+                update.replace(Some(UpdateLock::acquire(&paths).unwrap()));
+            }
+        },
+    };
+
+    assert_matches!(
+        commands.install(&adapter, TrackSelector::Latest, &client),
+        Err(ManagedResourceCommandError::State(
+            StateError::CoordinationLockHeld { path }
+        )) if path == paths.update_lock()
+    );
+    assert!(
+        Database::open(&paths)?
+            .managed_resource_tracks()?
+            .is_empty()
+    );
+
+    drop(update.take());
+    commands.install(&adapter, TrackSelector::Latest, &client)?;
+    assert_eq!(client.client.byte_request_count(), 1);
 
     Ok(())
 }
@@ -1303,7 +1469,9 @@ fn php_dependencies_keep_a_newer_pair_when_the_other_channel_has_mixed_revisions
             .iter()
             .all(|track| track.status == ManagedResourceUpdateStatus::Current)
     );
-    let selected = commands.use_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
+    let (selected, jobs_lock) =
+        commands.use_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
+    drop(jobs_lock);
     assert_eq!(
         selected.php.artifact_version(),
         installed.php.artifact_version()

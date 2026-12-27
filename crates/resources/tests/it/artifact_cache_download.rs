@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Error, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -8,7 +8,9 @@ use anyhow::Result;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock;
-use resources::testing::{FixtureArtifact, MANIFEST_URL, manifest_document, single_track};
+use resources::testing::{
+    FixtureArtifact, MANIFEST_URL, ObservedClient, Request, manifest_document, single_track,
+};
 use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
     DOWNLOAD_RETRY_BACKOFF, DownloadProgress, DownloadProgressEvent, ManifestArtifact,
@@ -19,7 +21,7 @@ use resources::{
 use serde_json::Value;
 use state::fs::read_dir_paths;
 
-use crate::download::{RecordingDownloadProgress, ScriptedClient};
+use crate::download::{OnWaiting, RecordingDownloadProgress, ScriptedClient};
 
 #[test]
 fn manifest_cache_fetches_latest_and_falls_back_to_cached_manifest() -> Result<()> {
@@ -141,6 +143,43 @@ fn artifact_downloader_caches_verified_artifacts_by_manifest_checksum() -> Resul
     assert_eq!(client.byte_request_count(), 2);
     assert_eq!(replacement.path(), cached.path());
     assert_eq!(fs_err::read(cached.path())?, ARTIFACT_BYTES);
+
+    Ok(())
+}
+
+#[test]
+fn downloads_of_one_archive_at_the_same_time_share_a_transfer() -> Result<()> {
+    let tempdir = tempdir()?;
+    let downloads_dir = tempdir.path().join("downloads");
+    let downloader = ArtifactDownloader::new(&downloads_dir);
+    let artifact = redis_artifact()?;
+    let (started, wait_for_start) = mpsc::channel();
+    let (finish, wait_for_finish) = mpsc::channel();
+    let wait_for_finish = Mutex::new(wait_for_finish);
+    let slow = ObservedClient {
+        client: ScriptedClient::default().with_bytes(ARTIFACT_BYTES),
+        before: |_: Request<'_>| {
+            started.send(()).unwrap();
+            // Closed when the second download returns without waiting for this one.
+            let _finished = wait_for_finish.lock().unwrap().recv();
+        },
+    };
+    let unused = ScriptedClient::default();
+
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| downloader.download(&artifact, &slow, &NoDownloadProgress));
+        wait_for_start.recv().unwrap();
+        let progress = OnWaiting(|| finish.send(()).unwrap());
+        let second = downloader.download(&artifact, &unused, &progress);
+        drop(finish);
+        (first.join().unwrap(), second)
+    });
+
+    let (first, second) = (first?, second?);
+    assert_eq!(unused.byte_request_count(), 0);
+    assert_eq!(first.path(), second.path());
+    assert_eq!(fs_err::read(second.path())?, ARTIFACT_BYTES);
+    assert_eq!(read_dir_paths(&downloads_dir)?, [second.path()]);
 
     Ok(())
 }
@@ -425,7 +464,7 @@ fn artifact_downloader_resumes_interrupted_downloads() -> Result<()> {
                 "verified"
             }
             Err(error) => {
-                assert!(!downloads_dir.exists(), "{name}");
+                assert!(read_dir_paths(&downloads_dir)?.is_empty(), "{name}");
                 match error {
                     ResourcesError::HttpRequestFailed { .. } => "connection failed",
                     ResourcesError::ArtifactChecksumMismatch { .. } => "checksum mismatch",
