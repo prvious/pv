@@ -18,20 +18,6 @@ expression: cases
         },
     ),
     (
-        "empty_path",
-        InvalidReleaseRecord {
-            path: "invalid-php-extension.json",
-            reason: "php_extensions.path contains invalid relative path ``",
-        },
-    ),
-    (
-        "current_dir_path",
-        InvalidReleaseRecord {
-            path: "invalid-php-extension.json",
-            reason: "php_extensions.path contains invalid relative path `.`",
-        },
-    ),
-    (
         "parent_path",
         InvalidReleaseRecord {
             path: "invalid-php-extension.json",

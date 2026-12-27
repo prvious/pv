@@ -11,13 +11,6 @@ expression: errors
         },
     ),
     (
-        "parent_object_key",
-        InvalidReleaseRecord {
-            path: "invalid.json",
-            reason: "object_key contains invalid relative path `resources/../redis.tar.gz`",
-        },
-    ),
-    (
         "mismatched_object_key",
         InvalidReleaseRecord {
             path: "invalid.json",

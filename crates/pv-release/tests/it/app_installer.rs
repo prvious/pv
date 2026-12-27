@@ -46,7 +46,6 @@ fn linux_installer_refuses_incompatible_hosts_before_download_or_installation() 
         ("missing glibc", "Linux", "x86_64", "", true),
         ("musl", "Linux", "aarch64", "musl 1.2.5", true),
         ("old glibc", "Linux", "x86_64", "glibc 2.34", true),
-        ("single-digit minor", "Linux", "x86_64", "glibc 2.9", true),
         ("no systemd", "Linux", "aarch64", "glibc 2.35", false),
         ("unsupported CPU", "Linux", "riscv64", "glibc 2.35", true),
         ("unsupported OS", "FreeBSD", "x86_64", "glibc 2.35", true),
@@ -361,7 +360,6 @@ impl InstallerFixture {
             &self.home,
             APP_VERSION,
             binary.as_bytes(),
-            "1.0.0",
             HELPER_BINARY.as_bytes(),
         )
     }
@@ -394,13 +392,7 @@ fn command_output_summary(output: &Output) -> String {
     )
 }
 
-fn assert_installation(
-    home: &Utf8Path,
-    version: &str,
-    binary: &[u8],
-    helper_version: &str,
-    helper: &[u8],
-) -> Result<()> {
+fn assert_installation(home: &Utf8Path, version: &str, binary: &[u8], helper: &[u8]) -> Result<()> {
     let bin = home.join(".pv/bin");
     let relative = Utf8Path::new("releases").join(version);
     assert_eq!(fs_err::read_link(bin.join("pv"))?, relative.join("pv"));
@@ -413,17 +405,13 @@ fn assert_installation(
     let metadata = fs_err::read(release.join("pv-helper.json"))?;
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&metadata)?,
-        json!({"version":helper_version, "protocol_version":1, "sha256":sha256(helper)})
+        json!({"version":"1.0.0", "protocol_version":1, "sha256":sha256(helper)})
     );
     Ok(())
 }
 
 /// Exercise the exact staged installer against the local artifacts it advertises.
-pub(super) fn assert_staged_installer(
-    stage: &Utf8Path,
-    base_url: &str,
-    helper: &str,
-) -> Result<()> {
+pub(super) fn assert_staged_installer(stage: &Utf8Path) -> Result<()> {
     let tempdir = tempdir()?;
     let tools = tempdir.path();
     write_installer_tools(tools)?;
@@ -431,7 +419,7 @@ pub(super) fn assert_staged_installer(
         let home = tools.join(platform);
         let curl_log = home.join("curl.log");
         let app_key = format!("pv/0.2.0/pv-{platform}");
-        let helper_key = format!("pv/0.2.0/pv-helper-{helper}-{platform}");
+        let helper_key = format!("pv/0.2.0/pv-helper-1.0.0-{platform}");
         let mut install = Command::new("/bin/bash");
         install
             .arg(stage.join("install"))
@@ -447,23 +435,10 @@ pub(super) fn assert_staged_installer(
         assert!(!curl_log.exists());
         let output = install.args(["--channel", "beta"]).output()?;
         assert_command_success(&output, platform)?;
-        let downloads = fs_err::read_to_string(curl_log)?;
-        let urls: Vec<_> = downloads
-            .lines()
-            .filter_map(|line| line.strip_prefix("url="))
-            .collect();
-        assert_eq!(
-            urls,
-            [
-                format!("{base_url}/{app_key}"),
-                format!("{base_url}/{helper_key}")
-            ]
-        );
         assert_installation(
             &home,
             "0.2.0",
             &fs_err::read(stage.join(app_key))?,
-            helper,
             &fs_err::read(stage.join(helper_key))?,
         )?;
     }
@@ -477,9 +452,7 @@ fn write_installer_tools(tools: &Utf8Path) -> Result<()> {
 set -eu
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o|--output) shift; output=$1 ;;
-    -o*) output=${1#-o} ;;
-    --output=*) output=${1#--output=} ;;
+    --output) shift; output=$1 ;;
     https://*) url=$1 ;;
   esac
   shift

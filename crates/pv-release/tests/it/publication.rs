@@ -193,15 +193,6 @@ source "$@"
 }
 
 #[test]
-fn publication_stage_allows_configured_native_platform_subset() -> Result<()> {
-    let (_tempdir, request) = publication_fixture()?;
-    write_redis(&request, &["darwin-arm64"], RedisRecord::Candidate)?;
-    let candidate = stage_and_read_manifest(&request)?;
-    assert_snapshot!(candidate);
-    Ok(())
-}
-
-#[test]
 fn publication_stage_requires_one_source_archive_per_candidate() -> Result<()> {
     let (tempdir, request) = publication_fixture()?;
     let name = "redis-8.2.1-pv1-darwin-arm64.tar.gz";

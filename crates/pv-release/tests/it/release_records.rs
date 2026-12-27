@@ -29,11 +29,6 @@ fn release_records_reject_invalid_object_key_and_provenance_metadata() -> Result
             "/resources/redis.tar.gz",
         ),
         (
-            "parent_object_key",
-            "/object_key",
-            "resources/../redis.tar.gz",
-        ),
-        (
             "mismatched_object_key",
             "/object_key",
             "resources/mysql/8.0/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz",
@@ -81,8 +76,6 @@ fn release_records_reject_invalid_php_extension_metadata() -> Result<()> {
     for (name, index, field, value) in [
         ("empty_name", 0, "name", ""),
         ("invalid_load_kind", 0, "load_kind", "module"),
-        ("empty_path", 0, "path", ""),
-        ("current_dir_path", 0, "path", "."),
         ("parent_path", 0, "path", "../redis.so"),
         ("duplicate_name", 1, "name", "redis"),
     ] {

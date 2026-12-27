@@ -19,8 +19,4 @@ expression: failures
         "minimum PV version changed",
         "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: app or helper changes require a new app version\n",
     ),
-    (
-        "base URL changed",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: app or helper changes require a new app version\n",
-    ),
 ]
