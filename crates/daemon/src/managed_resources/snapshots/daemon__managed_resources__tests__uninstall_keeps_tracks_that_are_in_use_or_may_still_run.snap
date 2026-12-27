@@ -4,7 +4,7 @@ expression: "(blocked.map_err(|error| error.to_string()), kept, retried)"
 ---
 (
     Err(
-        "could not finish uninstalling postgres 16: cannot prove Postgres stopped using <tempdir>/home/.pv/resources/postgres/16/data/postmaster.pid; stop the existing Postgres server or restart your computer, then run `pv setup`",
+        "could not finish uninstalling postgres 16: another Postgres server may be using <tempdir>/home/.pv/resources/postgres/16/data/postmaster.pid. Stop it so PV can continue",
     ),
     [
         [],

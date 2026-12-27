@@ -126,6 +126,8 @@ struct RecordedProcess {
 struct GatePermission {
     command: Utf8PathBuf,
     arguments: Vec<String>,
+    /// The lock Postgres and every process it starts hold for as long as they run.
+    lock: Option<Utf8PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -300,14 +302,6 @@ pub fn live_runtime(paths: &PvPaths, subject: &str) -> Result<Option<LiveRuntime
 /// The instance that `subject`'s published monitor record names, whether or not it still runs.
 pub fn recorded_monitor_instance(paths: &PvPaths, subject: &str) -> Result<Option<String>> {
     Ok(read_record(paths, subject)?.map(|record| record.instance))
-}
-
-/// Whether `subject`'s published monitor record was written during an earlier boot, so nothing it
-/// names can still run.
-pub fn monitor_from_earlier_boot(paths: &PvPaths, subject: &str) -> Result<bool> {
-    let current_boot = platform::current_boot_session_id()?;
-
-    Ok(read_record(paths, subject)?.is_some_and(|record| record.boot_session_id != current_boot))
 }
 
 /// The subjects of every monitor that has published its record.
@@ -636,6 +630,8 @@ async fn supervise_gate(
     let permission = GatePermission {
         command: start.command.clone(),
         arguments: start.arguments.clone(),
+        lock: (subject_resource_name(subject) == "postgres")
+            .then(|| paths.postgres_process_lock(subject)),
     };
     write_line(&mut gate, &permission).await?;
     pause(hooks, MonitorPause::AfterPermission).await;
@@ -815,10 +811,15 @@ pub fn run_monitor_gate(hooks: &MonitorHooks) -> Result<()> {
     let permission: GatePermission = serde_json::from_str(&line)?;
     pause_blocking(hooks, MonitorPause::GateAfterPermission);
 
-    let error = std::process::Command::new(&permission.command)
-        .args(&permission.arguments)
-        .stdin(Stdio::null())
-        .exec();
+    // Only the runtime may hold this lock. The monitor never opens it, so it can't outlast Postgres.
+    let lock = permission.lock.as_deref().map(state::lock_through_exec);
+    let error = match lock.transpose() {
+        Ok(_held) => std::process::Command::new(&permission.command)
+            .args(&permission.arguments)
+            .stdin(Stdio::null())
+            .exec(),
+        Err(error) => io::Error::other(error),
+    };
     let failure = GateFailure {
         message: format!("cannot start {}: {error}", permission.command),
     };
@@ -1011,10 +1012,9 @@ impl Monitor {
         //   is still inside the service's cgroup.
         // Revisit if any of these show up on Linux:
         // - processes survive `pv daemon:disable` / `pv uninstall`
-        // - Postgres backends or MySQL helpers outlive a reported stop
+        // - MySQL helpers outlive a reported stop (Postgres's hold a lock that shows it)
         // - a port is still held after a stop reported success
         // - "cleanup unproven" errors appear
-        // - a logout leaves Postgres monitor records that only a reboot clears (spec O1)
         // The unreaped leader pins the group's id, so the group is still the runtime's.
         let leader_exit = self.leader_exit.clone();
         self.executor = Some(tokio::spawn(async move {

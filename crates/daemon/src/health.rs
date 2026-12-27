@@ -649,8 +649,7 @@ mod tests {
 
     #[test]
     fn recovery_records_and_retracts_only_its_own_failure() -> anyhow::Result<()> {
-        let diagnostic =
-            "Cannot prove Postgres stopped. Restart your computer, then run `pv setup`.";
+        let diagnostic = "Another Postgres server may be using the data. Stop it.";
         let failed = scan(false)?;
         let healthy = scan(true)?;
         let subject = &failed.observations[0].subject;
