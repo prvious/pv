@@ -45,6 +45,7 @@ use crate::gateway_config::{
     render_php_worker_config, saved_document_root, worker_health_response,
 };
 use crate::jobs::{ForegroundJobProgress, JobSuccess};
+use crate::opcache::{DepartedProject, forget_projects};
 use crate::project_env::{
     plan_project_resources, record_project_env_failure, resolve_project_php_runtime,
 };
@@ -556,12 +557,14 @@ async fn reconcile_gateway_config(
     )
     .await
     .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
-    if let Err(error) = served::withdraw_others(paths, &served) {
+    let withdrawn = served::withdraw_others(paths, &served).unwrap_or_else(|error| {
         structured_log::runtime_config_cleanup_failed(paths, "served folders", &error.to_string());
-    }
+        BTreeSet::new()
+    });
     // A failed start can still roll back to the old config. Retire its keys
     // only after HTTPS is ready, without undoing a working replacement.
     record_runtime_reconciled(paths, RuntimeSubject::Gateway)?;
+    forget_departed_projects(paths, &withdrawn, &served).await;
     remove_retired_gateway_storage(paths, &active_storage).map_err(|source| {
         structured_log::gateway_certificate_cleanup_failed(paths, &source.to_string());
         DaemonError::GatewayCertificateCleanup { source }
@@ -579,7 +582,11 @@ fn approve_served_folders(
             && let Some(GatewayUpstream::Php(port)) = generated_gateway_upstream(site)
             && let Some(root) = saved_document_root(site)
         {
-            let folder = ServedFolder { port, root };
+            let folder = ServedFolder {
+                port,
+                root,
+                project: project.path.clone(),
+            };
             folder
                 .approve(paths)
                 .map_err(|error| DaemonError::ProjectReconciliation {
@@ -590,6 +597,47 @@ fn approve_served_folders(
         }
     }
     Ok(served)
+}
+
+/// Lets each worker forget the Projects that the Gateway no longer sends to it. A failure only wastes some
+/// of the worker's OPcache, so it is logged and never repeated.
+async fn forget_departed_projects(
+    paths: &PvPaths,
+    withdrawn: &BTreeSet<ServedFolder>,
+    served: &BTreeSet<ServedFolder>,
+) {
+    let projects_on = |folders: &BTreeSet<ServedFolder>, port| {
+        folders
+            .iter()
+            .filter(|folder| folder.port == port)
+            .map(|folder| folder.project.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let ports = withdrawn.iter().map(|folder| folder.port);
+    let calls = ports.collect::<BTreeSet<_>>().into_iter().map(|port| {
+        let served = projects_on(served, port);
+        // A Project with a new document root is still served.
+        let departed = projects_on(withdrawn, port)
+            .difference(&served)
+            .map(|project| DepartedProject::new(project, &served))
+            .collect::<Vec<_>>();
+        async move {
+            // A worker without Projects is about to stop.
+            if !served.is_empty()
+                && !departed.is_empty()
+                && let Err(error) = forget_projects(paths, port, &departed).await
+            {
+                structured_log::projects_not_forgotten(
+                    paths,
+                    &port.to_string(),
+                    &error.to_string(),
+                );
+            }
+        }
+    });
+    stream::iter(calls)
+        .for_each_concurrent(None, |call| call)
+        .await;
 }
 
 fn remove_retired_gateway_storage(paths: &PvPaths, active: &Utf8Path) -> state::Result<()> {

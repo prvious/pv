@@ -21,6 +21,7 @@ use daemon::gateway::{
     reconcile_project_gateway_runtimes, validate_config, worker_process_spec,
 };
 use daemon::gateway_config::{GatewayUpstream, render_gateway_project_config};
+use daemon::opcache::FORGET_PROJECTS_TIMEOUT;
 use daemon::{
     CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, DaemonError, GatewayListenerHolder,
     ReconciliationPhaseLog, supervisor,
@@ -2405,6 +2406,81 @@ async fn hostname_takeover_between_projects_on_one_worker_reconciles() -> Result
     gateway.assert_route(&parent, worker, Some("laravel.test"))?;
     gateway.assert_route(&child, worker, None)?;
     assert_eq!(sites()?.len(), 1);
+    gateway.guard.cleanup().await
+}
+
+/// Their files would otherwise stay in the worker's OPcache until PHP restarts.
+#[tokio::test]
+async fn worker_forgets_only_the_projects_that_leave_it() -> Result<()> {
+    let (mut projects, paths, mut gateway) = TestGateway::home()?;
+    let config = "php: '8.4'\n";
+    let app = projects.link("app", "app.test", Some("8.4"), config)?;
+    let nested = projects.link("app/nested", "nested.test", Some("8.4"), config)?;
+    let sibling = projects.link("app2", "app2.test", Some("8.4"), config)?;
+    let folder = |project: &ProjectRecord| format!("{}/", project.path);
+    projects.install_route_worker("8.4")?;
+    projects.install_route_worker("8.5")?;
+    gateway.reconcile().await?;
+    let worker_config = paths.worker_root_config("8.4");
+    let calls = |track| -> Result<Vec<(u16, serde_json::Value)>> {
+        gateway_requests(&paths.worker_root_config(track))?
+            .iter()
+            .filter(|request| request.path.ends_with(".php"))
+            .map(|request| Ok((request.status, serde_json::from_str(&request.body)?)))
+            .collect()
+    };
+
+    // A new Project, a new hostname and a new document root take nothing off the worker.
+    projects.link("late", "late.test", Some("8.4"), config)?;
+    projects.rename(&sibling, "renamed.test")?;
+    write_fixture(&nested.path.join("web/index.php"), "<?php\n")?;
+    write_fixture(&nested.config_path, "php: '8.4'\nroot: web\n")?;
+    gateway.reconcile().await?;
+    assert_eq!(calls("8.4")?, []);
+
+    projects.database.unlink_project(&app.id)?;
+    gateway.reconcile().await?;
+    let mut expected = vec![(
+        200,
+        json!([{"folder": folder(&app), "keep": [folder(&nested)]}]),
+    )];
+    assert_eq!(calls("8.4")?, expected);
+
+    // The worker's answer never fails the pass, and no later pass repeats the call.
+    let worker_pid = gateway.worker_pid("8.4")?;
+    pv_fake::write_gateway_control(&worker_config, json!({"php_status": 500}))?;
+    write_fixture(&nested.config_path, "php: '8.5'\nroot: web\n")?;
+    projects
+        .database
+        .replace_project_php_runtime(&nested.id, &php_runtime_input("8.5", &[]))?;
+    gateway.reconcile_project(&nested.id).await?;
+    gateway.reconcile().await?;
+    expected.push((500, json!([{"folder": folder(&nested), "keep": []}])));
+    assert_eq!(calls("8.4")?, expected);
+
+    pv_fake::write_gateway_control(&worker_config, json!({"php_hangs": true}))?;
+    projects.database.unlink_project(&sibling.id)?;
+    expected.push((200, json!([{"folder": folder(&sibling), "keep": []}])));
+    let clock = clock::install_fake_for_test();
+    tokio::try_join!(async { Ok(gateway.reconcile().await?) }, async {
+        wait_until(Duration::from_secs(5), async || {
+            Ok(calls("8.4")? == expected)
+        })
+        .await?;
+        Ok::<_, Error>(clock.advance_when_waiting(&FORGET_PROJECTS_TIMEOUT).await?)
+    })?;
+    assert_eq!(calls("8.5")?, []);
+    // The worker serves PV's own script only during a call, even one that got no answer.
+    let scripts = paths.worker_scripts();
+    let markers = files_in(paths.served())?;
+    assert!(
+        !markers
+            .iter()
+            .any(|marker| marker.as_str().contains(scripts.as_str())),
+        "{markers:?}"
+    );
+    assert_eq!(gateway.worker_pid("8.4")?, worker_pid);
+    assert_eq!(gateway.worker_load_count("8.4")?, 0);
     gateway.guard.cleanup().await
 }
 

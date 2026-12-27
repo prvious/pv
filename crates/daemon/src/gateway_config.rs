@@ -13,7 +13,7 @@ pub(crate) const GATEWAY_HEALTH_HOSTNAME: &str = "pv.test";
 pub(crate) const WORKER_HEALTH_HOSTNAME: &str = "pv-worker.localhost";
 pub(crate) const HEALTH_PATH: &str = "/__pv/health";
 /// Carries the Project's document root from the Gateway to its worker.
-const DOCUMENT_ROOT_HEADER: &str = "X-Pv-Root";
+pub(crate) const DOCUMENT_ROOT_HEADER: &str = "X-Pv-Root";
 const LOG_ROLL_KEEP: u8 = 5;
 const LOG_ROLL_KEEP_FOR: &str = "720h";
 const LOG_ROLL_SIZE: &str = "10MiB";

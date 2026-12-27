@@ -9,7 +9,7 @@ use crate::host::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
-use platform::clock::real;
+use platform::clock::{self, real};
 use resources::testing::real_artifact_home;
 use state::{Database, PortAssignment, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -30,6 +30,17 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     let php_install = crate::install_php_pair(&commands)?.php;
     pv_fake::seed_local_ca(&paths)?;
 
+    // `pv link` saves resolved folders, and OPcache lists files by their resolved path.
+    let projects = state::fs::canonicalize(tempdir.path())?;
+    // Says which Projects' pages are cached in this Project's worker.
+    state::fs::write_sensitive_file(
+        &projects.join("parent/public/cached.php"),
+        &format!(
+            "<?php foreach (['parent', '{ODD_FOLDER}'] as $name) \
+             echo (int) opcache_is_script_cached(dirname(__DIR__, 2).\"/$name/public/index.php\");"
+        ),
+    )?;
+
     // The extension gives the admin Project its own worker, so only the Gateway can pick it. Caddy
     // would expand the placeholders in the other folder name.
     for (name, hostname, config) in [
@@ -41,11 +52,12 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
             "root: public\nphp:\n  extensions: [apcu]\n",
         ),
     ] {
-        let root = tempdir.path().join(name);
-        state::fs::write_sensitive_file(
-            &root.join("public/index.php"),
-            &format!("<?php echo '{name}', {LEAKED_HEADER};"),
-        )?;
+        let root = projects.join(name);
+        let page = root.join("public/index.php");
+        state::fs::write_sensitive_file(&page, &format!("<?php echo '{name}', {LEAKED_HEADER};"))?;
+        // PHP doesn't cache a file that changed in the last seconds.
+        state::fs::open_private_append_file(&page)?
+            .set_modified(clock::system_time() - Duration::from_secs(60))?;
         link_project(&paths, &root, hostname, config)?;
     }
 
@@ -55,7 +67,11 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
         state::php_runtime_key(php_track, &["apcu".to_owned()])?,
     ];
     let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let request = verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await;
+    let request = async {
+        verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await?;
+        verify_worker_forgets_unlinked_project(&paths, &gateway_listeners).await
+    }
+    .await;
     let cleanup = runtimes.cleanup().await;
     pv_fake::propagate_after_cleanup(
         request.with_context(|| real_artifact_diagnostics(&paths, &worker_runtime_keys)),
@@ -264,6 +280,37 @@ async fn verify_worker_routing(
             "{host} got {output:?} for {root:?}"
         );
     }
+
+    Ok(())
+}
+
+/// PHP can only empty a full OPcache if the files of departed Projects count as outdated.
+async fn verify_worker_forgets_unlinked_project(
+    paths: &PvPaths,
+    gateway_listeners: &daemon::GatewayListenerHolder,
+) -> Result<()> {
+    let (_, https_port) = gateway_listeners.source().ports();
+    let cached = || {
+        let page = ["--request-target", "/cached.php"];
+        request_gateway_https_with_curl(paths, https_port, "laravel.test", &page)
+    };
+    let before = cached()?;
+    ensure!(before == "11", "both Projects should be cached: {before:?}");
+
+    let mut database = Database::open(paths)?;
+    let odd = database
+        .projects()?
+        .into_iter()
+        .find(|project| project.primary_hostname.as_deref() == Some("odd.laravel.test"))
+        .context("missing linked Project")?;
+    database.unlink_project(&odd.id)?;
+    drop(database);
+    reconcile_installed_gateway(paths, gateway_listeners).await?;
+    let after = cached()?;
+    ensure!(
+        after == "10",
+        "only the unlinked Project should be outdated: {after:?}"
+    );
 
     Ok(())
 }

@@ -21,6 +21,8 @@ pub(crate) const MARKER: &str = ".pv-served";
 pub(crate) struct ServedFolder {
     pub(crate) port: u16,
     pub(crate) root: Utf8PathBuf,
+    /// The folder of the Project with this document root, so that a withdrawn marker tells who left.
+    pub(crate) project: Utf8PathBuf,
 }
 
 impl ServedFolder {
@@ -47,20 +49,40 @@ impl ServedFolder {
         }
         Ok(())
     }
+
+    pub(crate) fn withdraw(&self, paths: &PvPaths) -> Result<()> {
+        Ok(fs::remove_file(&self.marker(paths))?)
+    }
 }
 
-/// Runs once the Gateway names no other folders than these.
-pub(crate) fn withdraw_others(paths: &PvPaths, served: &BTreeSet<ServedFolder>) -> Result<()> {
-    withdraw_others_in(paths.served(), served)
+/// Runs once the Gateway names no other folders than these. Returns the folders it withdrew.
+pub(crate) fn withdraw_others(
+    paths: &PvPaths,
+    served: &BTreeSet<ServedFolder>,
+) -> Result<BTreeSet<ServedFolder>> {
+    let mut withdrawn = BTreeSet::new();
+    withdraw_others_in(paths.served(), served, &mut withdrawn)?;
+    Ok(withdrawn)
 }
 
-fn withdraw_others_in(directory: &Utf8Path, served: &BTreeSet<ServedFolder>) -> Result<()> {
+fn withdraw_others_in(
+    directory: &Utf8Path,
+    served: &BTreeSet<ServedFolder>,
+    withdrawn: &mut BTreeSet<ServedFolder>,
+) -> Result<()> {
     for path in fs::read_dir_paths(directory)? {
         if fs::path_is_directory(&path)? {
-            withdraw_others_in(&path, served)?;
+            withdraw_others_in(&path, served, withdrawn)?;
             pv_fs::remove_dir_if_empty(&path)?;
-        } else if ServedFolder::read(&path).is_none_or(|folder| !served.contains(&folder)) {
+            continue;
+        }
+        let folder = ServedFolder::read(&path);
+        if folder
+            .as_ref()
+            .is_none_or(|folder| !served.contains(folder))
+        {
             fs::remove_file(&path)?;
+            withdrawn.extend(folder);
         }
     }
     Ok(())
