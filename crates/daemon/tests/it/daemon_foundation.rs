@@ -7,7 +7,8 @@ use crate::daemon_fixture::{
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project, link_project,
-    poll_until, reconciliation_phase_events, timestamp_settings, write_postgres_support_files,
+    poll_until, reconciliation_phase_events, timestamp_settings, wait_until,
+    write_postgres_support_files,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -165,6 +166,7 @@ async fn rejected_requests_leave_the_daemon_healthy_and_the_queue_empty() -> Res
     for request in [
         json!({"protocol_version": version, "command": "unknown"}),
         json!({"protocol_version": version - 1, "command": "health"}),
+        json!({"protocol_version": version - 1, "command": "runtime_crashed"}),
         old_job,
         job_request("unsupported", "system"),
         job_request("reconcile", "project:"),
@@ -526,6 +528,42 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
         wait_for_gateway_health(&host).await?;
 
         assert_ne!(recovered_gateway.pid(), gateway_pid);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_crashed_worker_is_replaced_without_waiting_for_the_periodic_health_scan() -> Result<()> {
+    let host = crate::host::test_host()?;
+    let clock = platform::clock::install_fake_for_test();
+    let (tempdir, paths) = test_home()?;
+    let project =
+        seed_foundation_php_project(&paths, &tempdir.path().join("project"), "php: \"8.4\"\n")?;
+    with_gateway(&paths, async |gateway| {
+        gateway.start(host).await?;
+        wait_for_scope(&paths, 1, "system", JobStatus::Succeeded).await?;
+        let crashed_pid = wait_for_seeded_worker(&paths, "8.4", project.worker_port).await?;
+        wait_for_health_scan(clock).await?;
+        let crashed_at = clock::now();
+        kill_process_group(crate::host::pid_of(crashed_pid)?, Signal::KILL)?;
+
+        // The crash alone makes the daemon scan. After that it waits only for its first retry.
+        let first_retry = Duration::from_secs(1);
+        wait_until(JOB_STATUS_WAIT_TIMEOUT, async || {
+            Ok(clock.remaining(&daemon::RUNTIME_HEALTH_SCAN) == Some(first_retry))
+        })
+        .await
+        .context("the daemon didn't notice the crash before its periodic health scan")?;
+        clock
+            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+            .await?;
+        let scope = format!("project:{}", project.id);
+        wait_for_scope(&paths, 1, &scope, JobStatus::Succeeded).await?;
+        let replacement_pid = wait_for_seeded_worker(&paths, "8.4", project.worker_port).await?;
+
+        assert_ne!(replacement_pid, crashed_pid);
+        assert_eq!(clock::elapsed(crashed_at), first_retry);
         Ok(())
     })
     .await

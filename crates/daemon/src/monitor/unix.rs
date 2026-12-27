@@ -16,6 +16,7 @@ use platform::{
     BootSessionId, GatewayListeners, ProcessEvents, ProcessExitWatch, ProcessStartIdentity,
 };
 use protocol::{DaemonTransport, ProtocolError, transport, write_line};
+use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 use tokio::io::Interest;
@@ -32,7 +33,7 @@ use crate::supervisor::{
     MONITOR_CLEANUP_VERIFICATION, clear_inherited_php_ini, reap_process_if_child,
     stop_process_group, subject_resource_name, wait_for_process_group_exit,
 };
-use crate::{DaemonError, Result, StopSignal, caddy_admin, startup_error_after_cleanup};
+use crate::{DaemonError, Result, StopSignal, caddy_admin, client, startup_error_after_cleanup};
 
 const PROTOCOL_VERSION: u32 = 1;
 /// macOS keeps a Unix socket path in 104 bytes, including its terminating NUL.
@@ -967,9 +968,15 @@ impl Monitor {
         let Some(status) = events.exit else {
             return;
         };
+        let exit = MonitorExit::from(status);
         self.watch = None;
-        self.exit = Some(MonitorExit::from(status));
+        self.exit = Some(exit);
         self.leader_exit.notify_one();
+        if self.stop.is_none() && exit.is_crash() {
+            let paths = self.paths.clone();
+            // Best effort: without an answer, the daemon's next periodic scan finds the crash.
+            tokio::spawn(async move { client::report_runtime_crash(&paths).await });
+        }
         if self.stop_finished {
             self.complete_cleanup(hooks);
         } else {
@@ -1254,6 +1261,14 @@ fn pause_files(hooks: &MonitorHooks, point: MonitorPause) -> Option<(Utf8PathBuf
 
 fn announce(reached: &Utf8Path) {
     let _write_result = fs::write_sensitive_file(reached, &format!("{}\n", std::process::id()));
+}
+
+impl MonitorExit {
+    /// Whether a runtime that PV didn't stop crashed. SIGTERM, or the exit 0 that follows it, means
+    /// something else stopped it, such as a logout, when PV must not start it again right away.
+    fn is_crash(self) -> bool {
+        self != Self::Code(0) && self != Self::Signal(Signal::TERM.as_raw())
+    }
 }
 
 impl From<ExitStatus> for MonitorExit {

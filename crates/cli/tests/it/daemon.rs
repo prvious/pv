@@ -400,6 +400,7 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
         environment.install(&paths, tempdir.path().join("old-pv"))?;
         let previous = start_daemon_fixture(&paths)?;
         let pid = previous.pid;
+        let previous_paths = paths.clone();
         let record = serde_json::to_string(&json!({
             "pid": pid, "start_identity": platform::inspect_process_start_identity(pid)?,
         }))?;
@@ -423,6 +424,10 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
                         );
                         clock::poll_blocking(Duration::from_millis(5));
                     }
+                    // launchd stops the daemon, so its stand-in must not crash: the stand-in's
+                    // monitor would report that to the fake daemon.
+                    let metadata = previous_paths.run().join("fixture-daemon.json");
+                    block_on(supervisor::stop_subject(&previous_paths, &metadata))?;
                     previous.cleanup()
                 })();
                 if result.is_err() {
