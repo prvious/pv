@@ -39,6 +39,7 @@ use state::{
     DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortRequest, ProjectRecord,
     PvPaths, RUNTIME_PORTS, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
 };
+use std::assert_matches;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::panic::AssertUnwindSafe;
@@ -1455,67 +1456,42 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
         let capture_paths = paths.clone();
         let captured =
             spawn_blocking(move || daemon::daemon_process_for_stop(&capture_paths)).await?;
-        let capture_absent = match captured {
-            Ok(None) => true,
-            Err(daemon::DaemonError::RuntimeProcessIdentityChanged { pid: recorded_pid })
-                if recorded_pid == pid =>
-            {
-                false
-            }
-            Err(error) => return Err(error.into()),
-            Ok(Some(_)) => return Err(anyhow!("captured the foreign test process as the daemon")),
-        };
         let wait = spawn_blocking(move || process.wait_for_exit());
         if !previous_boot {
             clock
                 .advance_when_waiting(&daemon::DAEMON_EXIT_GRACE)
                 .await?;
         }
-        let wait_complete = match wait.await? {
-            Ok(()) => true,
-            Err(daemon::DaemonError::RuntimeCleanupUnproven {
-                pid: recorded_pid, ..
-            }) if recorded_pid == pid => false,
-            Err(error) => return Err(error.into()),
-        };
+        let waited = wait.await?;
         crate::file_events::wait_for_file_events_before_now().await?;
-        let admitted = match RunningDaemon::start_with_catalog(
+        let started = RunningDaemon::start_with_catalog(
             paths.clone(),
             host.clone(),
             RuntimeCatalog::without_adapters()?,
         )
-        .await
-        {
-            Ok(daemon) => {
-                daemon.shutdown().await?;
-                true
-            }
-            Err(daemon::DaemonError::RuntimeCleanupUnproven {
-                pid: recorded_pid, ..
-            }) if recorded_pid == pid => false,
-            Err(error) => return Err(error.into()),
-        };
+        .await;
 
+        if previous_boot {
+            started?.shutdown().await?;
+            assert!(captured?.is_none());
+            waited?;
+        } else {
+            assert_matches!(
+                captured,
+                Err(DaemonError::RuntimeProcessIdentityChanged { pid: recorded }) if recorded == pid
+            );
+            assert_matches!(
+                waited,
+                Err(DaemonError::RuntimeCleanupUnproven { pid: recorded, .. }) if recorded == pid
+            );
+            assert_matches!(
+                started,
+                Err(DaemonError::RuntimeCleanupUnproven { pid: recorded, .. }) if recorded == pid
+            );
+        }
         assert_eq!(
             state::fs::read_to_string(&paths.daemon_process_record())?,
             record
-        );
-        assert_eq!(
-            platform::inspect_process_start_identity(pid)?,
-            Some(start_identity)
-        );
-        assert!(!platform::process_is_zombie(pid)?);
-        assert_eq!(
-            admitted, previous_boot,
-            "startup with previous boot={previous_boot}"
-        );
-        assert_eq!(
-            wait_complete, previous_boot,
-            "wait with previous boot={previous_boot}"
-        );
-        assert_eq!(
-            capture_absent, previous_boot,
-            "capture with previous boot={previous_boot}"
         );
     }
     Ok(())

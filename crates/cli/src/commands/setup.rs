@@ -218,13 +218,9 @@ fn install_command_shims(paths: &PvPaths) -> ExecuteResult<()> {
     // The link that updates move to the new release, not a path that goes with the old one.
     let executable = shell_quote(paths.active_pv_binary().as_str());
     for name in ["php", "composer"] {
-        let path = paths.bin().join(name);
-        pv_fs::write_creating_parents(
-            &path,
-            &format!("#!/bin/sh\nexec {executable} shim:{name} \"$@\"\n"),
-        )
-        .map_err(path_io_error)?;
-        pv_fs::set_mode(&path, SHIM_FILE_MODE).map_err(path_io_error)?;
+        let script = format!("#!/bin/sh\nexec {executable} shim:{name} \"$@\"\n");
+        pv_fs::write_with_mode(&paths.bin().join(name), &script, SHIM_FILE_MODE)
+            .map_err(path_io_error)?;
     }
     Ok(())
 }
@@ -524,7 +520,9 @@ fn helper_to_install(
     let path = if let Some(active_version) = app_release::active_version(paths)? {
         paths.app_release_helper(&active_version)
     } else {
-        current_executable(environment)?.with_file_name("pv-helper")
+        Utf8PathBuf::from_path_buf(environment.current_exe()?)
+            .map_err(|path| CliError::NonUtf8Path { path })?
+            .with_file_name("pv-helper")
     };
     let metadata_path = helper_metadata_path(&path);
     if !state::fs::path_entry_exists(&metadata_path)? {
@@ -883,11 +881,6 @@ fn remove_pv_env_block(content: &str) -> Option<Cow<'_, str>> {
     } else {
         Cow::Borrowed(content)
     })
-}
-
-fn current_executable(environment: &dyn Environment) -> ExecuteResult<Utf8PathBuf> {
-    Utf8PathBuf::from_path_buf(environment.current_exe()?)
-        .map_err(|path| CliError::NonUtf8Path { path }.into())
 }
 
 fn backup_user_file(path: &Utf8Path) -> ExecuteResult<Utf8PathBuf> {
