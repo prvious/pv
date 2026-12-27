@@ -15,7 +15,8 @@ use crate::managed_resources::{
     ManagedResourceUpdateReport, RuntimeCatalog, install_missing_resource_tracks,
     reconcile_persisted_resource_track, reconcile_system_resources,
     require_resource_restart_eligible, restart_running_resource,
-    stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
+    stop_undemanded_system_resource_runtimes, system_installs_are_missing,
+    verify_system_resource_installations,
 };
 use crate::project_env::{
     ProjectApplyStage, ProjectEnvReconciliationSummary, SystemDemand, apply_project_env,
@@ -1323,6 +1324,15 @@ impl Reconciliation<'_> {
         finish_demand_discovery_phase(discovery_timer, &discovery_result);
         let mut demand = discovery_result?;
 
+        // Only the startup pass gets `shutdown`. After a restart or a reboot every site is down until
+        // it starts the Gateway. The work below is done in full either way and reports what fails, so
+        // a failure here needs no report.
+        if shutdown.is_some() {
+            let _served = self
+                .serve_installed_projects(gateway_listeners, &demand)
+                .await;
+        }
+
         let install = async |demand: &SystemDemand, progress: &DaemonDownloadProgress| {
             let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
             let result = reconcile_system_resources(
@@ -1374,6 +1384,7 @@ impl Reconciliation<'_> {
             paths,
             gateway_listeners,
             phase_log,
+            &BTreeSet::new(),
             &mut failed_php_tracks,
         )
         .await;
@@ -1438,6 +1449,64 @@ impl Reconciliation<'_> {
         let completed = project_report.complete_system(paths, gateway)?;
         fs::remove_file_if_exists(&paths.pending_ca_reconciliation())?;
         Ok(completed)
+    }
+
+    /// Serves what is installed when something else still has to be downloaded, because a download
+    /// can take minutes or get no answer. The Projects that wait for it keep the site they last
+    /// served, and nothing else about them changes.
+    async fn serve_installed_projects(
+        &self,
+        gateway_listeners: &GatewayListenerHolder,
+        demand: &SystemDemand,
+    ) -> Result<()> {
+        let paths = self.paths;
+        if !system_installs_are_missing(paths, self.catalog, &demand.tracks)? {
+            return Ok(());
+        }
+        let mut database = Database::open(paths)?;
+        let projects = database.projects()?;
+        let records = database.managed_resource_tracks()?;
+        let mut waiting = BTreeSet::new();
+        for project in &projects {
+            let (tracks, selections) = discover_project_demand(paths, &database, project)?;
+            let installed = tracks.iter().all(|track| {
+                ManagedResourceTrackRecord::find(&records, &track.resource_name, &track.track)
+                    .is_some_and(ManagedResourceTrackRecord::has_desired_artifact)
+            });
+            // Unresolved demand can still depend on the manifest that the install fetches. A new
+            // worktree's setup hook can need any tool, such as Composer.
+            if installed && selections.is_some() && !project.is_held() {
+                continue;
+            }
+            // A waiting Project may have no site yet. A parent's wildcard would then answer for it.
+            if let Some((_, parent)) = project
+                .primary_hostname
+                .as_deref()
+                .and_then(|hostname| hostname.split_once('.'))
+                && projects
+                    .iter()
+                    .any(|project| project.primary_hostname.as_deref() == Some(parent))
+            {
+                return Ok(());
+            }
+            waiting.insert(project.id.as_str());
+        }
+        self.apply_projects(
+            &mut database,
+            ProjectPass::Apply(&projects, demand),
+            &waiting,
+        )
+        .await?;
+        drop(database);
+        reconcile_all_gateway_runtimes(
+            paths,
+            gateway_listeners,
+            &self.progress.phase_log,
+            &waiting,
+            &mut BTreeSet::new(),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn reconcile_resource(&self, resource: &ResourceTrack) -> Result<JobSuccess> {

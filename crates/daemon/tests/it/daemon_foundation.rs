@@ -588,6 +588,104 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     .await
 }
 
+/// A download can take minutes or get no answer, so startup first serves what is installed.
+#[tokio::test]
+async fn startup_serves_installed_projects_before_it_downloads() -> Result<()> {
+    let host = crate::host::test_host()?;
+    let (tempdir, paths) = test_home()?;
+    let root = state::fs::canonicalize(tempdir.path())?;
+    seed_foundation_caddy(&paths)?;
+    seed_php_pair(&paths, "8.3", &[])?;
+    let config = |track: &str| format!("php: '{track}'\nenv:\n  PHP: '{track}'\n");
+    let ready = link_named_project(&paths, &root, "ready", &config("8.3"))?;
+    let changed = link_named_project(&paths, &root, "changed", &config("8.3"))?;
+
+    // What a user would find: the Projects the Gateway routes, and how far each one was applied.
+    let observe = |paths: &PvPaths| -> Result<Vec<String>> {
+        let database = Database::open(paths)?;
+        let gateway_runs = paths.gateway_runtime_metadata().exists();
+        let describe = |project: ProjectRecord| {
+            let route = paths
+                .gateway_projects_config_dir()
+                .join(format!("{}.Caddyfile", project.id));
+            Ok(format!(
+                "{}: served {}, held {}, setup {:?}, env {:?}, {:?}",
+                project.path.file_name().unwrap(),
+                gateway_runs && route.exists(),
+                project.is_held(),
+                state::fs::read_optional_to_string(&project.path.join("setup-ran"))?,
+                state::fs::read_optional_to_string(&project.path.join(".env"))?
+                    .as_deref()
+                    .and_then(|env| env.lines().find(|line| line.starts_with("PHP="))),
+                database
+                    .project_env_observed_state(&project.id)?
+                    .map(|observed| observed.status),
+            ))
+        };
+        database.projects()?.into_iter().map(describe).collect()
+    };
+
+    let observed = with_gateway(&paths, async |gateway| {
+        gateway.start(host.clone()).await?;
+        let complete = wait_for_scope(&paths, 1, "system", JobStatus::Succeeded).await?;
+        let applies = reconciliation_phase_events(&paths, &complete.id)?
+            .into_iter()
+            .filter(|event| event["phase"] == "project_apply")
+            .count();
+        assert_eq!(applies, 1, "nothing was missing, so one pass is enough");
+
+        write_fixture(&changed.config_path, &config("8.4"))?;
+        link_named_project(&paths, &root, "new", &config("8.4"))?;
+        let worktree = root.join("worktree");
+        pv_fake::register_worktree(&ready.path, "worktree", &worktree)?;
+        let setup = "echo once >> setup-ran";
+        write_fixture(
+            &worktree.join("pv.yml"),
+            &format!("{}hooks:\n  setup:\n    - {setup}\n", config("8.3")),
+        )?;
+        Database::open(&paths)?
+            .approve_hook_commands(&state::hook_approval_folder(&worktree), &[setup.to_owned()])?;
+
+        let mut observed = Vec::new();
+        for count in 1..=2 {
+            gateway.shutdown_daemon().await?;
+            // As `pv daemon:restart` does.
+            daemon::stop_recorded_gateway(&paths).await?;
+            let (requested, mut requests) = unbounded_channel();
+            let (observed_paths, client) = (paths.clone(), ScriptedClient::default());
+            let client = ObservedClient {
+                client,
+                before: move |_: Request<'_>| {
+                    let _closed = requested.send(observe(&observed_paths));
+                },
+            };
+            gateway.daemon = Some(start_with_manifest(&paths, host.clone(), client).await?);
+            let failed = wait_for_scope(&paths, count, "system", JobStatus::Failed).await?;
+            wait_for_jobs(&paths, 1, |job| {
+                job.kind == "hooks" && job.status == JobStatus::Succeeded
+            })
+            .await?;
+            observed.push((
+                requests.recv().await.context("nothing was downloaded")??,
+                failed.error,
+                observe(&paths)?,
+            ));
+            // The wildcard of `ready.test` would answer for this Project until it is installed.
+            link_project(&paths, &root.join("api"), "api.ready.test", &config("8.4"))?;
+        }
+        Ok(observed)
+    })
+    .await?;
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(paths.home().as_str(), "<home>");
+    let _settings = settings.bind_to_scope();
+    assert_debug_snapshot!(
+        "startup_serves_installed_projects_before_it_downloads",
+        observed
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Result<()> {
     let host = crate::host::test_host()?;

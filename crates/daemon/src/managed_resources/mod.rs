@@ -663,6 +663,17 @@ pub(crate) async fn reconcile_system_resources(
     Ok(())
 }
 
+/// Whether [`reconcile_system_resources`] would have something to install.
+pub(crate) fn system_installs_are_missing(
+    paths: &PvPaths,
+    catalog: &RuntimeCatalog,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
+) -> Result<bool> {
+    let database = Database::open(paths)?;
+    let plan = InstallScope::System.plan(&database, catalog, track_keys(demanded_tracks))?;
+    Ok(!plan.installs.is_empty())
+}
+
 pub(crate) fn verify_system_resource_installations(
     paths: &PvPaths,
     database: &Database,
