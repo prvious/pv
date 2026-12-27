@@ -1823,19 +1823,13 @@ fn saved_worker_matches(
 }
 
 fn generated_gateway_upstream(gateway_fragment: &str) -> Option<GatewayUpstream> {
+    let port = |target: &str| target.parse().ok().filter(|port| *port != 0);
     gateway_fragment.lines().find_map(|line| {
+        if let Some(target) = line.strip_prefix("        to 127.0.0.1:") {
+            return port(target).map(GatewayUpstream::Proxy);
+        }
         let target = line.strip_prefix("    reverse_proxy 127.0.0.1:")?;
-        let worker_target = target.strip_suffix(" {");
-        let port = worker_target
-            .unwrap_or(target)
-            .parse()
-            .ok()
-            .filter(|port| *port != 0)?;
-        Some(if worker_target.is_some() {
-            GatewayUpstream::Php(port)
-        } else {
-            GatewayUpstream::Proxy(port)
-        })
+        port(target.strip_suffix(" {")?).map(GatewayUpstream::Php)
     })
 }
 
