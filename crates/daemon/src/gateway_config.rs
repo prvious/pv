@@ -168,8 +168,20 @@ pub fn render_php_worker_project_config(
 ) -> Result<String> {
     let sites = worker_sites(primary_hostname, port)?;
     let root = quoted_caddyfile_token(root.as_str())?;
+    // The Gateway ends TLS and redirects every http request, so the visitor always came over https.
+    // PHP can't see that by itself, and new apps don't trust the forwarding headers.
     Ok(format!(
-        "{sites} {{\n    bind 127.0.0.1\n    root * {root}\n    php_server\n    file_server\n}}\n"
+        "{sites} {{
+    bind 127.0.0.1
+    root * {root}
+    php_server {{
+        env HTTPS on
+        env SERVER_PORT 443
+        env REQUEST_SCHEME https
+    }}
+    file_server
+}}
+"
     ))
 }
 

@@ -405,7 +405,7 @@ The Gateway terminates TLS for Project hostnames. Project-serving FrankenPHP wor
 
 The Gateway supports HTTP and HTTPS for Project hostnames. HTTP requests redirect to HTTPS by default.
 
-When proxying to Project-serving workers, the Gateway preserves the original `Host` header and sets forwarding headers such as `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-For`.
+When proxying to Project-serving workers, the Gateway preserves the original `Host` header and sets forwarding headers such as `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-For`. PHP itself also reports https on port 443, because every visitor comes over https, so an app builds https links without having to trust those headers.
 
 PV generates a Gateway root config that imports per-Project generated config files. Splitting Project config keeps debugging easier and reduces config-generation blast radius.
 
