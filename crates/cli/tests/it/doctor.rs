@@ -182,6 +182,12 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
 
         assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
         assert!(output.stderr.is_empty(), "{name}");
+        // Only the broken check's row is replaced.
+        let replaced = healthy
+            .stdout
+            .lines()
+            .filter(|line| line.starts_with('[') && !output.stdout.contains(line));
+        assert_eq!(replaced.count(), 1, "{name}");
         // Every line that differs from the healthy report.
         reports.push(format!("\n{name}"));
         for line in output.stdout.lines() {
