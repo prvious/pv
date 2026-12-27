@@ -48,6 +48,11 @@ fn launch_agent_file_inspection_reports_missing_current_stale_conflict_and_unrea
     let rendered = expected.render()?;
     // A LaunchAgent written before PV had port sockets.
     let (before_sockets, _) = rendered.split_once("\t<key>Sockets</key>").unwrap();
+    // One written before PV set `ProcessType`.
+    let throttled = rendered.replace(
+        "\t<key>ProcessType</key>\n\t<string>Interactive</string>\n",
+        "",
+    );
     let root = tempdir.path();
     for (name, content) in [
         ("current.plist", rendered.clone()),
@@ -56,6 +61,7 @@ fn launch_agent_file_inspection_reports_missing_current_stale_conflict_and_unrea
             "socketless.plist",
             format!("{before_sockets}</dict>\n</plist>"),
         ),
+        ("throttled.plist", throttled),
         (
             "conflict.plist",
             rendered.replace("<!-- Managed by PV -->\n", ""),
@@ -74,6 +80,7 @@ fn launch_agent_file_inspection_reports_missing_current_stale_conflict_and_unrea
         "current",
         "stale",
         "socketless",
+        "throttled",
         "conflict",
         "malformed",
         "directory",

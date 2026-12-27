@@ -1,0 +1,30 @@
+---
+source: crates/cli/tests/it/setup.rs
+expression: "(without_sockets, with_sockets, fixture.operations())"
+---
+(
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        stdout: "PV setup\nEnsured PV state layout: <tempdir>/home/.pv\nPrivileged helper: current 5.0.1 (protocol 5)\nShell profile integration skipped by --no-path.\nRun `pv env --shell zsh`, `pv env --shell bash`, or `pv env --shell fish` for manual shell integration.\nInstalled system resolver config: <tempdir>/etc/resolver/test\n  DNS resolver port: <dns-port>\nPorts 80 and 443 are not free\n  Loopback TCP port 80 is unavailable; PV could not identify a listening process.\n  find it: sudo lsof -nP -iTCP:80 -sTCP:LISTEN\n  Loopback TCP port 443 is unavailable; PV could not identify a listening process.\n  find it: sudo lsof -nP -iTCP:443 -sTCP:LISTEN\n  Stop the conflicting service, then run `pv setup` again.\nPV stopped during port setup.\n",
+        stderr: "",
+    },
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                0,
+            ),
+        ),
+        stdout: "PV setup\nEnsured PV state layout: <tempdir>/home/.pv\nPrivileged helper: current 5.0.1 (protocol 5)\nShell profile integration skipped by --no-path.\nRun `pv env --shell zsh`, `pv env --shell bash`, or `pv env --shell fish` for manual shell integration.\nSystem resolver config already matches PV on port <dns-port>: <tempdir>/etc/resolver/test\nPorts 80 and 443 are available to PV\nPrepared PV local CA\n  root certificate: <tempdir>/home/.pv/certificates/ca.pem\n  intermediate: <tempdir>/home/.pv/certificates/intermediate.pem\n  signing key: <tempdir>/home/.pv/certificates/intermediate-key.pem\n  fingerprint: <fingerprint>\nSystem keychain trust: not trusted\n  fingerprint: <fingerprint>\nTrusted PV local CA in the System keychain.\nLaunchAgent installed: <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist\nDaemon started\nDaemon healthy\nSystem reconciliation completed: stub job completed\nPV setup complete\n",
+        stderr: "Waiting for the reconciliation slot (elapsed: 0s)\nReconciliation slot acquired after <1s\n",
+    },
+    [
+        "trust <fingerprint>",
+        "bootout com.prvious.pv.daemon",
+        "bootstrap <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist",
+        "kickstart com.prvious.pv.daemon",
+    ],
+)

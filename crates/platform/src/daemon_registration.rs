@@ -38,6 +38,19 @@ managed_file_state! {
     inspect_daemon_registration_file(DaemonRegistrationConfig, PV_MARKER, identity)
 }
 
+impl DaemonRegistrationFileState {
+    /// Whether PV's own registration may hold ports 80 and 443. launchd opens them for a loaded
+    /// LaunchAgent that declares them, including one that is stale for another reason.
+    pub fn may_hold_low_ports(&self) -> bool {
+        match self {
+            Self::Current { .. } => true,
+            #[cfg(target_os = "macos")]
+            Self::Stale { path, .. } => native::declares_sockets(path),
+            _ => false,
+        }
+    }
+}
+
 /// The registration file under `home`. On Linux this is the per-user unit directory systemd
 /// searches unless its own login environment moves `XDG_CONFIG_HOME`, which a shell profile
 /// can't do, so PV doesn't follow the shell's value.

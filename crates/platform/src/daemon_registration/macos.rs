@@ -14,6 +14,9 @@ pub const DAEMON_REGISTRATION_LABEL: &str = "com.prvious.pv.daemon";
 pub const DAEMON_REGISTRATION_FILE_NAME: &str = "com.prvious.pv.daemon.plist";
 pub(super) const PV_MARKER: &str = "<!-- Managed by PV -->";
 const DAEMON_COMMAND: &str = "daemon:run";
+/// Runs the daemon, and the runtimes that inherit this from it, without launchd's default CPU and
+/// I/O limits. `Adaptive` would lift them only while an XPC client waits, and PV has none.
+const PROCESS_TYPE: &str = "Interactive";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaemonRegistrationConfig {
@@ -74,6 +77,9 @@ struct LaunchAgentPlist {
     keep_alive: bool,
     #[serde(rename = "RunAtLoad")]
     run_at_load: bool,
+    /// A plist from before PV set this doesn't parse, so it is stale.
+    #[serde(rename = "ProcessType")]
+    process_type: String,
     #[serde(rename = "StandardOutPath")]
     stdout_path: String,
     #[serde(rename = "StandardErrorPath")]
@@ -127,6 +133,7 @@ impl From<&DaemonRegistrationConfig> for LaunchAgentPlist {
             program_arguments: vec![config.program_path.to_string(), DAEMON_COMMAND.to_string()],
             keep_alive: true,
             run_at_load: true,
+            process_type: PROCESS_TYPE.to_owned(),
             stdout_path: config.stdout_path.to_string(),
             stderr_path: config.stderr_path.to_string(),
             sockets: gateway_sockets(),
@@ -139,6 +146,7 @@ impl DaemonRegistrationConfig {
         if plist.label != DAEMON_REGISTRATION_LABEL
             || !plist.keep_alive
             || !plist.run_at_load
+            || plist.process_type != PROCESS_TYPE
             || plist.sockets != gateway_sockets()
         {
             return None;
@@ -157,6 +165,15 @@ impl DaemonRegistrationConfig {
             plist.stderr_path.as_str(),
         ))
     }
+}
+
+/// Whether launchd opens sockets for the LaunchAgent at `path`, even if the rest of it is stale.
+pub(super) fn declares_sockets(path: &Utf8Path) -> bool {
+    state::fs::read_optional_to_string(path)
+        .ok()
+        .flatten()
+        .and_then(|content| plist::from_bytes::<plist::Dictionary>(content.as_bytes()).ok())
+        .is_some_and(|plist| plist.contains_key("Sockets"))
 }
 
 fn insert_pv_marker(content: &str) -> String {

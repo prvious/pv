@@ -187,7 +187,7 @@ When the daemon has no valid listeners, it doesn't start the Gateway. It records
 
 Projects, workers and Managed Resources keep working. On Linux the health tick retries the bind. On macOS, launchd opens the sockets again only when the LaunchAgent is registered again, which `pv daemon:restart` and every app update do. Before registering it again, PV stops the Gateway, because a running Gateway keeps launchd's old sockets and launchd couldn't open new ones. The new daemon starts the Gateway again, so `.test` is down for a few seconds while workers and Managed Resources keep running.
 
-Before setup registers the daemon for the first time, or replaces a LaunchAgent without sockets, it asks the helper whether ports 80 and 443 are free and fails, naming the programs that hold them. Once the registration is current, PV's own Gateway may hold the ports, so setup skips the check; a real conflict shows up as the Gateway failure, and `pv doctor` then names the programs holding the ports. On Linux, setup then applies the kernel setting unless it is current, and fails, naming the other files, when another sysctl file still overrides it.
+Before setup registers the daemon for the first time, or replaces a LaunchAgent without sockets, it asks the helper whether ports 80 and 443 are free and fails, naming the programs that hold them. Once the registration is current, or a stale LaunchAgent already declares the sockets, PV's own Gateway may hold the ports, so setup skips the check; a real conflict shows up as the Gateway failure, and `pv doctor` then names the programs holding the ports. On Linux, setup then applies the kernel setting unless it is current, and fails, naming the other files, when another sysctl file still overrides it.
 
 PV v1 does not expose Projects on the LAN or through tunnels. LAN access or tunnel integrations such as Cloudflare Tunnels may be considered later.
 
@@ -250,6 +250,8 @@ PV uses a predictable LaunchAgent label, such as `com.prvious.pv.daemon`, and ge
 PV installs the LaunchAgent plist at `~/Library/LaunchAgents/com.prvious.pv.daemon.plist`.
 
 The LaunchAgent plist sets `StandardOutPath` and `StandardErrorPath` to PV-owned files under `~/.pv/logs/`, such as `launchd.out.log` and `launchd.err.log`, so daemon startup failures are diagnosable before structured daemon logging starts.
+
+The LaunchAgent plist sets `ProcessType` to `Interactive`, because launchd otherwise limits the daemon's CPU and disk use and every runtime the daemon starts inherits those limits. PV replaces a LaunchAgent without it as stale, and runtimes that are already running pick the change up at their next start, because PV does not restart them for it.
 
 On Linux, `pv-daemon.service` lives at `~/.config/systemd/user/pv-daemon.service`. PV ignores a shell profile's `XDG_CONFIG_HOME`, because systemd's user manager never sees it. The unit starts with `default.target`, restarts after crashes, and uses `KillMode=process` so monitors survive daemon restarts; PV does not enable linger. PV manages it through the user's session bus, checks the selected fragment's PV marker, and waits for the exact systemd job result within 10 seconds for stop or 15 seconds for restart.
 
