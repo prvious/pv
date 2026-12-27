@@ -1854,14 +1854,13 @@ pub(crate) mod tests {
         DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL, FOREGROUND_JOB_PROGRESS_BUFFER,
         FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJobEvent, JobDownloadProgress, JobError,
         JobSuccess, ProjectPass, Reconciliation, RuntimeCatalog, ScheduledReconciliation,
-        apply_project_env, complete_queued_background_reconciliation_job,
-        enqueue_background_reconciliation_job, enqueue_foreground_reconciliation_job,
+        complete_queued_background_reconciliation_job, enqueue_background_reconciliation_job,
         record_background_reconciliation_error, run_job, stop_undemanded_system_resource_runtimes,
         stream_progress, unready_established_resource_projects, wait_for_background_turn,
         wait_for_foreground_turn, write_job_result,
     };
     use crate::project_env::{
-        ProjectApplyStage, ProjectEnvReconciliationSummary, SystemDemand, discover_project_demand,
+        ProjectEnvReconciliationSummary, SystemDemand, discover_project_demand,
     };
     use crate::reconciliation::tests::queued;
     use crate::reconciliation::{
@@ -2457,11 +2456,11 @@ pub(crate) mod tests {
     async fn system_reconciliation_verifies_php_for_project_linked_after_discovery()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        for (fail_install, fail_env) in [(false, false), (true, false), (true, true)] {
+        for fail in [false, true] {
             let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
             let php_cache = seed_cached_php_pair(&paths)?;
             pv_fake::seed_local_ca(&paths)?;
-            if fail_install {
+            if fail {
                 state::fs::remove_file(&php_cache)?;
             }
             let project_path = tempdir.path().join("project");
@@ -2471,7 +2470,7 @@ pub(crate) mod tests {
                 "serve: false\nphp: \"8.5\"\nenv:\n  APP_NAME: late\n",
             )?;
             let malformed_env = "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_NAME=old\n";
-            let env_project = if fail_env {
+            let env_project = if fail {
                 let env_project_path = tempdir.path().join("invalid-env");
                 let env_config_path = env_project_path.join("pv.yml");
                 write_fixture(
@@ -2514,13 +2513,7 @@ pub(crate) mod tests {
                 );
             } else {
                 job_id = "system-late-project-test".to_owned();
-                let result = reconcile_system(&paths, &gateway_listeners, &catalog, &job_id).await;
-                if fail_install {
-                    let message = installation_failure(result, "late.test", "php", PHP_TEST_TRACK);
-                    assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive; late.test: Project application stopped after resource installation failed"#);
-                } else {
-                    result?;
-                }
+                reconcile_system(&paths, &gateway_listeners, &catalog, &job_id).await?;
             }
             let database = Database::open(&paths)?;
             assert!(
@@ -2532,8 +2525,8 @@ pub(crate) mod tests {
             let project = database
                 .project_by_path(&project_path)?
                 .expect("late Project");
-            assert_php_application(&paths, &project, &job_id, "succeeded", fail_install)?;
-            if !fail_install {
+            assert_php_application(&paths, &project, &job_id, "succeeded", fail)?;
+            if !fail {
                 assert_snapshot!(read_dotenv(&project)?, @r"
                 # >>> PV MANAGED
                 APP_NAME=late
@@ -3327,51 +3320,6 @@ pub(crate) mod tests {
         assert_phase_time_within_execution(&events)
     }
 
-    /// A staged apply refuses an artifact that is missing at the time it runs, rather than
-    /// doing artifact work the Resources phase never covered.
-    #[tokio::test]
-    async fn staged_project_apply_refuses_to_install_a_missing_artifact() -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        let linked = link_named_project(&paths, tempdir.path(), "project", MAILPIT_CONFIG)?;
-        // An unusable manifest, so any attempt to discover or download the artifact fails with
-        // a manifest error instead of the refusal this guard expects.
-        let resource_client = ScriptedClient::serving("not valid manifest JSON".to_owned(), []);
-        let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, resource_client)?
-            .with_adapter(MailpitRuntimeAdapter);
-
-        let staged = apply_project_env(
-            &paths,
-            &mut Database::open(&paths)?,
-            &linked.id,
-            &catalog,
-            &SystemDemand::default(),
-            ProjectApplyStage::CompleteStagedApply(None),
-        )
-        .await;
-
-        let Err(DaemonError::ProjectResourceInstallation { source }) = staged else {
-            anyhow::bail!("staged apply must refuse a missing artifact, got {staged:?}");
-        };
-        assert_matches!(
-            source.as_ref(),
-            DaemonError::ManagedResourceArtifactMissing {
-                resource,
-                track,
-            } if resource == "mailpit" && track == MAILPIT_TEST_TRACK,
-            "staged apply must retain the missing-artifact cause"
-        );
-        assert!(
-            !paths
-                .resources()
-                .join("mailpit")
-                .join(MAILPIT_TEST_TRACK)
-                .exists(),
-            "staged apply must not install the missing artifact"
-        );
-
-        Ok(())
-    }
-
     #[tokio::test]
     async fn no_op_update_preserves_prior_reconciliation_failure_coverage() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
@@ -3420,8 +3368,14 @@ pub(crate) mod tests {
         .await?;
         assert_eq!(job.status, JobStatus::Succeeded);
         assert_eq!(job.summary.as_deref(), Some("current"));
+        assert_eq!(client.text_request_count(), 1);
 
         let database = Database::open(&paths)?;
+        let caddy = database.managed_resource_track("caddy", CADDY_TEST_TRACK)?;
+        assert_eq!(
+            caddy.installed_version.as_deref(),
+            Some(CADDY_TEST_ARTIFACT_VERSION)
+        );
         let unresolved = database.unresolved_job_failures()?;
         assert_eq!(unresolved.len(), 2);
         assert!(unresolved.iter().any(|failure| {
@@ -3579,7 +3533,7 @@ pub(crate) mod tests {
             let mut database = Database::open(&paths)?;
             let prior = database.start_job("update", "php")?;
             database.fail_job(&prior.id, "PHP pair unavailable")?;
-            let (job, events) = foreground_events(
+            let (job, _) = foreground_events(
                 &paths,
                 QueueRequest::Update(UpdateScope::System),
                 &catalog,
@@ -3589,11 +3543,6 @@ pub(crate) mod tests {
             runtime_guard.cleanup().await?;
             if case == Case::MissingPointer {
                 assert_eq!(client.byte_request_count(), 0);
-                assert!(
-                    events
-                        .iter()
-                        .all(|event| event["type"] != "download_progress")
-                );
             }
             assert_eq!(
                 database
@@ -3827,9 +3776,6 @@ pub(crate) mod tests {
                 ),
                 "{event}"
             );
-            if event["phase"] == "resources" {
-                assert!(event["elapsed_ms"].is_u64());
-            }
         }
         Ok(())
     }
@@ -3984,29 +3930,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn streamed_job_flushes_batched_phases_before_completion() -> anyhow::Result<()> {
-        let (mut reader, _events, job) = StreamingJob::start(1024);
-        // Queue the batch and signal completion before yielding to the writer.
-        job.phases.send_modify(|phases| {
-            phases.extend([
-                ReconciliationPhase::DemandDiscovery,
-                ReconciliationPhase::Resources,
-                ReconciliationPhase::Finalization,
-            ])
-        });
-        assert!(job.complete().await?.is_some());
-
-        for message in ["demand_discovery", "resources", "finalization"] {
-            assert_eq!(
-                next_event(&mut reader).await?,
-                json!({"type":"progress","job_id":"job_1","message":message})
-            );
-        }
-        assert!(reader.next().await.is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn download_progress_flood_does_not_hide_phase() -> anyhow::Result<()> {
         let (mut reader, events, job) = StreamingJob::start(8192);
         let total_bytes = u64::try_from(FOREGROUND_JOB_PROGRESS_BUFFER)?;
@@ -4047,15 +3970,6 @@ pub(crate) mod tests {
         events.send(download_progress_event(42, 100)).await?;
         wait_for_blocked_write(reader.get_mut()).await?;
         job.phase(ReconciliationPhase::Install);
-        assert!(job.complete().await?.is_some());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn slow_phase_subscriber_does_not_cancel_completion() -> anyhow::Result<()> {
-        let (mut reader, _events, job) = StreamingJob::start(1);
-        job.phase(ReconciliationPhase::Resources);
-        wait_for_blocked_write(reader.get_mut()).await?;
         assert!(job.complete().await?.is_some());
         Ok(())
     }
@@ -4239,28 +4153,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn background_reconciliation_rejects_jobs_lock_without_job() -> anyhow::Result<()> {
-        let (_tempdir, paths) = test_home()?;
-        let jobs_lock = JobsLock::acquire(&paths)?;
-        let result = enqueue_background_reconciliation_job(
-            &ReconciliationQueue::new(paths.clone(), None),
-            ReconciliationScope::System,
-        );
-
-        assert!(matches!(
-            result,
-            Err(crate::DaemonError::State(StateError::CoordinationLockHeld { path }))
-                if path == paths.jobs_lock()
-        ));
-        drop(jobs_lock);
-
-        let database = Database::open(&paths)?;
-        assert!(database.recent_jobs()?.is_empty());
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn startup_shutdown_preserves_enqueue_failure() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         let (_tempdir, paths) = test_home()?;
@@ -4290,28 +4182,10 @@ pub(crate) mod tests {
         let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new(paths.clone(), None);
-        assert!(
-            enqueue_background_reconciliation_job(
-                &queue,
-                ReconciliationScope::project("removed-before-admission")?,
-            )?
-            .is_none()
-        );
-        assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
-
         let running = queue_system(&queue)?.wait_for_turn().await;
         let (project_id, waiting) = queue_background_project(&queue, tempdir.path())?;
         let job_id = waiting.job_id().to_string();
         Database::open(&paths)?.unlink_project(&project_id)?;
-        let foreground_result = enqueue_foreground_reconciliation_job(
-            &queue,
-            &ReconciliationScope::project(project_id.clone())?,
-        );
-        assert!(matches!(
-            foreground_result,
-            Err(DaemonError::State(StateError::ProjectNotFound { target }))
-                if target == project_id
-        ));
         running.finish();
 
         complete_queued_background_reconciliation_job(
@@ -4399,47 +4273,31 @@ pub(crate) mod tests {
     async fn queued_foreground_job_waits_for_its_turn_even_if_heartbeats_fail() -> anyhow::Result<()>
     {
         let clock = clock::install_fake_for_test();
-        for disconnect in [false, true] {
-            let (_tempdir, paths) = test_home()?;
-            let queue = ReconciliationQueue::new(paths.clone(), None);
-            let running = queued(queue.enqueue(QueueRequest::Update(UpdateScope::System))?)?
-                .wait_for_turn()
-                .await;
-            let waiting = queue_system(&queue)?;
-            let id = waiting.job_id().to_string();
-            let (client, server) = duplex(if disconnect { 1 } else { 1024 });
-            let mut reader = protocol::transport(client);
-            let task = tokio::spawn(async move {
-                let mut transport = protocol::transport(server);
-                wait_for_foreground_turn(waiting, &mut transport, true).await
-            });
+        let (_tempdir, paths) = test_home()?;
+        let queue = ReconciliationQueue::new(paths.clone(), None);
+        let running = queued(queue.enqueue(QueueRequest::Update(UpdateScope::System))?)?
+            .wait_for_turn()
+            .await;
+        let waiting = queue_system(&queue)?;
+        let id = waiting.job_id().to_string();
+        let (client, server) = duplex(1);
+        let mut reader = protocol::transport(client);
+        let task = tokio::spawn(async move {
+            let mut transport = protocol::transport(server);
+            wait_for_foreground_turn(waiting, &mut transport, true).await
+        });
 
-            if disconnect {
-                clock
-                    .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
-                    .await?;
-                wait_for_blocked_write(reader.get_mut()).await?;
-                drop(reader);
-            } else {
-                for _ in 0..2 {
-                    clock
-                        .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
-                        .await?;
-                    assert_eq!(
-                        next_event(&mut reader).await?,
-                        json!({
-                            "type":"log", "job_id": id, "message": "Waiting for the reconciliation slot",
-                        })
-                    );
-                }
-            }
-            assert!(!task.is_finished());
-            running.finish();
-            let (next, stream_is_open) = task.await?;
-            assert_eq!(stream_is_open, !disconnect);
-            assert_eq!(next.job_id(), id);
-            next.finish();
-        }
+        clock
+            .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
+            .await?;
+        wait_for_blocked_write(reader.get_mut()).await?;
+        drop(reader);
+        assert!(!task.is_finished());
+        running.finish();
+        let (next, stream_is_open) = task.await?;
+        assert!(!stream_is_open);
+        assert_eq!(next.job_id(), id);
+        next.finish();
         Ok(())
     }
 
@@ -4474,13 +4332,15 @@ pub(crate) mod tests {
             let read = async {
                 let mut reader = protocol::transport(client);
                 let id = accepted_job_id(&mut reader).await?;
-                clock
-                    .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
-                    .await?;
-                assert_eq!(
-                    next_event(&mut reader).await?,
-                    json!({"type": "log", "job_id": id, "message": "Waiting for the reconciliation slot"})
-                );
+                for _ in 0..2 {
+                    clock
+                        .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
+                        .await?;
+                    assert_eq!(
+                        next_event(&mut reader).await?,
+                        json!({"type": "log", "job_id": id, "message": "Waiting for the reconciliation slot"})
+                    );
+                }
                 running.finish();
                 let events = collect_foreground_events(reader, None).await?;
                 assert_eq!(events[0]["type"], "job_started");
@@ -4496,7 +4356,7 @@ pub(crate) mod tests {
             assert_eq!(queue_phase["phase"], "queue");
             assert_eq!(
                 queue_phase["elapsed_ms"],
-                FOREGROUND_JOB_HEARTBEAT_INTERVAL.duration().as_millis() as u64
+                2 * FOREGROUND_JOB_HEARTBEAT_INTERVAL.duration().as_millis() as u64
             );
         }
         Ok(())

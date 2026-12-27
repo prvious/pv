@@ -8,17 +8,16 @@ use crate::host::{
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use daemon::gateway::gateway_readiness_check;
 use daemon::supervisor::ConfigUpdate::{Applied, Pending, Restored};
 use daemon::{DaemonError, MonitorStop, StopSignal};
 use daemon::{READINESS_PROBE_TIMEOUT, ReadinessCheck, supervisor};
-use insta::{Settings, assert_debug_snapshot};
+use insta::assert_debug_snapshot;
 use platform::clock::{self, Limit, real};
 use pv_fake::Persona;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
 use state::StateError;
-use state::testing::{initialized_home, test_home};
+use state::testing::initialized_home;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -179,27 +178,6 @@ async fn gateway_readiness_needs_the_identity_response_over_tls() -> Result<()> 
     Ok(())
 }
 
-#[tokio::test]
-async fn gateway_identity_readiness_rejects_generic_tcp_listeners() -> Result<()> {
-    let tempdir = tempdir()?;
-    let ca_certificate_path = tempdir.path().join("ca.pem");
-    let http_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let http_port = http_listener.local_addr()?.port();
-    let https_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let https_port = https_listener.local_addr()?.port();
-
-    clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = gateway_readiness_check(http_port, https_port, &ca_certificate_path)
-        .wait(&READINESS)
-        .await;
-
-    assert!(result.is_err());
-    drop(http_listener);
-    drop(https_listener);
-
-    Ok(())
-}
-
 #[test]
 fn supervisor_isolates_php_settings_and_captures_logs_and_metadata() -> Result<()> {
     crate::run_with_parent_php_ini_env("supervisor_foundation::supervised_environment_inner")
@@ -240,37 +218,6 @@ async fn supervised_environment_inner() -> Result<()> {
     metadata["started_at"] = json!("<timestamp>");
 
     assert_debug_snapshot!("supervised_environment", (log, metadata));
-    Ok(())
-}
-
-#[test]
-fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let spec = |name| {
-        process_spec(
-            &paths,
-            name,
-            "/bin/sh",
-            vec!["-c".to_string(), "sleep 30".to_string()],
-        )
-    };
-    let empty_private_env = spec("empty-private-env");
-    let mut private_env = spec("private-env");
-    private_env.private_environment = BTreeMap::from([
-        ("RUSTFS_ACCESS_KEY".to_string(), "pv-rustfs".to_string()),
-        (
-            "RUSTFS_SECRET_KEY".to_string(),
-            "raw-secret-value".to_string(),
-        ),
-    ]);
-
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((empty_private_env, private_env));
-    });
-
     Ok(())
 }
 

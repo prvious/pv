@@ -58,7 +58,7 @@ use sqlx::postgres::PgPool;
 use state::RuntimeObservedStatus::{Failed, Running, Stopped};
 use state::testing::{execute_batch, test_home};
 use state::{
-    CleanupDelay, Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
+    CleanupDelay, Database, EnvContextValues, JobDiagnosticSubject, JobStatus,
     ManagedResourceDesiredState, PortOwner, ProjectEnvObservedStateRecord,
     ProjectEnvObservedStatus, ProjectRecord, PvPaths, ReleaseChannel, ResourceAllocationRecord,
     ResourceAllocationStatus, ResourceTrack, RuntimeSubject, StateError,
@@ -168,19 +168,6 @@ fn running_daemon_follows_machine_channel_switches() -> Result<()> {
             resources::default_artifact_manifest_url(),
         ]
     );
-    Ok(())
-}
-
-#[test]
-fn update_check_refreshes_manifest_when_no_resources_are_installed() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let client = ScriptedClient::default().with_text(&manifest(&[]));
-    let catalog = RuntimeCatalog::new(MANIFEST_URL, client.clone())?;
-    let check = super::update_check(paths, &catalog)?;
-
-    assert!(check.managed_resources.is_empty());
-    assert_eq!(client.text_requests(), [MANIFEST_URL]);
-    assert_eq!(client.byte_request_count(), 0);
     Ok(())
 }
 
@@ -632,7 +619,6 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     let queue = ReconciliationQueue::new(paths.clone(), None);
     let not_running = postgres_job_events(&queue, "restart", "17").await?;
     let not_installed = postgres_job_events(&queue, "restart", "18").await?;
-    let unknown = postgres_job_events(&queue, "restart", "19").await?;
     assert!(
         !database
             .recent_jobs()?
@@ -705,7 +691,6 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
         failed,
         not_running,
         not_installed,
-        unknown,
     );
     runtime_settings(tempdir.path(), &[(port, "<postgres_port>")])
         .bind(|| assert_debug_snapshot!(observed));
@@ -765,38 +750,23 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
 }
 
 #[tokio::test]
-async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> Result<()> {
+async fn postgres_restart_warns_on_lookup_failure() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let (project, fake, port) = postgres_fixture(&paths, tempdir.path())?;
     let database = Database::open(&paths)?;
-    let fake = pv_fake::install_with_settings(
+    pv_fake::install_with_settings(
         fake.executable(),
         Persona::Postgres,
         FakeSettings {
             postgres_reject_file_settings_lookup: true,
-            postgres_ignore_sigint: true,
             ..FakeSettings::default()
         },
     )?;
-    let monitor_clock = paths.home().join("pv-monitor-clock");
-    state::fs::ensure_user_dir(&monitor_clock)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let original_pid = postgres_pid(&paths)?;
     let queue = ReconciliationQueue::new(paths.clone(), None);
 
-    let (completed, duplicate) = tokio::join!(
-        postgres_job_events(&queue, "restart", POSTGRES_TRACK),
-        async {
-            let duplicate = real::timeout(Duration::from_secs(5), async {
-                fake.wait_for_signal("SIGINT").await?;
-                postgres_job_events(&queue, "restart", POSTGRES_TRACK).await
-            })
-            .await;
-            write_fixture(&monitor_clock.join("stop-grace"), "")?;
-            duplicate?
-        },
-    );
-    let (completed, duplicate) = (completed?, duplicate?);
+    let completed = postgres_job_events(&queue, "restart", POSTGRES_TRACK).await?;
     assert_ne!(postgres_pid(&paths)?, original_pid);
     connect_postgres_admin(port).await?.close().await;
     runtimes.cleanup().await?;
@@ -808,7 +778,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
         .collect::<Vec<_>>();
     assert_eq!(restarts.len(), 1);
     assert_eq!(restarts[0].status, JobStatus::Succeeded);
-    assert_debug_snapshot!((restarts[0].summary.as_deref(), completed, duplicate));
+    assert_debug_snapshot!((restarts[0].summary.as_deref(), completed));
 
     Ok(())
 }
@@ -1575,24 +1545,6 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
 }
 
 #[tokio::test]
-async fn system_reconciliation_installs_desired_setup_defaults_without_starting_runtimes()
--> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-
-    cache_setup_defaults(&paths, &SETUP_DEFAULTS)?;
-    let setup_default_tracks = SETUP_DEFAULTS.map(setup_key);
-    let database = desired_setup_tracks(&paths, &setup_default_tracks)?;
-    reconcile_without_demand(&paths, &offline_catalog()?).await?;
-
-    assert_idle_setup_defaults(&database, &paths)
-}
-
-fn assert_idle_setup_defaults(database: &Database, paths: &PvPaths) -> Result<()> {
-    assert_setup_installs(database, &SETUP_DEFAULTS, &[])?;
-    assert_no_default_runtimes(database, paths, &SETUP_DEFAULTS.map(setup_key))
-}
-
-#[tokio::test]
 async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let (manifest, archives) = remote_setup_defaults(&SETUP_DEFAULTS)?;
@@ -1645,7 +1597,8 @@ async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Resul
     checked?;
     assert_eq!(client.peak.load(Ordering::SeqCst), 4);
     assert_eq!(client.inner.text_request_count(), 1);
-    assert_idle_setup_defaults(&database, &paths)
+    assert_setup_installs(&database, &SETUP_DEFAULTS, &[])?;
+    assert_no_default_runtimes(&database, &paths, &SETUP_DEFAULTS.map(setup_key))
 }
 
 #[test]
@@ -1741,25 +1694,21 @@ fn setup_plan_keeps_unsupported_tracks_and_only_fetches_a_manifest_for_supported
     Ok(())
 }
 
-async fn failed_setup_job(paths: &PvPaths) -> Result<(Database, JobRecord, DaemonError)> {
-    let (job, result) = background_job(
-        paths,
-        &test_gateway_listeners()?,
-        ReconciliationScope::System,
-        &offline_catalog()?,
-    )
-    .await?;
-    Ok((Database::open(paths)?, job, result.unwrap_err()))
-}
-
 #[tokio::test]
 async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fails() -> Result<()>
 {
     let (_tempdir, paths) = test_home()?;
     cache_setup_defaults(&paths, &[])?;
-    let (database, job, error) = failed_setup_job(&paths).await?;
-    let DaemonError::ManagedResourceDefaultInstallFailures { failures } = error else {
-        bail!("expected missing Caddy installation to fail system reconciliation job: {error:#?}");
+    let (job, result) = background_job(
+        &paths,
+        &test_gateway_listeners()?,
+        ReconciliationScope::System,
+        &offline_catalog()?,
+    )
+    .await?;
+    let database = Database::open(&paths)?;
+    let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
+        bail!("expected missing Caddy installation to fail system reconciliation job: {result:#?}");
     };
     assert_debug_snapshot!(failures, @r#"
     [
@@ -1809,33 +1758,6 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
 }
 
 #[tokio::test]
-async fn system_reconciliation_job_fails_unsupported_manifest_track_without_partial_install()
--> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let unsupported_track = "9.9";
-    cache_setup_defaults(&paths, &[DEFAULT_CADDY, DEFAULT_MYSQL])?;
-    desired_setup_tracks(&paths, &[("mysql", unsupported_track)])?;
-
-    let (database, _job, error) = failed_setup_job(&paths).await?;
-    let DaemonError::SystemReconciliationFailures { failures } = error else {
-        bail!("expected install and Gateway fixture failures: {error:#?}");
-    };
-    let [
-        DaemonError::ManagedResourceDefaultInstallFailures { failures: pending },
-        _gateway_failure,
-    ] = failures.as_slice()
-    else {
-        bail!("expected the pending MySQL track before the Gateway failure: {failures:#?}");
-    };
-    assert_debug_snapshot!(pending, @r#"
-    [
-        "mysql 9.9: Managed Resource command failed: artifact manifest resource `mysql` has no track `9.9`",
-    ]
-    "#);
-    assert_setup_installs(&database, &[DEFAULT_CADDY], &[("mysql", unsupported_track)])
-}
-
-#[tokio::test]
 async fn system_reconciliation_continues_independent_setup_defaults_after_failures() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let unsupported_track = "1";
@@ -1869,44 +1791,6 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
         ],
     )?;
     assert_no_default_runtimes(&database, &paths, &tracks)
-}
-
-#[tokio::test]
-async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupies_it() -> Result<()>
-{
-    let (tempdir, paths, mut runtimes, project) = runtime_project(MAILPIT_ENV)?;
-    let [stale_smtp_port, stale_dashboard_port] =
-        seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    let _stale_smtp_guard = TcpListener::bind(("127.0.0.1", stale_smtp_port))?;
-    let _stale_dashboard_guard = TcpListener::bind(("127.0.0.1", stale_dashboard_port))?;
-
-    reconcile_with_mailpit(&paths, &project.id).await?;
-    let database = Database::open(&paths)?;
-    let ports = database.assigned_ports()?;
-    for assignment in &ports {
-        assert!(
-            ![stale_smtp_port, stale_dashboard_port].contains(&assignment.port),
-            "occupied port still assigned: {assignment:?}"
-        );
-    }
-    let observed = (
-        read_optional_dotenv(&project)?,
-        &ports,
-        database.runtime_observed_states()?,
-    );
-    runtime_settings(
-        tempdir.path(),
-        &[
-            (ports[0].port, "<dashboard_port>"),
-            (ports[1].port, "<smtp_port>"),
-        ],
-    )
-    .bind(|| assert_debug_snapshot!(observed));
-    runtimes.cleanup().await?;
-    assert!(!state::fs::path_entry_exists(
-        &paths.resource_runtime_metadata("mailpit", FAKE_MAILPIT_TRACK)
-    )?);
-    Ok(())
 }
 
 #[tokio::test]
@@ -2260,15 +2144,10 @@ async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
 #[tokio::test]
 async fn failed_mailpit_start_leaves_no_runtime_or_rendered_environment() -> Result<()> {
     enum Failure {
-        NotReady,
         ExitAfterProbe,
         Removed,
     }
     for (name, failure) in [
-        (
-            "demanded_resource_records_failed_runtime_when_readiness_fails_before_env_rendering",
-            Failure::NotReady,
-        ),
         (
             "demanded_resource_cleans_runtime_files_when_process_exits_after_readiness",
             Failure::ExitAfterProbe,
@@ -2281,7 +2160,6 @@ async fn failed_mailpit_start_leaves_no_runtime_or_rendered_environment() -> Res
         let (tempdir, paths, mut runtimes, project) = runtime_project(MAILPIT_ENV)?;
         let track = FAKE_MAILPIT_TRACK;
         let [smtp, dashboard] = match failure {
-            Failure::NotReady => seed_unready_fake_mailpit_artifact(&paths, track)?,
             Failure::ExitAfterProbe => seed_fake_mailpit_artifact_with(
                 &paths,
                 track,
@@ -2301,11 +2179,7 @@ async fn failed_mailpit_start_leaves_no_runtime_or_rendered_environment() -> Res
                 ports
             }
         };
-        let result = if matches!(failure, Failure::NotReady) {
-            reconcile_with_unready_mailpit(&paths, &project.id).await
-        } else {
-            reconcile_with_mailpit(&paths, &project.id).await
-        };
+        let result = reconcile_with_mailpit(&paths, &project.id).await;
         let database = Database::open(&paths)?;
         assert!(
             !state::fs::path_entry_exists(

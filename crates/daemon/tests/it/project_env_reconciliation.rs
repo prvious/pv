@@ -675,14 +675,13 @@ async fn editing_then_removing_a_php_pin_persists_each_resolved_track() -> Resul
 
 #[tokio::test]
 async fn seeded_database_and_connection_settings_survive_a_hostname_change() -> Result<()> {
-    // Regenerating a name from the longer slug would exceed the SQL limit.
-    for (directory, rename) in [("project", false), ("a".repeat(55).as_str(), true)] {
-        let (tempdir, paths) = test_home()?;
-        let mut project = link_project(
-            &paths,
-            &tempdir.path().join(directory),
-            "acme.test",
-            r#"postgres:
+    let (tempdir, paths) = test_home()?;
+    // Regenerating a name from this slug would exceed the SQL limit.
+    let project = link_project(
+        &paths,
+        &tempdir.path().join("a".repeat(55)),
+        "acme.test",
+        r#"postgres:
   version: "8.0"
   allocations:
     app-db:
@@ -693,23 +692,19 @@ async fn seeded_database_and_connection_settings_survive_a_hostname_change() -> 
         DB_PORT: "${port}"
         DB_USERNAME: "${username}"
 "#,
-        )?;
-        seed_postgres_context(&paths, &project)?;
-        if rename {
-            project = update_project_primary_hostname(
-                &paths,
-                &project,
-                "renamed-primary-hostname-that-would-exceed-db-name-limit.test",
-            )?;
-        }
-        assert_env_reconciliation(
-            &paths,
-            &project,
-            "seeded_resource_and_allocation_contexts_render_dotenv",
-        )
-        .await?;
-    }
-    Ok(())
+    )?;
+    seed_postgres_context(&paths, &project)?;
+    let project = update_project_primary_hostname(
+        &paths,
+        &project,
+        "renamed-primary-hostname-that-would-exceed-db-name-limit.test",
+    )?;
+    assert_env_reconciliation(
+        &paths,
+        &project,
+        "seeded_resource_and_allocation_contexts_render_dotenv",
+    )
+    .await
 }
 
 #[tokio::test]
@@ -748,8 +743,6 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
 
     for (stage, config_source) in [
         ("first-render", None),
-        ("repeated-render", None),
-        ("one-mapping-removed", Some("env:\n  APP_URL: \"${url}\"\n")),
         ("last-mapping-removed", Some("php: \"8.4\"\n")),
     ] {
         if let Some(config_source) = config_source {

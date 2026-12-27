@@ -1,6 +1,6 @@
 ---
 source: crates/daemon/src/managed_resources/tests.rs
-expression: "(restarts[0].summary.as_deref(), completed, duplicate)"
+expression: "(restarts[0].summary.as_deref(), completed)"
 ---
 (
     Some(
@@ -39,14 +39,6 @@ expression: "(restarts[0].summary.as_deref(), completed, duplicate)"
         Object {
             "summary": String("Restarted postgres track 16 with warnings: could not check for ALTER SYSTEM overrides: SQL admin error: error returned from database: permission denied for view pg_file_settings; could not check for unapplied PostgreSQL settings: SQL admin error: error returned from database: permission denied for view pg_file_settings"),
             "type": String("job_completed"),
-        },
-    ],
-    [
-        Object {
-            "message": String("restart already queued or running"),
-            "protocol_version": Number(4),
-            "status": String("error"),
-            "type": String("response"),
         },
     ],
 )

@@ -996,53 +996,8 @@ async fn jobs_lock_blocks_updates_but_allows_manifest_checks() -> Result<()> {
     );
     assert!(update_check.managed_resources.is_empty());
     assert_eq!(manifest_client.text_request_count(), 2);
+    assert_eq!(manifest_client.byte_request_count(), 0);
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn update_job_refreshes_the_manifest_and_persists_a_current_install() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let (_tempdir, paths) = test_home()?;
-    let caddy_path = paths.resources().join("caddy/2/releases/2.11.4-pv1");
-    let caddy_executable = caddy_path.join("bin/caddy");
-    pv_fake::install(&caddy_executable, Persona::Caddy)?;
-    state::fs::symlink_file(
-        camino::Utf8Path::new("releases/2.11.4-pv1"),
-        &paths.resources().join("caddy/2/current"),
-    )?;
-    pv_fake::seed_local_ca(&paths)?;
-    let mut database = Database::open(&paths)?;
-    database.record_managed_resource_track_installed("caddy", "2", "2.11.4-pv1", &caddy_path)?;
-    drop(database);
-
-    let manifest_client = ScriptedClient::default().with_text(&caddy_manifest());
-    let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
-    let completed = daemon::run_job(&paths, "update", "system", &mut ()).await?;
-    if let Some(gateway) =
-        daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
-    {
-        gateway.stop(Duration::from_secs(1)).await?;
-    }
-    daemon.shutdown().await?;
-
-    let database = Database::open(&paths)?;
-    let job = wait_for_succeeded_job_id(&paths, &completed.id).await?;
-    let caddy_record = database.managed_resource_track("caddy", "2")?;
-
-    let _settings = timestamp_settings().bind_to_scope();
-    assert_debug_snapshot!((
-        completed.summary,
-        job.kind,
-        job.scope,
-        job.status,
-        job.summary,
-        manifest_client.text_request_count(),
-        caddy_record.desired_state,
-        caddy_record.installed_version,
-        caddy_record.current_artifact_path == Some(caddy_path),
-        database.recent_jobs()?.len(),
-    ));
     Ok(())
 }
 

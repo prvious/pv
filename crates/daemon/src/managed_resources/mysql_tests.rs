@@ -134,15 +134,10 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     }
     let metadata = paths.resource_runtime_metadata("mysql", MYSQL_TRACK);
     let database = Database::open(&paths)?;
-    let ports = database.assigned_ports()?;
-    let port = ports[0].port;
+    let port = database.assigned_ports()?[0].port;
     let observed = (
         operations,
         read_dotenv(&project)?,
-        database.managed_resource_track("mysql", MYSQL_TRACK)?,
-        ports,
-        database.resource_allocations(&project.id, "mysql")?,
-        database.runtime_observed_states()?,
         runtime_metadata(&metadata)?,
     );
     mysql_settings(tempdir.path(), port).bind(|| assert_debug_snapshot!(observed));

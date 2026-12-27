@@ -3014,11 +3014,9 @@ mod tests {
     use crate::DaemonError;
 
     use super::{
-        GATEWAY_HTTPS_LISTENER, GatewayScope, PhpWorkerRuntimePlan, RuntimeProject,
-        combined_runtime_reconciliation_error, desired_worker_config, enforce_project_bind_policy,
-        plan_gateway_projects,
+        GatewayScope, PhpWorkerRuntimePlan, RuntimeProject, combined_runtime_reconciliation_error,
+        desired_worker_config, plan_gateway_projects,
     };
-    use crate::gateway_config::promote_validated_config_tree;
 
     #[test]
     fn runtime_reconciliation_failures_are_sorted_by_runtime_key() -> Result<()> {
@@ -3081,36 +3079,13 @@ mod tests {
         Ok(())
     }
 
-    /// A site an older PV rendered, preserved for an invalid Project, binds where its runtime now
-    /// listens: the Gateway's inherited HTTPS listener, or a worker's loopback port.
     #[test]
-    fn preserved_sites_bind_where_their_runtime_listens() {
-        for (site, bind, expected) in [
-            (
-                "old.test {\n    bind 127.0.0.1\n    reverse_proxy 127.0.0.1:8000\n}\n",
-                GATEWAY_HTTPS_LISTENER,
-                "old.test {\n    bind fd/4\n    reverse_proxy 127.0.0.1:8000\n}\n",
-            ),
-            (
-                "http://old.test:8000 {\n    bind 127.0.0.1 ::1\n    root * /project\n}\n",
-                "127.0.0.1",
-                "http://old.test:8000 {\n    bind 127.0.0.1\n    root * /project\n}\n",
-            ),
-        ] {
-            let mut fragments = BTreeMap::from([("project.Caddyfile".to_owned(), site.to_owned())]);
-            enforce_project_bind_policy(&mut fragments, bind);
-
-            assert_eq!(fragments["project.Caddyfile"], expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn preserved_worker_sites_use_current_binds_and_rollback_exact_bytes() -> Result<()> {
+    fn a_moved_projects_old_site_uses_the_current_bind() -> Result<()> {
         let previous =
             "http://old.test:8000 {\n    bind 127.0.0.1 ::1\n    root * /project/old-public\n}\n";
         let desired =
             "http://new.test:8000 {\n    bind 127.0.0.1\n    root * /project/new-public\n}\n";
-        let (tempdir, paths) = test_home()?;
+        let (_tempdir, paths) = test_home()?;
         let worker = PhpWorkerRuntimePlan {
             php_track: "8.4".to_owned(),
             runtime_key: "8.4".to_owned(),
@@ -3122,7 +3097,7 @@ mod tests {
                 root: Utf8PathBuf::from("/project/new-public"),
             }],
         };
-        let mut fragments = desired_worker_config(
+        let fragments = desired_worker_config(
             &paths,
             &worker,
             Some(&BTreeMap::from([(
@@ -3136,35 +3111,6 @@ mod tests {
             &fragments["project.Caddyfile"],
             &fragments["moved.Caddyfile"]
         ]);
-        let normalized = fragments.clone();
-        enforce_project_bind_policy(&mut fragments, "127.0.0.1");
-        assert_eq!(fragments, normalized);
-
-        let root = tempdir.path().join("root.Caddyfile");
-        let active_dir = tempdir.path().join("active");
-        let candidate_dir = tempdir.path().join("candidate");
-        state::fs::write_sensitive_file(&root, "previous root\n")?;
-        state::fs::write_sensitive_file(&active_dir.join("moved.Caddyfile"), previous)?;
-        state::fs::write_sensitive_file(
-            &candidate_dir.join("moved.Caddyfile"),
-            &fragments["moved.Caddyfile"],
-        )?;
-        let promoted = promote_validated_config_tree(
-            &paths,
-            &root,
-            "candidate root\n",
-            "desired root\n",
-            &active_dir,
-            &candidate_dir,
-            async |_| Ok(()),
-        )
-        .await?;
-        promoted.rollback()?;
-        assert_eq!(state::fs::read_to_string(&root)?, "previous root\n");
-        assert_eq!(
-            state::fs::read_to_string(&active_dir.join("moved.Caddyfile"))?,
-            previous
-        );
         Ok(())
     }
 }

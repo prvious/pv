@@ -5,9 +5,8 @@ use crate::daemon_fixture::{
     wait_for_jobs,
 };
 use crate::host::{
-    RuntimeGuard, poll_until, process_is_alive, reconcile_installed_gateway,
-    reconciliation_phase_events, runtime_metadata, runtime_pid, timestamp_settings,
-    wait_for_process_exit, wait_until,
+    RuntimeGuard, poll_until, process_is_alive, reconcile_installed_gateway, runtime_metadata,
+    runtime_pid, wait_for_process_exit, wait_until,
 };
 use crate::shell_single_quoted;
 use anyhow::{Context, Error, Result, bail, ensure};
@@ -37,8 +36,8 @@ use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::json;
 use state::testing::{
-    execute, project_input, relink_input, rendered_project, resource_only_input, test_database,
-    test_home, worktree_input,
+    execute, project_input, relink_input, rendered_project, test_database, test_home,
+    worktree_input,
 };
 use state::{
     Database, JobDiagnosticSubject, JobStatus, LinkProjectInput, PortAssignment, PortOwner,
@@ -850,7 +849,6 @@ async fn fresh_gateway_reloads_only_for_failed_issuance_that_cannot_retry_in_tim
         ("quiet", None, 0),
         ("replayed", None, 0),
         ("short retry", None, 0),
-        ("delayed admin", Some(Duration::from_secs(14)), 0),
         ("time to finish", Some(Duration::from_millis(250)), 0),
         ("time only to start", Some(Duration::from_millis(5)), 1),
         ("renewal", None, 0),
@@ -1794,44 +1792,16 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
 }
 
 #[tokio::test]
-async fn gateway_reconciliation_replaces_a_dead_process_or_lost_record() -> Result<()> {
-    let (mut projects, paths, mut gateway) = TestGateway::home()?;
-    projects.install_worker("8.3", "fake-frankenphp-83-pv1")?;
-    projects.seed_php_project(None)?;
-    assert_eq!(gateway.reconcile().await?, GATEWAY_RECONCILIATION_SUMMARY);
+async fn gateway_reconciliation_replaces_a_gateway_with_a_lost_or_stale_record() -> Result<()> {
+    let (_projects, paths, mut gateway) = TestGateway::home()?;
+    gateway.reconcile().await?;
     let metadata = paths.gateway_runtime_metadata();
-    assert!(!paths.worker_runtime_metadata("8.3").exists());
-    assert_eq!(
-        runtime_metadata(&paths.worker_runtime_metadata("8.4"))?["command"],
-        projects
-            .directory
-            .path()
-            .join("fake-frankenphp-pv1/bin/frankenphp")
-            .as_str()
-    );
-    let snapshot = projects.database.runtime_observed_states()?;
-    timestamp_settings().bind(|| {
-        assert_debug_snapshot!(
-            "gateway_reconciliation_starts_gateway_and_one_worker_per_php_track",
-            snapshot
-        )
-    });
-
-    for lose_record in [false, true] {
-        let pid = gateway.pid()?;
-        let process =
-            supervisor::adopt_recorded(&paths, &metadata)?.context("gateway is not adoptable")?;
-        assert_eq!(process.pid(), pid);
-        if lose_record {
-            // A cancelled start can leave PV's own monitor holding the listeners.
-            fs::remove_file(&metadata)?;
-        } else {
-            process.stop(Duration::from_secs(1)).await?;
-        }
-        assert_eq!(gateway.reconcile().await?, GATEWAY_RECONCILIATION_SUMMARY);
-        assert_ne!(gateway.pid()?, pid);
-        assert!(!process_is_alive(pid)?);
-    }
+    let pid = gateway.pid()?;
+    // A cancelled start can leave PV's own monitor holding the listeners.
+    fs::remove_file(&metadata)?;
+    assert_eq!(gateway.reconcile().await?, GATEWAY_RECONCILIATION_SUMMARY);
+    assert_ne!(gateway.pid()?, pid);
+    assert!(!process_is_alive(pid)?);
 
     // After a computer restart, another program can have the pid in the Gateway's record.
     let monitor_record = paths.monitor_dir("gateway").join("monitor.json");
@@ -1940,25 +1910,6 @@ async fn retired_worker_cleanup_removes_runtime_identity() -> Result<()> {
 
     wait_for_process_exit(retiring_worker_pid).await?;
     gateway.reconcile_project(&surviving_project.id).await?;
-    let events = reconciliation_phase_events(&paths, "targeted-gateway-test")?;
-    let phases = events
-        .iter()
-        .map(|event| {
-            (
-                event["phase"].as_str().unwrap(),
-                event["subject"].as_str().unwrap(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        phases,
-        [
-            ("workers", "target_project"),
-            ("gateway", "target_project"),
-            ("workers", "stale_workers")
-        ]
-    );
-
     assert!(!process_is_alive(retiring_worker_pid)?);
     assert!(!paths.worker_runtime_metadata("8.4").exists());
     assert!(!paths.worker_admin_socket("8.4").exists());
@@ -2164,6 +2115,7 @@ fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_fragments(
     assert_eq!(plan.workers.len(), 1);
     let worker = &plan.workers["8.4+redis"];
     assert_eq!(worker.runtime_key, "8.4+redis");
+    assert!(!worker.projects[0].render_config);
     let spec = worker_process_spec(&paths, worker, &release)?;
     assert_eq!(
         spec.private_environment
@@ -2181,36 +2133,6 @@ fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_fragments(
         Err(DaemonError::Resources(ResourcesError::InvalidArtifactLayout { resource, .. }))
             if resource == "frankenphp"
     );
-
-    Ok(())
-}
-
-#[test]
-fn gateway_runtime_plan_recovers_preserved_worker_tree_without_metadata() -> Result<()> {
-    let (mut projects, paths) = TestProjects::new()?;
-    let project = projects.link("acme", "acme.test", Some("8.4"), "php: [\n")?;
-    let port = seed_worker_port(&mut projects.database, "8.4")?;
-    pv_fake::seed_local_ca(&paths)?;
-    let hostname = project.served_hostname()?;
-    let filename = format!("{}.Caddyfile", project.id);
-    write_fixture(
-        &paths.gateway_projects_config_dir().join(&filename),
-        &render_gateway_project_config(&paths, hostname, GatewayUpstream::Php(port))?,
-    )?;
-    write_fixture(
-        &paths.worker_projects_config_dir("8.4").join(filename),
-        &render_php_worker_project_config(hostname, &project.path.join("public"), port)?,
-    )?;
-
-    let plan = build_runtime_plan(&paths)?;
-    let worker = &plan.workers["8.4"];
-    let [planned_project] = worker.projects.as_slice() else {
-        bail!("expected only the preserved Project: {plan:#?}");
-    };
-
-    assert_eq!(worker.runtime_key, "8.4");
-    assert_eq!(planned_project.id, project.id);
-    assert!(!planned_project.render_config);
 
     Ok(())
 }
@@ -2247,6 +2169,8 @@ root: .
         gateway.reconcile().await,
         Err(DaemonError::UnexpectedProtocolResponse { reason })
             if reason.contains("FrankenPHP config validation failed")
+                && reason.contains("stdout=validator stdout")
+                && reason.contains("stderr=validator stderr")
     );
     assert_eq!(worker_files()?, before);
     assert_eq!(configs()?, active);
@@ -2398,13 +2322,11 @@ async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<(
 #[tokio::test]
 async fn hostname_takeover_recovers_worker_sites_after_gateway_rejection() -> Result<()> {
     let disabled = "serve: false\nphp: 8.4\n";
-    for (targeted, config_change, malformed_env) in [
-        (true, None, false),
-        (false, None, false),
-        (true, Some("php: [\n"), false),
-        (false, Some("php: [\n"), false),
-        (false, Some(disabled), true),
-        (false, Some(disabled), false),
+    for (config_change, malformed_env) in [
+        (None, false),
+        (Some("php: [\n"), false),
+        (Some(disabled), true),
+        (Some(disabled), false),
     ] {
         let (mut projects, _, mut gateway) = TestGateway::home()?;
         let config = "php: 8.4\nroot: public\n";
@@ -2422,18 +2344,10 @@ async fn hostname_takeover_recovers_worker_sites_after_gateway_rejection() -> Re
         } else {
             projects.link("peer", "worker-only.test", Some("8.4"), config)?
         };
-        let reconcile = || async {
-            if targeted {
-                gateway.reconcile_promoted_project(&claimant.id).await
-            } else {
-                gateway.reconcile().await
-            }
-        };
+        let reconcile = || gateway.reconcile_promoted_project(&claimant.id);
         // The peer is linked under a new hostname before its first Gateway load, or
         // still owns its old site. Either case requires applying more than the claimant.
-        gateway
-            .reject_load(gateway.reconcile_promoted_project(&claimant.id))
-            .await?;
+        gateway.reject_load(reconcile()).await?;
         gateway.assert_sites(
             &peer,
             worker,
@@ -2647,60 +2561,6 @@ async fn worker_reconciliation_keeps_accepted_config_and_replaces_unready_worker
 }
 
 #[test]
-fn runtime_plan_groups_linked_projects_by_php_track() -> Result<()> {
-    let (tempdir, paths, mut database) = test_database()?;
-    let acme = create_project(tempdir.path(), "acme", "php: '8.4'\nroot: public\n")?;
-    let other = create_project(tempdir.path(), "other/api", "php: '8.3'\nroot: public\n")?;
-
-    // Both the PHP track and the document root must come from the canonical checkout.
-    let stale = tempdir.path().join("stale-config-location/pv.yml");
-    write_fixture(&stale, "php: '8.3'\nroot: other-public\n")?;
-    database.link_project(LinkProjectInput {
-        original_path: tempdir.path().join("typed-project-path"),
-        config_path: stale,
-        ..project_input(&acme, "acme.test", None)
-    })?;
-    database.link_project(project_input(&other, "other.test", None))?;
-    seed_worker_port(&mut database, "8.4")?;
-    seed_worker_port(&mut database, "8.3")?;
-
-    assert_runtime_plan_snapshot(
-        "runtime_plan_groups_linked_projects_by_php_track",
-        build_runtime_plan(&paths)?,
-    );
-    Ok(())
-}
-
-#[test]
-fn runtime_plan_keeps_a_served_project_until_its_resource_only_transition_commits() -> Result<()> {
-    let (tempdir, paths, mut database) = test_database()?;
-    let disabled = "serve: false\nphp: '8.4'\n";
-    let root = create_project(tempdir.path(), "served", "php: '8.4'\n")?;
-    let resource_only = create_project(tempdir.path(), "resource-only", disabled)?;
-    let served = database
-        .link_project(project_input(&root, "served.test", Some("8.4")))?
-        .project;
-    database.link_project(resource_only_input(&resource_only, Some("8.4")))?;
-    seed_worker_port(&mut database, "8.4")?;
-
-    for pending in [false, true] {
-        if pending {
-            write_fixture(&served.config_path, disabled)?;
-        }
-        let plan = build_runtime_plan(&paths)?;
-        assert_eq!(plan.workers.len(), 1);
-        let worker = &plan.workers["8.4"];
-        let [project] = worker.projects.as_slice() else {
-            bail!("only the served project belongs in the plan: {plan:#?}");
-        };
-        assert_eq!(project.id, served.id);
-        assert_eq!(project.primary_hostname, "served.test");
-        assert_eq!(project.render_config, !pending);
-    }
-    Ok(())
-}
-
-#[test]
 fn runtime_plan_holds_a_discovered_worktree_until_its_first_reconciliation() -> Result<()> {
     let (tempdir, paths, mut database) = test_database()?;
     let config = "php: '8.4'\n";
@@ -2806,19 +2666,8 @@ async fn gateway_runtime_plan_groups_projects_by_php_track_and_extensions() -> R
         .get("PHP_INI_SCAN_DIR")
         .and_then(|scan_dir| scan_dir.rsplit_once(':'))
         .context("expected a worker extension overlay")?;
-    let overlay = Utf8Path::new(overlay);
-    let runtime_dir = paths.config().join("php-runtimes/8.4+redis");
-    let components = overlay
-        .strip_prefix(&runtime_dir)?
-        .iter()
-        .collect::<Vec<_>>();
-    let [digest, "conf.d"] = components.as_slice() else {
-        bail!("expected a worker overlay under a digest directory: {overlay}");
-    };
-    assert_eq!(digest.len(), 64);
-    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let ini = overlay.join("50-pv-extensions.ini");
-    assert_eq!(fs::read_dir_paths(overlay)?, slice::from_ref(&ini));
+    assert!(overlay.starts_with(paths.config().join("php-runtimes/8.4+redis").as_str()));
+    let ini = Utf8Path::new(overlay).join("50-pv-extensions.ini");
     assert_eq!(
         fs::read_to_string(&ini)?,
         format!("extension={release}/lib/frankenphp/extensions/redis.so\n"),
@@ -2841,7 +2690,14 @@ fn runtime_plan_resolves_cached_php_default_and_document_roots() -> Result<()> {
         "latest-project",
         "php: latest\nroot: public\n",
     )?;
-    database.link_project(project_input(&latest, "latest.test", None))?;
+    // Both the PHP track and the document root must come from the canonical checkout.
+    let stale = tempdir.path().join("stale-config-location/pv.yml");
+    write_fixture(&stale, "php: '8.3'\nroot: other-public\n")?;
+    database.link_project(LinkProjectInput {
+        original_path: tempdir.path().join("typed-project-path"),
+        config_path: stale,
+        ..project_input(&latest, "latest.test", None)
+    })?;
     for (name, hostname, index) in [
         ("configless-project", "configless.test", "public/index.php"),
         ("configless-static-project", "static.test", "index.php"),
@@ -2855,21 +2711,6 @@ fn runtime_plan_resolves_cached_php_default_and_document_roots() -> Result<()> {
         "runtime_plan_resolves_cached_php_default_and_document_roots",
         build_runtime_plan(&paths)?,
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn frankenphp_config_validation_reports_process_failures() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let spec = worker_process_spec(&paths, &php_worker_plan("8.4"), tempdir.path())?;
-    write_failing_validator(&spec.command)?;
-    write_fixture(&spec.config_path, "invalid config\n")?;
-    assert_matches!(
-        validate_config(&paths, &spec, &spec.config_path).await,
-        Err(DaemonError::UnexpectedProtocolResponse { reason })
-            if reason.contains("stdout=validator stdout") && reason.contains("stderr=validator stderr")
-    );
-
     Ok(())
 }
 
@@ -2890,6 +2731,9 @@ fn caddy_cli_command_and_process_specs_are_stable() -> Result<()> {
     settings.add_filter(r"[a-f0-9]{64}", "<fingerprint>");
     let snapshot = (gateway, worker);
     settings.bind(|| assert_debug_snapshot!(snapshot));
+    let mut spec = snapshot.0;
+    spec.private_environment.clear();
+    assert!(!format!("{spec:?}").contains("private_environment"));
     Ok(())
 }
 

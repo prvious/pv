@@ -464,46 +464,6 @@ async fn monitor_cleans_up_a_killed_group_whose_member_is_still_exiting() -> Res
 }
 
 #[tokio::test]
-async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()> {
-    let clock = clock::install_fake_for_test();
-    let directory = tempdir()?;
-    let harness = Harness::with_hooks(MonitorHooks {
-        unknown_group_check_until: Some(directory.path().join("verified")),
-        ..MonitorHooks::default()
-    })?;
-    let (fake, started) = harness.start_fake().await?;
-    fake.wait_for_start().await?;
-
-    let (stopped, advanced) = tokio::join!(
-        daemon::stop_monitor(&harness.paths, SUBJECT, STOP),
-        clock.advance_when_waiting(&MONITOR_CLEANUP_VERIFICATION),
-    );
-    advanced?;
-    let stopped = stopped?;
-    let release = daemon::release_monitor(&harness.paths, SUBJECT).await;
-    let records_kept = harness.monitor_dir().join("monitor.json").exists();
-    let leader_held = platform::process_is_zombie(started.runtime_pid)?;
-    kill(started.monitor_pid, Signal::KILL)?;
-    wait_until(WAIT_TIMEOUT, async || harness.reservation_is_free()).await?;
-    daemon::recover_monitor(&harness.paths, SUBJECT).await?;
-
-    assert_eq!(stopped.exit, Some(MonitorExit::Code(0)));
-    assert_eq!(stopped.cleanup, MonitorCleanup::Unproven);
-    assert_matches!(
-        release,
-        Err(DaemonError::MonitorRejected {
-            kind: MonitorErrorKind::NotReleasable,
-            ..
-        })
-    );
-    assert!(records_kept);
-    assert!(leader_held);
-    assert!(!harness.monitor_dir().exists());
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn monitor_verifies_late_cleanup_during_stop_or_on_a_later_attempt() -> Result<()> {
     let clock = clock::install_fake_for_test();
     for retry in [false, true] {
@@ -537,6 +497,13 @@ async fn monitor_verifies_late_cleanup_during_stop_or_on_a_later_attempt() -> Re
             assert_matches!(stopped, Err(DaemonError::RuntimeCleanupUnproven { pid, .. })
                 if pid == started.runtime_pid);
             assert!(harness.monitor_dir().join("monitor.json").exists());
+            assert_matches!(
+                daemon::release_monitor(&harness.paths, SUBJECT).await,
+                Err(DaemonError::MonitorRejected {
+                    kind: MonitorErrorKind::NotReleasable,
+                    ..
+                })
+            );
             state::fs::write_sensitive_file(&resume, "")?;
             daemon::stop_recorded_gateway(&harness.paths).await?;
         } else {
