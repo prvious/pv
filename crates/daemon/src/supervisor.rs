@@ -47,7 +47,7 @@ const PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX: &str = "sha256:v1:";
 const POSTGRES_RECOVERY: &str = "Restart your computer, then run this command again.";
 // ponytail: A forward clock step larger than this margin can still misclassify a live lock.
 // Record the boot session ID beside the data directory when PV starts Postgres to remove that limit.
-const POSTGRES_BOOT_TIME_MARGIN_SECS: u64 = 10 * 60;
+pub(crate) const BOOT_TIME_MARGIN_SECS: u64 = 10 * 60;
 pub(crate) const RUNTIME_READINESS_CONCURRENCY_LIMIT: usize = 4;
 
 /// The signal that begins a runtime's graceful shutdown.
@@ -1207,8 +1207,7 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
     // refer to an unrelated live process if the lock file survived a reboot.
     if let Some(started_at) = lines.nth(1).and_then(|line| line.parse::<u64>().ok())
         && started_at != 0
-        && started_at
-            < platform::current_boot_time_secs()?.saturating_sub(POSTGRES_BOOT_TIME_MARGIN_SECS)
+        && started_at < platform::current_boot_time_secs()?.saturating_sub(BOOT_TIME_MARGIN_SECS)
     {
         return Ok(Some(PostgresLock::EarlierBoot(path)));
     }

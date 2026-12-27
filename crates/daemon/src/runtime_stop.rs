@@ -4,13 +4,12 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::clock::{self, Deadline, Limit};
-#[cfg(target_os = "linux")]
-use platform::{BootSessionId, current_boot_session_id};
+use platform::{BootSessionId, current_boot_session_id, current_boot_time_secs};
 use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 
 use crate::managed_resources::remove_mysql_run_files;
-use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
+use crate::supervisor::{BOOT_TIME_MARGIN_SECS, PostgresLock, monitor_subject, read_postgres_lock};
 use crate::{DaemonError, Result, monitor, supervisor};
 
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
@@ -27,8 +26,8 @@ const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub struct DaemonProcess {
     pid: u32,
     start_identity: platform::ProcessStartIdentity,
-    #[cfg(target_os = "linux")]
-    boot_session_id: BootSessionId,
+    /// Missing from the records PV 0.3.1 and older wrote on macOS.
+    boot_session_id: Option<BootSessionId>,
 }
 
 impl DaemonProcess {
@@ -47,8 +46,16 @@ impl DaemonProcess {
     }
 
     fn matches_current_process(&self) -> Result<bool> {
-        #[cfg(target_os = "linux")]
-        if self.boot_session_id != current_boot_session_id()? {
+        let from_earlier_boot = match &self.boot_session_id {
+            Some(boot) => *boot != current_boot_session_id()?,
+            // macOS start identities are wall-clock times.
+            None => {
+                self.start_identity.seconds
+                    < current_boot_time_secs()?.saturating_sub(BOOT_TIME_MARGIN_SECS)
+            }
+        };
+        // After a restart, macOS refuses to inspect the pid if another account's process has it.
+        if from_earlier_boot {
             return Ok(false);
         }
         Ok(platform::inspect_process_start_identity(self.pid)? == Some(self.start_identity))
@@ -69,8 +76,7 @@ pub(crate) fn record_daemon_process(paths: &PvPaths) -> Result<DaemonProcess> {
     let record = DaemonProcess {
         pid,
         start_identity,
-        #[cfg(target_os = "linux")]
-        boot_session_id: current_boot_session_id()?,
+        boot_session_id: Some(current_boot_session_id()?),
     };
     fs::write_sensitive_file(
         &paths.daemon_process_record(),
@@ -128,8 +134,7 @@ pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>>
                 Ok(Some(DaemonProcess {
                     pid: peer_pid,
                     start_identity: identity.start_identity,
-                    #[cfg(target_os = "linux")]
-                    boot_session_id: current_boot_session_id()?,
+                    boot_session_id: Some(current_boot_session_id()?),
                 }))
             }
             Ok(Err(DaemonError::Io(error)))
