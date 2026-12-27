@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use cli::Environment;
@@ -378,10 +379,17 @@ fn daemon_disable_removes_records_from_an_earlier_boot_and_spares_a_reused_pid()
     // with an earlier boot ID and a PID that now belongs to another process.
     block_on(async {
         // The monitor notices the exit a moment after the runtime is gone.
-        while daemon::monitor_state(&paths, subject).await?.cleanup != MonitorCleanup::Complete {
-            clock::poll(Duration::from_millis(10)).await;
-        }
-        daemon::release_monitor(&paths, subject).await
+        let released = async {
+            while daemon::monitor_state(&paths, subject).await?.cleanup != MonitorCleanup::Complete
+            {
+                clock::poll(Duration::from_millis(10)).await;
+            }
+            daemon::release_monitor(&paths, subject).await
+        };
+        real::timeout(Duration::from_secs(20), released)
+            .await
+            .context("the monitor did not finish its cleanup")??;
+        anyhow::Ok(())
     })?;
     let reused = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let previous_boot =
