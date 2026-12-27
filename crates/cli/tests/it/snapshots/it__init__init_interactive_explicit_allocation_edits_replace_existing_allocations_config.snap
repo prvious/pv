@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/init.rs
-expression: "read_file(&project.join(\"pv.yml\"))?"
+expression: "fs_err::read_to_string(project.join(\"pv.yml\"))?"
 ---
 php: '8.3'
 root: public
@@ -13,7 +13,9 @@ mailpit:
   env:
     MAIL_HOST: ${smtp_host}
     MAIL_MAILER: smtp
+    MAIL_PASSWORD: ${smtp_password}
     MAIL_PORT: ${smtp_port}
+    MAIL_USERNAME: ${smtp_username}
 mysql:
   version: '8.4'
   allocations:

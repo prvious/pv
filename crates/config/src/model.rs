@@ -173,6 +173,12 @@ impl ProjectConfig {
                 .env_values()
                 .any(|value| value_uses_serving_placeholder(value, false))
     }
+
+    /// Whether the Project maps its slug as the SMTP username, which Mailpit tags mail with.
+    pub fn tags_mail(&self) -> bool {
+        self.env_values()
+            .any(|value| value.contains("${smtp_username}"))
+    }
 }
 
 const fn is_true(value: &bool) -> bool {

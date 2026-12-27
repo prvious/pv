@@ -402,6 +402,7 @@ pub(crate) fn env(args: ProjectEnvArgs, context: &mut CommandContext<'_>) -> Exe
     let render_context = ProjectEnvContext::for_project(
         &paths,
         &state.project_id,
+        &project.slug,
         serves_http.then_some(state.primary_hostname.as_deref().unwrap_or_default()),
         state.resources,
     );

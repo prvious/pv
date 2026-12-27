@@ -38,7 +38,9 @@ expression: session.screen()
 │    env:
 │      MAIL_HOST: ${smtp_host}
 │      MAIL_MAILER: smtp
+│      MAIL_PASSWORD: ${smtp_password}
 │      MAIL_PORT: ${smtp_port}
+│      MAIL_USERNAME: ${smtp_username}
 │  mysql:
 │    version: latest
 │    allocations:

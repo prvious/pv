@@ -145,6 +145,7 @@ fn project_config_checks_env_placeholders_and_their_scope() -> Result<()> {
         "env:\n  DB_DATABASE: \"${database}\"\n",
         "mysql:\n  env:\n    DB_DATABASE: \"${database}\"\n",
         "mysql:\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
+        "env:\n  MAIL_USERNAME: \"${smtp_username}\"\n",
         "redis:\n  allocations:\n    app:\n      env:\n        S3_BUCKET: \"${bucket}\"\n",
         "mailpit:\n  env:\n    MAIL_URL: \"${url}\"\n",
         "mysql:\n  allocations:\n    app:\n      env:\n        DATABASE_URL: \"${database_url}\"\n",

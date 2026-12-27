@@ -120,6 +120,9 @@ trap cleanup 0
   --listen "127.0.0.1:$http_port" \
   --smtp "127.0.0.1:$smtp_port" \
   --disable-version-check \
+  --smtp-auth-accept-any \
+  --smtp-auth-allow-insecure \
+  --tags-username \
   --quiet &
 pid=$!
 

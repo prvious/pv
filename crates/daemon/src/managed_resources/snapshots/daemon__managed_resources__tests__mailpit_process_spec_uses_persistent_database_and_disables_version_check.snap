@@ -1,6 +1,6 @@
 ---
 source: crates/daemon/src/managed_resources/tests.rs
-expression: snapshot
+expression: observed
 ---
 (
     [
@@ -11,6 +11,9 @@ expression: snapshot
         "--database",
         "<tempdir>/home/.pv/resources/mailpit/1.0/data/mailpit.db",
         "--disable-version-check",
+        "--smtp-auth-accept-any",
+        "--smtp-auth-allow-insecure",
+        "--tags-username",
     ],
     true,
 )

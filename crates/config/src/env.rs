@@ -13,9 +13,12 @@ pub const MANAGED_ENV_START_MARKER: &str = "# >>> PV MANAGED";
 pub const MANAGED_ENV_END_MARKER: &str = "# <<< PV MANAGED";
 const OVERRIDDEN_ENV_PREFIX: &str = "# pv: ";
 const CREATED_PROJECT_ENV_FILE_MODE: u32 = 0o600;
+/// Mailpit accepts any password, but SMTP clients need one to send the username.
+const SMTP_PASSWORD: &str = "pv";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProjectEnvContext {
+    pub project_slug: String,
     pub primary_hostname: String,
     pub tls_ca_path: String,
     pub tls_cert_path: String,
@@ -27,21 +30,24 @@ impl ProjectEnvContext {
     pub fn for_project(
         paths: &PvPaths,
         project_id: &str,
+        project_slug: &str,
         served_hostname: Option<&str>,
         resources: BTreeMap<String, ResourceEnvContext>,
     ) -> Self {
+        let context = Self {
+            project_slug: project_slug.to_owned(),
+            resources,
+            ..Self::default()
+        };
         let Some(hostname) = served_hostname else {
-            return Self {
-                resources,
-                ..Self::default()
-            };
+            return context;
         };
         Self {
             primary_hostname: hostname.to_owned(),
             tls_ca_path: paths.ca_certificate().to_string(),
             tls_cert_path: paths.project_tls_certificate(project_id).to_string(),
             tls_key_path: paths.project_tls_private_key(project_id).to_string(),
-            resources,
+            ..context
         }
     }
 
@@ -88,7 +94,12 @@ impl ProjectEnvContext {
                     return Some(allocation.generated_name.as_str());
                 }
             }
-            service.values.get(name).map(String::as_str)
+            match name {
+                // Only Mailpit's placeholder contract has these. It tags mail with the username.
+                "smtp_username" => Some(self.project_slug.as_str()),
+                "smtp_password" => Some(SMTP_PASSWORD),
+                _ => service.values.get(name).map(String::as_str),
+            }
         })
     }
 }

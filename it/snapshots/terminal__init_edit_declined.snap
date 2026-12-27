@@ -2,8 +2,6 @@
 source: it/terminal.rs
 expression: session.screen()
 ---
-◇  Detected Laravel · Vite
-│  Laravel: Detected composer.json, artisan, and Laravel project files
 │  Vite: Detected Vite in package.json
 │
 ◇  Selected Project resources:
@@ -74,7 +72,9 @@ expression: session.screen()
 │    env:
 │      MAIL_HOST: ${smtp_host}
 │      MAIL_MAILER: smtp
+│      MAIL_PASSWORD: ${smtp_password}
 │      MAIL_PORT: ${smtp_port}
+│      MAIL_USERNAME: ${smtp_username}
 │  mysql:
 │    version: latest
 │    allocations:

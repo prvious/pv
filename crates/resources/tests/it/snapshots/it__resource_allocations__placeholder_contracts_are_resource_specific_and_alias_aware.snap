@@ -86,7 +86,9 @@ expression: contracts
         [
             "dashboard_url",
             "smtp_host",
+            "smtp_password",
             "smtp_port",
+            "smtp_username",
         ],
         [],
     ),

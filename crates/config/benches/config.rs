@@ -105,6 +105,7 @@ fn render_inputs() -> (ProjectConfig, ProjectEnvContext) {
     );
 
     let context = ProjectEnvContext {
+        project_slug: "acme".to_string(),
         primary_hostname: "acme.test".to_string(),
         tls_ca_path: "/Users/alice/.pv/certificates/ca.pem".to_string(),
         tls_cert_path: "/Users/alice/.pv/certificates/projects/project123/tls.crt".to_string(),

@@ -26,7 +26,8 @@ const MAILPIT_GREETING: &str = "220 localhost Mailpit ESMTP Service ready\r\n";
 const DASHBOARD_PAGE: &str = "<!DOCTYPE html>\n<html><head><title>Mailpit</title></head></html>\n";
 
 /// Handles `mailpit --smtp <address> --listen <address> --database <path>
-/// [--disable-version-check]`.
+/// [--disable-version-check] [--smtp-auth-accept-any] [--smtp-auth-allow-insecure]
+/// [--tags-username]`.
 pub(crate) async fn start(
     argv: &[String],
     after_response: MailpitAfterResponse,
@@ -35,7 +36,10 @@ pub(crate) async fn start(
     let mut arguments = argv.iter().skip(1);
     while let Some(flag) = arguments.next() {
         let slot = match flag.as_str() {
-            "--disable-version-check" => continue,
+            "--disable-version-check"
+            | "--smtp-auth-accept-any"
+            | "--smtp-auth-allow-insecure"
+            | "--tags-username" => continue,
             "--smtp" => &mut smtp,
             "--listen" => &mut listen,
             "--database" => &mut database,

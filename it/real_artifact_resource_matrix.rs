@@ -101,6 +101,7 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     let result = real::timeout(TEST_TIMEOUT, async {
         reconcile().await?;
         assert_resource_matrix_evidence(&paths, &project)?;
+        assert_mail_is_tagged(&paths).await?;
         if with_composer {
             run_composer_shim(&paths).await?;
         }
@@ -184,6 +185,8 @@ mailpit:
   env:
     MAIL_HOST: "${{smtp_host}}"
     MAIL_PORT: "${{smtp_port}}"
+    MAIL_USERNAME: "${{smtp_username}}"
+    MAIL_PASSWORD: "${{smtp_password}}"
     MAILPIT_DASHBOARD: "${{dashboard_url}}"
 rustfs:
   version: "{RUSTFS_TRACK}"
@@ -223,6 +226,8 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
         // Allocation names start with the Project's slug, which comes from its directory name.
         "REDIS_PREFIX=project.cache.",
         "MAILPIT_DASHBOARD=http://127.0.0.1:",
+        "MAIL_USERNAME=project\n",
+        "MAIL_PASSWORD=pv\n",
         "AWS_BUCKET=project-uploads",
         "AWS_ENDPOINT=http://127.0.0.1:",
     ] {
@@ -262,6 +267,54 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
     }
 
     Ok(())
+}
+
+/// Mail sent with the rendered credentials carries the Project's slug as its tag, and mail sent
+/// without credentials still arrives.
+async fn assert_mail_is_tagged(paths: &PvPaths) -> Result<()> {
+    let env = Database::open(paths)?
+        .managed_resource_track("mailpit", MAILPIT_TRACK)?
+        .env;
+    let message = paths.home().join("message.eml");
+    state::fs::write_sensitive_file(&message, "Subject: PV\r\n\r\nHello\r\n")?;
+    let smtp = format!("smtp://127.0.0.1:{}", env["smtp_port"]);
+    let send = [
+        &smtp,
+        "--mail-from",
+        "from@example.com",
+        "--mail-rcpt",
+        "to@example.com",
+        "--upload-file",
+        message.as_str(),
+    ];
+    curl(&send).await?;
+    curl(&[&send[..], &["--user", "project:pv"]].concat()).await?;
+
+    for (path, expected) in [
+        ("messages", 2),
+        ("search?query=tag:project", 1),
+        ("search?query=tag:proj", 0),
+    ] {
+        let url = format!("{}/api/v1/{path}", env["dashboard_url"]);
+        let response = serde_json::from_str::<serde_json::Value>(&curl(&[&url]).await?)?;
+        let count = response["messages"].as_array().map(Vec::len);
+        ensure!(count == Some(expected), "`{path}` returned {response}");
+    }
+    Ok(())
+}
+
+async fn curl(arguments: &[&str]) -> Result<String> {
+    let output = Command::new("/usr/bin/curl")
+        .args(["--disable", "--fail", "--silent", "--show-error"])
+        .args(arguments)
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "curl failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 async fn run_composer_shim(paths: &PvPaths) -> Result<()> {

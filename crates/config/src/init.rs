@@ -340,6 +340,8 @@ fn merge_resources(config: &mut ProjectConfig, selection: &ProjectInitSelection)
             ("MAIL_MAILER", "smtp"),
             ("MAIL_HOST", "${smtp_host}"),
             ("MAIL_PORT", "${smtp_port}"),
+            ("MAIL_USERNAME", "${smtp_username}"),
+            ("MAIL_PASSWORD", "${smtp_password}"),
         ] {
             if used.insert(key.to_owned()) {
                 resource.env.insert(key.to_owned(), value.to_owned());

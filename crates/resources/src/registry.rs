@@ -30,7 +30,13 @@ const SQL_ALLOCATION_ENV_PLACEHOLDERS: &[&str] =
     &["database", "host", "password", "port", "url", "username"];
 const REDIS_RESOURCE_ENV_PLACEHOLDERS: &[&str] = &["host", "port", "url"];
 const REDIS_ALLOCATION_ENV_PLACEHOLDERS: &[&str] = &["host", "port", "prefix", "url"];
-const MAILPIT_RESOURCE_ENV_PLACEHOLDERS: &[&str] = &["dashboard_url", "smtp_host", "smtp_port"];
+const MAILPIT_RESOURCE_ENV_PLACEHOLDERS: &[&str] = &[
+    "dashboard_url",
+    "smtp_host",
+    "smtp_password",
+    "smtp_port",
+    "smtp_username",
+];
 const RUSTFS_RESOURCE_ENV_PLACEHOLDERS: &[&str] = &[
     "access_key",
     "endpoint",
