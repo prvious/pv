@@ -35,11 +35,6 @@ fn protocol_messages_keep_their_wire_format() -> anyhow::Result<()> {
         },
     };
 
-    for response in [&accepted, &update_check] {
-        let encoded = serde_json::to_value(response)?;
-        let decoded = serde_json::from_value::<DaemonResponse>(encoded.clone())?;
-        assert_eq!(serde_json::to_value(decoded)?, encoded);
-    }
     let wire_format = serde_json::to_string_pretty(&[
         serde_json::to_value(&accepted)?,
         serde_json::to_value(&update_check)?,

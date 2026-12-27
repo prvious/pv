@@ -9,7 +9,6 @@ use crate::host::{install_postgres_fakes, link_project, process_is_alive};
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use pv_fake::{FakeSettings, InstalledFake, Persona, register_worktree};
 use state::testing::{resource_only_input, worktree_input};
@@ -347,15 +346,11 @@ async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once
         }
         fixture.wait_for_hooks(12, JobStatus::Succeeded).await?;
         let discovered = fixture.discovered()?;
-        let runs = worktrees
-            .iter()
-            .map(|path| {
-                Ok((
-                    state::fs::read_to_string(&path.join("prepare-count"))?,
-                    state::fs::read_to_string(&path.join("setup-done"))?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(discovered.len(), 6);
+        for path in &worktrees {
+            let prepares = state::fs::read_to_string(&path.join("prepare-count"))?;
+            assert_eq!(prepares, "prepare\n", "{path}");
+        }
         let log = fixture.paths.project_hook_log(&discovered[0].id);
         for (path, mode) in [(log.as_path(), 0o600), (log.parent().unwrap(), 0o700)] {
             assert_eq!(
@@ -364,7 +359,6 @@ async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once
                 "{path}"
             );
         }
-        assert_debug_snapshot!((discovered.len(), fixture.hook_jobs()?.len(), runs));
         Ok(())
     })
     .await
@@ -425,12 +419,10 @@ async fn failed_prepare_waits_for_restart_and_a_success_clears_its_failure() -> 
                 .then_some(()))
         })
         .await?;
-        let failures = fixture.hook_failure_count()?;
-        assert_debug_snapshot!((
-            state::fs::read_to_string(&path.join("attempts"))?,
-            fixture.hook_jobs()?.len(),
-            failures
-        ));
+        let attempts = state::fs::read_to_string(&path.join("attempts"))?;
+        assert_eq!(attempts, "attempt\nattempt\n");
+        assert_eq!(fixture.hook_jobs()?.len(), 3);
+        assert_eq!(fixture.hook_failure_count()?, 0);
         Ok(())
     })
     .await

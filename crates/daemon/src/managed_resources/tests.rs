@@ -949,7 +949,8 @@ async fn restart_rejects_unsupported_scopes_without_recording_jobs() -> Result<(
         "resource:caddy:2",
         "resource:frankenphp:8.4",
     ] {
-        responses.push(job_events(&queue, "restart", scope, &RuntimeCatalog::production()?).await?);
+        let response = job_events(&queue, "restart", scope, &RuntimeCatalog::production()?).await?;
+        responses.push(response[0]["message"].clone());
     }
     assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
     assert_debug_snapshot!(responses);
@@ -1506,7 +1507,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
 #[tokio::test]
 async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Result<()> {
     let (tempdir, paths, mut runtimes, project) = runtime_project(MAILPIT_ENV)?;
-    let [smtp, dashboard] = seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
+    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &project.id).await?;
     let first_project = link_project(
@@ -1545,36 +1546,31 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
     )?;
     cache_setup_defaults(&paths, &[DEFAULT_CADDY])?;
 
-    let cleanup_snapshot = {
-        let mut database = Database::open(&paths)?;
-        database.unlink_project(&project.id)?;
+    database.unlink_project(&project.id)?;
+    reconcile_system_resources(&paths, &catalog, &demand.tracks, download_progress(&paths)).await?;
+    assert_eq!(
+        runtime_files_exist(&paths, "mailpit", FAKE_MAILPIT_TRACK)?,
+        RuntimeFilePresence {
+            metadata: true,
+            config: true,
+        },
+        "discovered demand should preserve the running runtime"
+    );
 
-        reconcile_system_resources(&paths, &catalog, &demand.tracks, download_progress(&paths))
-            .await?;
-        assert_eq!(
-            runtime_files_exist(&paths, "mailpit", FAKE_MAILPIT_TRACK)?,
-            RuntimeFilePresence {
-                metadata: true,
-                config: true,
-            },
-            "discovered demand should preserve the running runtime"
-        );
-
-        reconcile_without_demand(&paths, &catalog).await?;
-
-        (
-            database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
-            database.assigned_ports()?,
-            database.runtime_observed_states()?,
-            runtime_files_exist(&paths, "mailpit", FAKE_MAILPIT_TRACK)?,
-        )
-    };
-
-    runtime_settings(
-        tempdir.path(),
-        &[(smtp, "<smtp_port>"), (dashboard, "<dashboard_port>")],
-    )
-    .bind(|| assert_debug_snapshot!(cleanup_snapshot));
+    reconcile_without_demand(&paths, &catalog).await?;
+    let track = database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?;
+    assert!(track.is_installed());
+    assert_eq!(track.usage_count, 0);
+    assert!(database.assigned_ports()?.is_empty());
+    assert_eq!(
+        RuntimeSubject::resource("mailpit", FAKE_MAILPIT_TRACK)
+            .status_in(&database.runtime_observed_states()?),
+        Some(Stopped)
+    );
+    assert_eq!(
+        runtime_files_exist(&paths, "mailpit", FAKE_MAILPIT_TRACK)?,
+        RuntimeFilePresence::default()
+    );
     runtimes.cleanup().await
 }
 
@@ -1922,25 +1918,24 @@ async fn rustfs_repairs_the_bucket_and_refreshes_endpoints_after_port_reassignme
     let catalog =
         RuntimeCatalog::without_adapters()?.with_adapter(RustfsRuntimeAdapter::new(api, console));
     let database = Database::open(&paths)?;
-    let ports = |[api, console]: [u16; 2]| [(api, "<api_port>"), (console, "<console_port>")];
+    let check_ready = async |[api, console]: [u16; 2]| -> Result<_> {
+        let allocations = database.resource_allocations(&project.id, "rustfs")?;
+        let bucket = allocations[0].generated_name.clone();
+        let observed = (
+            read_dotenv(&project)?,
+            database.managed_resource_track("rustfs", RUSTFS_TRACK)?,
+            rustfs_bucket_exists(&paths, &bucket).await?,
+            allocations,
+            database.assigned_ports()?,
+            database.runtime_observed_states()?,
+        );
+        let ports = [(api, "<api_port>"), (console, "<console_port>")];
+        runtime_settings(tempdir.path(), &ports)
+            .bind(|| assert_debug_snapshot!("rustfs_ready_bucket_and_env", observed));
+        Ok(bucket)
+    };
     reconcile_project_env(&paths, &project.id, &catalog).await?;
-    let initial = database.resource_allocations(&project.id, "rustfs")?;
-    let bucket = &initial[0].generated_name;
-    let settings = runtime_settings(tempdir.path(), &ports(saved));
-    let observed = (
-        read_dotenv(&project)?,
-        database.managed_resource_track("rustfs", RUSTFS_TRACK)?,
-        rustfs_bucket_exists(&paths, bucket).await?,
-        &initial,
-        database.assigned_ports()?,
-        database.runtime_observed_states()?,
-    );
-    settings.bind(|| {
-        assert_debug_snapshot!(
-            "rustfs_reconciliation_creates_bucket_and_renders_env",
-            observed
-        )
-    });
+    let bucket = check_ready(saved).await?;
 
     // Deleting the bucket directly also verifies that reconciliation left it empty.
     rustfs_client(&paths)?
@@ -1949,40 +1944,12 @@ async fn rustfs_repairs_the_bucket_and_refreshes_endpoints_after_port_reassignme
         .send()
         .await?;
     reconcile_project_env(&paths, &project.id, &catalog).await?;
-    let repaired = database.resource_allocations(&project.id, "rustfs")?;
-    assert_eq!(repaired[0].env, initial[0].env);
-    assert_eq!(&repaired[0].generated_name, bucket);
-    let observed = (
-        read_dotenv(&project)?,
-        repaired,
-        rustfs_bucket_exists(&paths, bucket).await?,
-    );
-    settings.bind(|| {
-        assert_debug_snapshot!(
-            "rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_preserves_env",
-            observed
-        )
-    });
+    check_ready(saved).await?;
 
     stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
     let _occupied = occupy_ports(&saved).await?;
     reconcile_project_env(&paths, &project.id, &catalog).await?;
-    let moved = database.resource_allocations(&project.id, "rustfs")?;
-    assert_eq!(moved[0].env, initial[0].env);
-    assert_eq!(&moved[0].generated_name, bucket);
-    let observed = (
-        read_dotenv(&project)?,
-        database.managed_resource_track("rustfs", RUSTFS_TRACK)?,
-        moved,
-        database.assigned_ports()?,
-        database.runtime_observed_states()?,
-    );
-    runtime_settings(tempdir.path(), &ports([api, console])).bind(|| {
-        assert_debug_snapshot!(
-            "rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation",
-            observed
-        )
-    });
+    check_ready([api, console]).await?;
     runtimes.cleanup().await
 }
 

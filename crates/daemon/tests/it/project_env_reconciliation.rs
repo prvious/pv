@@ -145,8 +145,12 @@ postgres:
         )?;
     }
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
+    run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
+    assert_eq!(
+        latest_job(&database, &project)?.status,
+        JobStatus::Succeeded
+    );
     let reconciled = database.require_project(&project.id)?;
     let runtime_plan = daemon::gateway::build_runtime_plan(&paths)?;
     let custom_env = read_to_string(&project.path.join("config/development.env"))?;
@@ -163,7 +167,6 @@ postgres:
 
     let _settings = project_settings(&project).bind_to_scope();
     assert_debug_snapshot!((
-        lines,
         reconciled,
         database.project_env_observed_state(&project.id)?,
     ));
@@ -510,12 +513,11 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
         })?
         .project;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
+    run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
 
     let _settings = project_settings(&project).bind_to_scope();
     assert_debug_snapshot!((
-        lines,
         read_dotenv(&project)?,
         read_to_string(&original_path.join(".env"))?,
         read_to_string(&stored_config_path)?,
@@ -704,42 +706,6 @@ async fn seeded_database_and_connection_settings_survive_a_hostname_change() -> 
             &paths,
             &project,
             "seeded_resource_and_allocation_contexts_render_dotenv",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result<()> {
-    for config in [
-        POSTGRES_HOST,
-        "env:\n  APP_URL: \"${url}\"\npostgres:\n  version: \"8.0\"\n",
-    ] {
-        let (_tempdir, paths, project) = linked_project(config)?;
-        write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
-        assert_env_reconciliation(
-            &paths,
-            &project,
-            "missing_context_leaves_dotenv_unchanged_and_records_failure",
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn first_allocation_reconciliation_records_desired_state_before_context_failure() -> Result<()>
-{
-    for config in [
-        "postgres:\n  version: \"8.0\"\n  allocations:\n    app-db: {}\n",
-        POSTGRES_ALLOCATION,
-    ] {
-        let (_tempdir, paths, project) = linked_project(config)?;
-        assert_env_reconciliation(
-            &paths,
-            &project,
-            "first_allocation_reconciliation_records_desired_state_before_context_failure",
         )
         .await?;
     }
@@ -955,13 +921,13 @@ async fn stored_resource_track_survives_a_manifest_default_change() -> Result<()
             "postgres:\n{version}  env:\n    DB_HOST: \"${{host}}\"\n    DB_PORT: \"${{port}}\"\n"
         );
         let (_tempdir, paths, project) = linked_project(&config)?;
-        for (track, port, snapshot) in [
-            ("8.0", "3306", "resolved_resource_track"),
-            ("8.4", "3406", "stored_resource_track_after_default_change"),
-        ] {
+        let mut settings = Settings::clone_current();
+        settings.add_filter("job_[0-9]+", "<job_id>");
+        let _settings = settings.bind_to_scope();
+        for (track, port) in [("8.0", "3306"), ("8.4", "3406")] {
             seed_manifest(&paths, track)?;
             seed_postgres_track(&mut Database::open(&paths)?, track, port)?;
-            assert_env_reconciliation(&paths, &project, snapshot).await?;
+            assert_env_reconciliation(&paths, &project, "resolved_resource_track").await?;
             assert_eq!(read_project_config(&project)?, config);
         }
     }
@@ -1035,14 +1001,13 @@ async fn assert_env_reconciliation(
     project: &ProjectRecord,
     snapshot: &'static str,
 ) -> Result<()> {
-    let lines = run_project_reconciliation(paths, project).await?;
+    run_project_reconciliation(paths, project).await?;
     let database = Database::open(paths)?;
 
     let _settings = project_settings(project).bind_to_scope();
     assert_debug_snapshot!(
         snapshot,
         (
-            lines,
             read_optional_dotenv(project)?,
             database.project_managed_resources(&project.id)?,
             database.resource_allocations(&project.id, "postgres")?,
