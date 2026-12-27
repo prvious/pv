@@ -29,7 +29,9 @@ fn config_renderers_quote_path_tokens_with_spaces() -> Result<()> {
     let paths = PvPaths::for_home("/Users/Alice Smith");
     let gateway = gateway(&paths)?;
     let worker = worker(&paths)?;
-    assert_snapshot!(format!("Gateway:\n{gateway}\nWorker:\n{worker}"));
+    insta::with_settings!({filters => vec![(r"num_threads \d+", "num_threads <two per core>")]}, {
+        assert_snapshot!(format!("Gateway:\n{gateway}\nWorker:\n{worker}"));
+    });
 
     Ok(())
 }

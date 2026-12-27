@@ -1,5 +1,7 @@
 use std::io::{self, Write};
+use std::num::NonZero;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::available_parallelism;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use state::{PvPaths, fs};
@@ -16,6 +18,11 @@ const LOG_ROLL_SIZE: &str = "10MiB";
 /// Caddy can't renew certificates while PV is off, and its renewal timer stops while the machine
 /// sleeps. Its default 12 hours is too short for either.
 const CERTIFICATE_LIFETIME: &str = "365d";
+/// All Projects on a PHP runtime share one worker. Without a maximum it never adds threads, so as
+/// many open streams or slow pages as it has threads stop every site, and as many pages that call
+/// another of these sites never finish. With one, it adds threads while requests wait. Two workers
+/// at this maximum still fit in the 300 connections PV gives MySQL and PostgreSQL.
+const WORKER_MAX_THREADS: usize = 128;
 
 pub(crate) const GATEWAY_HEALTH_RESPONSE: &str = "pv-gateway-health-v2";
 /// Caddy serves the Gateway from the listeners the daemon passes it at these descriptors.
@@ -107,11 +114,17 @@ pub fn render_php_worker_config(
     let admin = admin_endpoint(admin_socket)?;
     let response = worker_health_response(port);
     let import = project_import(projects_dir)?;
+    // FrankenPHP's own default. A maximum alone would make it start a single thread.
+    let threads = (available_parallelism().map_or(1, NonZero::get) * 2).min(WORKER_MAX_THREADS);
     // Caddy answers this route itself, so readiness proves the worker serves this config's port.
     Ok(format!(
         r#"{{
     admin {admin}
     persist_config off
+    frankenphp {{
+        num_threads {threads}
+        max_threads {WORKER_MAX_THREADS}
+    }}
 }}
 
 http://{WORKER_HEALTH_HOSTNAME}:{port} {{
