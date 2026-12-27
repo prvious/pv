@@ -1479,13 +1479,10 @@ impl Reconciliation<'_> {
                 continue;
             }
             // A waiting Project may have no site yet. A parent's wildcard would then answer for it.
-            if let Some((_, parent)) = project
-                .primary_hostname
-                .as_deref()
-                .and_then(|hostname| hostname.split_once('.'))
+            if let Some((_, parent)) = project.hostname_or_default().split_once('.')
                 && projects
                     .iter()
-                    .any(|project| project.primary_hostname.as_deref() == Some(parent))
+                    .any(|project| project.hostname_or_default() == parent)
             {
                 return Ok(());
             }
