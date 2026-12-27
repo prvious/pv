@@ -693,8 +693,15 @@ impl ManagedResourceCommands {
         let _lock = self.lock_jobs(progress)?;
 
         let mut installs = Vec::new();
-        // Read again, so a track that was uninstalled during the download stays uninstalled.
-        for record in installed_tracks()? {
+        // Read again, so a track that was uninstalled during the download stays uninstalled. A track
+        // that was installed meanwhile is new, and nothing was downloaded for it here.
+        let mut tracks = installed_tracks()?;
+        tracks.retain(|record| {
+            before_download
+                .iter()
+                .any(|before| before.track == record.track)
+        });
+        for record in tracks {
             if let Some(selected) = select(&record)? {
                 installs.push(self.install_track(adapter, selected, &downloads, progress)?);
             }
