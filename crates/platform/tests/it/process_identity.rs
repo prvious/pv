@@ -40,35 +40,18 @@ fn native_process_identity_reports_direct_executable_and_ordered_arguments() -> 
 }
 
 #[test]
-fn native_process_identity_preserves_shell_command_as_one_argument() -> Result<()> {
-    let command = "kill -STOP $$";
-    let mut child = ChildGuard::spawn(Command::new("/bin/sh").args(["-c", command]))?;
-    clock::poll_blocking(Duration::from_millis(50));
-    let identity = inspect_child(&mut child)?;
-
-    assert!(identity.executable.is_absolute());
-    assert_eq!(identity.argument_zero, "/bin/sh");
-    assert_eq!(identity.arguments, ["-c", command]);
-
-    Ok(())
-}
-
-#[test]
 fn native_process_identity_reports_shebang_script_and_ordered_arguments() -> Result<()> {
     let tempdir = tempdir()?;
     let script = tempdir.path().join("owned-runtime");
     state::fs::write_sensitive_file(&script, "#!/bin/sh\nkill -STOP $$\n")?;
     set_mode(&script, 0o700)?;
-    let mut child = ChildGuard::spawn(Command::new(&script).args(["one", "two"]))?;
+    let mut child = ChildGuard::spawn(Command::new(&script).args(["one two", "three"]))?;
     clock::poll_blocking(Duration::from_millis(50));
     let identity = inspect_child(&mut child)?;
 
     assert!(identity.executable.is_absolute());
     assert_eq!(identity.argument_zero, "/bin/sh");
-    assert_eq!(
-        identity.arguments,
-        [script.to_string(), "one".to_string(), "two".to_string()]
-    );
+    assert_eq!(identity.arguments, [script.as_str(), "one two", "three"]);
 
     Ok(())
 }

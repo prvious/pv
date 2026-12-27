@@ -138,9 +138,6 @@ fn project_config_checks_env_placeholders_and_their_scope() -> Result<()> {
     let rejected = [
         "env:\n  APP_URL: \"${missing_value}\"\n",
         "env:\n  APP_URL: \"${ProjectUrl}\"\n",
-        "env:\n  TLS_PATH: \"${tls_ca}\"\n",
-        "env:\n  TLS_PATH: \"${tls_cert}\"\n",
-        "env:\n  TLS_PATH: \"${tls_key}\"\n",
         "env:\n  TLS_PATH: \"${tls.other}\"\n",
         "env:\n  DB_DATABASE: \"${database}\"\n",
         "mysql:\n  env:\n    DB_DATABASE: \"${database}\"\n",

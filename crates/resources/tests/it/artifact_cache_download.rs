@@ -109,7 +109,7 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
 
     let mut settings = Settings::clone_current();
     settings.add_filter(
-        r#"current_pv_version: "[^"]+""#,
+        concat!(r#"current_pv_version: ""#, env!("CARGO_PKG_VERSION"), '"'),
         r#"current_pv_version: "<current-pv-version>""#,
     );
     settings.bind(|| assert_debug_snapshot!(results));

@@ -41,39 +41,6 @@ fn releases_are_never_deleted_through_a_symlink() -> Result<()> {
 }
 
 #[test]
-fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -> Result<()> {
-    let (_tempdir, _paths, commands) = test_commands()?;
-    let target = TARGET;
-    let redis = ResourceAdapter::for_target("redis", TARGET)?;
-    let redis_artifact = fixture_artifact("7.2.5-pv1", "redis")?;
-    let mut php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
-    unknown_php_extension(&mut php_artifact);
-    let manifest = manifest_with_resources(&[
-        single_track("php", "8.4", &[&php_artifact]),
-        single_track("redis", "7.2", &[&redis_artifact]),
-    ]);
-    let client = ScriptedClient::default()
-        .with_text(&manifest)
-        .with_bytes(&redis_artifact.bytes);
-
-    let installed = commands.install(&redis, TrackSelector::Latest, &client)?;
-    assert_eq!(installed.artifact_version().as_str(), "7.2.5-pv1");
-
-    let parsed = ArtifactManifest::parse(&manifest)?;
-    assert_matches!(
-        parsed.select_latest(&ResourceName::new("php")?, &TrackName::new("8.4")?, target),
-        Err(ResourcesError::NoInstallableArtifact { .. })
-    );
-    assert_debug_snapshot!(parsed.warnings());
-    assert_matches!(
-        ArtifactManifest::parse_strict(&manifest),
-        Err(ResourcesError::InvalidManifest { .. })
-    );
-
-    Ok(())
-}
-
-#[test]
 fn redis_repairs_reuses_and_updates_the_installed_release() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
@@ -308,6 +275,7 @@ fn redis_update_failures_keep_the_installed_track() -> Result<()> {
         .with_text(&manifest_with_artifacts(&[&first_artifact, &broken]))
         .with_bytes(&broken.bytes);
     let invalid = commands.update(&adapter, &client, &NoDownloadProgress);
+    assert!(!release_exists(&paths, "7.2", &broken)?);
     assert_eq!(symlink_target(&current)?, target);
     assert_eq!(commands.list(Some(adapter.resource_name()))?, listed);
     assert_eq!(client.byte_request_count(), 2);

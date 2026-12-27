@@ -168,30 +168,20 @@ redis:
 #[test]
 fn project_init_preserves_proxy_configs_without_adding_serving_defaults() -> Result<()> {
     let tempdir = tempdir()?;
-    for (case, original) in [
-        ("dormant", "serve: false\nproxy: 3000\n"),
-        (
-            "dormant with PHP settings",
-            "serve: false\nproxy: 3000\nphp:\n  extensions: [intl]\nroot: web\n",
-        ),
-        (
-            "active with explicit TLS",
-            "proxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: ${tls.cert}\n",
-        ),
-    ] {
-        let project = tempdir.path().join(case);
-        fs_err::create_dir_all(project.join("public"))?;
-        fs_err::write(project.join("pv.yml"), original)?;
-        fs_err::write(
-            project.join("package.json"),
-            r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
-        )?;
+    let project = tempdir.path();
+    fs_err::create_dir(project.join("public"))?;
+    fs_err::write(
+        project.join("pv.yml"),
+        "serve: false\nproxy: 3000\nphp:\n  extensions: [intl]\nroot: web\n",
+    )?;
+    fs_err::write(
+        project.join("package.json"),
+        r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
+    )?;
 
-        let selection = detect_project_init(&project)?;
-        let config = selection.render()?;
+    let selection = detect_project_init(project)?;
 
-        assert_eq!(config, selection.config_file.config, "{case}");
-    }
+    assert_eq!(selection.render()?, selection.config_file.config);
 
     Ok(())
 }

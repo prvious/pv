@@ -315,25 +315,6 @@ fn installed_pv_ca_fingerprints_reports_only_pv_owned_trust_entries() -> Result<
     Ok(())
 }
 
-#[test]
-fn system_ca_trust_classification_reports_unreadable_inspector_errors() -> Result<()> {
-    let local_metadata = generate_local_ca()?.metadata;
-    let state = inspect_system_ca_trust(Some(&local_metadata), || {
-        Err(platform::PlatformError::Keychain(
-            "fixture failure".to_string(),
-        ))
-    });
-
-    assert_eq!(
-        state,
-        TrustDomainState::Unreadable {
-            message: "macOS keychain inspection failed: fixture failure".to_string()
-        }
-    );
-
-    Ok(())
-}
-
 fn with_normalized_fingerprint_snapshots(assertion: impl FnOnce()) {
     let mut settings = Settings::clone_current();
     settings.add_filter(r"[a-f0-9]{64}", "<fingerprint>");

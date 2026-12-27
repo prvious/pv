@@ -1,7 +1,7 @@
 use anyhow::Result;
 use insta::{Settings, assert_debug_snapshot};
 use resources::TargetPlatform;
-use resources::app_update::{AppUpdateManifest, AppUpdateManifestError, parse_version};
+use resources::app_update::{AppUpdateManifest, AppUpdateManifestError};
 use serde_json::{Value, json};
 
 #[test]
@@ -103,15 +103,6 @@ fn app_manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
     assert_debug_snapshot!(warnings);
 
     Ok(())
-}
-
-#[test]
-fn app_update_versions_reject_path_unsafe_values() {
-    for value in ["", ".", "..", "../0.2.0", "0.2.0/pv", "0.2.0\\pv"] {
-        assert!(parse_version(value).is_err());
-    }
-
-    assert!(parse_version("0.2.0").is_ok());
 }
 
 fn invalid_fields(

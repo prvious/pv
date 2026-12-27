@@ -17,6 +17,13 @@ expression: errors
         },
     ),
     (
+        "non_canonical_minimum",
+        InvalidIdentity {
+            kind: "PV version",
+            value: "0.01.0",
+        },
+    ),
+    (
         "default_track_latest",
         ReservedTrackName {
             name: "latest",
