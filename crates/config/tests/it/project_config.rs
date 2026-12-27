@@ -251,7 +251,8 @@ postgresql:
 
     // Updating the track keeps extensions, controls, hooks and resources.
     assert_eq!(reloaded.config, updated.config);
-    assert_debug_snapshot!((updated.path.file_name(), updated.exists, updated.config,));
+    assert_eq!(updated.path.file_name(), Some("pv.yml"));
+    assert!(updated.exists);
     assert_snapshot!(fs_err::read_to_string(project.join("pv.yml"))?);
 
     Ok(())

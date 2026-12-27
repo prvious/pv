@@ -148,12 +148,8 @@ fn php_extension_metadata_rejects_invalid_paths_duplicates_and_missing_modules()
     let tempdir = tempdir()?;
     let cases = [
         (
-            "empty-path",
-            r#"[{"name":"redis","load_kind":"extension","path":""}]"#,
-        ),
-        (
-            "current-dir",
-            r#"[{"name":"redis","load_kind":"extension","path":"."}]"#,
+            "outside-artifact",
+            r#"[{"name":"redis","load_kind":"extension","path":"../redis.so"}]"#,
         ),
         (
             "duplicate-name",
@@ -168,6 +164,7 @@ fn php_extension_metadata_rejects_invalid_paths_duplicates_and_missing_modules()
         ),
     ];
 
+    fs::write_sensitive_file(&tempdir.path().join("redis.so"), "")?;
     for (name, metadata) in cases {
         let artifact = tempdir.path().join(format!("php-{name}"));
         fs::write_sensitive_file(&artifact.join("share/pv/php-extensions.json"), metadata)?;

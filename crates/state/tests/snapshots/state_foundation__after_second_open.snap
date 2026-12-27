@@ -1,7 +1,0 @@
----
-source: crates/state/tests/state_foundation.rs
-expression: existing
----
-[
-    "pv.db.<timestamp>.bak",
-]

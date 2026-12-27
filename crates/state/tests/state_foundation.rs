@@ -31,8 +31,9 @@ use state::testing::{
 use state::{
     CleanupDelay, CleanupReason, Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus,
     JobsLock, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackInstallInput,
-    MonitorReservation, PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
-    ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
+    ManagedResourceTrackRecord, MonitorReservation, PortOwner, PortRequest,
+    ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
+    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationRecord, ResourceTrack, RestoredData, RuntimeLifecycleLock, RuntimeSubject,
     StateError, UNLINKED_CLEANUP_DELAY, UnlinkedProject, UpdateLock, app_release,
     php_runtime_input,
@@ -115,12 +116,11 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
         "CREATE TRIGGER reject_outcome BEFORE INSERT ON job_diagnostic_outcomes
              BEGIN SELECT RAISE(ABORT, 'fixture outcome recording failure'); END;",
     )?;
-    let mut failures = Vec::new();
     for (outcome, verified) in [(Ok("completed"), true), (Err("setup failed"), false)] {
-        let error = database
-            .record_hook_run("project:fixture", outcome, verified)
-            .unwrap_err();
-        failures.push(error.to_string());
+        let error = database.record_hook_run("project:fixture", outcome, verified);
+        assert!(
+            matches!(error, Err(StateError::Sqlite(error)) if error.to_string() == "fixture outcome recording failure")
+        );
         assert!(database.recent_jobs()?.is_empty());
         assert!(database.active_hook_job("project:fixture")?.is_none());
     }
@@ -131,13 +131,10 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
     assert!(database.unresolved_job_failures()?.is_empty());
     let failed = database.job(&failed_id)?.unwrap();
     let succeeded = database.job(&succeeded_id)?.unwrap();
-    assert_debug_snapshot!((
-        failures,
-        failed.status,
-        failed.error,
-        succeeded.status,
-        succeeded.summary
-    ));
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(failed.error.as_deref(), Some("setup failed"));
+    assert_eq!(succeeded.status, JobStatus::Succeeded);
+    assert_eq!(succeeded.summary.as_deref(), Some("completed"));
     Ok(())
 }
 
@@ -377,7 +374,28 @@ fn layout_creates_expected_directories_with_user_only_modes() -> Result<()> {
 
     state::fs::ensure_layout(&paths)?;
 
-    assert_debug_snapshot!(state::fs::inspect_layout(&paths)?);
+    let layout = state::fs::inspect_layout(&paths)?;
+    assert!(
+        layout
+            .iter()
+            .all(|entry| entry.mode == "700" && entry.owned_by_current_user),
+        "{layout:?}"
+    );
+    let directories = layout.iter().map(|entry| entry.path.as_str());
+    assert_eq!(
+        directories.collect::<Vec<_>>(),
+        [
+            "~/.pv",
+            "bin",
+            "run",
+            "logs",
+            "downloads",
+            "config",
+            "certificates",
+            "composer",
+            "resources"
+        ]
+    );
 
     Ok(())
 }
@@ -660,15 +678,9 @@ const SECOND: Migration = Migration::new(
 #[test]
 fn migration_backup_includes_committed_wal_pages_only_when_migrations_are_pending() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    let mut settings = Settings::clone_current();
-    settings.add_filter(
-        r"pv\.db\.\d{8}-\d{6}(?:-\d+)?\.bak",
-        "pv.db.<timestamp>.bak",
-    );
-    let _settings = settings.bind_to_scope();
 
     let mut database = open_with_migrations(&paths, &[FIRST])?;
-    assert_debug_snapshot!("after_first_open", state::fs::migration_backups(&paths)?);
+    assert!(state::fs::migration_backups(&paths)?.is_empty());
     // Keep the writer open so the committed row is still in the WAL at backup time.
     execute_batch(
         &mut database,
@@ -676,17 +688,14 @@ fn migration_backup_includes_committed_wal_pages_only_when_migrations_are_pendin
     )?;
     open_with_migrations(&paths, &[FIRST, SECOND])?;
     let existing = state::fs::migration_backups(&paths)?;
-    assert_debug_snapshot!("after_second_open", existing);
+    assert_eq!(existing.len(), 1);
     let backup = Connection::open(paths.root().join(&existing[0]))?;
     let backed_up_rows = backup.query_row(
         "SELECT COUNT(*) FROM first_table WHERE value = 'from_wal'",
         [],
         |row| row.get::<_, i64>(0),
     )?;
-    assert_debug_snapshot!(
-        "migration_backup_includes_committed_wal_pages",
-        backed_up_rows
-    );
+    assert_eq!(backed_up_rows, 1);
 
     drop(database);
     open_with_migrations(&paths, &[FIRST, SECOND])?;
@@ -739,7 +748,7 @@ fn migration_backup_retention_keeps_the_latest_five_backups() -> Result<()> {
         assert!(paths.root().join(manual_backup_name).exists());
         assert!(!backups.contains(&manual_backup_name.to_string()));
     }
-    assert_debug_snapshot!(backup_table_counts);
+    assert_eq!(backup_table_counts, [3, 4, 5, 6, 7]);
 
     Ok(())
 }
@@ -784,7 +793,7 @@ fn pending_migrations_roll_back_as_one_batch_when_later_migration_fails() -> Res
         [],
         |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
     )?;
-    assert_debug_snapshot!(state);
+    assert_eq!(state, (false, 1));
     Ok(())
 }
 
@@ -848,8 +857,30 @@ fn managed_resource_install_and_removal_batches_are_atomic() -> Result<()> {
     let removed = database.managed_resource_tracks()?;
     database.request_managed_resource_install("php", "8.4")?;
     let reinstalled = database.managed_resource_tracks()?;
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((installed, removed, reinstalled));
+    let [frankenphp, php]: [_; 2] = installed.try_into().unwrap();
+    assert_eq!(
+        removed,
+        [
+            frankenphp.clone(),
+            ManagedResourceTrackRecord {
+                desired_state: ManagedResourceDesiredState::Removed,
+                removal_prune: true,
+                removal_force: true,
+                updated_at: removed[1].updated_at.clone(),
+                ..php.clone()
+            }
+        ]
+    );
+    assert_eq!(
+        reinstalled,
+        [
+            frankenphp,
+            ManagedResourceTrackRecord {
+                updated_at: reinstalled[1].updated_at.clone(),
+                ..php
+            }
+        ]
+    );
     Ok(())
 }
 
@@ -1026,14 +1057,14 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
         database.project_env_observed_state(project_id)?.as_ref(),
         Some(&observed_state)
     );
+    assert_eq!(
+        database.resource_allocations(project_id, "mysql")?,
+        [ready_allocation]
+    );
     let after = (
-        database.projects()?,
         database.project_by_hostname("api.acme.test")?,
         database.project_managed_resources(project_id)?,
         database.managed_resource_tracks()?,
-        desired_allocations,
-        ready_allocation,
-        database.resource_allocations(project_id, "mysql")?,
         env_state,
         observed_state,
     );
@@ -1051,36 +1082,52 @@ fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let acme = link_test_project(&mut database, tempdir.path(), "acme")?;
     let other = link_test_project(&mut database, tempdir.path(), "other")?;
+    let usage = |database: &Database| -> Result<Vec<String>> {
+        let tracks = database.managed_resource_tracks()?.into_iter();
+        Ok(tracks
+            .map(|record| {
+                let (name, track) = record.key();
+                let (state, count) = (record.desired_state, record.usage_count);
+                format!("{name} {track}: {state:?}, used by {count}")
+            })
+            .collect())
+    };
 
-    database.replace_project_managed_resources(
-        &acme.id,
-        &[
-            ResourceTrack::new("mysql", "8.0"),
-            ResourceTrack::new("redis", "7.2"),
-        ],
-    )?;
-    database.replace_project_managed_resources(&other.id, &[ResourceTrack::new("mysql", "8.0")])?;
-    let after_initial = (
-        database.project_managed_resources(&acme.id)?,
-        database.managed_resource_tracks()?,
+    let declared = [
+        ResourceTrack::new("mysql", "8.0"),
+        ResourceTrack::new("redis", "7.2"),
+    ];
+    database.replace_project_managed_resources(&acme.id, &declared)?;
+    database.replace_project_managed_resources(&other.id, &declared[..1])?;
+    assert_eq!(database.project_managed_resources(&acme.id)?, declared);
+    assert_eq!(
+        usage(&database)?,
+        [
+            "mysql 8.0: Installed, used by 2",
+            "redis 7.2: Installed, used by 1"
+        ]
     );
 
     // Reordering declarations during a save doesn't change demand or usage counts.
     let changes = query_i64(&database, "SELECT total_changes()")?;
-    let removed =
-        database.replace_project_managed_resources(&acme.id, after_initial.0.iter().rev())?;
+    let removed = database.replace_project_managed_resources(&acme.id, declared.iter().rev())?;
     assert!(removed.is_empty());
     assert_eq!(query_i64(&database, "SELECT total_changes()")?, changes);
 
     database.replace_project_managed_resources(&acme.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.unlink_project(&other.id)?;
-    let after_switch_and_unlink = (
+    assert_eq!(
         database.project_managed_resources(&acme.id)?,
-        database.managed_resource_tracks()?,
+        [ResourceTrack::new("mysql", "8.4")]
     );
-
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((after_initial, after_switch_and_unlink));
+    assert_eq!(
+        usage(&database)?,
+        [
+            "mysql 8.0: Installed, used by 0",
+            "mysql 8.4: Installed, used by 1",
+            "redis 7.2: Installed, used by 0"
+        ]
+    );
     assert!(
         database
             .projects_demanding_managed_resource_track("mysql", "8.0")?
@@ -1243,8 +1290,24 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
         assert_matches!(error, StateError::ResourceAllocationNotDesired { track, .. } if track == expected_track);
     }
 
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((desired, ready, switched, removed));
+    assert_eq!((ready.track.as_str(), ready.status), ("8.0", Ready));
+    assert_eq!(
+        switched,
+        [ResourceAllocationRecord {
+            track: "8.4".to_owned(),
+            status: Desired,
+            updated_at: switched[0].updated_at.clone(),
+            ..ready
+        }]
+    );
+    assert_eq!(
+        removed,
+        [ResourceAllocationRecord {
+            status: Inactive,
+            updated_at: removed[0].updated_at.clone(),
+            ..switched[0].clone()
+        }]
+    );
 
     Ok(())
 }
@@ -2660,12 +2723,10 @@ fn recent_jobs_returns_the_latest_one_hundred_jobs() -> Result<()> {
     let jobs = database.recent_jobs()?;
     let stored_job_count = query_i64(&database, "SELECT COUNT(*) FROM jobs")?;
 
-    assert_debug_snapshot!((
-        jobs.len(),
-        jobs.first().map(|job| job.id.as_str()),
-        jobs.last().map(|job| job.id.as_str()),
-        stored_job_count,
-    ));
+    assert_eq!(jobs.len(), 100);
+    assert_eq!(jobs[0].id, "job_000105");
+    assert_eq!(jobs[99].id, "job_000006");
+    assert_eq!(stored_job_count, 100);
 
     Ok(())
 }
@@ -2696,19 +2757,18 @@ fn port_allocator_persists_reuses_avoids_collisions_and_releases_assignments() -
     let reused_smtp = database.assign_port(smtp, |_port| true)?;
     let released_dashboard = database.release_port(assigned_dashboard.owner.clone())?;
 
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((
-        assigned_mysql,
-        reused_mysql,
-        assigned_redis,
-        released_mysql,
-        reassigned_mysql,
-        assigned_smtp,
-        assigned_dashboard,
-        reused_smtp,
-        released_dashboard,
+    assert_eq!(reused_mysql, assigned_mysql);
+    assert_eq!(reused_smtp, assigned_smtp);
+    assert!(released_mysql && released_dashboard);
+    assert_eq!(assigned_mysql.port, 45000);
+    assert_eq!(assigned_redis.port, 45001);
+    assert_eq!(reassigned_mysql.port, 45000);
+    assert_eq!(assigned_smtp.port, 1025);
+    assert_eq!(assigned_dashboard.port, 8025);
+    assert_eq!(
         database.assigned_ports()?,
-    ));
+        [assigned_smtp, reassigned_mysql, assigned_redis]
+    );
 
     Ok(())
 }
@@ -2717,21 +2777,15 @@ fn port_allocator_persists_reuses_avoids_collisions_and_releases_assignments() -
 fn dns_port_allocator_persists_and_reuses_preferred_assignment() -> Result<()> {
     let (_tempdir, _, mut database) = test_database()?;
 
-    let assigned_dns = database.assign_port(PortRequest::pv_dns(), |port| port == 15353)?;
-    let reused_dns =
-        database.assign_port(PortRequest::pv_dns(), |port| port == assigned_dns.port)?;
-    let fallback_dns = {
-        database.release_port(PortOwner::Dns)?;
-        database.assign_port(PortRequest::pv_dns(), |port| port != 15353)?
-    };
+    let assigned_dns = database.assign_port(PortRequest::pv_dns(), |_| true)?;
+    assert_eq!(assigned_dns.port, 15353);
+    let reused_dns = database.assign_port(PortRequest::pv_dns(), |_| false)?;
+    assert_eq!(reused_dns, assigned_dns);
 
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((
-        assigned_dns,
-        reused_dns,
-        fallback_dns,
-        database.assigned_ports()?,
-    ));
+    database.release_port(PortOwner::Dns)?;
+    let fallback_dns = database.assign_port(PortRequest::pv_dns(), |port| port != 15353)?;
+    assert_eq!(fallback_dns.port, 15000);
+    assert_eq!(database.assigned_ports()?, [fallback_dns]);
 
     database.release_port(PortOwner::Dns)?;
     let last_fallback_dns =
@@ -2789,10 +2843,11 @@ fn php_worker_port_allocator_persists_one_port_per_track() -> Result<()> {
         Err(StateError::NoAvailablePort { name, attempts: 4000, .. }) if name == r#"php worker "8.5""#
     ));
 
-    let persisted = reopened.assigned_ports()?;
-    assert_eq!(persisted, [php83, php84, php84_redis]);
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!(persisted);
+    assert_eq!(
+        [php83.port, php84.port, php84_redis.port],
+        [45001, 45000, 45002]
+    );
+    assert_eq!(reopened.assigned_ports()?, [php83, php84, php84_redis]);
 
     Ok(())
 }

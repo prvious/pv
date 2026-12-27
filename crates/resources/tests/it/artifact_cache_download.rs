@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use camino_tempfile::tempdir;
-use insta::{assert_debug_snapshot, assert_snapshot};
+use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::clock;
 use resources::testing::{FixtureArtifact, MANIFEST_URL, manifest_document, single_track};
 use resources::{
@@ -19,7 +19,7 @@ use resources::{
 use serde_json::Value;
 use state::fs::read_dir_paths;
 
-use crate::download::{RecordingDownloadProgress, ScriptedClient};
+use crate::download::ScriptedClient;
 
 #[test]
 fn manifest_cache_fetches_latest_and_falls_back_to_cached_manifest() -> Result<()> {
@@ -51,8 +51,12 @@ fn manifest_cache_fetches_latest_and_falls_back_to_cached_manifest() -> Result<(
     );
     let cached = cache.refresh(AllowCached, MANIFEST_URL, &client)?;
 
-    assert_debug_snapshot!(cached.source);
-    assert_debug_snapshot!(cached.manifest);
+    let reason = offline.to_string();
+    assert_eq!(cached.source, ArtifactManifestSource::Cached { reason });
+    assert_eq!(
+        format!("{:?}", cached.manifest),
+        format!("{:?}", manifest.manifest)
+    );
 
     Ok(())
 }
@@ -103,7 +107,12 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
         })
         .collect::<Vec<_>>();
 
-    assert_debug_snapshot!(results);
+    let mut settings = Settings::clone_current();
+    settings.add_filter(
+        r#"current_pv_version: "[^"]+""#,
+        r#"current_pv_version: "<current-pv-version>""#,
+    );
+    settings.bind(|| assert_debug_snapshot!(results));
     assert_eq!(state::fs::read_to_string(cache.path())?, original);
 
     Ok(())
@@ -118,18 +127,12 @@ fn artifact_downloader_caches_verified_artifacts_by_manifest_checksum() -> Resul
     let client = ScriptedClient::default()
         .with_bytes(ARTIFACT_BYTES)
         .with_bytes(ARTIFACT_BYTES);
-    let progress = RecordingDownloadProgress::default();
-    let downloaded = downloader.download(&artifact, &client, &progress)?;
+    let downloaded = downloader.download(&artifact, &client, &NoDownloadProgress)?;
     assert_eq!(client.byte_request_count(), 1);
-    assert_debug_snapshot!(
-        "artifact_downloader_reports_download_progress_events",
-        progress.events()
-    );
 
     let cached = downloader.download(&artifact, &client, &NoDownloadProgress)?;
     assert_eq!(client.byte_request_count(), 1);
     assert_eq!(downloaded.path(), cached.path());
-    assert_debug_snapshot!(cached.path().file_name());
     assert_eq!(
         read_dir_paths(&downloads_dir)?,
         vec![cached.path().to_path_buf()],

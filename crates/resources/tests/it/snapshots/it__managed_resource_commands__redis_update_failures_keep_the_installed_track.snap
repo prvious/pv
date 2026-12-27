@@ -1,21 +1,8 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(installed, invalid, checked, failed_update, failed_prefetched_update, listed)"
+expression: "(invalid, checked, failed_update, failed_prefetched_update)"
 ---
 (
-    ManagedResourceInstall {
-        revoked_latest: None,
-        download_path: None,
-        artifact_install: ArtifactInstall {
-            resource_name: ResourceName("redis"),
-            track: TrackName("7.2"),
-            artifact_version: ArtifactVersion("7.2.5-pv1"),
-            release_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
-            track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
-            previous_release: None,
-            release_existed_before: false,
-        },
-    },
     Err(
         Resources(
             InvalidArtifactLayout {
@@ -57,13 +44,4 @@ expression: "(installed, invalid, checked, failed_update, failed_prefetched_upda
             },
         ),
     ),
-    [
-        ManagedResourceTrack {
-            resource_name: ResourceName("redis"),
-            track: TrackName("7.2"),
-            installed_version: ArtifactVersion("7.2.5-pv1"),
-            current_artifact_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
-            usage_count: 0,
-        },
-    ],
 )

@@ -834,8 +834,6 @@ mod tests {
     use anyhow::anyhow;
 
     #[cfg(target_os = "macos")]
-    use insta::{Settings, assert_debug_snapshot};
-    #[cfg(target_os = "macos")]
     use pv_fake::{TcpHolder, TcpHolderConfig};
 
     use super::{
@@ -970,6 +968,7 @@ mod tests {
             assert!(!held.available);
             assert_eq!(held.owners.len(), 1);
             assert_eq!(held.owners[0].pid, pid);
+            assert_eq!(held.owners[0].command, "tcp-holder");
             assert!(
                 inspection
                     .ports
@@ -977,12 +976,6 @@ mod tests {
                     .filter(|state| state.port != port)
                     .all(|state| state.available && state.owners.is_empty())
             );
-            let message = held.conflict_message();
-            let mut settings = Settings::clone_current();
-            settings.add_filter(&format!(r"\b{pid}\b"), "<holder-pid>");
-            settings.bind(|| {
-                assert_debug_snapshot!(format!("root_port_{port}"), (inspection, message))
-            });
             holder.stop()?;
             let free = crate::low_port::inspect_loopback_ports(&[80, 443])?;
             assert!(

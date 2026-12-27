@@ -42,7 +42,7 @@ expression: results
         Err(
             RequiresNewerPv {
                 minimum_pv_version: "999.0.0",
-                current_pv_version: "0.3.1",
+                current_pv_version: "<current-pv-version>",
             },
         ),
     ),

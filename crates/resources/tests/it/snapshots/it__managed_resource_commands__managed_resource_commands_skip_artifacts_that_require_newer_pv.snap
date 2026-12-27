@@ -28,7 +28,7 @@ ManagedResourceUpdateCheck {
             blocked_by: Some(
                 ManagedResourceUpdateBlocker {
                     minimum_pv_version: "998.0.0",
-                    current_pv_version: "0.3.1",
+                    current_pv_version: "<current-pv-version>",
                 },
             ),
             reason: None,

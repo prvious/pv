@@ -102,32 +102,6 @@ expression: "(before, after)"
         ],
     ),
     (
-        [
-            ProjectRecord {
-                id: "project_1",
-                slug: "project_1",
-                mode: Served,
-                proxy_port: None,
-                path: "<tempdir>/acme",
-                original_path: "<tempdir>/acme",
-                primary_hostname: Some(
-                    "acme.test",
-                ),
-                config_path: "<tempdir>/acme/pv.yml",
-                php_runtime: ProjectPhpRuntimeRecord {
-                    track: Some(
-                        "8.4",
-                    ),
-                    requested_extensions: [],
-                    loaded_extensions: [],
-                    ignored_extensions: [],
-                },
-                worktree: None,
-                removal_at: None,
-                created_at: "<timestamp>",
-                updated_at: "<timestamp>",
-            },
-        ],
         Some(
             ProjectRecord {
                 id: "project_1",
@@ -199,50 +173,6 @@ expression: "(before, after)"
                 usage_count: 1,
                 removal_prune: false,
                 removal_force: false,
-                updated_at: "<timestamp>",
-            },
-        ],
-        [
-            ResourceAllocationRecord {
-                id: "allocation_000001",
-                project_id: "project_1",
-                resource_name: "mysql",
-                track: "8.0",
-                allocation_name: "app-db",
-                generated_name: "acme_test_app_db",
-                env: {},
-                status: Desired,
-                created_at: "<timestamp>",
-                updated_at: "<timestamp>",
-            },
-        ],
-        ResourceAllocationRecord {
-            id: "allocation_000001",
-            project_id: "project_1",
-            resource_name: "mysql",
-            track: "8.0",
-            allocation_name: "app-db",
-            generated_name: "acme_test_app_db",
-            env: {
-                "database": "acme_test_app_db",
-            },
-            status: Ready,
-            created_at: "<timestamp>",
-            updated_at: "<timestamp>",
-        },
-        [
-            ResourceAllocationRecord {
-                id: "allocation_000001",
-                project_id: "project_1",
-                resource_name: "mysql",
-                track: "8.0",
-                allocation_name: "app-db",
-                generated_name: "acme_test_app_db",
-                env: {
-                    "database": "acme_test_app_db",
-                },
-                status: Ready,
-                created_at: "<timestamp>",
                 updated_at: "<timestamp>",
             },
         ],

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use insta::assert_debug_snapshot;
+use insta::{assert_debug_snapshot, assert_snapshot};
 use resources::{generated_allocation_name, registry};
 
 #[test]
@@ -85,13 +85,14 @@ fn placeholder_contracts_are_resource_specific_and_alias_aware() -> Result<()> {
     ]
     .map(|name| {
         let descriptor = registry::resolve(name).unwrap();
-        (
+        format!(
+            "{}: {:?}, resource {:?}, allocation {:?}",
             descriptor.name,
             descriptor.allocation_kind,
             descriptor.resource_placeholders,
             descriptor.allocation_placeholders,
         )
     });
-    assert_debug_snapshot!(contracts);
+    assert_snapshot!(contracts.join("\n"));
     Ok(())
 }
