@@ -1,7 +1,7 @@
 [recipe]
 resources = ["php", "frankenphp"]
 minimum_pv_version = "0.1.0"
-pv_build_revision = "pv9"
+pv_build_revision = "pv1"
 license_files = ["LICENSE"]
 notice_files = ["NOTICE"]
 
@@ -99,24 +99,24 @@ expected_extensions = [
 ]
 
 [frankenphp]
-version = "1.14.1"
-source_url = "https://github.com/php/frankenphp/archive/refs/tags/v1.14.1.tar.gz"
-source_sha256 = "3d4db2de73c2e81522cbf1123a8ad3fa9dff3b591de0b1345572944cd5e61c6b"
+version = "1.14.3"
+source_url = "https://github.com/php/frankenphp/archive/refs/tags/v1.14.3.tar.gz"
+source_sha256 = "efc44948ef66ad6b961a2e7c4ec6332d25c4dc04c0bda608aa423fe72b9d1f9f"
 
 [[tracks]]
 name = "8.3"
-php_version = "8.3.31"
-php_source_url = "https://www.php.net/distributions/php-8.3.31.tar.gz"
-php_source_sha256 = "4e7baaf0a690e954a20e7ced3dd633ce8cb8094e2b6b612a55e703ecbbdcbf4f"
+php_version = "8.3.38"
+php_source_url = "https://www.php.net/distributions/php-8.3.38.tar.gz"
+php_source_sha256 = "ca6f298ed88d636d0e5ae32e48d4676f9046ef1d1b7acdea8384a92a1e789c2e"
 
 [[tracks]]
 name = "8.4"
-php_version = "8.4.22"
-php_source_url = "https://www.php.net/distributions/php-8.4.22.tar.gz"
-php_source_sha256 = "a012c2c9724baf214a70b41b40a7e130906b8855e54268afa5bc4ae17bc9d823"
+php_version = "8.4.29"
+php_source_url = "https://www.php.net/distributions/php-8.4.29.tar.gz"
+php_source_sha256 = "af98d3953944696a41a2264fbea8551170ebbcc933527dc846d93ff17849097a"
 
 [[tracks]]
 name = "8.5"
-php_version = "8.5.7"
-php_source_url = "https://www.php.net/distributions/php-8.5.7.tar.gz"
-php_source_sha256 = "e5eba93fd6dd3241d0e61e932eb99a3783b40568553fb0e511b660ecd863a049"
+php_version = "8.5.14"
+php_source_url = "https://www.php.net/distributions/php-8.5.14.tar.gz"
+php_source_sha256 = "d8dc44125cc86137dbd5d8fa15852ecf319705c07d67ee8068656ee385742ca1"
