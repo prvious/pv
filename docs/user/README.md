@@ -336,7 +336,7 @@ Edit `~/.pv/resources/php/<track>/etc/php.ini` or add an `.ini` file in the trac
 
 ### PostgreSQL settings
 
-PV starts each PostgreSQL track with `max_connections = 300`, `max_locks_per_transaction = 4096`, `wal_buffers = 16MB`, `synchronous_commit = off`, UTC as `timezone` and `log_timezone`, and `default_text_search_config = 'pg_catalog.english'`. With `synchronous_commit = off`, a crash can lose the last fraction of a second of commits; add `synchronous_commit = on` if you need every commit on disk. These defaults also apply to existing tracks on their next restart. If a Project stores search vectors built without naming a configuration, add `default_text_search_config = 'pg_catalog.simple'` before restarting so its queries keep matching them. Settings you add override these defaults.
+PV starts each PostgreSQL track with `max_connections = 300`, `max_locks_per_transaction = 2048`, `wal_buffers = 16MB`, `synchronous_commit = off`, UTC as `timezone` and `log_timezone`, and `default_text_search_config = 'pg_catalog.english'`. With `synchronous_commit = off`, a crash can lose the last fraction of a second of commits; add `synchronous_commit = on` if you need every commit on disk. These defaults also apply to existing tracks on their next restart. If a Project stores search vectors built without naming a configuration, add `default_text_search_config = 'pg_catalog.simple'` before restarting so its queries keep matching them. Settings you add override these defaults.
 
 New clusters use UTF-8. A cluster created by an older PV can be `SQL_ASCII`; to switch it, back up what you need, stop using the track in linked Projects, run `pv postgres:uninstall 18 --prune`, wait for the deletion to finish, then run `pv postgres:install 18`.
 
