@@ -427,7 +427,10 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
                     // launchd stops the daemon, so its stand-in must not crash: the stand-in's
                     // monitor would report that to the fake daemon.
                     let metadata = previous_paths.run().join("fixture-daemon.json");
-                    block_on(supervisor::stop_subject(&previous_paths, &metadata))?;
+                    block_on(async {
+                        let stop = supervisor::stop_subject(&previous_paths, &metadata);
+                        anyhow::Ok(real::timeout(Duration::from_secs(5), stop).await??)
+                    })?;
                     previous.cleanup()
                 })();
                 if result.is_err() {

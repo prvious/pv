@@ -167,6 +167,8 @@ async fn gate_death_before_exec_is_a_startup_failure() -> Result<()> {
 #[tokio::test]
 async fn exec_then_exit_before_confirmation_preserves_the_status() -> Result<()> {
     let harness = Harness::pausing_at(MonitorPause::AfterPermission)?;
+    let listener = StdUnixListener::bind(harness.paths.daemon_socket())?;
+    listener.set_nonblocking(true)?;
     let start = harness.start_for(Utf8Path::new("/bin/sh"), &["-c", "exit 7"])?;
     let (started, resumed) = tokio::join!(harness.start(start), async {
         harness.reached(MonitorPause::AfterPermission).await?;
@@ -183,6 +185,9 @@ async fn exec_then_exit_before_confirmation_preserves_the_status() -> Result<()>
     assert_eq!(started.exit, Some(MonitorExit::Code(7)));
     assert_eq!(stopped.exit, Some(MonitorExit::Code(7)));
     assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
+    listener
+        .accept()
+        .context("the monitor didn't report the crash")?;
     daemon::release_monitor(&harness.paths, SUBJECT).await?;
     assert!(harness.reservation_is_free()?);
     Ok(())

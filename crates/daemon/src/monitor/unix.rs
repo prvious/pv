@@ -890,6 +890,7 @@ impl Monitor {
             clock::sleep_until(&rotation_period, clock::now() + rotation_period.duration());
         tokio::pin!(rotation_tick);
         if self.exit.is_some() {
+            self.report_crash();
             self.start_cleanup(self.record.fallback_stop);
         }
 
@@ -968,20 +969,24 @@ impl Monitor {
         let Some(status) = events.exit else {
             return;
         };
-        let exit = MonitorExit::from(status);
         self.watch = None;
-        self.exit = Some(exit);
+        self.exit = Some(MonitorExit::from(status));
         self.leader_exit.notify_one();
-        if self.stop.is_none() && exit.is_crash() {
-            let paths = self.paths.clone();
-            // Best effort: without an answer, the daemon's next periodic scan finds the crash.
-            tokio::spawn(async move { client::report_runtime_crash(&paths).await });
-        }
+        self.report_crash();
         if self.stop_finished {
             self.complete_cleanup(hooks);
         } else {
             // The runtime exited on its own: stop whatever it left in its group.
             self.start_cleanup(self.record.fallback_stop);
+        }
+    }
+
+    /// Tells the daemon if the runtime crashed, rather than exiting because something stopped it.
+    fn report_crash(&self) {
+        if self.stop.is_none() && self.exit.is_some_and(MonitorExit::is_crash) {
+            let paths = self.paths.clone();
+            // Best effort: without an answer, the daemon's next periodic scan finds the crash.
+            tokio::spawn(async move { client::report_runtime_crash(&paths).await });
         }
     }
 
