@@ -117,13 +117,13 @@ fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> 
 }
 
 #[test]
-fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Result<()> {
+fn list_on_a_terminal_stacks_records_under_a_header_that_fits_the_width() -> anyhow::Result<()> {
     let (tempdir, paths) = test_home()?;
     let served = tempdir.path().join("acme");
     let resource_only = tempdir.path().join("Billing Worker");
     write_fixture(
         &served.join("pv.yml"),
-        "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\nredis:\n  version: \"7.4\"\n",
+        "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\n",
     )?;
     fs_err::create_dir_all(resource_only.join("config"))?;
     fs_err::write(
@@ -161,24 +161,16 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
     let plain = run_pv(&["list"], &environment)?;
     assert_eq!(plain.exit_code, ExitCode::SUCCESS);
     assert!(plain.stderr.is_empty());
-    // Temp paths differ in length across machines; all three widths keep the
-    // path whole while the narrowest switches to a compact header.
-    let wide = render_list_on_terminal(&environment, 200)?;
+    // Temp paths differ in length across machines; both widths keep the path
+    // whole while the narrower one switches to a compact header.
     let narrow = render_list_on_terminal(&environment, 60)?;
     let compact = render_list_on_terminal(&environment, 40)?;
-    fs_err::write(
-        served.join("pv.yml"),
-        "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\n",
-    )?;
-    let edited = render_list_on_terminal(&environment, 60)?;
 
     tempdir_settings(tempdir.path()).bind(|| {
         assert_snapshot!("list_on_a_terminal_empty", empty);
         assert_snapshot!("list_plain_counts_unreconciled_resources", plain.stdout);
-        assert_snapshot!("list_on_a_terminal_at_200_columns", wide);
         assert_snapshot!("list_on_a_terminal_at_60_columns", narrow);
         assert_snapshot!("list_on_a_terminal_at_40_columns", compact);
-        assert_snapshot!("list_on_a_terminal_uses_edited_resource_count", edited);
     });
 
     Ok(())

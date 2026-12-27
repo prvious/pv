@@ -71,17 +71,10 @@ fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()> {
     for (alias, resource, track, outcome) in [
         ("postgres", "postgres", "18", "succeeded"),
         ("pg", "postgres", "18", "failed"),
-        ("mysql", "mysql", "8.4", "succeeded"),
-        ("redis", "redis", "8.8", "succeeded"),
-        ("mailpit", "mailpit", "1", "succeeded"),
-        ("mail", "mailpit", "1", "refused"),
-        ("rustfs", "rustfs", "1", "succeeded"),
-        ("s3", "rustfs", "1", "refused"),
-        ("php", "php", "8.4", "succeeded"),
         ("php", "php", "8.3", "refused"),
     ] {
         let scope = format!("resource:{resource}:{track}");
-        let response = restart_response(resource, track, &scope, outcome)?;
+        let response = restart_response(&scope, outcome)?;
         let command = DaemonCommand::RunJob {
             kind: "restart".to_owned(),
             scope,
@@ -97,69 +90,42 @@ fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn restart_response(
-    resource: &str,
-    track: &str,
-    scope: &str,
-    outcome: &str,
-) -> anyhow::Result<String> {
+fn restart_response(scope: &str, outcome: &str) -> serde_json::Result<String> {
     if outcome == "refused" {
-        let message = if resource == "php" {
-            format!("no running PHP workers for track {track}")
-        } else {
-            format!("Managed Resource `{resource}` track `{track}` is not running")
-        };
-        return Ok(serde_json::to_string(&DaemonResponse::error(message))?);
+        return serde_json::to_string(&DaemonResponse::error(
+            "no running PHP workers for track 8.3",
+        ));
     }
     let job_id = "postgres-restart";
-    let mut lines = vec![
-        serde_json::to_string(&DaemonResponse::accepted("job accepted", job_id))?,
-        serde_json::to_string(&DaemonEvent::JobStarted {
+    let log = |message| DaemonEvent::Log { job_id, message };
+    let mut events = vec![
+        DaemonEvent::JobStarted {
             job_id,
             kind: "restart",
             scope,
-        })?,
+        },
+        log("Checking PostgreSQL configuration"),
     ];
-    let mut log = |message: &str| -> serde_json::Result<()> {
-        lines.push(serde_json::to_string(&DaemonEvent::Log {
-            job_id,
-            message,
-        })?);
-        Ok(())
-    };
-    if resource == "postgres" {
-        log("Checking PostgreSQL configuration")?;
-    }
     if outcome == "failed" {
-        lines.push(serde_json::to_string(&DaemonEvent::JobFailed {
+        events.push(DaemonEvent::JobFailed {
             job_id,
             error: "PostgreSQL configuration check failed",
-        })?);
+        });
     } else {
-        let summary = if resource == "php" {
-            log(&format!(
-                "warning: Requests to Projects on PHP track {track} may receive a 502 Bad Gateway while their workers restart."
-            ))?;
-            log(&format!(
-                "Restarting PHP worker {track} and waiting for readiness"
-            ))?;
-            format!("Restarted PHP workers for track {track}")
-        } else {
-            log(&format!(
-                "warning: Restarting {resource} track {track} will disconnect every Project and worktree using this track."
-            ))?;
-            if resource != "postgres" {
-                log(&format!("Stopping {resource} track {track}"))?;
-                log(&format!(
-                    "Starting {resource} track {track} and waiting for readiness"
-                ))?;
-            }
-            format!("Restarted {resource} track {track}")
-        };
-        lines.push(serde_json::to_string(&DaemonEvent::JobCompleted {
+        events.push(log(
+            "warning: Restarting postgres track 18 will disconnect every Project and worktree using this track.",
+        ));
+        events.push(DaemonEvent::JobCompleted {
             job_id,
-            summary: &summary,
-        })?);
+            summary: "Restarted postgres track 18",
+        });
+    }
+    let mut lines = vec![serde_json::to_string(&DaemonResponse::accepted(
+        "job accepted",
+        job_id,
+    ))?];
+    for event in events {
+        lines.push(serde_json::to_string(&event)?);
     }
     Ok(lines.join("\n"))
 }

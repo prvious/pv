@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/init.rs
-expression: session.prompts
+expression: environment.prompts.transcript()
 ---
 [
     "Use these selections? -> Selected(2)",
@@ -13,6 +13,7 @@ expression: session.prompts
     "Select Project resources -> SelectedMany([0, 2, 3, 4])",
     "MySQL track -> rejected \"bad track\": invalid track `bad track`",
     "MySQL track -> Text(\"8.4\")",
+    "MySQL allocations -> rejected \"App Db\": invalid Project config allocation name `App Db`; start with a lowercase letter and use only a-z, 0-9, _, or -",
     "MySQL allocations -> Text(\"app\")",
     "Redis track -> Text(\"  \")",
     "Redis allocations -> Text(\"cache\")",

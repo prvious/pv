@@ -377,6 +377,8 @@ mod tests {
             .map(indicatif::ProgressBar::message);
         progress.job_started("reconcile", "system");
         progress.progress("download");
+        progress.log("Reconciliation still running");
+        progress.log("Managed Resource update still running");
         progress.download_progress(JobDownloadProgress {
             resource: "redis".to_string(),
             track: "8.8".to_string(),
@@ -412,55 +414,6 @@ mod tests {
                     ),
                 ),
             ],
-        )
-        "#);
-    }
-
-    #[test]
-    fn terminal_heartbeats_preserve_active_phase() {
-        let target = MultiProgress::with_draw_target(ProgressDrawTarget::hidden());
-        let mut progress = DownloadProgressRenderer::with_progress(true, None, target);
-        assert!(progress.enabled);
-        progress.progress("gateway");
-        let active = progress
-            .status
-            .as_ref()
-            .map(indicatif::ProgressBar::message);
-
-        progress.log("Reconciliation still running");
-        let after_reconciliation_heartbeat = progress
-            .status
-            .as_ref()
-            .map(indicatif::ProgressBar::message);
-
-        progress.log("Managed Resource update still running");
-        let after_update_heartbeat = progress
-            .status
-            .as_ref()
-            .map(indicatif::ProgressBar::message);
-
-        progress.log("System reconciliation started");
-        let after_normal_log = progress
-            .status
-            .as_ref()
-            .map(indicatif::ProgressBar::message);
-
-        insta::assert_debug_snapshot!(
-            (active, after_reconciliation_heartbeat, after_update_heartbeat, after_normal_log),
-            @r#"
-        (
-            Some(
-                "Reconciliation phase: Gateway",
-            ),
-            Some(
-                "Reconciliation phase: Gateway",
-            ),
-            Some(
-                "Reconciliation phase: Gateway",
-            ),
-            Some(
-                "System reconciliation started",
-            ),
         )
         "#);
     }

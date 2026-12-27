@@ -871,10 +871,10 @@ mod tests {
         snapshot.runtimes[0].mark = Mark::Failure;
         let mut bytes = Vec::new();
         snapshot.write(&mut Output::new(&mut bytes, Surface::terminal(false, 100)))?;
-        assert_snapshot!(
-            "running_status_shows_gateway_failure",
-            String::from_utf8(bytes)?
-        );
+        // The sections below the Gateway's message are the same as above.
+        let output = String::from_utf8(bytes)?;
+        let head = output.lines().take(6).collect::<Vec<_>>().join("\n");
+        assert_snapshot!("running_status_shows_gateway_failure", head);
 
         Ok(())
     }

@@ -346,20 +346,6 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
 }
 
 #[test]
-fn daemon_disable_keeps_a_live_runtime_record_without_a_monitor_record() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
-    let runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
-    let held_monitors = tempdir.path().join("held-monitors");
-    state::fs::rename(&paths.monitors(), &held_monitors)?;
-
-    let output = run_pv(&["daemon:disable"], &environment)?;
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(runtime.records_exist()?);
-    assert!(platform::process_group_has_live_members(runtime.pid)?);
-    runtime.cleanup()
-}
-
-#[test]
 fn daemon_disable_removes_records_from_an_earlier_boot_and_spares_a_reused_pid()
 -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
@@ -472,16 +458,23 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
 
 #[test]
 fn daemon_disable_keeps_foreign_runtime_records_and_owned_plist() -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
-    environment.install(&paths, paths.active_pv_binary())?;
-    let fixture = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
-    write_foreign_gateway_record(&paths)?;
-    let output = run_pv(&["daemon:disable"], &environment)?;
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(fixture.records_exist()?);
-    assert!(platform::process_group_has_live_members(fixture.pid)?);
-    assert!(state::fs::path_entry_exists(&environment.plist)?);
-    fixture.cleanup()
+    for monitor_record_is_missing in [true, false] {
+        let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+        environment.install(&paths, paths.active_pv_binary())?;
+        let fixture = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
+        if monitor_record_is_missing {
+            state::fs::rename(&paths.monitors(), &tempdir.path().join("held-monitors"))?;
+        } else {
+            write_foreign_gateway_record(&paths)?;
+        }
+        let output = run_pv(&["daemon:disable"], &environment)?;
+        assert_eq!(output.exit_code, ExitCode::FAILURE);
+        assert!(fixture.records_exist()?);
+        assert!(platform::process_group_has_live_members(fixture.pid)?);
+        assert!(state::fs::path_entry_exists(&environment.plist)?);
+        fixture.cleanup()?;
+    }
+    Ok(())
 }
 
 #[test]

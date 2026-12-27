@@ -8,8 +8,8 @@ expression: compact
 PROJECTS
 
 ⚠  acme.test · unknown
-   served · PHP 8.4 · 2 resources ·
-   env warning
+   served · PHP 8.4 · 1 resource · env
+   warning
    <tempdir>/acme
    ⚠ APP_URL already exists outside the
    PV block
