@@ -701,7 +701,7 @@ impl Runtime {
     }
 
     /// Whether a worker would run a PHP file for this request: it is for a `.test` host, and
-    /// `X-Pv-Root` names a marked folder with the file.
+    /// `X-Pv-Root` names a marked folder with the file, by its full path without `.` or `..`.
     fn has_php_file(&self, path: &str, headers: &HeaderMap) -> Result<bool> {
         let served_dir = self
             .served_dir
@@ -718,6 +718,8 @@ impl Runtime {
             .join(root.trim_start_matches('/'))
             .join(".pv-served");
         Ok(host.ends_with(".test")
+            && root.starts_with('/')
+            && !root.split('/').any(|part| matches!(part, "." | ".."))
             && path.ends_with(".php")
             && state::fs::path_is_file(&marker)?
             && state::fs::path_is_file(&Utf8Path::new(root).join(&path[1..]))?)
