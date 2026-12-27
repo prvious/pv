@@ -1443,12 +1443,21 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
         platform::BootSessionId::try_from("00000000-0000-0000-0000-000000000001".to_owned())?;
     assert_ne!(current_boot, previous_boot);
 
-    for (boot_session_id, previous_boot) in [(current_boot, false), (previous_boot, true)] {
-        let value = json!({
+    let record = |boot_session_id| {
+        json!({
             "pid": pid,
             "start_identity": start_identity,
             "boot_session_id": boot_session_id,
-        });
+        })
+    };
+    // PV 0.3.1 recorded no boot session on macOS, where PV can't inspect root's process 1.
+    let without_boot_session =
+        json!({"pid": 1, "start_identity": {"seconds": 1, "microseconds": 0}});
+    for (value, previous_boot) in [
+        (record(current_boot), false),
+        (record(previous_boot), true),
+        (without_boot_session, true),
+    ] {
         let record = serde_json::to_string(&value)?;
         write_fixture(&paths.daemon_process_record(), &record)?;
         let process: daemon::DaemonProcess = serde_json::from_value(value)?;

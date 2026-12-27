@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::clock::{self, Deadline, Limit};
-use platform::{BootSessionId, current_boot_session_id};
+use platform::{BootSessionId, current_boot_session_id, current_boot_time_secs};
 use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 
 use crate::managed_resources::remove_mysql_run_files;
-use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
+use crate::supervisor::{BOOT_TIME_MARGIN_SECS, PostgresLock, monitor_subject, read_postgres_lock};
 use crate::{DaemonError, Result, monitor, supervisor};
 
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
@@ -46,10 +46,16 @@ impl DaemonProcess {
     }
 
     fn matches_current_process(&self) -> Result<bool> {
+        let from_earlier_boot = match &self.boot_session_id {
+            Some(boot) => *boot != current_boot_session_id()?,
+            // macOS start identities are wall-clock times.
+            None => {
+                self.start_identity.seconds
+                    < current_boot_time_secs()?.saturating_sub(BOOT_TIME_MARGIN_SECS)
+            }
+        };
         // After a restart, macOS refuses to inspect the pid if another account's process has it.
-        if let Some(recorded_boot) = &self.boot_session_id
-            && *recorded_boot != current_boot_session_id()?
-        {
+        if from_earlier_boot {
             return Ok(false);
         }
         Ok(platform::inspect_process_start_identity(self.pid)? == Some(self.start_identity))
