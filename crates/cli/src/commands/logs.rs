@@ -516,49 +516,8 @@ impl FollowedLog {
 #[cfg(test)]
 mod tests {
     use camino_tempfile::tempdir;
-    use insta::assert_snapshot;
 
     use super::*;
-
-    const BODIES: [&str; 4] = [
-        "error: upstream worker:8.3 refused for legacy-shop.test",
-        r#"{"level":"fatal","msg":"allowed memory size exhausted"}"#,
-        "\u{1b}[31mnot PV color\u{1b}[0m [Warning] debug trace",
-        "plain line",
-    ];
-
-    fn render(prefixed: bool, color: bool) -> String {
-        let prefix = log_prefix("gateway:error", prefixed, color);
-        BODIES
-            .iter()
-            .map(|body| format!("{prefix}{body}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .replace('\u{1b}', "␛")
-    }
-
-    #[test]
-    fn log_bodies_are_emitted_unchanged_even_with_color() {
-        assert_eq!(log_prefix("daemon", false, true), "");
-        assert_snapshot!(render(false, true), @r#"
-        error: upstream worker:8.3 refused for legacy-shop.test
-        {"level":"fatal","msg":"allowed memory size exhausted"}
-        ␛[31mnot PV color␛[0m [Warning] debug trace
-        plain line
-        "#);
-        assert_snapshot!(render(true, true), @r#"
-        ␛[1mgateway:error␛[0m␛[2m | ␛[0merror: upstream worker:8.3 refused for legacy-shop.test
-        ␛[1mgateway:error␛[0m␛[2m | ␛[0m{"level":"fatal","msg":"allowed memory size exhausted"}
-        ␛[1mgateway:error␛[0m␛[2m | ␛[0m␛[31mnot PV color␛[0m [Warning] debug trace
-        ␛[1mgateway:error␛[0m␛[2m | ␛[0mplain line
-        "#);
-        assert_snapshot!(render(true, false), @r#"
-        gateway:error | error: upstream worker:8.3 refused for legacy-shop.test
-        gateway:error | {"level":"fatal","msg":"allowed memory size exhausted"}
-        gateway:error | ␛[31mnot PV color␛[0m [Warning] debug trace
-        gateway:error | plain line
-        "#);
-    }
 
     #[test]
     fn follow_sources_multiplexes_active_files() -> anyhow::Result<()> {

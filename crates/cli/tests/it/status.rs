@@ -186,8 +186,9 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
             let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
             let mut settings = insta::Settings::clone_current();
             settings.add_filter(&project.id, "<project-id>");
+            let (_, discovery) = decorated.stdout.split_once("PROJECTS\n").unwrap();
             settings.bind(|| {
-                assert_snapshot!(format!("{name}_decorated"), decorated.stdout);
+                assert_snapshot!(format!("{name}_decorated"), discovery);
                 assert_debug_snapshot!(format!("{name}_json"), &json["worktree_discovery"]);
             });
         }

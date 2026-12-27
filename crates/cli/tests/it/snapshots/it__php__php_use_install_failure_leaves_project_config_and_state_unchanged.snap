@@ -1,43 +1,13 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, config, after, records, texts, downloads)"
+expression: output
 ---
-(
-    RunOutput {
-        exit_code: ExitCode(
-            unix_exit_status(
-                1,
-            ),
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            1,
         ),
-        stdout: "",
-        stderr: "error: artifact manifest is unavailable from `<artifact-manifest>` and cache `<tempdir>/home/.pv/downloads/manifest.json`: HTTP request failed for `<artifact-manifest>`: no scripted text response; cache fallback failed: filesystem error at \"<tempdir>/home/.pv/downloads/manifest.json\": No such file or directory (os error 2)\n",
-    },
-    "php: '8.3'\nroot: .\n",
-    ProjectRecord {
-        id: "",
-        slug: "acme",
-        mode: Served,
-        proxy_port: None,
-        path: "<tempdir>/acme",
-        original_path: "<tempdir>/acme",
-        primary_hostname: Some(
-            "acme.test",
-        ),
-        config_path: "<tempdir>/acme/pv.yml",
-        php_runtime: ProjectPhpRuntimeRecord {
-            track: Some(
-                "8.3",
-            ),
-            requested_extensions: [],
-            loaded_extensions: [],
-            ignored_extensions: [],
-        },
-        worktree: None,
-        removal_at: None,
-        created_at: "",
-        updated_at: "",
-    },
-    [],
-    1,
-    0,
-)
+    ),
+    stdout: "",
+    stderr: "error: artifact manifest is unavailable from `<artifact-manifest>` and cache `<tempdir>/home/.pv/downloads/manifest.json`: HTTP request failed for `<artifact-manifest>`: no scripted text response; cache fallback failed: filesystem error at \"<tempdir>/home/.pv/downloads/manifest.json\": No such file or directory (os error 2)\n",
+}

@@ -86,7 +86,7 @@ env:
     let output = run_pv(&["project:env", "resource-project"], &environment)?;
 
     assert_eq!(fs_err::read_to_string(&env_path)?, env_before);
-    assert_debug_snapshot!((output, env_before));
+    assert_debug_snapshot!(output);
 
     Ok(())
 }

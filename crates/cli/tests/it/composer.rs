@@ -71,12 +71,16 @@ fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
         };
         let environment = prepare(paths.home())?;
         let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
-        assert_debug_snapshot!(
-            name,
-            environment.run_resource(&["composer:install"], tempdir.path())?
-        );
-
-        if global.is_none() {
+        let installed = environment.run_resource(&["composer:install"], tempdir.path())?;
+        if global.is_some() {
+            let (output, records, ..) = installed;
+            let releases = records
+                .into_iter()
+                .filter_map(|record| record.current_artifact_path)
+                .collect::<Vec<_>>();
+            assert_debug_snapshot!(name, (output, releases));
+        } else {
+            assert_debug_snapshot!(name, installed);
             let terminal = prepare(&tempdir.path().join("terminal-home"))?
                 .on_terminal(100)
                 .interactive([]);

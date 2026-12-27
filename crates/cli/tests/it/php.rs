@@ -250,27 +250,24 @@ fn php_shim_prefers_the_global_track_to_the_cached_default_outside_projects() ->
     environment.assert_offline();
 
     PhpPair::new("8.3", "8.3.12-pv1").record_cli_only(paths.home())?;
-    let mut database = Database::open(&paths)?;
-    database.record_global_php_default_track("8.3")?;
+    Database::open(&paths)?.record_global_php_default_track("8.3")?;
     let environment = offline();
     let output = run_pv(&["shim:php", "-r", "echo 1;"], &environment)?;
+    let mut expected = (output, environment.exec_calls());
     assert_debug_snapshot!(
         "php_shim_execs_global_default_track_outside_project",
-        (output, environment.exec_calls())
+        expected
     );
     environment.assert_offline();
 
-    database.record_global_php_default_track("8.4")?;
-    let environment = offline();
-    let outputs = ["--help", "-h", "--version", "-V"]
-        .into_iter()
-        .map(|flag| run_pv(&["shim:php", flag], &environment))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    assert_debug_snapshot!(
-        "php_shim_forwards_help_and_version_flags",
-        (outputs, environment.exec_calls())
-    );
-    environment.assert_offline();
+    // PHP answers its own help and version flags.
+    for flag in ["--help", "-h", "--version", "-V"] {
+        let environment = offline();
+        let output = run_pv(&["shim:php", flag], &environment)?;
+        expected.1[0].args = vec![flag.to_owned()];
+        assert_eq!((output, environment.exec_calls()), expected);
+        environment.assert_offline();
+    }
     Ok(())
 }
 
@@ -321,26 +318,16 @@ fn php_use_preserves_the_selector_and_records_the_resolved_track() -> anyhow::Re
         let environment = php84_environment(paths.home(), &project.path)?;
 
         let output = run_pv(&["php:use", selector], &environment)?;
-        let config_file = ProjectConfigFile::read_from_root(&project.path)?;
         let database = Database::open(&paths)?;
         let project_after = project_record_for_snapshot(&database, &project.id)?;
         let records = resource_records(&database, tempdir.path())?;
 
-        assert_eq!(
-            config_file
-                .config
-                .php
-                .as_ref()
-                .and_then(|php| php.version_selector()),
-            Some(selector)
-        );
         let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
         assert_debug_snapshot!(
             snapshot,
             (
                 output,
                 fs_err::read_to_string(project.path.join("pv.yml"))?,
-                config_file.config,
                 project_after,
                 records,
                 environment.client.text_request_count(),
@@ -541,28 +528,28 @@ fn failed_php_use_keeps_the_project_config_and_state() -> anyhow::Result<()> {
             TestEnvironment::for_resources(paths.home(), &project.path, ScriptedClient::default())
         };
 
-        let mut output = run_pv(&["php:use", "8.4"], &environment)?;
         let database = Database::open(&paths)?;
-        let after = project_record_for_snapshot(&database, &project.id)?;
-        let records = resource_records(&database, tempdir.path())?;
+        let before = database.require_project(&project.id)?;
+        let mut output = run_pv(&["php:use", "8.4"], &environment)?;
+        assert_eq!(database.require_project(&project.id)?, before);
+        assert!(database.managed_resource_tracks()?.is_empty());
         assert_eq!(fs_err::read_to_string(project.path.join("pv.yml"))?, config);
-        let texts = environment.client.text_request_count();
-        let downloads = environment.client.byte_request_count();
         let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
         if conflict {
             environment.assert_offline();
-            let other = fs_err::read_to_string(alternate)?;
+            assert_eq!(fs_err::read_to_string(alternate)?, "php: '8.2'\n");
             assert_debug_snapshot!(
                 "php_use_config_conflict_leaves_project_config_and_state_unchanged",
-                (output, config, other, after, records, texts, downloads)
+                output
             );
         } else {
             let url = resources::default_artifact_manifest_url();
             assert_eq!(environment.client.text_requests(), [url]);
+            assert_eq!(environment.client.byte_request_count(), 0);
             output.stderr = output.stderr.replace(url, "<artifact-manifest>");
             assert_debug_snapshot!(
                 "php_use_install_failure_leaves_project_config_and_state_unchanged",
-                (output, config, after, records, texts, downloads)
+                output
             );
         }
     }
@@ -608,7 +595,10 @@ fn php_install_warns_when_newest_artifact_is_revoked() -> anyhow::Result<()> {
             .with_text(&manifest),
     );
 
-    assert_debug_snapshot!(environment.run_resource(&["php:install", "8.4"], tempdir.path())?);
+    let output = run_pv(&["php:install", "8.4"], &environment)?;
+    check_current_release(paths.home(), "8.4", &fallback.php)?;
+    check_current_release(paths.home(), "8.4", &fallback.frankenphp)?;
+    assert_debug_snapshot!(output);
 
     let mut stdout = Vec::new();
     let exit_code = run_with_environment(
@@ -989,8 +979,13 @@ fn php_update_requires_daemon_before_changing_the_pair() -> anyhow::Result<()> {
     let (tempdir, paths) = test_home()?;
     PhpPair::new("8.4", "8.4.7-pv1").record(paths.home())?;
     let environment = php84_environment(paths.home(), tempdir.path())?;
+    let before = resource_records(&Database::open(&paths)?, tempdir.path())?;
 
-    assert_debug_snapshot!(environment.run_resource(&["php:update"], tempdir.path())?);
+    let (output, records, ..) = environment.run_resource(&["php:update"], tempdir.path())?;
+
+    assert_eq!(records, before);
+    environment.assert_offline();
+    assert_debug_snapshot!(output);
 
     Ok(())
 }
@@ -1008,11 +1003,12 @@ fn php_uninstall_requires_force_for_a_project_track_and_queues_both_removals() -
     select_project_php_track(paths.home(), &project_record, "8.4")?;
 
     let database = Database::open(&paths)?;
+    let before = resource_records(&database, tempdir.path())?;
     let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
-    let records = resource_records(&database, tempdir.path())?;
+    assert_eq!(resource_records(&database, tempdir.path())?, before);
     assert_debug_snapshot!(
         "php_uninstall_refuses_a_project_track_without_force",
-        (uninstall, records)
+        uninstall
     );
 
     let command = &["php:uninstall", "8.4", "--force", "--prune", "--no-color"];
@@ -1045,15 +1041,15 @@ fn php_uninstall_protects_global_and_inherited_defaults() -> anyhow::Result<()> 
             register_project(paths.home(), &project, Some("acme.test"))?;
         }
         let environment = TestEnvironment::offline(paths.home(), &project);
+        let before = resource_records(&database, tempdir.path())?;
         let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
-        let records = resource_records(&database, tempdir.path())?;
-        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_eq!(resource_records(&database, tempdir.path())?, before);
         let snapshot = if global {
             "php_uninstall_refuses_global_default_track_without_force"
         } else {
             "php_uninstall_refuses_a_project_track_without_force"
         };
-        assert_debug_snapshot!(snapshot, (uninstall, records));
+        assert_debug_snapshot!(snapshot, uninstall);
     }
     Ok(())
 }
@@ -1065,13 +1061,10 @@ fn php_uninstall_prune_requires_confirmation_and_defaults_to_no() -> anyhow::Res
     let environment = TestEnvironment::offline(paths.home(), tempdir.path());
     let database = Database::open(&paths)?;
     let command = &["php:uninstall", "8.4", "--prune"];
+    let before = resource_records(&database, tempdir.path())?;
     let output = run_pv(command, &environment)?;
-    let records = resource_records(&database, tempdir.path())?;
-    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
-    assert_debug_snapshot!(
-        "php_uninstall_prune_refuses_without_terminal",
-        (output, &records)
-    );
+    assert_eq!(resource_records(&database, tempdir.path())?, before);
+    assert_debug_snapshot!("php_uninstall_prune_refuses_without_terminal", output);
 
     let output = run_pv(
         command,
@@ -1079,7 +1072,7 @@ fn php_uninstall_prune_requires_confirmation_and_defaults_to_no() -> anyhow::Res
     )?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stdout.contains("Prune cancelled."));
-    assert_eq!(resource_records(&database, tempdir.path())?, records);
+    assert_eq!(resource_records(&database, tempdir.path())?, before);
     Ok(())
 }
 

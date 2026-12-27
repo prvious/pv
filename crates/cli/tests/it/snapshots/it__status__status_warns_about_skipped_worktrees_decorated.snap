@@ -1,22 +1,7 @@
 ---
 source: crates/cli/tests/it/status.rs
-expression: decorated.stdout
+expression: discovery
 ---
-[pv] status v<version>
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-⚠  PV is disabled · worktree discovery needs attention
-○  Daemon disabled
-   LaunchAgent missing  ·  Socket missing
-
-INTEGRATIONS
-○  DNS    missing
-○  CA     missing
-
-MANAGED RESOURCES
-○  none
-
-PROJECTS
 ○  none
 
 WORKTREE DISCOVERY

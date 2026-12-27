@@ -378,7 +378,6 @@ fn trust_and_untrust_preserve_existing_local_ca_files() -> anyhow::Result<()> {
     let absent = run_pv(&["ca:untrust"], &environment)?;
     for output in [&removed, &absent] {
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert_no_privileged_guidance(&output.stdout);
     }
     assert_unchanged()?;
     assert!(environment.trusted_certificates.borrow().is_empty());

@@ -8,7 +8,7 @@ use config::ProjectConfig;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_fake::laravel_project;
 
-use crate::support::{TestEnvironment, prompts::Step, run_pv, tempdir_settings};
+use crate::support::{RunOutput, TestEnvironment, prompts::Step, run_pv, tempdir_settings};
 
 /// Chooses Edit at "Use these selections?".
 const EDIT: Step = Step::Answer(Answer::Selected(2));
@@ -122,8 +122,11 @@ fn init_writes_defaults_and_resource_edits() -> anyhow::Result<()> {
             fs_err::write(&config, content)?;
         }
         let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
-        assert_session(name, &["init"], &project, steps, ExitCode::SUCCESS)?;
-        assert_snapshot!(format!("{name}_config"), fs_err::read_to_string(config)?);
+        let output = assert_session(name, &["init"], &project, steps, ExitCode::SUCCESS)?;
+        // The session shows the config before writing it.
+        let written = fs_err::read_to_string(config)?;
+        let preview = format!("Project config preview:\n{written}Vite HTTPS: ");
+        assert!(output.stdout.contains(&preview), "{written}");
     }
     Ok(())
 }
@@ -230,12 +233,12 @@ fn assert_session(
     project: &Utf8Path,
     steps: Vec<Step>,
     expected: ExitCode,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RunOutput> {
     let environment = TestEnvironment::at(project).interactive(steps);
     let output = run_pv(command, &environment)?;
     assert_eq!(output.exit_code, expected, "{name}");
-    assert_debug_snapshot!(name, (output, environment.prompts.transcript()));
-    Ok(())
+    assert_debug_snapshot!(name, (&output, environment.prompts.transcript()));
+    Ok(output)
 }
 
 fn vite_project(tempdir: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {

@@ -1,0 +1,7 @@
+---
+source: crates/cli/tests/it/logs.rs
+expression: "combined.stdout.replace('\\u{1b}', \"␛\")"
+---
+␛[1mgateway:error␛[0m␛[2m | ␛[0merror: refused
+␛[1mgateway:error␛[0m␛[2m | ␛[0m{"level":"fatal"}
+␛[1mgateway:error␛[0m␛[2m | ␛[0m␛[31mnot PV color␛[0m [Warning]

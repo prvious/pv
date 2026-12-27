@@ -1,3 +1,5 @@
+use std::process::ExitCode;
+
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::Answer;
@@ -21,6 +23,7 @@ fn open_resolves_hostname_or_current_directory() -> anyhow::Result<()> {
     let outside = directory(tempdir.path(), "outside")?;
     let environment = TestEnvironment::new(paths.home(), &project);
     let link = run_pv(&["link"], &environment)?;
+    assert_eq!(link.exit_code, ExitCode::SUCCESS);
     let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
     let nested = canonicalize(&nested)?;
     let primary = "open_resolves_project_primary_hostname";
@@ -36,7 +39,7 @@ fn open_resolves_hostname_or_current_directory() -> anyhow::Result<()> {
         let environment = TestEnvironment::new(paths.home(), directory);
         let open = run_pv(args, &environment)?;
         let opened_urls = environment.opened_urls();
-        assert_debug_snapshot!(name, (&link, open, opened_urls));
+        assert_debug_snapshot!(name, (open, opened_urls));
     }
     Ok(())
 }
