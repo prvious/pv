@@ -11,9 +11,13 @@ use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
 use platform::clock::real;
 use resources::testing::real_artifact_home;
-use state::{Database, PortOwner, PvPaths};
+use state::{Database, PortAssignment, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+
+const ODD_FOLDER: &str = "a {env.HOME} {$HOME} 100% \"é\" ";
+/// Prints what PHP sees of the header the Gateway adds for the worker, which should be nothing.
+const LEAKED_HEADER: &str = "$_SERVER['HTTP_X_PV_ROOT'] ?? ''";
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
@@ -26,9 +30,11 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     let php_install = crate::install_php_pair(&commands)?.php;
     pv_fake::seed_local_ca(&paths)?;
 
-    // The extension gives the admin Project its own worker, so only the Gateway can pick it.
+    // The extension gives the admin Project its own worker, so only the Gateway can pick it. Caddy
+    // would expand the placeholders in the other folder name.
     for (name, hostname, config) in [
         ("parent", "laravel.test", "root: public\n"),
+        (ODD_FOLDER, "odd.laravel.test", "root: public\n"),
         (
             "admin",
             "admin.laravel.test",
@@ -38,7 +44,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
         let root = tempdir.path().join(name);
         state::fs::write_sensitive_file(
             &root.join("public/index.php"),
-            &format!("<?php echo '{name}';"),
+            &format!("<?php echo '{name}', {LEAKED_HEADER};"),
         )?;
         link_project(&paths, &root, hostname, config)?;
     }
@@ -204,17 +210,59 @@ async fn verify_worker_routing(
         "admin.laravel.test is not on its own `{admin_runtime_key}` worker"
     );
 
+    let retry = ["--retry", "10", "--retry-delay", "1", "--retry-all-errors"];
+    // A visitor can't choose the document root, even by naming the header as one for the proxy.
+    let forged = [
+        "--header",
+        "X-Pv-Root: /",
+        "--header",
+        "Connection: X-Pv-Root",
+    ];
     for (hostname, project) in [
         ("tenant.laravel.test", "parent"),
         ("admin.laravel.test", "admin"),
+        ("odd.laravel.test", ODD_FOLDER),
     ] {
-        let response = request_gateway_https_with_curl(
-            paths,
-            https_port,
-            hostname,
-            &["--retry", "10", "--retry-delay", "1", "--retry-all-errors"],
-        )?;
-        ensure!(response == project, "{hostname} returned {response:?}");
+        for arguments in [&retry[..], &forged[..]] {
+            let response = request_gateway_https_with_curl(paths, https_port, hostname, arguments)?;
+            ensure!(response == project, "{hostname} returned {response:?}");
+        }
+    }
+
+    // Other programs can reach the worker's port. A website whose domain points at this computer can
+    // send any header but a Project's `Host`.
+    let database = Database::open(paths)?;
+    let port = PortAssignment::worker_port(&database.assigned_ports()?, admin_runtime_key)
+        .context("missing worker port assignment")?;
+    let projects = database.projects()?;
+    let root = |hostname| {
+        projects
+            .iter()
+            .find(|project| project.primary_hostname.as_deref() == Some(hostname))
+            .map(|project| project.path.join("public"))
+            .context("missing linked Project")
+    };
+    let (served, foreign) = (root("admin.laravel.test")?, root("laravel.test")?);
+    for (host, root, expected) in [
+        ("admin.laravel.test", served.as_str(), "admin200"),
+        ("evil.example", served.as_str(), "404"),
+        ("127.0.0.1", served.as_str(), "404"),
+        ("admin.laravel.test", foreign.as_str(), "404"),
+        // Without its slash, the worker would look in its own working directory.
+        ("admin.laravel.test", &served.as_str()[1..], "404"),
+        ("admin.laravel.test", "", "404"),
+    ] {
+        let output = Command::new("/usr/bin/curl")
+            .args(["--silent", "--max-time", "30"])
+            .args(["--write-out", "%{http_code}"])
+            .args(["--header", &format!("Host: {host}")])
+            .args(["--header", &format!("X-Pv-Root: {root}")])
+            .arg(format!("http://127.0.0.1:{port}/index.php"))
+            .output()?;
+        ensure!(
+            output.stdout == expected.as_bytes(),
+            "{host} got {output:?} for {root:?}"
+        );
     }
 
     Ok(())

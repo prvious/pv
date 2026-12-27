@@ -98,4 +98,22 @@ http://pv-worker.localhost:45001 {
     respond /__pv/health "pv-worker-health-v1:45001" 200
 }
 
-import "/Users/Alice Smith/.pv/config/workers/php-8.4/projects/*.Caddyfile"
+http://:45001 {
+    bind 127.0.0.1
+    @served {
+        header_regexp Host (?i)\.test$
+        header X-Pv-Root /*
+        not header_regexp X-Pv-Root (^|/)\.\.?(/|$)
+        file {
+            root "/Users/Alice Smith/.pv/served/45001"
+            try_files {header.X-Pv-Root}/.pv-served
+        }
+    }
+    handle @served {
+        root * {header.X-Pv-Root}
+        request_header -X-Pv-Root
+        php_server
+        file_server
+    }
+    respond 404
+}

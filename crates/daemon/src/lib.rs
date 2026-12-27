@@ -16,6 +16,7 @@ mod monitor;
 mod project_env;
 mod reconciliation;
 mod runtime_stop;
+mod served;
 mod server;
 mod structured_log;
 pub mod supervisor;

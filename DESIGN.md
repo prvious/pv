@@ -233,7 +233,7 @@ Setup may require an admin prompt for system-owned configuration, but the PV dae
 
 `pv setup` is idempotent and repair-oriented. It verifies resolver configuration, CA trust, and LaunchAgent registration, fixes anything missing or stale, and prints what changed.
 
-`pv setup` creates the required base directory structure under `~/.pv`, including `bin/`, `run/`, `logs/`, `downloads/`, `config/`, `certificates/`, `composer/`, and `resources/`, with correct permissions before starting the daemon or installing Managed Resources.
+`pv setup` creates the required base directory structure under `~/.pv`, including `bin/`, `run/`, `logs/`, `downloads/`, `config/`, `certificates/`, `served/`, `composer/`, and `resources/`, with correct permissions before starting the daemon or installing Managed Resources.
 
 `pv setup` may edit the user's shell profile only for the PV-managed `PV ENV` shell integration block. `--yes` accepts the PV-owned edit, `--non-interactive` fails if an edit would be required, and `--no-path` skips shell profile integration. Setup does not silently modify shell profiles.
 
@@ -310,7 +310,7 @@ On startup, when another program holds the DNS port stored in `pv.db`, the daemo
 
 If a linked Project config becomes invalid, the daemon keeps the last valid served or resource-only desired state, records the config error in observed status, stops updating the configured env file from the invalid config, and surfaces the error in `pv list` and `pv status`. PV keeps the Project's resources and applies the Gateway and worker reload contract below to its saved route. Project reconciliation still attempts Gateway and worker recovery after a Project config or resource failure, preserving the Project error and any runtime recovery error.
 
-Project config changes update only affected runtime processes. Config-only changes load the affected Caddy gateway or FrankenPHP worker through its admin API; PHP version or routing changes may replace or reassign FrankenPHP serving for the affected Project. Env-only changes update the configured env file without restarting the Gateway.
+Project config changes update only affected runtime processes. Linking, unlinking, renaming or changing a Project loads only the Caddy Gateway through its admin API. PHP keeps running for every other Project, with its open requests and OPcache. A PHP version or extension change may start or stop a worker for the affected Project. Env-only changes update the configured env file without restarting the Gateway.
 
 When a Project's PHP track or optional extension set changes, PV reconfigures only affected Project-serving workers. It may stop an old PHP worker if no Projects remain on that runtime identity and start a new worker for the changed identity. Unrelated PHP workers are not touched.
 
@@ -397,9 +397,9 @@ The Gateway is always-on core PV infrastructure after setup. It only routes/prox
 
 Each Project-serving FrankenPHP worker serves all Projects assigned to one PHP runtime identity. The runtime identity is the resolved PHP track plus the sorted available optional extension set. PV does not run one worker per Project.
 
-Resource-only Projects do not contribute Gateway routes or Project-serving worker demand. The core Gateway remains running and healthy when every linked Project is resource-only. A successful served-to-resource-only transition removes stale generated route and worker config for that Project.
+Resource-only Projects do not contribute Gateway routes or Project-serving worker demand. The core Gateway remains running and healthy when every linked Project is resource-only. A successful served-to-resource-only transition removes the stale generated route for that Project.
 
-Project-serving FrankenPHP workers bind only to loopback high ports. They are internal to PV behind the Gateway.
+Project-serving FrankenPHP workers bind only to loopback high ports. They are internal to PV behind the Gateway. Apart from its health route, a worker returns 404 unless the request has a `.test` host and names a document root that PV has marked for that worker, so another program can only choose among the Projects that worker already serves, and a website can't reach it through a domain that points at this computer. PV keeps the markers in `~/.pv/served/`, adds one before the Gateway routes to it, removes it once the Gateway no longer does, and puts a lost one back at the next reconciliation.
 
 The Gateway terminates TLS for Project hostnames. Project-serving FrankenPHP workers receive proxied plain HTTP traffic over loopback high ports.
 
@@ -409,7 +409,7 @@ When proxying to Project-serving workers, the Gateway preserves the original `Ho
 
 PV generates a Gateway root config that imports per-Project generated config files. Splitting Project config keeps debugging easier and reduces config-generation blast radius.
 
-For each PHP runtime identity, PV generates a worker root config that serves the worker's health route and imports per-Project generated config files for Projects on that runtime.
+For each PHP runtime identity, PV generates a worker root config that serves the worker's health route and one site for all Projects. It names no Project. The Gateway sends the Project's document root with each request, in place of any value the visitor sent.
 
 ### Gateway and worker reload contract
 
@@ -428,9 +428,9 @@ PV-generated config files and `pv.db` remain authoritative. Caddy must not creat
 
 Before creating candidate files, PV deterministically renders each desired active-form root and its fragments in memory. PV fingerprints a scheme version, the exact root bytes, and each exact fragment filename and content in filename order with explicit length framing. A successfully applied fingerprint is stored separately from process-spec identity. For an ordinary reconciliation whose owned process identity, admin endpoint, replacement marker, and applied fingerprint all match, PV re-verifies ownership, performs one cheap readiness probe, and skips candidate creation, validation, promotion, backups, and `POST /load`. A failed fast-path readiness probe falls through once to the full transaction. Caddy `GET /config/` output is never a config-equality input. Generated files on disk are checked for drift and hardening after the in-memory proof matches, but do not establish that proof. On the byte-identical fast path, PV validates ownership and restores the generated root and desired fragments to `0600` and their directories to `0700` without changing bytes, validating or promoting config, reloading Caddy, or restarting the process; unexpected ownership fails reconciliation visibly. Changing PV's application version alone does not change the fingerprint. A future forced-restart operation must bypass this no-op path.
 
-An invalid Project keeps its last-valid route while its saved Gateway site group and, for PHP, the saved site group on the Gateway's upstream worker match what PV renders for the current primary hostname and assigned worker port. If a required site group is missing, or a saved fragment is not laid out the way PV renders one (other addresses, a different block structure, or an inline comment), PV omits both saved routes and continues reconciling other routes. The original Project error remains visible. An exact child hostname can coexist with its parent's one-label wildcard. Proxy Projects follow the same rule using only their saved Gateway site group.
+An invalid Project keeps its last-valid route, including its document root, while its saved Gateway site group matches what PV renders for the current primary hostname and an assigned worker port. If the site group is missing, or not laid out the way PV renders one (other addresses, a different block structure, or an inline comment), PV omits the saved route and continues reconciling other routes. The original Project error remains visible. An exact child hostname can coexist with its parent's one-label wildcard. Proxy Projects follow the same rule.
 
-Generated Gateway and worker files are disposable output. A valid Project's next full application overwrites edits to its generated root and fragments. PV checks the addresses of a saved site group and copies the eligible fragment's body, including any edited document root. Desired fragments always use PV's current bind policy, `fd/4` for Gateway sites and IPv4 loopback for worker sites, including preserved sites and a moving Project's previous sites, before fingerprinting and normal transactional application. Rollback restores the exact previous bytes. Editing generated files is unsupported. Out-of-band config loads and `SIGUSR1` reloads can invalidate the recorded application proof.
+Generated Gateway and worker files are disposable output. A valid Project's next full application overwrites edits to its generated root and fragments. PV checks the addresses of a saved site group and copies the eligible fragment's body, including any edited document root. Desired fragments always use PV's current bind policy, `fd/4`, including preserved sites, before fingerprinting and normal transactional application. Rollback restores the exact previous bytes. Editing generated files is unsupported. Out-of-band config loads and `SIGUSR1` reloads can invalidate the recorded application proof.
 
 When no matching PV-owned process exists, PV validates the candidate with the correct managed binary, promotes the active config, starts the process, and immediately records the promoted fingerprint as desired while marking the runtime replacement-required. The marker means the runtime's config is unproven: it proves neither application nor readiness. After admin readiness through `GET /config/`, PV verifies the existing Gateway or worker readiness check and atomically records the desired fingerprint as applied while clearing the marker. A process replacement is allowed when the process is absent or its recorded runtime identity/spec is obsolete; it is not a reload fallback.
 
@@ -446,7 +446,7 @@ After a successful load on an existing runtime, PV runs the existing runtime rea
 
 When PHP runtime worker config changes, PV uses this admin API contract for the matching worker; it does not fall back to a signal or restart. A worker for a new PHP runtime identity is started as a new process, and an obsolete worker is replaced through normal lifecycle reconciliation.
 
-Reconciliation updates workers, then the Gateway, then removes what the new routes no longer use. A Project that moves to another worker under the same hostname, such as after a PHP version change, keeps its previous sites on its previous worker until the Gateway routes the hostname to the new worker; a second load of the previous worker then removes them. If the new worker fails to start, the Gateway is not changed and the site keeps working on the previous worker. When the previous worker's applied config cannot be verified, nothing is kept there. A renamed Project keeps nothing: its old hostname stops working when the worker reloads, slightly before the Gateway switches, and no site address is ever defined twice.
+Reconciliation updates workers, then the Gateway, then stops workers that no Project uses. A Project that moves to another worker, such as after a PHP version change, stays on its previous worker until the new one is ready and the Gateway routes to it. If the new worker fails to start, the Gateway is not changed and the site keeps working on the previous worker. The old hostname of a renamed or unlinked Project stops working when the Gateway switches.
 
 Project-serving worker logs are captured per PHP runtime identity, with Project hostname included in access logs where feasible. PV v1 does not create per-Project log files. FrankenPHP worker Caddyfile logging directives should be used where practical.
 
@@ -462,7 +462,7 @@ When the root changes, reconciliation replaces the Gateway and uses fresh certif
 
 While a Project is resource-only, PV retains any existing stable Project TLS files but does not refresh them or include the Project in Gateway TLS demand. Re-enabling serving resumes normal TLS reconciliation after hostname and document-root validation succeeds.
 
-The Gateway routes each PHP-served Project's primary hostname and every one-label subdomain of it to that Project. For example, `acme.test` also answers `tenant.acme.test`. PHP workers accept the same Host values after the Gateway proxies them. An exact hostname such as `api.acme.test` wins over the parent's wildcard regardless of generated config order. Proxy Projects receive only their exact primary hostname. Caddy orders exact site blocks before wildcard site blocks, and `*` matches exactly one label.
+The Gateway routes each PHP-served Project's primary hostname and every one-label subdomain of it to that Project. For example, `acme.test` also answers `tenant.acme.test`. PHP workers accept any Host from the Gateway, so the Gateway alone decides which Project answers. An exact hostname such as `api.acme.test` wins over the parent's wildcard regardless of generated config order. Proxy Projects receive only their exact primary hostname. Caddy orders exact site blocks before wildcard site blocks, and `*` matches exactly one label.
 
 A resource-only Project has no Gateway route, so while a sub-Project such as `api.acme.test` is resource-only, the parent's wildcard answers its hostname.
 
@@ -834,7 +834,7 @@ Managed Resource uninstall commands stop the track and delete its installed bina
 
 PV refuses to uninstall a Managed Resource track currently needed by a linked Project unless `--force` is provided. Without it, PV also keeps a PHP track that still serves a Project whose switch to another track failed. Forced uninstall stops the track, marks affected Projects failed or pending, and leaves other Projects working. Projects on that PHP track are then no longer served. Reconciliation preserves explicit removal intent and reports a removed-track error while Project config still demands the track.
 
-`pv uninstall` is safe by default. It stops and unregisters the LaunchAgent, removes `/etc/resolver/test`, removes PV local CA trust, removes PV's Linux port setting, deregisters and removes the root helper, removes the PV-managed `PV ENV` shell profile block when present, stops PV-managed processes, and removes PV app binaries, shims, runtime metadata, sockets, generated configs, and installed Managed Resource binaries. Helper removal cleans the exclusively PV-owned system support directory, including interrupted work files. macOS may request administrator authentication when helper artifacts exist; an installation created with `--no-setup` does not prompt merely to remove an absent helper. Before editing a shell profile during uninstall, PV creates a backup.
+`pv uninstall` is safe by default. It stops and unregisters the LaunchAgent, removes `/etc/resolver/test`, removes PV local CA trust, removes PV's Linux port setting, deregisters and removes the root helper, removes the PV-managed `PV ENV` shell profile block when present, stops PV-managed processes, and removes PV app binaries, shims, runtime metadata, sockets, generated configs, served folder markers, and installed Managed Resource binaries. Helper removal cleans the exclusively PV-owned system support directory, including interrupted work files. macOS may request administrator authentication when helper artifacts exist; an installation created with `--no-setup` does not prompt merely to remove an absent helper. Before editing a shell profile during uninstall, PV creates a backup.
 
 By default, `pv uninstall` preserves logs, `pv.db`, certificates, Composer home/cache, Managed Resource data, credentials and settings, and Project `.env` blocks. After PV is installed again, `pv setup` reinstalls the tracks it had, and they use what was kept. A track the user had uninstalled stays uninstalled. `pv uninstall --prune` removes all PV-owned state under `~/.pv` and PV-owned system integration files/trust. Prune deletes local PV-owned data trees rather than attempting logical cleanup inside Managed Resources first. Shell profile backups created by PV are user safety artifacts and are not removed by `--prune`. `--prune` asks for an interactive confirmation that defaults to No, unless `--force` is also provided.
 
@@ -853,6 +853,7 @@ PV stores machine state and installed assets under `~/.pv`:
   downloads/
   config/
   certificates/
+  served/
   composer/
   resources/
     caddy/
@@ -876,7 +877,7 @@ PV changes the mode of a PV-owned file or directory only when it differs from th
 
 `pv setup` repairs unsafe permissions on PV-owned user-local files automatically and reports what changed.
 
-`resources/` owns PV-managed binaries, versions, and resource-specific runtime/data layout. `bin/`, `run/`, `logs/`, `downloads/`, `config/`, `certificates/`, `composer/`, and `pv.db` are top-level because they belong to PV itself rather than one Managed Resource.
+`resources/` owns PV-managed binaries, versions, and resource-specific runtime/data layout. `bin/`, `run/`, `logs/`, `downloads/`, `config/`, `certificates/`, `served/`, `composer/`, and `pv.db` are top-level because they belong to PV itself rather than one Managed Resource.
 
 Generated config files live under `~/.pv/config/`, with subdirectories for Gateway, resolver, and LaunchAgent config.
 

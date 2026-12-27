@@ -81,6 +81,7 @@ pv_layout! {
         pending_ca_trust => "pending-trust",
         pending_ca_reconciliation => "pending-reconciliation",
     }
+    served => "served" {}
     composer => "composer" {}
     resources => "resources" {}
 }
@@ -187,6 +188,11 @@ impl PvPaths {
         } else {
             "launchd.err.log"
         })
+    }
+
+    /// Marks the folders that the PHP worker on `port` may serve.
+    pub fn worker_served_dir(&self, port: u16) -> Utf8PathBuf {
+        self.served().join(port.to_string())
     }
 
     pub fn worker_config_dir(&self, php_runtime: &str) -> Utf8PathBuf {

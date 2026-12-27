@@ -1297,7 +1297,8 @@ async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
     for (phase, subject, workers, projects) in [
         ("workers", "target_project", Some(0), 0),
         ("gateway", "target_project", None, 1),
-        ("workers", "stale_workers", Some(1), 1),
+        // The retained Project still needs the worker, whose config doesn't change.
+        ("workers", "stale_workers", Some(0), 1),
     ] {
         let event = targeted
             .next()
