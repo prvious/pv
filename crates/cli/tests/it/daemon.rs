@@ -13,7 +13,7 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use cli::Environment;
-use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, block_on, supervisor};
+use daemon::{DAEMON_EXIT_GRACE, MonitorCleanup, ProcessSpec, block_on, supervisor};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
@@ -376,7 +376,13 @@ fn daemon_disable_removes_records_from_an_earlier_boot_and_spares_a_reused_pid()
 
     // Simulate a reboot by releasing the fixture's monitor and restoring its record
     // with an earlier boot ID and a PID that now belongs to another process.
-    block_on(daemon::release_monitor(&paths, subject))?;
+    block_on(async {
+        // The monitor notices the exit a moment after the runtime is gone.
+        while daemon::monitor_state(&paths, subject).await?.cleanup != MonitorCleanup::Complete {
+            clock::poll(Duration::from_millis(10)).await;
+        }
+        daemon::release_monitor(&paths, subject).await
+    })?;
     let reused = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let previous_boot =
         platform::BootSessionId::try_from("00000000-0000-0000-0000-000000000001".to_owned())?;
