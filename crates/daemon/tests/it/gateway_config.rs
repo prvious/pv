@@ -1,3 +1,5 @@
+use std::thread::available_parallelism;
+
 use anyhow::Result;
 use camino::Utf8Path;
 use daemon::DaemonError;
@@ -29,9 +31,12 @@ fn config_renderers_quote_path_tokens_with_spaces() -> Result<()> {
     let paths = PvPaths::for_home("/Users/Alice Smith");
     let gateway = gateway(&paths)?;
     let worker = worker(&paths)?;
-    insta::with_settings!({filters => vec![(r"num_threads \d+", "num_threads <two per core>")]}, {
-        assert_snapshot!(format!("Gateway:\n{gateway}\nWorker:\n{worker}"));
-    });
+    let threads = (available_parallelism()?.get() * 2).min(128);
+    let worker = worker.replace(
+        &format!("num_threads {threads}\n"),
+        "num_threads <two per core>\n",
+    );
+    assert_snapshot!(format!("Gateway:\n{gateway}\nWorker:\n{worker}"));
 
     Ok(())
 }
