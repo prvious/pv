@@ -52,7 +52,22 @@ fn publication_stage_merges_published_records_revocations_and_candidates() -> Re
     write_redis(&request, &["darwin-arm64"], RedisRecord::Published)?;
     revoke_redis(&request, "darwin-arm64")?;
     let candidate = stage_and_read_manifest(&request)?;
-    assert_snapshot!(candidate);
+    let builds = ArtifactManifest::parse_for_channel(&candidate, ReleaseChannel::Beta)?
+        .artifacts()
+        .map(|artifact| {
+            format!(
+                "{} {} {:?}",
+                artifact.artifact_version(),
+                artifact.platform(),
+                artifact.revocation_state()
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_snapshot!(builds.join("\n"), @r#"
+    8.2.1-pv1 darwin-arm64 Revoked { reason: "bad package" }
+    8.2.2-pv1 darwin-amd64 Active
+    8.2.2-pv1 darwin-arm64 Active
+    "#);
 
     Ok(())
 }

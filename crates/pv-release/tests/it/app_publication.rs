@@ -168,12 +168,12 @@ fn stage_app_publication_rejects_record_from_different_source_run() -> Result<()
 fn stage_app_publication_rejects_corrupt_source_files_before_write() -> Result<()> {
     let mut failures = Vec::new();
 
-    for corrupted in [
-        "pv/0.2.0/pv-darwin-amd64",
-        "pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
+    for (corrupted, bytes) in [
+        ("pv/0.2.0/pv-darwin-amd64", "pv amd65"),
+        ("pv/0.2.0/pv-helper-1.0.0-darwin-amd64", "corrupt"),
     ] {
         let fixture = AppPublicationFixture::valid()?;
-        write_file(&fixture.source_binaries.join(corrupted), b"corrupt")?;
+        write_file(&fixture.source_binaries.join(corrupted), bytes)?;
         failures.push((corrupted, fixture.rejection(None)?));
     }
 

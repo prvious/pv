@@ -1,6 +1,6 @@
 ---
 source: crates/pv-release/tests/it/smoke.rs
-expression: "serde_json::to_string_pretty(&run.package())?"
+expression: "serde_json::to_string_pretty(&package)?"
 ---
 {
   "files": [
@@ -25,50 +25,6 @@ expression: "serde_json::to_string_pretty(&run.package())?"
     "postgres-17.12-pv1-darwin-arm64/lib/postgresql/pgxs/src/test/regress/pg_regress",
     "postgres-17.12-pv1-darwin-arm64/lib/postgresql/sslinfo.dylib",
     "postgres-17.12-pv1-darwin-arm64/lib/postgresql/vector.dylib",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/amcheck.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/autoinc.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/bloom.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/btree_gin.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/btree_gist.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/citext.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/cube.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/dblink.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/dict_int.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/dict_xsyn.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/earthdistance.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/file_fdw.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/fuzzystrmatch.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/hstore.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/insert_username.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/intagg.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/intarray.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/isn.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/lo.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/ltree.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/moddatetime.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pageinspect.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_buffercache.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_freespacemap.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_prewarm.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_stat_statements.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_surgery.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_trgm.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_visibility.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pg_walinspect.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pgcrypto.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pgrowlocks.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/pgstattuple.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/plpgsql.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/postgres_fdw.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/refint.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/seg.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/sslinfo.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/tablefunc.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/tcn.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/tsm_system_rows.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/tsm_system_time.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/unaccent.control",
-    "postgres-17.12-pv1-darwin-arm64/share/extension/vector.control",
     "postgres-17.12-pv1-darwin-arm64/share/postgres.bki"
   ],
   "license_files": [

@@ -3,38 +3,16 @@ use crate::manifest_generation::generate_manifest;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 
-const PHP_TRACKS: &[&str] = &[PHP_8_3_RECORD, PHP_8_4_RECORD];
-
 #[test]
 fn manifest_generator_rejects_default_track_metadata_that_does_not_match_the_records() {
     let reject = |records: &[&str], defaults| {
         generate_manifest(tempdir().unwrap().path(), records, "", defaults).unwrap_err()
     };
-    let missing_default = reject(PHP_TRACKS, None);
-    let missing_track = reject(PHP_TRACKS, Some("php = '8.5'\n"));
+    let php_8_3 = PHP_8_4_RECORD
+        .replace("8.4.20", "8.3.31")
+        .replace("8.4", "8.3");
+    let missing_default = reject(&[&php_8_3, PHP_8_4_RECORD], None);
+    let missing_track = reject(&[&php_8_3, PHP_8_4_RECORD], Some("php = '8.5'\n"));
     let missing_resource = reject(&[PHP_8_4_RECORD], Some("mysql = '8.0'\n"));
     assert_debug_snapshot!((missing_default, missing_track, missing_resource));
 }
-
-const PHP_8_3_RECORD: &str = r#"{
-  "resource": "php",
-  "track": "8.3",
-  "upstream_version": "8.3.31",
-  "pv_build_revision": "pv1",
-  "artifact_version": "8.3.31-pv1",
-  "platform": "darwin-arm64",
-  "object_key": "resources/php/8.3/8.3.31-pv1/darwin-arm64/php-8.3.31-pv1-darwin-arm64.tar.gz",
-  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "size": 42,
-  "published_at": "2026-06-07T12:00:00Z",
-  "minimum_pv_version": "0.1.0",
-  "license_files": ["LICENSE"],
-  "notice_files": ["NOTICE"],
-  "provenance": {
-    "source_url": "https://www.php.net/distributions/php-8.3.31.tar.gz",
-    "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "recipe": "release/artifacts/recipes/php/build.sh",
-    "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-    "build_run_id": "local-test"
-  }
-}"#;

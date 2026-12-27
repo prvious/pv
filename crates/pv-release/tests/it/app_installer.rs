@@ -29,13 +29,8 @@ fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> R
         let output = fixture.command.output()?;
         assert_command_success(&output, machine)?;
         fixture.assert_installed(PV_BINARY)?;
-        let checksum_log = fs_err::read_to_string(&fixture.checksum_log)?;
-        let checksum_tools = checksum_log
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .collect::<Vec<_>>();
         summaries.push(format!(
-            "machine={machine} libc={libc}\nchecksum_tools={checksum_tools:?}\nstderr:\n{}\n{}",
+            "machine={machine} libc={libc}\nstderr:\n{}\n{}",
             normalize_output(&String::from_utf8(output.stderr)?, &fixture),
             fixture.command_logs()?
         ));
@@ -215,15 +210,6 @@ fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Re
 #[test]
 fn installer_uses_the_selected_channel_and_leaves_newer_copies_alone() -> Result<()> {
     let mut fixture = InstallerFixture::new()?;
-    let root = fixture.tempdir.path();
-    let mut stable_install = Command::new("/bin/bash");
-    stable_install
-        .arg(root.join("install.sh"))
-        .arg("--yes")
-        .env_clear();
-    for (key, value) in fixture.command.get_envs() {
-        stable_install.env(key, value.unwrap());
-    }
     let installed = fixture
         .command
         .args(["--channel", "beta", "--yes"])
@@ -235,7 +221,7 @@ fn installer_uses_the_selected_channel_and_leaves_newer_copies_alone() -> Result
     );
     let before = fs_err::read_to_string(&fixture.curl_log)?;
     assert!(before.contains("/pv/0.10.0/"));
-    let stable = stable_install.output()?;
+    let stable = fixture.command.args(["--channel", "stable"]).output()?;
     assert!(!stable.status.success());
     assert_snapshot!(String::from_utf8(stable.stderr)?, @"pv installer: PV 0.10.0 is newer than stable (0.9.0). Use pv update --channel stable to switch without downgrading.");
     assert_eq!(fs_err::read_to_string(&fixture.curl_log)?, before);
@@ -386,13 +372,16 @@ impl InstallerFixture {
         assert!(!bin.join("pv").is_symlink() && !bin.join("pv").exists());
     }
 
+    /// The downloaded URLs, the checksum tool of each, and the setup call if there was one.
     fn command_logs(&self) -> Result<String> {
-        Ok(format!(
-            "curl:\n{}\n\nchecksum:\n{}\n\npv:\n{}",
-            normalize_log_file(&self.curl_log, self)?,
-            normalize_log_file(&self.checksum_log, self)?,
-            normalize_log_file(&self.pv_log, self)?
-        ))
+        let mut logs = String::new();
+        for path in [&self.curl_log, &self.checksum_log, &self.pv_log] {
+            if path.exists() {
+                logs += &fs_err::read_to_string(path)?;
+            }
+        }
+        let lines = logs.lines().filter(|line| !line.starts_with("output="));
+        Ok(lines.collect::<Vec<_>>().join("\n"))
     }
 }
 
@@ -536,44 +525,14 @@ else
 fi
 sha=${sha%% *}
 printf '%s  %s\n' "$sha" "$target"
-printf 'tool=%s target=%s sha=%s\n' "${0##*/}" "$target" "$sha" >>"$PV_TEST_CHECKSUM_LOG"
+printf 'tool=%s\n' "${0##*/}" >>"$PV_TEST_CHECKSUM_LOG"
 "#;
-
-fn normalize_log_file(path: &Utf8Path, fixture: &InstallerFixture) -> Result<String> {
-    if !path.exists() {
-        return Ok("<missing>".to_string());
-    }
-
-    let log = fs_err::read_to_string(path)?;
-    Ok(log
-        .lines()
-        .map(|line| normalize_log_line(line, fixture))
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
 
 fn normalize_output(output: &str, fixture: &InstallerFixture) -> String {
     output
         .replace(&sha256(PV_BINARY.as_bytes()), "<arm64-sha256>")
-        .replace(&sha256(AMD64_BINARY.as_bytes()), "<amd64-sha256>")
         .replace(&sha256(HELPER_BINARY.as_bytes()), "<helper-sha256>")
         .replace(fixture.tempdir.path().as_str(), "<tmp>")
-}
-
-fn normalize_log_line(line: &str, fixture: &InstallerFixture) -> String {
-    let line = normalize_output(line, fixture);
-    if line.starts_with("output=") {
-        return "output=<download>".to_string();
-    }
-
-    if line.starts_with("tool=")
-        && line.contains(" target=")
-        && let Some((_, sha)) = line.rsplit_once(" sha=")
-    {
-        return format!("tool=<checksum-tool> target=<download> sha={sha}");
-    }
-
-    line
 }
 
 fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {

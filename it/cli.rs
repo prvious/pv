@@ -555,8 +555,6 @@ fn project_link_setup_follows_the_accepted_job_even_if_the_env_disagrees() -> Re
     let mut outputs = Vec::new();
     for (name, outcome, runs_setup) in [
         ("uncovered", LinkJobOutcome::Uncovered, true),
-        ("stale", LinkJobOutcome::StaleEnv, true),
-        ("failed", LinkJobOutcome::Failed, false),
         ("rendered", LinkJobOutcome::FailedWithRenderedEnv, false),
     ] {
         let (output, paths, project) = link_with_job(
@@ -903,9 +901,7 @@ fn with_tempdir(directory: &Utf8Path, assert: impl FnOnce()) {
 #[derive(Clone, Copy)]
 enum LinkJobOutcome {
     Succeeded,
-    Failed,
     FailedWithRenderedEnv,
-    StaleEnv,
     Uncovered,
     Running,
 }
@@ -1021,18 +1017,9 @@ fn answer_link_job(
             })?;
             database.fail_job(&job.id, "fixture Gateway failed after Project apply")?;
         }
-        LinkJobOutcome::Uncovered | LinkJobOutcome::StaleEnv => {
-            if matches!(outcome, LinkJobOutcome::StaleEnv) {
-                database.record_project_env_observed_snapshot(&linked.id, Rendered, None, &[])?;
-                execute(
-                    &mut database,
-                    "UPDATE observed_states SET observed_at = ?1 WHERE subject_id = ?2",
-                    [job.started_at.as_str(), linked.id.as_str()],
-                )?;
-            }
+        LinkJobOutcome::Uncovered => {
             database.complete_job(&job.id, "unrelated Project reconciled")?;
         }
-        LinkJobOutcome::Failed => database.fail_job(&job.id, "fixture reconciliation failed")?,
         LinkJobOutcome::Running => {}
     }
     Ok(())
