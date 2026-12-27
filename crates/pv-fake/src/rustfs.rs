@@ -2,28 +2,22 @@
 //! request's SigV4 signature checked by `s3s` against the keys PV passes in the environment.
 //! Behavior follows recordings of RustFS 1.0.0-beta.7.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use s3s::auth::SimpleAuth;
-use s3s::crypto::{Checksum, Md5};
 use s3s::dto::{
     CreateBucketInput, CreateBucketOutput, DeleteBucketInput, DeleteBucketOutput,
-    DeleteObjectInput, DeleteObjectOutput, DeleteObjectsInput, DeleteObjectsOutput, DeletedObject,
-    ETag, GetObjectInput, GetObjectOutput, HeadBucketInput, HeadBucketOutput, HeadObjectInput,
-    HeadObjectOutput, ListObjectsV2Input, ListObjectsV2Output, Object as ListedObject,
-    PutObjectInput, PutObjectOutput, StreamingBlob,
+    DeleteObjectsInput, DeleteObjectsOutput, HeadBucketInput, HeadBucketOutput, ListObjectsV2Input,
+    ListObjectsV2Output, Object, PutObjectInput, PutObjectOutput,
 };
 use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, S3, S3Request, S3Response, S3Result, s3_error};
@@ -126,36 +120,18 @@ async fn serve(listener: TcpListener, service: S3Service, health: bool) {
     }
 }
 
-/// Buckets and their objects.
+/// Buckets and the keys of their objects. PV and its tests never read an object back.
 // ponytail: objects live in memory, so they don't survive a restart as RustFS's do. PV creates
 // and probes every allocation's bucket on each reconcile, so nothing it does depends on that.
 #[derive(Default)]
 struct Store {
-    buckets: Mutex<BTreeMap<String, BTreeMap<String, Object>>>,
+    buckets: Mutex<BTreeMap<String, BTreeSet<String>>>,
     reject_first_create: AtomicBool,
 }
 
-#[derive(Clone)]
-struct Object {
-    body: Bytes,
-    e_tag: ETag,
-    last_modified: SystemTime,
-}
-
 impl Store {
-    fn buckets(&self) -> MutexGuard<'_, BTreeMap<String, BTreeMap<String, Object>>> {
+    fn buckets(&self) -> MutexGuard<'_, BTreeMap<String, BTreeSet<String>>> {
         self.buckets.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn object(&self, bucket: &str, key: &str) -> S3Result<Object> {
-        let buckets = self.buckets();
-        let Some(objects) = buckets.get(bucket) else {
-            return Err(s3_error!(NoSuchBucket));
-        };
-        objects
-            .get(key)
-            .cloned()
-            .ok_or_else(|| s3_error!(NoSuchKey))
     }
 }
 
@@ -207,90 +183,41 @@ impl S3 for Store {
         let PutObjectInput {
             bucket, key, body, ..
         } = request.input;
-        let mut body = Body::from(body.unwrap_or_else(|| StreamingBlob::from(Bytes::new())));
-        let body = body
-            .store_all_limited(MAX_OBJECT_SIZE)
-            .await
-            .map_err(|_error| s3_error!(EntityTooLarge))?;
-        let object = Object {
-            e_tag: e_tag(&body),
-            body,
-            last_modified: SystemTime::now(),
-        };
-        let e_tag = object.e_tag.clone();
+        // Reading the body makes `s3s` check it against the signed hash.
+        if let Some(body) = body {
+            Body::from(body)
+                .store_all_limited(MAX_OBJECT_SIZE)
+                .await
+                .map_err(|_error| s3_error!(EntityTooLarge))?;
+        }
         let mut buckets = self.buckets();
-        let Some(objects) = buckets.get_mut(&bucket) else {
+        let Some(keys) = buckets.get_mut(&bucket) else {
             return Err(s3_error!(NoSuchBucket));
         };
-        objects.insert(key, object);
+        keys.insert(key);
 
-        Ok(S3Response::new(PutObjectOutput {
-            e_tag: Some(e_tag),
-            ..PutObjectOutput::default()
-        }))
+        Ok(S3Response::new(PutObjectOutput::default()))
     }
 
-    async fn head_object(
-        &self,
-        request: S3Request<HeadObjectInput>,
-    ) -> S3Result<S3Response<HeadObjectOutput>> {
-        let object = self.object(&request.input.bucket, &request.input.key)?;
-
-        Ok(S3Response::new(HeadObjectOutput {
-            content_length: Some(content_length(&object.body)?),
-            e_tag: Some(object.e_tag),
-            last_modified: Some(object.last_modified.into()),
-            ..HeadObjectOutput::default()
-        }))
-    }
-
-    async fn get_object(
-        &self,
-        request: S3Request<GetObjectInput>,
-    ) -> S3Result<S3Response<GetObjectOutput>> {
-        let object = self.object(&request.input.bucket, &request.input.key)?;
-
-        Ok(S3Response::new(GetObjectOutput {
-            content_length: Some(content_length(&object.body)?),
-            e_tag: Some(object.e_tag),
-            last_modified: Some(object.last_modified.into()),
-            body: Some(StreamingBlob::from(object.body)),
-            ..GetObjectOutput::default()
-        }))
-    }
-
-    /// The first `max-keys` objects, 1,000 by default as in S3.
-    // ponytail: no continuation tokens, because PV deletes each page before listing again.
+    /// Every key in one page.
+    // ponytail: no 1,000-key pages, because no test stores more than a few objects.
     async fn list_objects_v2(
         &self,
         request: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
         let buckets = self.buckets();
-        let Some(objects) = buckets.get(&request.input.bucket) else {
+        let Some(keys) = buckets.get(&request.input.bucket) else {
             return Err(s3_error!(NoSuchBucket));
         };
-        let max_keys = request.input.max_keys.unwrap_or(1000);
-        let contents = objects
+        let contents = keys
             .iter()
-            .take(usize::try_from(max_keys).unwrap_or(0))
-            .map(|(key, object)| {
-                Ok(ListedObject {
-                    key: Some(key.clone()),
-                    e_tag: Some(object.e_tag.clone()),
-                    last_modified: Some(object.last_modified.into()),
-                    size: Some(content_length(&object.body)?),
-                    ..ListedObject::default()
-                })
+            .map(|key| Object {
+                key: Some(key.clone()),
+                ..Object::default()
             })
-            .collect::<S3Result<Vec<_>>>()?;
+            .collect();
 
         Ok(S3Response::new(ListObjectsV2Output {
-            name: Some(request.input.bucket),
-            key_count: Some(
-                i32::try_from(contents.len()).map_err(|_error| s3_error!(InternalError))?,
-            ),
-            is_truncated: Some(contents.len() < objects.len()),
-            max_keys: Some(max_keys),
             contents: Some(contents),
             ..ListObjectsV2Output::default()
         }))
@@ -303,50 +230,13 @@ impl S3 for Store {
     ) -> S3Result<S3Response<DeleteObjectsOutput>> {
         let DeleteObjectsInput { bucket, delete, .. } = request.input;
         let mut buckets = self.buckets();
-        let Some(objects) = buckets.get_mut(&bucket) else {
+        let Some(keys) = buckets.get_mut(&bucket) else {
             return Err(s3_error!(NoSuchBucket));
         };
-        let deleted = delete
-            .objects
-            .into_iter()
-            .map(|identifier| {
-                objects.remove(&identifier.key);
-                DeletedObject {
-                    key: Some(identifier.key),
-                    ..DeletedObject::default()
-                }
-            })
-            .collect();
-
-        Ok(S3Response::new(DeleteObjectsOutput {
-            deleted: Some(deleted),
-            ..DeleteObjectsOutput::default()
-        }))
-    }
-
-    /// Deleting a missing object succeeds, as in S3.
-    async fn delete_object(
-        &self,
-        request: S3Request<DeleteObjectInput>,
-    ) -> S3Result<S3Response<DeleteObjectOutput>> {
-        if let Some(objects) = self.buckets().get_mut(&request.input.bucket) {
-            objects.remove(&request.input.key);
+        for identifier in delete.objects {
+            keys.remove(&identifier.key);
         }
 
-        Ok(S3Response::new(DeleteObjectOutput::default()))
+        Ok(S3Response::new(DeleteObjectsOutput::default()))
     }
-}
-
-/// S3's `ETag` for a single-part upload: the hex MD5 of the body.
-fn e_tag(body: &[u8]) -> ETag {
-    let mut hex = String::with_capacity(32);
-    for byte in Md5::checksum(body) {
-        let _write_result = write!(hex, "{byte:02x}");
-    }
-
-    ETag::Strong(hex)
-}
-
-fn content_length(body: &Bytes) -> S3Result<i64> {
-    i64::try_from(body.len()).map_err(|_error| s3_error!(InternalError))
 }

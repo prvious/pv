@@ -1,7 +1,7 @@
 //! Mailpit's real command line and recordings of Mailpit 1.30.1 started by PV.
 
 use std::convert::Infallible;
-use std::io::{self, ErrorKind, Write};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -43,14 +43,10 @@ pub(crate) async fn start(
             "--smtp" => &mut smtp,
             "--listen" => &mut listen,
             "--database" => &mut database,
-            _ => {
-                print_error(&format!("Error: unknown flag: {flag}"));
-                return Ok(Started::Exited(1));
-            }
+            _ => bail!("unexpected mailpit argument {flag}"),
         };
         let Some(value) = arguments.next() else {
-            print_error(&format!("Error: flag needs an argument: {flag}"));
-            return Ok(Started::Exited(1));
+            bail!("mailpit {flag} needs a value");
         };
         *slot = Some(value.as_str());
     }
@@ -60,15 +56,10 @@ pub(crate) async fn start(
     if let Some(parent) = Utf8Path::new(database).parent()
         && !state::fs::path_is_directory(parent)?
     {
-        log_error(&format!("[db] open {database}: no such file or directory"));
-        return Ok(Started::Exited(1));
+        bail!("the directory of Mailpit's database {database} doesn't exist");
     }
-    let Some(smtp) = bind(smtp).await? else {
-        return Ok(Started::Exited(1));
-    };
-    let Some(dashboard) = bind(listen).await? else {
-        return Ok(Started::Exited(1));
-    };
+    let smtp = bind(smtp).await?;
+    let dashboard = bind(listen).await?;
     tokio::spawn(greet(smtp));
     tokio::spawn(serve_http(dashboard, after_response));
     Ok(Started::Serving)
@@ -81,7 +72,6 @@ fn mailpit_route(path: &str) -> Response<Full<Bytes>> {
             Some("text/html; charset=utf-8"),
             DASHBOARD_PAGE,
         ),
-        "/readyz" | "/livez" => response(StatusCode::OK, None, ""),
         // Go's default not-found reply.
         _ => response(
             StatusCode::NOT_FOUND,
@@ -91,18 +81,10 @@ fn mailpit_route(path: &str) -> Response<Full<Bytes>> {
     }
 }
 
-/// Binds `address`, or logs Mailpit's error and returns `None` if it's busy.
-async fn bind(address: &str) -> Result<Option<TcpListener>> {
-    match TcpListener::bind(address).await {
-        Ok(listener) => Ok(Some(listener)),
-        Err(error) if error.kind() == ErrorKind::AddrInUse => {
-            log_error(&format!(
-                "listen tcp {address}: bind: address already in use"
-            ));
-            Ok(None)
-        }
-        Err(error) => Err(error).with_context(|| format!("binding {address}")),
-    }
+async fn bind(address: &str) -> Result<TcpListener> {
+    TcpListener::bind(address)
+        .await
+        .with_context(|| format!("binding {address}"))
 }
 
 /// Sends the SMTP greeting, then holds each connection until the client closes it, as Mailpit
@@ -155,13 +137,4 @@ async fn answer_and_die(mut stream: TcpStream) -> io::Result<()> {
     }
 
     Ok(())
-}
-
-fn print_error(line: &str) {
-    let _write_result = writeln!(io::stderr(), "{line}");
-}
-
-/// Prints `message` as Mailpit logs errors, without the timestamp.
-fn log_error(message: &str) {
-    print_error(&format!("level=error msg=\"{message}\""));
 }

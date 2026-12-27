@@ -227,7 +227,7 @@ async fn serve(
     let source = state::fs::read_to_string(config_path)?;
     let config = GatewayConfig::parse(&source)?;
     let plan = config.listener_plan()?;
-    let admin = config
+    let admin_socket = config
         .admin
         .ok_or_else(|| anyhow!("{config_path} has no `admin \"unix/<path>|0600\"` setting"))?;
     let runtime = Arc::new(Runtime {
@@ -244,31 +244,22 @@ async fn serve(
     });
 
     runtime
-        .apply(plan, config.health_body, &source)
+        .apply(plan, config.health_body)
         .await
         .map_err(|error| anyhow!("loading initial config: {error}"))?;
-    // As with Caddy, `admin off` runs without an admin endpoint.
-    if let Admin::Socket(admin_socket) = admin {
-        let admin = UnixListener::bind(admin_socket.as_std_path())
-            .with_context(|| format!("binding admin socket {admin_socket}"))?;
-        state::fs::secure_sensitive_file(&admin_socket)?;
-        tokio::spawn(runtime.clone().accept_admin(admin));
-    }
+    let admin = UnixListener::bind(admin_socket.as_std_path())
+        .with_context(|| format!("binding admin socket {admin_socket}"))?;
+    state::fs::secure_sensitive_file(&admin_socket)?;
+    tokio::spawn(runtime.clone().accept_admin(admin));
 
     runtime.stop.notified().await;
     Ok(Started::Exited(0))
 }
 
-#[derive(Debug)]
-enum Admin {
-    Socket(Utf8PathBuf),
-    Off,
-}
-
 /// The Caddyfile settings PV renders, read line by line.
 #[derive(Debug, Default)]
 struct GatewayConfig {
-    admin: Option<Admin>,
+    admin: Option<Utf8PathBuf>,
     http_port: Option<u16>,
     https_port: Option<u16>,
     /// The descriptors in `bind fd/N` lines of the `http://` and `https://` sites.
@@ -307,9 +298,7 @@ impl GatewayConfig {
             } else if let Some(path) =
                 quoted_after(line, "admin \"unix/").and_then(|value| value.strip_suffix("|0600"))
             {
-                config.admin = Some(Admin::Socket(Utf8PathBuf::from(path)));
-            } else if line == "admin off" {
-                config.admin = Some(Admin::Off);
+                config.admin = Some(Utf8PathBuf::from(path));
             } else if let Some(port) = line.strip_prefix("http_port ") {
                 config.http_port = Some(port.parse().with_context(|| format!("http_port {port}"))?);
             } else if let Some(port) = line.strip_prefix("https_port ") {
@@ -495,7 +484,6 @@ impl Runtime {
         self: &Arc<Self>,
         plan: ListenerPlan,
         health_body: Option<String>,
-        source: &str,
     ) -> Result<(), String> {
         let mut listeners = self.listeners.lock().await;
         let mut changes = Vec::new();
@@ -539,9 +527,7 @@ impl Runtime {
                 task: tokio::spawn(self.clone().accept_site(listener, tls)),
             });
         }
-        self.records
-            .current(source)
-            .map_err(|error| format!("pv-fake: recording the applied config: {error:#}"))
+        Ok(())
     }
 
     fn listen(&self, address: Address) -> Result<TcpListener, String> {
@@ -711,7 +697,7 @@ impl Runtime {
             Ok((config, plan)) => {
                 let mut body = UNFORMATTED_WARNING.to_owned();
                 // Caddy has already sent its adapter warnings with a 200 when applying fails.
-                let load = async move { self.apply(plan, config.health_body, &source).await };
+                let load = async move { self.apply(plan, config.health_body).await };
                 if apply && let Err(error) = tokio::spawn(load).await? {
                     body.push_str(&error_body(&error));
                 }

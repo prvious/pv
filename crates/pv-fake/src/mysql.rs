@@ -6,8 +6,6 @@
 //! `mysql_common` dependency switches `flate2` to the C zlib backend for every crate in a
 //! workspace test build, which changes other crates' archive bytes.
 
-use std::io::{self, Write};
-
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
 use tokio::net::TcpListener;
@@ -93,15 +91,7 @@ pub(crate) async fn start(argv: &[String]) -> Result<Started> {
 
 fn initialize(data_dir: &Utf8Path) -> Result<u8> {
     if state::fs::path_is_directory(data_dir)? && !state::fs::read_dir_paths(data_dir)?.is_empty() {
-        // mysqld's errors for a data directory that isn't empty, without the timestamp and thread.
-        let _write_result = write!(
-            io::stderr(),
-            "[ERROR] [MY-010457] [Server] --initialize specified but the data directory has files \
-             in it. Aborting.\n[ERROR] [MY-013236] [Server] The designated data directory \
-             {data_dir}/ is unusable. You can remove all files that the server added to \
-             it.\n[ERROR] [MY-010119] [Server] Aborting\n"
-        );
-        return Ok(1);
+        bail!("mysqld can't initialize {data_dir}, because it isn't empty");
     }
     for database in SYSTEM_DATABASES {
         state::fs::ensure_user_dir(&data_dir.join(database))?;
