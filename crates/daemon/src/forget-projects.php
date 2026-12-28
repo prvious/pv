@@ -4,9 +4,9 @@
 // once enough of it is outdated, and it never notices that a Project is gone. This marks each departed
 // Project's cached files as outdated. "keep" lists the folders inside it that the worker still serves.
 
-// PHP 8.3 can crash while it empties a full OPcache, and never got the fix (php-src GH-8739). There, a full
-// cache that leaves new Projects uncached is the smaller problem.
-if (PHP_VERSION_ID < 80400) {
+// PHP can crash while it empties a full OPcache (php-src GH-8739). 8.4.29 and 8.5.14 fixed that, and 8.3 never
+// got the fix. Without it, a full cache that leaves new Projects uncached is the smaller problem.
+if (PHP_VERSION_ID < 80429 || (PHP_VERSION_ID >= 80500 && PHP_VERSION_ID < 80514)) {
     return;
 }
 
