@@ -719,7 +719,11 @@ pub(crate) fn cleanups_to_request(database: &Database) -> Result<Vec<PendingClea
     let now = clock::system_time().into();
     let mut cleanups = database.pending_cleanups()?;
     cleanups.retain(|cleanup| cleanup.is_due(delay, now));
-    if cleanups.iter().any(|cleanup| cleanup.worktree.is_some()) {
+    // This reads every linked repository, so only do it for a cleanup PV may still try.
+    if cleanups
+        .iter()
+        .any(|cleanup| cleanup.last_error.is_none() && cleanup.worktree.is_some())
+    {
         let returning = returning_worktrees(database)?;
         cleanups.retain(|cleanup| !worktree_may_return(cleanup, &returning));
     }
