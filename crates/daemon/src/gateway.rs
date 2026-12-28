@@ -1658,7 +1658,10 @@ fn persisted_project_runtime(project: &ProjectRecord) -> Result<Option<(String, 
     Ok(Some((track.clone(), runtime_key)))
 }
 
-fn resolve_project_root(project_root: &Utf8Path, config: &ProjectConfig) -> Result<Utf8PathBuf> {
+pub(crate) fn resolve_project_root(
+    project_root: &Utf8Path,
+    config: &ProjectConfig,
+) -> Result<Utf8PathBuf> {
     if let Some(root) = &config.root {
         let root = project_root.join(root);
         // Caddy removes a `..` by name. After a link, that is not the folder PV checked.

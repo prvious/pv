@@ -2361,6 +2361,21 @@ async fn served_folder_markers_follow_the_gateway_routes() -> Result<()> {
     write_fixture(&acme.config_path, "php: [\n")?;
     fs::delete_dir_all(&paths.served())?;
     gateway.reconcile().await?;
+    assert_eq!(markers()?, BTreeSet::from([web.clone(), peer.clone()]));
+
+    // So does one whose new document root is too long for a marker. No other Project notices.
+    let mut long = Utf8PathBuf::new();
+    let too_long = loop {
+        long.push("d".repeat(50));
+        fs::ensure_user_dir(&acme.path.join(&long))?;
+        let marker = marker(*RUNTIME_PORTS.end(), &acme, long.as_str())?;
+        if let Err(error) = fs::path_entry_exists(&marker) {
+            break format!("state error: {error}");
+        }
+    };
+    write_fixture(&acme.config_path, &format!("php: '8.4'\nroot: {long}\n"))?;
+    gateway.reconcile().await?;
+    projects.assert_error(&acme.id, &too_long)?;
     assert_eq!(markers()?, BTreeSet::from([web, peer]));
 
     // Without its marker a Project can't be served, so PV doesn't route to it.

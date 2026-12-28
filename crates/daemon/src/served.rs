@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
-use state::{PvPaths, fs};
+use state::{PvPaths, RUNTIME_PORTS, fs};
 
 use crate::Result;
 
@@ -25,17 +25,24 @@ pub(crate) struct ServedFolder {
     pub(crate) project: Utf8PathBuf,
 }
 
-impl ServedFolder {
-    fn marker(&self, paths: &PvPaths) -> Utf8PathBuf {
-        let mut marker = paths.worker_served_dir(self.port);
-        marker.extend(
-            self.root
-                .components()
-                .filter(|part| matches!(part, Utf8Component::Normal(_))),
-        );
-        marker.join(MARKER)
-    }
+fn marker(paths: &PvPaths, port: u16, root: &Utf8Path) -> Utf8PathBuf {
+    let mut marker = paths.worker_served_dir(port);
+    marker.extend(
+        root.components()
+            .filter(|part| matches!(part, Utf8Component::Normal(_))),
+    );
+    marker.join(MARKER)
+}
 
+/// A marker's path holds the whole document root, so it can be longer than the system allows. Looking for
+/// it before a pass uses the folder leaves that Project out, instead of failing the pass for all of them.
+pub(crate) fn validate_document_root(paths: &PvPaths, root: &Utf8Path) -> Result<()> {
+    // Every worker port has five digits.
+    fs::path_entry_exists(&marker(paths, *RUNTIME_PORTS.end(), root))?;
+    Ok(())
+}
+
+impl ServedFolder {
     fn read(marker: &Utf8Path) -> Option<Self> {
         serde_json::from_str(&fs::read_to_string(marker).ok()?).ok()
     }
@@ -43,7 +50,7 @@ impl ServedFolder {
     /// Runs before the Gateway names this folder. Every reconciliation writes a missing marker again, so
     /// one lost in a crash needs no sync to disk.
     pub(crate) fn approve(&self, paths: &PvPaths) -> Result<()> {
-        let marker = self.marker(paths);
+        let marker = marker(paths, self.port, &self.root);
         if Self::read(&marker).as_ref() != Some(self) {
             pv_fs::write_creating_parents(&marker, &serde_json::to_string(self)?)?;
         }
@@ -51,7 +58,7 @@ impl ServedFolder {
     }
 
     pub(crate) fn withdraw(&self, paths: &PvPaths) -> Result<()> {
-        Ok(fs::remove_file(&self.marker(paths))?)
+        Ok(fs::remove_file(&marker(paths, self.port, &self.root))?)
     }
 }
 
