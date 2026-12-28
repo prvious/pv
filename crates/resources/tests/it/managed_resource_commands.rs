@@ -379,16 +379,28 @@ fn direct_changes_leave_the_jobs_lock_free_until_their_downloads_are_done() -> R
 }
 
 #[test]
-fn redis_update_keeps_a_track_uninstalled_during_its_download() -> Result<()> {
+fn redis_update_leaves_tracks_alone_that_change_during_its_download() -> Result<()> {
     let (_tempdir, paths, commands) = test_commands()?;
     let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let old = fixture_artifact("7.2.5-pv1", "old")?;
     let new = fixture_artifact("7.2.6-pv1", "new")?;
     let installed = commands.install(&adapter, TrackSelector::Latest, &redis_client(&old))?;
+    // The update's manifest doesn't have this track.
+    let other = fixture_artifact("7.4.1-pv1", "other")?;
+    let other_client = ScriptedClient::default()
+        .with_text(&manifest_with_tracks(&[
+            ("7.2", &[&new]),
+            ("7.4", &[&other]),
+        ]))
+        .with_bytes(&other.bytes);
     let client = ObservedClient {
         client: redis_client(&new),
         before: |request: Request<'_>| {
             if let Request::Download(_) = request {
+                let other_track = TrackSelector::parse("7.4").unwrap();
+                commands
+                    .install(&adapter, other_track, &other_client)
+                    .unwrap();
                 commands
                     .uninstall(
                         adapter.resource_name(),
@@ -412,22 +424,39 @@ fn redis_update_keeps_a_track_uninstalled_during_its_download() -> Result<()> {
 
 #[test]
 fn failed_redis_download_leaves_the_install_for_reconciliation() -> Result<()> {
-    let (_tempdir, paths, commands) = test_commands()?;
-    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
-    let artifact = fixture_artifact("7.2.5-pv1", "first")?;
-    let client = ScriptedClient::default()
-        .with_text(&manifest_with_artifacts(&[&artifact]))
-        .with_bytes(b"corrupt");
+    for pv_updates in [false, true] {
+        let (_tempdir, paths, commands) = test_commands()?;
+        let adapter = ResourceAdapter::for_target("redis", TARGET)?;
+        let artifact = fixture_artifact("7.2.5-pv1", "first")?;
+        let update = RefCell::new(None);
+        let client = ObservedClient {
+            client: ScriptedClient::default()
+                .with_text(&manifest_with_artifacts(&[&artifact]))
+                .with_bytes(b"corrupt"),
+            before: |request: Request<'_>| {
+                if pv_updates && let Request::Download(_) = request {
+                    update.replace(Some(UpdateLock::acquire(&paths).unwrap()));
+                }
+            },
+        };
 
-    assert_matches!(
-        commands.install(&adapter, TrackSelector::Latest, &client),
-        Err(ManagedResourceCommandError::Resources(
-            ResourcesError::ArtifactChecksumMismatch { .. }
-        ))
-    );
-    let record = Database::open(&paths)?.managed_resource_track("redis", "7.2")?;
-    assert_eq!(record.desired_state, ManagedResourceDesiredState::Installed);
-    assert_eq!(record.installed_version, None);
+        assert_matches!(
+            commands.install(&adapter, TrackSelector::Latest, &client),
+            Err(ManagedResourceCommandError::Resources(
+                ResourcesError::ArtifactChecksumMismatch { .. }
+            ))
+        );
+        let tracks = Database::open(&paths)?.managed_resource_tracks()?;
+        if pv_updates {
+            assert!(tracks.is_empty());
+            continue;
+        }
+        assert_matches!(
+            tracks.as_slice(),
+            [record] if record.desired_state == ManagedResourceDesiredState::Installed
+                && record.installed_version.is_none()
+        );
+    }
 
     Ok(())
 }

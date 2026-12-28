@@ -404,11 +404,14 @@ impl ManagedResourceCommands {
             Ok(downloads) => downloads,
             Err(error) => {
                 // Reconciliation can still retry. Recorded any earlier, a daemon job would start
-                // the same download and keep the jobs lock until it is done.
-                Database::open(&self.paths)?.request_managed_resource_install(
-                    adapter.resource_name().as_str(),
-                    selection.artifact.track().as_str(),
-                )?;
+                // the same download and keep the jobs lock until it is done. A PV update that
+                // started meanwhile allows no changes.
+                if UpdateLock::require_no_update_in_progress(&self.paths).is_ok() {
+                    Database::open(&self.paths)?.request_managed_resource_install(
+                        adapter.resource_name().as_str(),
+                        selection.artifact.track().as_str(),
+                    )?;
+                }
                 return Err(error);
             }
         };
@@ -739,9 +742,16 @@ impl ManagedResourceCommands {
             .collect();
         let downloads = self.download(&plan, client, progress)?;
         let _lock = self.lock_jobs(progress)?;
-        // Read again, so a track that was uninstalled during the download stays uninstalled.
-        installed_tracks = self.list(Some(adapter.resource_name()))?;
-        installed_tracks.retain(ManagedResourceTrack::supports_update);
+        // Read again, so a track that was uninstalled during the download stays uninstalled. One that
+        // was installed meanwhile is new, and this manifest may not have it.
+        let before_download = installed_tracks;
+        let mut installed_tracks = self.list(Some(adapter.resource_name()))?;
+        installed_tracks.retain(|record| {
+            record.supports_update()
+                && before_download
+                    .iter()
+                    .any(|before| before.track == record.track)
+        });
 
         let mut installs = Vec::new();
         for record in installed_tracks {
