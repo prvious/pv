@@ -39,9 +39,10 @@ struct WatchState {
 
 struct WatchedProject {
     path: Utf8PathBuf,
-    /// The canonical paths whose events change the config: `pv.yml` and `pv.yaml` in the Project
-    /// directory, and the files they link to. Events name canonical paths.
-    config_paths: BTreeSet<Utf8PathBuf>,
+    /// The canonical paths whose events request the Project's job: `pv.yml` and `pv.yaml` in the
+    /// Project directory, the files they link to, and on Linux the repository's `.git`. Events
+    /// name canonical paths.
+    direct_paths: BTreeSet<Utf8PathBuf>,
     config: ConfigModifiedTimes,
     /// For a discovery source, its repository's `.git/worktrees` directory and the entries last
     /// read there.
@@ -142,7 +143,7 @@ impl ProjectConfigWatcher {
                 Some(watched) => (watched.config, watched.worktrees),
                 None => (config_modified_times(&project.project_path), None),
             };
-            let mut config_paths = BTreeSet::new();
+            let mut direct_paths = BTreeSet::new();
             let mut worktrees = None;
             if let Some(directory) = existing_directory(&self.paths, &project.project_path) {
                 watched.insert(directory.clone(), RecursiveMode::NonRecursive);
@@ -153,13 +154,21 @@ impl ProjectConfigWatcher {
                         && let Some(target_directory) = target.parent()
                     {
                         watched.insert(target_directory.to_path_buf(), RecursiveMode::NonRecursive);
-                        config_paths.insert(target);
+                        direct_paths.insert(target);
                     }
-                    config_paths.insert(config_path);
+                    direct_paths.insert(config_path);
                 }
-                if !project.discovered
-                    && let Some(git) = repository_git_dir(&self.paths, &directory)
-                {
+                let git = if project.discovered {
+                    None
+                } else {
+                    repository_git_dir(&self.paths, &directory)
+                };
+                // inotify loses a `.git` that is moved, even away and straight back. The Project
+                // directory shows one that comes back later.
+                if cfg!(target_os = "linux") && !project.discovered {
+                    direct_paths.insert(git.clone().unwrap_or_else(|| directory.join(".git")));
+                }
+                if let Some(git) = git {
                     // `.git` shows `worktrees/` appearing with the first worktree.
                     let worktrees_directory = git.join("worktrees");
                     watched.insert(git, RecursiveMode::NonRecursive);
@@ -178,7 +187,7 @@ impl ProjectConfigWatcher {
                 project.project_id,
                 WatchedProject {
                     path: project.project_path,
-                    config_paths,
+                    direct_paths,
                     config,
                     worktrees,
                 },
@@ -302,13 +311,13 @@ impl ProjectConfigWatcher {
             // directory event can mean a move to the Trash or just a change to the directory's
             // metadata.
             let direct = project
-                .config_paths
+                .direct_paths
                 .iter()
                 .any(|path| paths.contains(path) || is_gone(path));
             if rescan
                 || direct
                 || project
-                    .config_paths
+                    .direct_paths
                     .iter()
                     .filter_map(|file| file.parent())
                     .any(|parent| paths.contains(parent))
@@ -548,6 +557,13 @@ mod tests {
             }
 
             scopes
+        }
+
+        /// Reloads for the jobs requested, as the job queue does, until none is.
+        async fn run_jobs(&mut self) {
+            while !self.settle().await.is_empty() {
+                self.watcher.reload();
+            }
         }
     }
 
@@ -885,23 +901,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reload_follows_a_worktrees_directory_that_was_recreated() -> Result<()> {
-        let fixture = Fixture::new()?;
-        let (main_checkout, _scope) = fixture.link("repo")?;
-        let worktrees = main_checkout.join(".git/worktrees");
-        write(&worktrees.join("first/gitdir"), "/elsewhere/a/.git\n")?;
-        let mut watcher = fixture.run().await?;
-        let system = vec!["system".to_string()];
+    async fn reload_follows_git_directories_that_were_moved_or_recreated() -> Result<()> {
+        // Where the Project is linked, and whether a job runs while its `.git` is away.
+        for (project, away_for_a_job) in [("repo", true), ("repo/apps/api", false)] {
+            let fixture = Fixture::new()?;
+            let (project_path, _scope) = fixture.link(project)?;
+            state::fs::ensure_user_dir(&project_path)?;
+            let git = fixture.root.join("repo/.git");
+            let worktrees = git.join("worktrees");
+            write(&worktrees.join("first/gitdir"), "/elsewhere/a/.git\n")?;
+            let mut watcher = fixture.run().await?;
+            let system = vec!["system".to_string()];
 
-        // Git deletes `worktrees/` with the last worktree and creates it with the next one.
-        state::fs::delete_dir_all(&worktrees)?;
-        write(&worktrees.join("second/gitdir"), "/elsewhere/b/.git\n")?;
-        assert_eq!(watcher.requested().await?, system);
-        watcher.watcher.reload();
-        watcher.settle().await;
-        write(&worktrees.join("third/gitdir"), "/elsewhere/c/.git\n")?;
+            let away = fixture.root.join("repo/.git.bak");
+            state::fs::rename(&git, &away)?;
+            if away_for_a_job {
+                watcher.run_jobs().await;
+            }
+            state::fs::rename(&away, &git)?;
+            watcher.run_jobs().await;
+            // Git deletes `worktrees/` with the last worktree and creates it with the next one.
+            state::fs::delete_dir_all(&worktrees)?;
+            write(&worktrees.join("second/gitdir"), "/elsewhere/b/.git\n")?;
+            assert_eq!(watcher.requested().await?, system, "{project}");
+            watcher.watcher.reload();
+            watcher.settle().await;
+            write(&worktrees.join("third/gitdir"), "/elsewhere/c/.git\n")?;
 
-        assert_eq!(watcher.requested().await?, system);
+            assert_eq!(watcher.requested().await?, system, "{project}");
+        }
 
         Ok(())
     }
