@@ -1325,12 +1325,15 @@ impl Reconciliation<'_> {
         let mut demand = discovery_result?;
 
         // Only the startup pass gets `shutdown`. After a restart or a reboot every site is down until
-        // it starts the Gateway. The work below is done in full either way and reports what fails, so
-        // a failure here needs no report.
+        // it starts the Gateway. The work below repeats this in full and reports what fails, except
+        // for Projects whose service used up its startup time. Waiting for that service again would
+        // hold up every other Project, and no download can help it.
+        let mut timed_out = Vec::new();
         if shutdown.is_some() {
-            let _served = self
+            timed_out = self
                 .serve_installed_projects(gateway_listeners, &demand)
-                .await;
+                .await
+                .unwrap_or_default();
         }
 
         let install = async |demand: &SystemDemand, progress: &DaemonDownloadProgress| {
@@ -1363,13 +1366,14 @@ impl Reconciliation<'_> {
         }
         let mut database = Database::open(paths)?;
         let projects = database.projects()?;
-        let project_result = self
-            .apply_projects(
-                &mut database,
-                ProjectPass::Apply(&projects, &demand),
-                &BTreeSet::new(),
-            )
+        timed_out.retain(|(id, _)| projects.iter().any(|project| project.id == *id));
+        let skip = timed_out.iter().map(|(id, _)| id.as_str()).collect();
+        let mut project_result = self
+            .apply_projects(&mut database, ProjectPass::Apply(&projects, &demand), &skip)
             .await;
+        if let Ok(report) = &mut project_result {
+            report.failures.extend(timed_out);
+        }
         drop(database);
         let cleanup_result = stop_undemanded_system_resource_runtimes(paths, self.catalog).await;
         if resources_result.is_err()
@@ -1424,7 +1428,9 @@ impl Reconciliation<'_> {
                 let mut failures = Vec::new();
                 failures.extend(resources.err());
                 match projects {
-                    Ok(report) => failures.extend(report.failures),
+                    Ok(report) => {
+                        failures.extend(report.failures.into_iter().map(|(_, error)| error));
+                    }
                     Err(error) => failures.push(error),
                 }
                 failures.extend(cleanup.err());
@@ -1453,15 +1459,16 @@ impl Reconciliation<'_> {
 
     /// Serves what is installed when something else still has to be downloaded, because a download
     /// can take minutes or get no answer. The Projects that wait for it keep the site they last
-    /// served, and nothing else about them changes.
+    /// served, and nothing else about them changes. Returns the failures of Projects whose service
+    /// didn't get ready in time.
     async fn serve_installed_projects(
         &self,
         gateway_listeners: &GatewayListenerHolder,
         demand: &SystemDemand,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, DaemonError)>> {
         let paths = self.paths;
         if !system_installs_are_missing(paths, self.catalog, &demand.tracks)? {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut database = Database::open(paths)?;
         let projects = database.projects()?;
@@ -1484,26 +1491,31 @@ impl Reconciliation<'_> {
                     .iter()
                     .any(|project| project.hostname_or_default() == parent)
             {
-                return Ok(());
+                return Ok(Vec::new());
             }
             waiting.insert(project.id.as_str());
         }
-        self.apply_projects(
-            &mut database,
-            ProjectPass::Apply(&projects, demand),
-            &waiting,
-        )
-        .await?;
+        let mut report = self
+            .apply_projects(
+                &mut database,
+                ProjectPass::Apply(&projects, demand),
+                &waiting,
+            )
+            .await?;
         drop(database);
-        reconcile_all_gateway_runtimes(
+        let _served = reconcile_all_gateway_runtimes(
             paths,
             gateway_listeners,
             &self.progress.phase_log,
             &waiting,
             &mut BTreeSet::new(),
         )
-        .await?;
-        Ok(())
+        .await;
+        report.failures.retain(|(_, error)| {
+            matches!(error, DaemonError::ProjectReconciliation { source, .. }
+                if matches!(**source, DaemonError::ReadinessTimedOut { .. }))
+        });
+        Ok(report.failures)
     }
 
     async fn reconcile_resource(&self, resource: &ResourceTrack) -> Result<JobSuccess> {
@@ -1727,7 +1739,7 @@ fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool> {
 struct ProjectReport {
     total: usize,
     successes: Vec<(String, &'static str)>,
-    failures: Vec<DaemonError>,
+    failures: Vec<(String, DaemonError)>,
 }
 
 impl ProjectReport {
@@ -1740,14 +1752,15 @@ impl ProjectReport {
     }
 
     fn fail(&mut self, project: &ProjectRecord, error: DaemonError) {
-        self.failures.push(DaemonError::ProjectReconciliation {
+        let error = DaemonError::ProjectReconciliation {
             project_label: project
                 .primary_hostname
                 .as_ref()
                 .unwrap_or(&project.slug)
                 .clone(),
             source: Box::new(error),
-        });
+        };
+        self.failures.push((project.id.clone(), error));
     }
 
     fn into_project_coverage(self) -> impl Iterator<Item = JobDiagnosticSubject> {
@@ -1765,7 +1778,7 @@ impl ProjectReport {
             let failures = self
                 .failures
                 .iter()
-                .map(ToString::to_string)
+                .map(|(_, error)| error.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
             return Some(format!(
@@ -2265,6 +2278,55 @@ pub(crate) mod tests {
             runtime_guard.cleanup().await?;
         }
         Ok(())
+    }
+
+    /// Startup applies this Project before the download and the full pass follows it. The service
+    /// must not hold up the job for its whole startup limit twice.
+    #[tokio::test]
+    async fn startup_waits_once_for_a_service_that_never_gets_ready() -> anyhow::Result<()> {
+        let listeners = test_gateway_listeners()?;
+        let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+        seed_installed_mailpit(&paths)?;
+        pv_fake::install(
+            &paths.resources().join("mailpit/1.0/current/bin/mailpit"),
+            Persona::LongRunning,
+        )?;
+        seed_mailpit_ports(&mut Database::open(&paths)?, MAILPIT_TEST_TRACK)?;
+        let config = format!("serve: false\n{MAILPIT_CONFIG}");
+        let project = link_named_project(&paths, tempdir.path(), "project", &config)?;
+        // Something is missing, and it can't be downloaded.
+        record_composer_demand(&paths)?;
+        let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+        let job = reconciliation(&paths, &catalog, "startup", "system");
+        let (_shutdown, receiver) = watch::channel(false);
+        let clock = clock::install_fake_for_test();
+
+        // Time moves once, so a second wait for the service would never end.
+        let (result, advanced) = real::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                job.reconcile_system(&listeners, Some(&receiver), None),
+                clock.advance_when_waiting(&crate::managed_resources::RESOURCE_STARTUP_TIMEOUT),
+            )
+        })
+        .await
+        .context("startup waited for the service again")?;
+        advanced?;
+
+        let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
+            anyhow::bail!("expected the download and the Project to fail");
+        };
+        assert_matches!(
+            failures.as_slice(),
+            [_, DaemonError::ProjectReconciliation { source, .. }, ..]
+                if matches!(**source, DaemonError::ReadinessTimedOut { .. })
+        );
+        assert_eq!(
+            Database::open(&paths)?
+                .project_env_observed_state(&project.id)?
+                .map(|observed| observed.status),
+            Some(ProjectEnvObservedStatus::Failed)
+        );
+        runtimes.cleanup().await
     }
 
     #[tokio::test]
