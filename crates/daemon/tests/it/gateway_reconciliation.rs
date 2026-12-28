@@ -2364,9 +2364,10 @@ async fn served_folder_markers_follow_the_gateway_routes() -> Result<()> {
     assert_eq!(markers()?, BTreeSet::from([web.clone(), peer.clone()]));
 
     // So does one whose new document root is too long for a marker. No other Project notices.
+    // Short steps, because the document root itself has to stay within the limit.
     let mut long = Utf8PathBuf::new();
     let too_long = loop {
-        long.push("d".repeat(50));
+        long.push("d".repeat(20));
         fs::ensure_user_dir(&acme.path.join(&long))?;
         let marker = marker(*RUNTIME_PORTS.end(), &acme, long.as_str())?;
         if let Err(error) = fs::path_entry_exists(&marker) {

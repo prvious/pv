@@ -906,8 +906,12 @@ mod tests {
         Restored(Some("sha256:v1:applied")).record(&paths, &spec)?;
         let unapplied_scan = scan_read_only(&paths).await?;
         record_applied_fixture_config(&paths, &spec, "sha256:v1:staged").await?;
+        let served_dirs = state::fs::read_dir_paths(&paths.served())?;
         state::fs::remove_dir_all_if_exists(&paths.served())?;
         let unmarked_scan = scan_read_only(&paths).await?;
+        for served_dir in &served_dirs {
+            state::fs::ensure_user_dir(served_dir)?;
+        }
         let mut database = Database::open(&paths)?;
         let new_artifact_root = tempdir.path().join("frankenphp-8.4-new");
         database.record_managed_resource_track_installed(
