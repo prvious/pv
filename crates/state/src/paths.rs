@@ -82,7 +82,6 @@ pv_layout! {
         pending_ca_trust => "pending-trust",
         pending_ca_reconciliation => "pending-reconciliation",
     }
-    served => "served" {}
     composer => "composer" {}
     resources => "resources" {}
 }
@@ -189,6 +188,12 @@ impl PvPaths {
         } else {
             "launchd.err.log"
         })
+    }
+
+    /// PV creates it with the first marker. It is not under `config`, where old names that look like
+    /// interrupted work are deleted, because the markers' paths contain the names of the user's folders.
+    pub fn served(&self) -> Utf8PathBuf {
+        self.root.join("served")
     }
 
     /// Marks the folders that the PHP worker on `port` may serve.

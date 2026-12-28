@@ -46,12 +46,6 @@ expression: "state::fs::inspect_layout(&paths)?"
         owned_by_current_user: true,
     },
     LayoutInspection {
-        name: "served",
-        path: "served",
-        mode: "700",
-        owned_by_current_user: true,
-    },
-    LayoutInspection {
         name: "composer",
         path: "composer",
         mode: "700",

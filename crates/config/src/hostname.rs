@@ -1,5 +1,5 @@
 use camino::Utf8Path;
-use state::identity::{HOSTNAME_SUFFIX, HostnameError, slugify, validate_hostname};
+use state::identity::{HostnameError, slugify, validate_hostname};
 
 use crate::{ConfigError, Result};
 
@@ -15,7 +15,7 @@ pub fn normalize_primary_hostname(input: &str) -> Result<String> {
     let trimmed = original.strip_suffix('.').unwrap_or(original);
     let mut hostname = trimmed.to_ascii_lowercase();
     if !hostname.contains('.') {
-        hostname.push_str(HOSTNAME_SUFFIX);
+        hostname.push_str(".test");
     }
 
     if hostname.contains('*') {

@@ -40,8 +40,8 @@ use self::RuntimeTransactionError::{PreservePending, Rollback};
 use crate::gateway_config::{
     ConfigEntry, GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER,
     GatewayUpstream, HEALTH_PATH, PromotedConfigTree, WORKER_HEALTH_HOSTNAME,
-    gateway_php_site_is_current, gateway_project_sites_match, promote_validated_config_tree,
-    read_active_fragment, read_active_root, render_gateway_config, render_gateway_project_config,
+    gateway_project_sites_match, promote_validated_config_tree, read_active_fragment,
+    read_active_root, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, saved_document_root, worker_health_response,
 };
 use crate::jobs::{ForegroundJobProgress, JobSuccess};
@@ -1416,12 +1416,17 @@ fn complete_targeted_runtime_plan(
             return Ok(false);
         };
         let route = RuntimeProject::from_record(project, false)?;
-        if !gateway_php_site_is_current(
+        // The document root can differ from the one in a changed config that no pass has applied yet.
+        let Some(root) = saved_document_root(&gateway_fragment) else {
+            return Ok(false);
+        };
+        let expected = render_gateway_project_config(
             paths,
-            &gateway_fragment,
             &route.primary_hostname,
-            worker_port,
-        )? {
+            &root,
+            GatewayUpstream::Php(worker_port),
+        )?;
+        if gateway_fragment != expected {
             return Ok(false);
         }
         append_runtime_project(

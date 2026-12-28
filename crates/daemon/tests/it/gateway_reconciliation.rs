@@ -2323,12 +2323,12 @@ async fn served_folder_markers_follow_the_gateway_routes() -> Result<()> {
     let public = marker(acme_port, &acme, "public")?;
     let peer = marker(other_port, &other, "public")?;
     gateway.reconcile().await?;
-    let markers = || files_in(paths.served());
+    let markers = || files_in(&paths.served());
     assert_eq!(markers()?, BTreeSet::from([public.clone(), peer.clone()]));
 
     // Either kind of pass puts lost markers back, without loading the Gateway.
     for targeted in [true, false] {
-        fs::delete_dir_all(paths.served())?;
+        fs::delete_dir_all(&paths.served())?;
         if targeted {
             gateway.reconcile_project(&acme.id).await?;
         } else {
@@ -2359,7 +2359,7 @@ async fn served_folder_markers_follow_the_gateway_routes() -> Result<()> {
 
     // A Project with a broken config keeps its last route, so it keeps its marker.
     write_fixture(&acme.config_path, "php: [\n")?;
-    fs::delete_dir_all(paths.served())?;
+    fs::delete_dir_all(&paths.served())?;
     gateway.reconcile().await?;
     assert_eq!(markers()?, BTreeSet::from([web, peer]));
 
@@ -2377,7 +2377,7 @@ async fn served_folder_markers_follow_the_gateway_routes() -> Result<()> {
     projects.database.unlink_project(&acme.id)?;
     projects.database.unlink_project(&other.id)?;
     gateway.reconcile().await?;
-    assert_eq!(fs::read_dir_paths(paths.served())?, [""; 0]);
+    assert_eq!(fs::read_dir_paths(&paths.served())?, [""; 0]);
     gateway.guard.cleanup().await
 }
 
@@ -2472,7 +2472,7 @@ async fn worker_forgets_only_the_projects_that_leave_it() -> Result<()> {
     assert_eq!(calls("8.5")?, []);
     // The worker serves PV's own script only during a call, even one that got no answer.
     let scripts = paths.worker_scripts();
-    let markers = files_in(paths.served())?;
+    let markers = files_in(&paths.served())?;
     assert!(
         !markers
             .iter()

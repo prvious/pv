@@ -233,7 +233,7 @@ Setup may require an admin prompt for system-owned configuration, but the PV dae
 
 `pv setup` is idempotent and repair-oriented. It verifies resolver configuration, CA trust, and LaunchAgent registration, fixes anything missing or stale, and prints what changed.
 
-`pv setup` creates the required base directory structure under `~/.pv`, including `bin/`, `run/`, `logs/`, `downloads/`, `config/`, `certificates/`, `served/`, `composer/`, and `resources/`, with correct permissions before starting the daemon or installing Managed Resources.
+`pv setup` creates the required base directory structure under `~/.pv`, including `bin/`, `run/`, `logs/`, `downloads/`, `config/`, `certificates/`, `composer/`, and `resources/`, with correct permissions before starting the daemon or installing Managed Resources.
 
 `pv setup` may edit the user's shell profile only for the PV-managed `PV ENV` shell integration block. `--yes` accepts the PV-owned edit, `--non-interactive` fails if an edit would be required, and `--no-path` skips shell profile integration. Setup does not silently modify shell profiles.
 

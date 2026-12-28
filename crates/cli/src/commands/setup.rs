@@ -750,7 +750,7 @@ fn remove_default_state(paths: &PvPaths, context: &mut CommandContext<'_>) -> Ex
         ("PV app binaries and shims", paths.bin()),
         ("runtime metadata", paths.run()),
         ("generated configs", paths.config()),
-        ("served folder markers", paths.served()),
+        ("served folder markers", &paths.served()),
         ("download cache", paths.downloads()),
     ] {
         if state::fs::remove_dir_all_if_exists(path)? {

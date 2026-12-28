@@ -61,7 +61,7 @@ pub(crate) fn withdraw_others(
     served: &BTreeSet<ServedFolder>,
 ) -> Result<BTreeSet<ServedFolder>> {
     let mut withdrawn = BTreeSet::new();
-    withdraw_others_in(paths.served(), served, &mut withdrawn)?;
+    withdraw_others_in(&paths.served(), served, &mut withdrawn)?;
     Ok(withdrawn)
 }
 

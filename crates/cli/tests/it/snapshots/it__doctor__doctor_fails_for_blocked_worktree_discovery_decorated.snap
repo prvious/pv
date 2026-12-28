@@ -6,7 +6,7 @@ expression: decorated.stdout
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 SYSTEM
-✓  State layout             10 PV-owned directories have user-only permissions
+✓  State layout             9 PV-owned directories have user-only permissions
 ✓  Database                 read-only open succeeded; <count> migrations applied
 ✓  Privileged helper        available at version 5.0.1 with protocol 5
 

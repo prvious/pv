@@ -1,8 +1,6 @@
 //! Identity rules shared by Project configuration, resource metadata and stored state.
 
 pub(crate) const MAX_DNS_LABEL_LENGTH: usize = 63;
-/// Ends every Project hostname. The domain is reserved, so no public website can have such a name.
-pub const HOSTNAME_SUFFIX: &str = ".test";
 
 /// Lowercase ASCII letters and digits, with runs of separators collapsed to one interior hyphen.
 pub fn slugify(name: &str) -> String {
@@ -62,7 +60,7 @@ pub fn validate_hostname(hostname: &str) -> Result<(), HostnameError> {
     if hostname == "pv.test" {
         return Err(HostnameError::Reserved);
     }
-    if !hostname.ends_with(HOSTNAME_SUFFIX) {
+    if !hostname.ends_with(".test") {
         return Err(HostnameError::Suffix);
     }
     if hostname.len() > 253 {

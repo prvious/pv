@@ -2,7 +2,6 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use state::identity::HOSTNAME_SUFFIX;
 use state::{PvPaths, fs};
 
 use crate::served::MARKER;
@@ -112,7 +111,6 @@ pub fn render_php_worker_config(paths: &PvPaths, runtime_key: &str, port: u16) -
     let response = worker_health_response(port);
     let served = quoted_caddyfile_token(paths.worker_served_dir(port).as_str())?;
     // Caddy answers the health route itself, so readiness proves the worker serves this config's port.
-    // The backslash escapes the suffix's leading dot.
     // A document root without its leading slash would still find its marker, but name a folder inside the
     // worker's working directory.
     Ok(format!(
@@ -129,7 +127,7 @@ http://{WORKER_HEALTH_HOSTNAME}:{port} {{
 http://:{port} {{
     bind 127.0.0.1
     @served {{
-        header_regexp Host (?i)\{HOSTNAME_SUFFIX}$
+        header_regexp Host (?i)\.test$
         header {DOCUMENT_ROOT_HEADER} /*
         not header_regexp {DOCUMENT_ROOT_HEADER} (^|/)\.\.?(/|$)
         file {{
@@ -398,30 +396,6 @@ pub(crate) fn gateway_project_sites_match(
 ) -> Result<bool> {
     let sites = gateway_sites(primary_hostname, upstream)?;
     Ok(project_sites_match(fragment, &sites))
-}
-
-/// Whether a saved PHP site is what PV renders today, whichever document root it names.
-pub(crate) fn gateway_php_site_is_current(
-    paths: &PvPaths,
-    fragment: &str,
-    primary_hostname: &str,
-    port: u16,
-) -> Result<bool> {
-    let upstream = GatewayUpstream::Php(port);
-    let current =
-        render_gateway_project_config(paths, primary_hostname, Utf8Path::new("/"), upstream)?;
-    let root = format!("        header_up {DOCUMENT_ROOT_HEADER} ");
-    let without_root = |line| {
-        if str::starts_with(line, &root) {
-            &root
-        } else {
-            line
-        }
-    };
-    Ok(fragment
-        .lines()
-        .map(without_root)
-        .eq(current.lines().map(without_root)))
 }
 
 fn project_sites_match(fragment: &str, sites: &str) -> bool {
