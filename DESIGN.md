@@ -272,6 +272,8 @@ PV resets a child process crash counter after the process stays healthy for 60 s
 
 Crash-loop failures are scoped to the affected runtime. A failed Managed Resource track degrades only Projects that need that resource track. A failed PHP runtime worker affects only Projects on that PHP runtime identity. Gateway failure is system-wide because all Project routing depends on it.
 
+A Project that failed is reconciled again once every Managed Resource it needs works, at the latest at the next periodic health tick, so it recovers without an edit or a command. PV does this once per failure: a Project that fails again while its resources work waits for a change.
+
 Backing Managed Resource failures do not remove Project routes. PV keeps serving the web app in a degraded state when the Gateway and PHP runtime worker are healthy.
 
 PV starts the Gateway, each Project-serving worker, and each Managed Resource track through its own monitor: a hidden `pv` process that starts the runtime, observes its exit without reaping it, and holds the exact exit status until the daemon releases the monitor. Monitors survive daemon restarts and never restart their runtimes; the daemon keeps readiness, reconciliation, and restart policy. Each monitor keeps its control socket and record under `~/.pv/run/m/<subject-hash>/`, beside a reservation lock. The record names the monitor and its runtime by process birth identity and kernel boot session. PV never kills a process based on PID alone.

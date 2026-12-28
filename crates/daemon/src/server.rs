@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 #[cfg(target_os = "macos")]
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
@@ -90,6 +91,7 @@ pub(crate) async fn serve(
     let mut recovery_backoff = RuntimeRecoveryBackoff::default();
     let mut next_health_scan: Option<Instant> = None;
     let mut requested_cleanups = Vec::new();
+    let mut requested_projects = BTreeSet::new();
     let dns_repair = host.dns_repair;
     #[cfg(target_os = "macos")]
     let openssl_ca = host.openssl_ca.map(|host| {
@@ -132,6 +134,7 @@ pub(crate) async fn serve(
                 match result {
                     Ok(Ok(scan)) => {
                         jobs.recover(&mut background_tasks, &mut recovery_backoff, now, &scan);
+                        let retryable_projects = scan.retryable_projects();
                         for scope in scan.maintenance_scopes {
                             debouncer.request(scope);
                         }
@@ -143,6 +146,12 @@ pub(crate) async fn serve(
                             debouncer.request(ReconciliationScope::System);
                         }
                         requested_cleanups = scan.due_cleanups;
+                        // One job per failure. A Project that still fails while its Managed
+                        // Resources answer has another cause, which another job wouldn't fix.
+                        for scope in retryable_projects.difference(&requested_projects) {
+                            debouncer.request(scope.clone());
+                        }
+                        requested_projects = retryable_projects;
                     }
                     Ok(Err(error)) => {
                         structured_log::runtime_health_scan_failed(paths, &error.to_string());

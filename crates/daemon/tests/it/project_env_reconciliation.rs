@@ -1,10 +1,11 @@
 use pv_fs::{file_mode, set_mode};
 use std::future::Future;
+use std::time::Duration;
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
-    job_request, request_lines, seed_foundation_caddy, shutdown_after, start_daemon, wait_for_jobs,
-    wait_for_scope, with_daemon,
+    advance_to_health_recovery, job_request, request_lines, seed_foundation_caddy, shutdown_after,
+    start_daemon, wait_for_health_scan, wait_for_jobs, wait_for_scope, with_daemon,
 };
 use crate::host::{
     install_postgres_fakes, link_named_project, link_project, read_dotenv, read_optional_dotenv,
@@ -14,7 +15,7 @@ use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use config::ProjectConfigFile;
-use insta::{Settings, assert_debug_snapshot};
+use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::ProjectCertificate;
 use platform::clock;
 use pv_fake::{FakeSettings, Persona, write_fixture};
@@ -482,6 +483,91 @@ async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid()
             assert_eq!(read_dotenv(&project)?, "USER_VALUE=kept\n");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_health_finishes_failed_projects_once_their_services_recover() -> Result<()> {
+    const REDIS: &str = "redis:\n  version: \"8.8\"\n  env:\n    REDIS_HOST: \"${host}\"\n";
+    const MAILPIT: &str = "mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n";
+    let clock = clock::install_fake_for_test();
+    let (tempdir, paths) = test_home()?;
+    pv_fake::install_monitor(&paths)?;
+    seed_foundation_caddy(&paths)?;
+    let mut database = Database::open(&paths)?;
+    let mut seed_failing = |name, track, executable, ports: &[&str]| -> Result<_> {
+        let release = paths.resources().join(name).join(track).join("release");
+        let executable = release.join(executable);
+        write_fixture(&executable, "#!/bin/sh\nexit 1\n")?;
+        set_mode(&executable, 0o755)?;
+        database.record_managed_resource_track_installed(name, track, "1.0.0-pv1", &release)?;
+        for port in ports {
+            pv_fake::seed_resource_port(&mut database, name, track, port)?;
+        }
+        Ok(executable)
+    };
+    let redis = seed_failing("redis", "8.8", "bin/redis-server", &["redis"])?;
+    let mailpit = seed_failing("mailpit", "1.0", "bin/mailpit", &["smtp", "dashboard"])?;
+    let link = |name, config: &str| {
+        link_named_project(
+            &paths,
+            tempdir.path(),
+            name,
+            &format!("serve: false\n{config}"),
+        )
+    };
+    let one = link("one", REDIS)?;
+    let both = link("both", &format!("{REDIS}{MAILPIT}"))?;
+    // Its service recovers too, but its own config keeps it failed.
+    let invalid = link("invalid", "env: [\n")?;
+    database
+        .replace_project_managed_resources(&invalid.id, &[ResourceTrack::new("redis", "8.8")])?;
+    let scope = |project: &ProjectRecord| format!("project:{}", project.id);
+    let scan = async || {
+        clock
+            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+            .await?;
+        wait_for_health_scan(clock).await
+    };
+
+    let daemon = start_daemon(&paths).await?;
+    let outcomes = shutdown_after(daemon, &paths, async {
+        wait_for_jobs(&paths, 1, |job| job.status != JobStatus::Running).await?;
+        pv_fake::install(&redis, Persona::RedisServer)?;
+        advance_to_health_recovery(clock).await?;
+        wait_for_scope(&paths, 1, "resource:redis:8.8", JobStatus::Succeeded).await?;
+        wait_for_scope(&paths, 1, "resource:mailpit:1.0", JobStatus::Failed).await?;
+
+        pv_fake::install(&mailpit, Persona::Mailpit)?;
+        scan().await?;
+        wait_for_scope(&paths, 1, &scope(&one), JobStatus::Succeeded).await?;
+        wait_for_scope(&paths, 1, &scope(&invalid), JobStatus::Failed).await?;
+        wait_for_scope(&paths, 1, "resource:mailpit:1.0", JobStatus::Succeeded).await?;
+        scan().await?;
+        wait_for_scope(&paths, 1, &scope(&both), JobStatus::Succeeded).await?;
+        scan().await?;
+        // Longer than the scan's requests are debounced.
+        clock::poll(Duration::from_millis(100)).await;
+
+        let mut outcomes = Vec::new();
+        for project in [&one, &both, &invalid] {
+            let jobs = project_jobs(&database, project)?
+                .map(|job| job.status)
+                .collect::<Vec<_>>();
+            let observed = database
+                .project_env_observed_state(&project.id)?
+                .context("missing Project env observation")?;
+            outcomes.push(format!(
+                "{}: jobs {jobs:?}, env {:?}\n{}",
+                project.slug,
+                observed.status,
+                read_optional_dotenv(project)?.unwrap_or_default()
+            ));
+        }
+        Ok(outcomes)
+    })
+    .await?;
+    assert_snapshot!(outcomes.join("\n"));
     Ok(())
 }
 
