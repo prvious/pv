@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
-    advance_to_health_recovery, job_request, request_lines, seed_foundation_caddy, shutdown_after,
+    JOB_STATUS_WAIT_TIMEOUT, job_request, request_lines, seed_foundation_caddy, shutdown_after,
     start_daemon, wait_for_health_scan, wait_for_jobs, wait_for_scope, with_daemon,
 };
 use crate::host::{
-    install_postgres_fakes, link_named_project, link_project, read_dotenv, read_optional_dotenv,
-    timestamp_settings, write_project_certificate, write_project_config,
+    install_postgres_fakes, link_named_project, link_project, poll_until, read_dotenv,
+    read_optional_dotenv, timestamp_settings, write_project_certificate, write_project_config,
 };
 use anyhow::{Context, Result};
 use camino::Utf8Path;
@@ -490,6 +490,8 @@ async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid()
 async fn daemon_health_finishes_failed_projects_once_their_services_recover() -> Result<()> {
     const REDIS: &str = "redis:\n  version: \"8.8\"\n  env:\n    REDIS_HOST: \"${host}\"\n";
     const MAILPIT: &str = "mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n";
+    // Longer than the scan's requests are debounced.
+    const REQUESTED_JOB_START: Duration = Duration::from_millis(100);
     let clock = clock::install_fake_for_test();
     let (tempdir, paths) = test_home()?;
     pv_fake::install_monitor(&paths)?;
@@ -523,31 +525,43 @@ async fn daemon_health_finishes_failed_projects_once_their_services_recover() ->
     database
         .replace_project_managed_resources(&invalid.id, &[ResourceTrack::new("redis", "8.8")])?;
     let scope = |project: &ProjectRecord| format!("project:{}", project.id);
-    let scan = async || {
-        clock
-            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
-            .await?;
-        wait_for_health_scan(clock).await
+    // How many scans pass before PV retries a service depends on when it noticed the failure.
+    let scan_until = async |scope: &str, status| {
+        poll_until(JOB_STATUS_WAIT_TIMEOUT, REQUESTED_JOB_START, async || {
+            let jobs = Database::open(&paths)?.recent_jobs()?;
+            if jobs
+                .iter()
+                .any(|job| job.scope == scope && job.status == status)
+            {
+                return Ok(Some(()));
+            }
+            if jobs.iter().all(|job| job.status != JobStatus::Running) {
+                clock
+                    .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+                    .await?;
+            }
+            Ok(None)
+        })
+        .await
+        .with_context(|| format!("expected a {status:?} job with scope {scope:?}"))
     };
 
     let daemon = start_daemon(&paths).await?;
     let outcomes = shutdown_after(daemon, &paths, async {
         wait_for_jobs(&paths, 1, |job| job.status != JobStatus::Running).await?;
         pv_fake::install(&redis, Persona::RedisServer)?;
-        advance_to_health_recovery(clock).await?;
-        wait_for_scope(&paths, 1, "resource:redis:8.8", JobStatus::Succeeded).await?;
-        wait_for_scope(&paths, 1, "resource:mailpit:1.0", JobStatus::Failed).await?;
+        scan_until(&scope(&one), JobStatus::Succeeded).await?;
+        scan_until(&scope(&invalid), JobStatus::Failed).await?;
+        // A job for `both` would fail now, so the snapshot shows one that didn't wait for Mailpit.
+        clock::poll(REQUESTED_JOB_START).await;
 
         pv_fake::install(&mailpit, Persona::Mailpit)?;
-        scan().await?;
-        wait_for_scope(&paths, 1, &scope(&one), JobStatus::Succeeded).await?;
-        wait_for_scope(&paths, 1, &scope(&invalid), JobStatus::Failed).await?;
-        wait_for_scope(&paths, 1, "resource:mailpit:1.0", JobStatus::Succeeded).await?;
-        scan().await?;
-        wait_for_scope(&paths, 1, &scope(&both), JobStatus::Succeeded).await?;
-        scan().await?;
-        // Longer than the scan's requests are debounced.
-        clock::poll(Duration::from_millis(100)).await;
+        scan_until(&scope(&both), JobStatus::Succeeded).await?;
+        clock
+            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+            .await?;
+        wait_for_health_scan(clock).await?;
+        clock::poll(REQUESTED_JOB_START).await;
 
         let mut outcomes = Vec::new();
         for project in [&one, &both, &invalid] {
