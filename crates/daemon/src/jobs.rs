@@ -1511,10 +1511,9 @@ impl Reconciliation<'_> {
             &mut BTreeSet::new(),
         )
         .await;
-        report.failures.retain(|(_, error)| {
-            matches!(error, DaemonError::ProjectReconciliation { source, .. }
-                if matches!(**source, DaemonError::ReadinessTimedOut { .. }))
-        });
+        report
+            .failures
+            .retain(|(_, error)| service_never_got_ready(error));
         Ok(report.failures)
     }
 
@@ -1723,6 +1722,19 @@ fn finish_demand_discovery_phase(
     );
 }
 
+/// Whether a Project failed because one of its services used up its startup time.
+fn service_never_got_ready(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::ReadinessTimedOut { .. } => true,
+        DaemonError::ProjectReconciliation { source, .. }
+        | DaemonError::PostgresRuntimeStartFailed { source, .. } => service_never_got_ready(source),
+        DaemonError::ManagedResourceProjectFailures { failures } => failures
+            .iter()
+            .any(|(_, error)| service_never_got_ready(error)),
+        _ => false,
+    }
+}
+
 fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool> {
     let database = Database::open(paths)?;
     Ok(database
@@ -1925,9 +1937,9 @@ pub(crate) mod tests {
     use crate::gateway::{ProjectGatewayOutcome, reconcile_project_gateway_runtimes};
     use crate::managed_resources::{MailpitRuntimeAdapter, OFFLINE_MANIFEST_URL};
     use crate::test_host::{
-        RuntimeGuard, assert_phase_time_within_execution, daemon_log_events, link_named_project,
-        read_dotenv, reconcile_installed_gateway, reconciliation_phase_events, runtime_pid,
-        test_gateway_listeners, write_project_config,
+        RuntimeGuard, assert_phase_time_within_execution, daemon_log_events,
+        install_postgres_fakes, link_named_project, read_dotenv, reconcile_installed_gateway,
+        reconciliation_phase_events, runtime_pid, test_gateway_listeners, write_project_config,
     };
 
     use super::{
@@ -2285,48 +2297,59 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn startup_waits_once_for_a_service_that_never_gets_ready() -> anyhow::Result<()> {
         let listeners = test_gateway_listeners()?;
-        let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-        seed_installed_mailpit(&paths)?;
-        pv_fake::install(
-            &paths.resources().join("mailpit/1.0/current/bin/mailpit"),
-            Persona::LongRunning,
-        )?;
-        seed_mailpit_ports(&mut Database::open(&paths)?, MAILPIT_TEST_TRACK)?;
-        let config = format!("serve: false\n{MAILPIT_CONFIG}");
-        let project = link_named_project(&paths, tempdir.path(), "project", &config)?;
-        // Something is missing, and it can't be downloaded.
-        record_composer_demand(&paths)?;
-        let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
-        let job = reconciliation(&paths, &catalog, "startup", "system");
-        let (_shutdown, receiver) = watch::channel(false);
-        let clock = clock::install_fake_for_test();
+        let catalog = RuntimeCatalog::production()?;
+        for (resource, track, ports) in [
+            ("mailpit", MAILPIT_TEST_TRACK, &["smtp", "dashboard"][..]),
+            // PostgreSQL's failure also names its config and its log.
+            ("postgres", "18", &["postgres"]),
+        ] {
+            let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+            seed_active_release(&paths, resource, track, "1.0.0-pv1", |release| {
+                if resource == "postgres" {
+                    install_postgres_fakes(release, Persona::LongRunning)?;
+                } else {
+                    pv_fake::install(&release.join("bin").join(resource), Persona::LongRunning)?;
+                }
+                Ok(())
+            })?;
+            for port in ports {
+                pv_fake::seed_resource_port(&mut Database::open(&paths)?, resource, track, port)?;
+            }
+            let config = format!("serve: false\n{resource}:\n  version: \"{track}\"\n");
+            let project = link_named_project(&paths, tempdir.path(), "project", &config)?;
+            // Something is missing, and it can't be downloaded.
+            record_composer_demand(&paths)?;
+            let job = reconciliation(&paths, &catalog, "startup", "system");
+            let (_shutdown, receiver) = watch::channel(false);
+            let clock = clock::install_fake_for_test();
 
-        // Time moves once, so a second wait for the service would never end.
-        let (result, advanced) = real::timeout(Duration::from_secs(20), async {
-            tokio::join!(
-                job.reconcile_system(&listeners, Some(&receiver), None),
-                clock.advance_when_waiting(&crate::managed_resources::RESOURCE_STARTUP_TIMEOUT),
-            )
-        })
-        .await
-        .context("startup waited for the service again")?;
-        advanced?;
+            // Time moves once, so a second wait for the service would never end.
+            let (result, advanced) = real::timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    job.reconcile_system(&listeners, Some(&receiver), None),
+                    clock.advance_when_waiting(&crate::managed_resources::RESOURCE_STARTUP_TIMEOUT),
+                )
+            })
+            .await
+            .with_context(|| format!("startup waited for {resource} again"))?;
+            advanced?;
 
-        let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
-            anyhow::bail!("expected the download and the Project to fail");
-        };
-        assert_matches!(
-            failures.as_slice(),
-            [_, DaemonError::ProjectReconciliation { source, .. }, ..]
-                if matches!(**source, DaemonError::ReadinessTimedOut { .. })
-        );
-        assert_eq!(
-            Database::open(&paths)?
-                .project_env_observed_state(&project.id)?
-                .map(|observed| observed.status),
-            Some(ProjectEnvObservedStatus::Failed)
-        );
-        runtimes.cleanup().await
+            let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
+                anyhow::bail!("expected the download and the Project to fail");
+            };
+            assert_matches!(
+                failures.as_slice(),
+                [_, DaemonError::ProjectReconciliation { .. }, ..]
+            );
+            assert_eq!(
+                Database::open(&paths)?
+                    .project_env_observed_state(&project.id)?
+                    .map(|observed| observed.status),
+                Some(ProjectEnvObservedStatus::Failed)
+            );
+            runtimes.cleanup().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
