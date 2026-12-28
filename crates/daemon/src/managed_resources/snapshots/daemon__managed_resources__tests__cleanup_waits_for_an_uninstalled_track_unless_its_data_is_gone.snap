@@ -15,5 +15,6 @@ expression: waiting
         last_error: Some(
             "`postgres` track `17` isn't installed, so PV can't delete this object; run `pv postgres:install 17` and PV deletes it",
         ),
+        last_failed_at: None,
     },
 ]

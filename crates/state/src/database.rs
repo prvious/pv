@@ -778,7 +778,7 @@ macro_rules! select_pending_cleanups {
     ($clause:literal) => {
         concat!(
             "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
-                requested, last_error, iif(started, NULL, worktree_id), source_slug
+                requested, last_error, iif(started, NULL, worktree_id), source_slug, last_failed_at
             FROM pending_cleanups ",
             $clause
         )
@@ -1640,10 +1640,13 @@ impl Database {
         Ok(())
     }
 
+    /// Keeps the error of a cleanup that didn't delete its object. `tried_at` is when PV tried, or
+    /// `None` when it didn't get that far, so that nothing delays the next attempt.
     pub fn record_cleanup_failure(
         &mut self,
         cleanup: &PendingCleanupRecord,
         error: &str,
+        tried_at: Option<OffsetDateTime>,
     ) -> Result<()> {
         self.connection.execute(
             "UPDATE pending_cleanups
@@ -1654,7 +1657,7 @@ impl Database {
                 cleanup.track,
                 cleanup.generated_name,
                 error,
-                timestamp()?,
+                tried_at.map(format_timestamp).transpose()?,
             ],
         )?;
 
@@ -3360,6 +3363,10 @@ fn pending_cleanup_from_row(row: &Row<'_>) -> Result<PendingCleanupRecord> {
         requested: row.get(6)?,
         last_error: row.get(7)?,
         worktree: row.get::<_, Option<_>>(8)?.zip(row.get(9)?),
+        last_failed_at: row
+            .get::<_, Option<String>>(10)?
+            .map(|at| parse_timestamp(&at))
+            .transpose()?,
     })
 }
 

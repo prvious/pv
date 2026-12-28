@@ -362,7 +362,38 @@ async fn postgres_contract(
                     .await?;
                 2
             }
-            Artifact::Real => 1,
+            Artifact::Real => {
+                // A session that can't notice a drop blocks it, even one of another database. An app
+                // gets there by not reading a large result; a stopped process does so reliably.
+                let blocked = "pv_contract_blocked";
+                SqlEngine::Postgres
+                    .execute(&server, DatabaseAction::Create, blocked)
+                    .await?;
+                let mut client = pool.acquire().await?;
+                let session = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *client)
+                    .await?;
+                let session = Pid::from_raw(session).context("invalid pid")?;
+                kill_process(session, Signal::STOP)?;
+                let dropped = adapter.delete_allocation(context, blocked, &[]).await;
+                kill_process(session, Signal::CONT)?;
+                // query_canceled: the server gave up, not PV.
+                ensure!(
+                    matches!(
+                        &dropped,
+                        Err(DaemonError::SqlAdmin(sqlx::Error::Database(error)))
+                            if error.code().as_deref() == Some("57014")
+                    ),
+                    "the drop didn't give up: {dropped:?}"
+                );
+                let admin = context.postgres_admin.as_ref().context("no admin pool")?;
+                let limit = sqlx::query_scalar::<_, String>("SHOW statement_timeout")
+                    .fetch_one(admin)
+                    .await?;
+                ensure!(limit == "0", "the next statement would get {limit}");
+                adapter.delete_allocation(context, blocked, &[]).await?;
+                1
+            }
         };
         for name in TEST_COPIES.iter().chain(&KEPT_DATABASES) {
             SqlEngine::Postgres

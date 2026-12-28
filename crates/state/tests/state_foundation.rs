@@ -37,7 +37,7 @@ use state::{
     StateError, UNLINKED_CLEANUP_DELAY, UnlinkedProject, UpdateLock, app_release,
     php_runtime_input,
 };
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 
 #[test]
 fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> {
@@ -1568,7 +1568,8 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
         Err(StateError::ResourceAllocationGeneratedNameCollision { track, .. }) if track == "8.4"
     ));
 
-    database.record_cleanup_failure(&listed[0], "mysql 8.0 isn't installed")?;
+    let failed_at = Some(OffsetDateTime::UNIX_EPOCH);
+    database.record_cleanup_failure(&listed[0], "mysql 8.0 is locked", failed_at)?;
     let connection = Connection::open(paths.db())?;
     connection.execute_batch("CREATE TEMP TABLE saved AS SELECT * FROM pending_cleanups;")?;
     database.complete_cleanup(&listed[1])?;
@@ -1676,17 +1677,30 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
     // `pv cleanup:run` applies even while automatic deletion is off, but only to what it listed: one
     // entry was queued again while the user was asked.
     let listed = database.pending_cleanups()?;
-    database.record_cleanup_failure(&listed[0], "redis stopped")?;
-    // What failed is tried last.
-    assert_eq!(
-        database.pending_cleanups()?[1].generated_name,
-        listed[0].generated_name
-    );
+    let failed_at = listed[0].queued_at;
+    database.record_cleanup_failure(&listed[0], "redis stopped", Some(failed_at))?;
+    // What failed is tried last, and not right away. A clock that went back doesn't extend that.
+    let failed = database.pending_cleanups()?[1].clone();
+    assert_eq!(failed.generated_name, listed[0].generated_name);
+    for (waited, paused) in [
+        (-second, false),
+        (Duration::ZERO, true),
+        (Duration::minutes(5) - second, true),
+        (Duration::minutes(5), false),
+    ] {
+        assert_eq!(
+            failed.failed_recently(failed_at + waited),
+            paused,
+            "{waited}"
+        );
+    }
     let mut requeued = listed.clone();
     requeued[1].queued_at += second;
     assert_eq!(database.request_cleanups(&requeued)?, 1);
     assert_eq!(due(&database, Duration::ZERO)?, [true, false]);
-    assert_eq!(database.pending_cleanups()?[0].last_error, None);
+    let requested = &database.pending_cleanups()?[0];
+    assert_eq!(requested.last_error, None);
+    assert!(!requested.failed_recently(failed_at));
     assert_eq!(database.request_cleanups(&listed)?, 2);
     assert_eq!(due(&database, Duration::ZERO)?, [true, true]);
     Ok(())

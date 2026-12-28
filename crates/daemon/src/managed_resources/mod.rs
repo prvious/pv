@@ -711,7 +711,7 @@ fn worktree_may_return(
             })
 }
 
-/// The cleanups the running daemon still has to try. One that failed waits for the next system
+/// The cleanups the running daemon still has to try. One that failed waits for a later system
 /// reconciliation, so an object PV can't delete doesn't make it reconcile again and again.
 pub(crate) fn untried_due_cleanups(database: &Database) -> Result<Vec<PendingCleanupRecord>> {
     let delay = database.cleanup_delay()?;
@@ -728,7 +728,7 @@ pub(crate) fn untried_due_cleanups(database: &Database) -> Result<Vec<PendingCle
 /// Deletes the allocation objects in `pending_cleanups` whose period has passed, at most
 /// [`CLEANUPS_PER_JOB`] of them. Runs after the Gateway has reloaded without their Projects' routes.
 /// An installed track that isn't running is started for this and stopped again if no Project uses
-/// it. A failure stays on its row, and the next system reconciliation tries again.
+/// it. A failure stays on its row, and a later system reconciliation tries again.
 pub(crate) async fn clean_up_removed_allocations(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
@@ -755,14 +755,17 @@ pub(crate) async fn clean_up_removed_allocations(
         if ManagedResourceTrackRecord::find(&tracks, resource, track)
             .is_some_and(ManagedResourceTrackRecord::has_desired_artifact)
         {
-            due.push(cleanup);
+            if !cleanup.failed_recently(now) {
+                due.push(cleanup);
+            }
             continue;
         }
         let error = DaemonError::CleanupTrackNotInstalled {
             resource: resource.clone(),
             track: track.clone(),
         };
-        database.record_cleanup_failure(&cleanup, &error.to_string())?;
+        // Installing the track fixes this one, so it must not wait after that.
+        database.record_cleanup_failure(&cleanup, &error.to_string(), None)?;
     }
     if due.is_empty() {
         return Ok(());
@@ -783,8 +786,9 @@ pub(crate) async fn clean_up_removed_allocations(
         if let Err(error) =
             clean_up_track(paths, &mut database, catalog, &resource, &cleanups).await
         {
+            let tried_at = Some(clock::system_time().into());
             for cleanup in &cleanups {
-                database.record_cleanup_failure(cleanup, &error.to_string())?;
+                database.record_cleanup_failure(cleanup, &error.to_string(), tried_at)?;
             }
         }
     }
@@ -830,7 +834,13 @@ async fn clean_up_track(
                 );
                 database.complete_cleanup(cleanup)?;
             }
-            Err(error) => database.record_cleanup_failure(cleanup, &error.to_string())?,
+            Err(error) => {
+                let tried_at = Some(clock::system_time().into());
+                database.record_cleanup_failure(cleanup, &error.to_string(), tried_at)?;
+                // One client can block every drop on its server, and other jobs wait for each. The
+                // next health scan requests a job for the objects PV hasn't tried yet.
+                break;
+            }
         }
     }
 
