@@ -95,8 +95,27 @@ pub struct ManagedResourceCommands {
 
 const JOBS_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// A failed download is reported when its artifact's turn to install comes.
-type Downloads<'a> = BTreeMap<ArtifactDownloadKey<'a>, crate::Result<ArtifactDownload>>;
+#[derive(Clone, Copy)]
+enum DownloadSource<'a> {
+    Direct(&'a dyn ResourceHttpClient),
+    Prefetched(Option<&'a ArtifactDownload>),
+}
+
+type Downloads<'a> = BTreeMap<ArtifactDownloadKey<'a>, ArtifactDownload>;
+
+impl<'a> DownloadSource<'a> {
+    /// Uses what [`ManagedResourceCommands::download`] fetched, and downloads anything else.
+    fn new(
+        downloads: &'a Downloads<'_>,
+        selection: ManifestSelection<'a>,
+        client: &'a dyn ResourceHttpClient,
+    ) -> Self {
+        match downloads.get(&selection.artifact.download_key()) {
+            Some(download) => Self::Prefetched(Some(download)),
+            None => Self::Direct(client),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedResourceInstall {
@@ -167,7 +186,7 @@ impl ManagedResourceUpdateFailure {
 
 pub struct InstallBatch<'a> {
     commands: &'a ManagedResourceCommands,
-    downloads: Downloads<'a>,
+    downloads: BTreeMap<ArtifactDownloadKey<'a>, crate::Result<ArtifactDownload>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -381,9 +400,21 @@ impl ManagedResourceCommands {
             manifest.select_latest(adapter.resource_name(), track, self.target_platform)?;
 
         let plan = self.plan_artifact(adapter, selection)?;
-        let downloads = self.download([&plan], client, progress);
+        let downloads = match self.download([&plan], client, progress) {
+            Ok(downloads) => downloads,
+            Err(error) => {
+                // Reconciliation can still retry. Recorded any earlier, a daemon job would start
+                // the same download and keep the jobs lock until it is done.
+                Database::open(&self.paths)?.request_managed_resource_install(
+                    adapter.resource_name().as_str(),
+                    selection.artifact.track().as_str(),
+                )?;
+                return Err(error);
+            }
+        };
         let _lock = self.lock_jobs(progress)?;
-        self.install_track(adapter, selection, &downloads, progress)
+        let source = DownloadSource::new(&downloads, selection, client);
+        self.install_track(adapter, selection, source, progress)
     }
 
     pub fn install_php_pair(
@@ -397,9 +428,10 @@ impl ManagedResourceCommands {
         let selections = manifest.select_php_pair(track, self.target_platform)?;
 
         let plan = self.plan_php_pair(selections)?;
-        let downloads = self.download([&plan], client, progress);
+        let downloads = self.download([&plan], client, progress)?;
         let _lock = self.lock_jobs(progress)?;
-        let pair = self.prepare_php_pair(selections, &downloads, progress)?;
+        let sources = selections.map(|php| DownloadSource::new(&downloads, php, client));
+        let pair = self.prepare_php_pair(selections, sources, progress)?;
         self.commit_php_pair(pair, None)
     }
 
@@ -413,36 +445,41 @@ impl ManagedResourceCommands {
         let manifest = self.manifest_snapshot(ManifestPolicy::AllowCached, client, progress)?;
         let track = manifest.resolve_track(&ResourceName::new("php")?, selector)?;
         let plan = self.plan_php_dependency(&manifest, track)?;
-        let downloads = self.download(&plan, client, progress);
+        let downloads = self.download(&plan, client, progress)?;
         let lock = self.lock_jobs(progress)?;
-        let pair = self.prepare_php_dependency(&manifest, track, &downloads, progress)?;
+        let pair = self.prepare_php_dependency(&manifest, track, &downloads, client, progress)?;
         Ok((self.commit_php_pair(pair, None)?, lock))
     }
 
-    /// Downloads what `plan` still needs, before the caller takes the jobs lock: a download can
-    /// take minutes and changes nothing the daemon uses. Unlike [`Self::prefetch_installs`], it
-    /// stays on this thread and stops at the first failure.
+    /// Downloads what `plan` is missing, before the caller takes the jobs lock: that can take
+    /// minutes and changes nothing the daemon uses. The code under the lock checks everything
+    /// again and still downloads what isn't here.
     fn download<'a: 'plan, 'plan>(
         &self,
         plan: impl IntoIterator<Item = &'plan ResolvedInstall<'a>>,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
-    ) -> Downloads<'a> {
-        let downloader = ArtifactDownloader::new(self.paths.downloads());
+    ) -> ManagedResourceCommandResult<Downloads<'a>> {
         let mut downloads = Downloads::new();
-        for artifact in missing_artifacts(plan) {
-            let download = downloader.download(artifact, client, progress);
-            let failed = download.is_err();
-            downloads.insert(artifact.download_key(), download);
-            if failed {
-                break;
+        let installed = self.list(None)?;
+        for resolved in plan.into_iter().flat_map(ResolvedInstall::artifacts) {
+            let artifact = resolved.selection.artifact;
+            // An install refuses to replace a newer build, so don't download for it.
+            let refused = installed.iter().any(|installed| {
+                &installed.resource_name == artifact.resource_name()
+                    && &installed.track == artifact.track()
+                    && matches!(installed.is_newer_than(artifact), Ok(true))
+            });
+            if resolved.download_required && !refused {
+                let download = ArtifactDownloader::new(self.paths.downloads())
+                    .download(artifact, client, progress)?;
+                downloads.insert(artifact.download_key(), download);
             }
         }
-        downloads
+        Ok(downloads)
     }
 
-    /// Serializes a command's changes with daemon jobs. A job that started during the download
-    /// finishes first. Anything the command read before this can be out of date.
+    /// Waits for a daemon job that started during the download.
     fn lock_jobs(
         &self,
         progress: &impl DownloadProgress,
@@ -467,17 +504,16 @@ impl ManagedResourceCommands {
         &self,
         adapter: &ResourceAdapter,
         selection: ManifestSelection<'_>,
-        downloads: &Downloads<'_>,
+        source: DownloadSource<'_>,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
-        // Direct installs persist desired state even if the download failed, so reconciliation
-        // can retry. Recorded any earlier, a daemon job would start the same download.
+        // Direct installs persist desired state before fetching, so reconciliation can retry.
         let track = selection.artifact.track();
         let mut database = Database::open(&self.paths)?;
         database
             .request_managed_resource_install(adapter.resource_name().as_str(), track.as_str())?;
 
-        let install = self.prepare_artifact(adapter, selection, downloads, progress)?;
+        let install = self.prepare_artifact(adapter, selection, source, progress)?;
         self.record_install(&mut database, install)
     }
 
@@ -502,29 +538,44 @@ impl ManagedResourceCommands {
         &self,
         adapter: &ResourceAdapter,
         selection: ManifestSelection<'_>,
-        downloads: &Downloads<'_>,
+        download: DownloadSource<'_>,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         let artifact = selection.artifact;
         let track = artifact.track();
-        let download = match downloads.get(&artifact.download_key()) {
-            Some(download) => Some(download.as_ref().map_err(Clone::clone)?),
-            None => None,
-        };
         if adapter.resource_name().as_str() == "postgres" {
             crate::ensure_postgres_user_config(&self.paths, track.as_str())?;
         }
-        // The file still needs cleaning up if another install won the race.
-        let download_path = download.map(|download| download.path().to_path_buf());
+        // A prefetched file still needs cleaning up if another install won the race.
+        let mut download_path = match download {
+            DownloadSource::Prefetched(Some(download)) => Some(download.path().to_path_buf()),
+            _ => None,
+        };
         let installer = ArtifactInstaller::new(self.paths.resources());
-        let finish = ResourceOperation::Install(artifact).start(progress);
+        let operation = ResourceOperation::Install(artifact);
+        let mut finish = operation.start(progress);
         let result = match installer.try_install(adapter, track, artifact, None) {
             Ok(Some(install)) => Ok(install),
-            Ok(None) => download
-                .ok_or_else(|| missing_download(artifact))
-                .and_then(|download| {
-                    installer.install(adapter, track, artifact, download.install_path())
-                }),
+            Ok(None) => {
+                let fetched;
+                let download = match download {
+                    DownloadSource::Direct(client) => {
+                        // Report the missing release before opening the download progress phase.
+                        finish(ResourceOperationOutcome::Skipped);
+                        fetched = ArtifactDownloader::new(self.paths.downloads())
+                            .download(artifact, client, progress)?;
+                        download_path = Some(fetched.path().to_path_buf());
+                        finish = operation.start(progress);
+                        Some(&fetched)
+                    }
+                    DownloadSource::Prefetched(download) => download,
+                };
+                download
+                    .ok_or_else(|| missing_download(artifact))
+                    .and_then(|download| {
+                        installer.install(adapter, track, artifact, download.install_path())
+                    })
+            }
             Err(error) => Err(error),
         };
         finish(ResourceOperationOutcome::from_succeeded(result.is_ok()));
@@ -560,6 +611,7 @@ impl ManagedResourceCommands {
         manifest: &ArtifactManifest,
         track: &TrackName,
         downloads: &Downloads<'_>,
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<PhpPairInstall> {
         let tracks = self.list(None)?;
@@ -568,7 +620,8 @@ impl ManagedResourceCommands {
             .copied()
             .unwrap_or_default();
         if let Some(pair) = select_php_update(manifest, track, self.target_platform, installed)? {
-            return self.prepare_php_pair(pair, downloads, progress);
+            let sources = pair.map(|php| DownloadSource::new(downloads, php, client));
+            return self.prepare_php_pair(pair, sources, progress);
         }
         let [Some(php), Some(frankenphp)] = installed else {
             return Err(ResourcesError::NoInstallablePhpPair {
@@ -597,14 +650,19 @@ impl ManagedResourceCommands {
     fn prepare_php_pair(
         &self,
         [php_selection, frankenphp_selection]: [ManifestSelection<'_>; 2],
-        downloads: &Downloads<'_>,
+        [php_source, frankenphp_source]: [DownloadSource<'_>; 2],
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<PhpPairInstall> {
         let php = php_adapter()?;
         let frankenphp = frankenphp_adapter()?;
-        let php = self.prepare_artifact(&php, php_selection, downloads, progress)?;
+        let php = self.prepare_artifact(&php, php_selection, php_source, progress)?;
         let frankenphp = self
-            .prepare_artifact(&frankenphp, frankenphp_selection, downloads, progress)
+            .prepare_artifact(
+                &frankenphp,
+                frankenphp_selection,
+                frankenphp_source,
+                progress,
+            )
             .map_err(|error| Self::rollback_after_error(&[&php], error))?;
         Ok(PhpPairInstall { php, frankenphp })
     }
@@ -660,51 +718,43 @@ impl ManagedResourceCommands {
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        let installed_tracks = || -> ManagedResourceCommandResult<Vec<ManagedResourceTrack>> {
-            let mut tracks = self.list(Some(adapter.resource_name()))?;
-            tracks.retain(ManagedResourceTrack::supports_update);
-            for record in &tracks {
-                self.validate_installed_track(record)?;
-            }
-            Ok(tracks)
-        };
-        let before_download = installed_tracks()?;
-        if before_download.is_empty() {
+        let mut installed_tracks = self.list(Some(adapter.resource_name()))?;
+        installed_tracks.retain(ManagedResourceTrack::supports_update);
+        if installed_tracks.is_empty() {
             return Ok(ManagedResourceUpdate::default());
+        }
+        for record in &installed_tracks {
+            self.validate_installed_track(record)?;
         }
 
         let manifest = self.manifest_snapshot(ManifestPolicy::LatestOnly, client, progress)?;
-        let select = |record: &ManagedResourceTrack| -> ManagedResourceCommandResult<_> {
+
+        // The loop below reports a track that can't be resolved, after updating those before it.
+        let plan: Vec<_> = installed_tracks
+            .iter()
+            .map_while(|record| {
+                self.resolve_install_artifact(adapter, &record.track, &manifest)
+                    .ok()
+            })
+            .collect();
+        let downloads = self.download(&plan, client, progress)?;
+        let _lock = self.lock_jobs(progress)?;
+        // Read again, so a track that was uninstalled during the download stays uninstalled.
+        installed_tracks = self.list(Some(adapter.resource_name()))?;
+        installed_tracks.retain(ManagedResourceTrack::supports_update);
+
+        let mut installs = Vec::new();
+        for record in installed_tracks {
             let selected = manifest.select_latest(
                 adapter.resource_name(),
                 &record.track,
                 self.target_platform,
             )?;
-            Ok((!record.is_newer_than(selected.artifact)?).then_some(selected))
-        };
-        // A track that can't be selected fails below, after the tracks before it are updated.
-        let plan: Vec<_> = before_download
-            .iter()
-            .map_while(|record| select(record).ok())
-            .flatten()
-            .map(|selected| self.plan_artifact(adapter, selected))
-            .collect::<Result<_, _>>()?;
-        let downloads = self.download(&plan, client, progress);
-        let _lock = self.lock_jobs(progress)?;
-
-        let mut installs = Vec::new();
-        // Read again, so a track that was uninstalled during the download stays uninstalled. A track
-        // that was installed meanwhile is new, and nothing was downloaded for it here.
-        let mut tracks = installed_tracks()?;
-        tracks.retain(|record| {
-            before_download
-                .iter()
-                .any(|before| before.track == record.track)
-        });
-        for record in tracks {
-            if let Some(selected) = select(&record)? {
-                installs.push(self.install_track(adapter, selected, &downloads, progress)?);
+            if record.is_newer_than(selected.artifact)? {
+                continue;
             }
+            let source = DownloadSource::new(&downloads, selected, client);
+            installs.push(self.install_track(adapter, selected, source, progress)?);
         }
 
         Ok(ManagedResourceUpdate {
@@ -734,9 +784,7 @@ impl ManagedResourceCommands {
         let mut update = ManagedResourceUpdate::default();
         for selections in selections {
             let result = self
-                .plan_php_pair(selections)
-                .map(|plan| self.download([&plan], client, progress))
-                .and_then(|downloads| self.prepare_php_pair(selections, &downloads, progress))
+                .prepare_php_pair(selections, [DownloadSource::Direct(client); 2], progress)
                 .and_then(|pair| self.commit_php_pair(pair, None));
             match result {
                 Ok(pair) => update.installs.extend([pair.php, pair.frankenphp]),
@@ -766,11 +814,17 @@ impl ManagedResourceCommands {
         let php_plan = self.plan_php_dependency(&manifest, php_track)?;
         let composer_plan = self.plan_artifact(&composer, composer_selection)?;
         let plan = php_plan.iter().chain([&composer_plan]);
-        let downloads = self.download(plan, client, progress);
+        let downloads = self.download(plan, client, progress)?;
         let _lock = self.lock_jobs(progress)?;
-        let php_pair = self.prepare_php_dependency(&manifest, php_track, &downloads, progress)?;
+        let php_pair =
+            self.prepare_php_dependency(&manifest, php_track, &downloads, client, progress)?;
         let mut composer = self
-            .prepare_artifact(&composer, composer_selection, &downloads, progress)
+            .prepare_artifact(
+                &composer,
+                composer_selection,
+                DownloadSource::new(&downloads, composer_selection, client),
+                progress,
+            )
             .map_err(|error| {
                 Self::rollback_after_error(&[&php_pair.frankenphp, &php_pair.php], error)
             })?;
@@ -784,8 +838,13 @@ impl ManagedResourceCommands {
         client: &(impl ResourceHttpClient + Sync + ?Sized),
         progress: &(impl DownloadProgress + Sync),
     ) -> InstallBatch<'a> {
+        let artifacts = plan
+            .into_iter()
+            .flat_map(ResolvedInstall::artifacts)
+            .filter(|resolved| resolved.download_required)
+            .map(|resolved| resolved.selection.artifact);
         let downloads = ArtifactDownloader::new(self.paths.downloads())
-            .download_many_with_progress(missing_artifacts(plan), client, progress);
+            .download_many_with_progress(artifacts, client, progress);
         InstallBatch {
             commands: self,
             downloads,
@@ -892,7 +951,7 @@ impl ManagedResourceCommands {
                             pending
                                 .artifacts()
                                 .iter()
-                                .filter_map(|artifact| batch.download_failure(artifact)),
+                                .filter_map(|artifact| batch.download(artifact).err()),
                         );
                     }
                     failures.extend(planning_error);
@@ -1497,15 +1556,6 @@ fn update_revocation_from_artifact(
     }
 }
 
-fn missing_artifacts<'a: 'plan, 'plan>(
-    plan: impl IntoIterator<Item = &'plan ResolvedInstall<'a>>,
-) -> impl Iterator<Item = &'a ManifestArtifact> {
-    plan.into_iter()
-        .flat_map(ResolvedInstall::artifacts)
-        .filter(|resolved| resolved.download_required)
-        .map(|resolved| resolved.selection.artifact)
-}
-
 fn missing_download(artifact: &ManifestArtifact) -> ResourcesError {
     ResourcesError::MissingArtifactDownload {
         resource: artifact.resource_name().to_string(),
@@ -1514,20 +1564,25 @@ fn missing_download(artifact: &ManifestArtifact) -> ResourcesError {
 }
 
 impl InstallBatch<'_> {
-    fn download_failure(
-        &self,
-        resolved: &PlannedArtifact<'_>,
-    ) -> Option<ManagedResourceUpdateFailure> {
+    fn download<'a>(
+        &'a self,
+        resolved: &PlannedArtifact<'a>,
+    ) -> Result<Option<&'a ArtifactDownload>, ManagedResourceUpdateFailure> {
+        if !resolved.download_required {
+            return Ok(None);
+        }
         let artifact = resolved.selection.artifact;
-        let error = self
-            .downloads
-            .get(&artifact.download_key())?
-            .as_ref()
-            .err()?;
-        Some(ManagedResourceUpdateFailure::new(
-            format!("{} {}", artifact.resource_name(), artifact.track()),
-            error.clone().into(),
-        ))
+        self.downloads
+            .get(&artifact.download_key())
+            .ok_or_else(|| missing_download(artifact))
+            .and_then(|download| download.as_ref().map_err(Clone::clone))
+            .map(Some)
+            .map_err(|error| {
+                ManagedResourceUpdateFailure::new(
+                    format!("{} {}", artifact.resource_name(), artifact.track()),
+                    error.into(),
+                )
+            })
     }
 
     pub fn install(
@@ -1555,8 +1610,14 @@ impl InstallBatch<'_> {
         }
         match &install.kind {
             InstallKind::Artifact(adapter, resolved) => {
+                let download = self.download(resolved).map_err(|failure| vec![failure])?;
                 let install = commands
-                    .prepare_artifact(adapter, resolved.selection, &self.downloads, progress)
+                    .prepare_artifact(
+                        adapter,
+                        resolved.selection,
+                        DownloadSource::Prefetched(download),
+                        progress,
+                    )
                     .map_err(failure)?;
                 // Prefetched installs do not commit intent until the artifact is ready.
                 let mut database = Database::open(&commands.paths).map_err(|error| {
@@ -1571,17 +1632,17 @@ impl InstallBatch<'_> {
                     .map_err(failure)
             }
             InstallKind::PhpPair([php, frankenphp]) => {
-                let failures: Vec<_> = [php, frankenphp]
-                    .into_iter()
-                    .filter_map(|artifact| self.download_failure(artifact))
-                    .collect();
-                if !failures.is_empty() {
-                    return Err(failures);
-                }
+                let downloads = (self.download(php), self.download(frankenphp));
+                let (Ok(php_download), Ok(frankenphp_download)) = downloads else {
+                    return Err([downloads.0.err(), downloads.1.err()]
+                        .into_iter()
+                        .flatten()
+                        .collect());
+                };
                 commands
                     .prepare_php_pair(
                         [php.selection, frankenphp.selection],
-                        &self.downloads,
+                        [php_download, frankenphp_download].map(DownloadSource::Prefetched),
                         progress,
                     )
                     .and_then(|pair| commands.commit_php_pair(pair, None))

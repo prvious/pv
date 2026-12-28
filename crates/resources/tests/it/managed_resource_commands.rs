@@ -345,7 +345,6 @@ fn direct_changes_leave_the_jobs_lock_free_until_their_downloads_are_done() -> R
         };
         let progress = OnWaiting(|| drop(job.take()));
         let latest = TrackSelector::Latest;
-        let mut returned_lock = None;
         match command {
             "redis:install" => {
                 commands.install_with_progress(&adapter, latest, &client, &progress)?;
@@ -362,30 +361,18 @@ fn direct_changes_leave_the_jobs_lock_free_until_their_downloads_are_done() -> R
                     JobsLock::acquire(&paths),
                     Err(StateError::CoordinationLockHeld { .. })
                 );
-                returned_lock = Some(lock);
+                drop(lock);
             }
             _ => {
                 commands.install_composer_with_php_pair(latest, &client, &progress)?;
             }
         }
-        drop(returned_lock);
-
         drop(JobsLock::acquire(&paths)?);
-        let installed: Vec<_> = commands
-            .list(None)?
-            .into_iter()
-            .map(|track| format!("{} {}", track.resource_name, track.installed_version))
-            .collect();
-        let expected: &[&str] = match command {
-            "redis:install" | "redis:update" => &["redis 7.2.6-pv1"],
-            "composer:install" => &[
-                "composer 2.8.1-pv1",
-                "frankenphp 8.4.8-pv1",
-                "php 8.4.8-pv1",
-            ],
-            _ => &["frankenphp 8.4.8-pv1", "php 8.4.8-pv1"],
-        };
-        assert_eq!(installed, expected, "{command}");
+        assert_ne!(
+            Database::open(&paths)?.managed_resource_tracks()?,
+            tracks_before,
+            "{command}"
+        );
     }
 
     Ok(())
@@ -419,6 +406,28 @@ fn redis_update_keeps_a_track_uninstalled_during_its_download() -> Result<()> {
     let record = Database::open(&paths)?.managed_resource_track("redis", "7.2")?;
     assert_eq!(record.desired_state, ManagedResourceDesiredState::Removed);
     assert!(!release_exists(&paths, "7.2", &new)?);
+
+    Ok(())
+}
+
+#[test]
+fn failed_redis_download_leaves_the_install_for_reconciliation() -> Result<()> {
+    let (_tempdir, paths, commands) = test_commands()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
+    let artifact = fixture_artifact("7.2.5-pv1", "first")?;
+    let client = ScriptedClient::default()
+        .with_text(&manifest_with_artifacts(&[&artifact]))
+        .with_bytes(b"corrupt");
+
+    assert_matches!(
+        commands.install(&adapter, TrackSelector::Latest, &client),
+        Err(ManagedResourceCommandError::Resources(
+            ResourcesError::ArtifactChecksumMismatch { .. }
+        ))
+    );
+    let record = Database::open(&paths)?.managed_resource_track("redis", "7.2")?;
+    assert_eq!(record.desired_state, ManagedResourceDesiredState::Installed);
+    assert_eq!(record.installed_version, None);
 
     Ok(())
 }

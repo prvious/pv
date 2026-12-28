@@ -76,7 +76,18 @@ impl ArtifactInstaller {
         let releases_dir = track_dir.join("releases");
         let release_path = releases_dir.join(version.as_str());
         let exists = release_path.exists();
-        let mut previous_release = replaceable_release(&track_dir, artifact)?;
+        let mut previous_release = current_release_name(resource, &track_dir)?;
+        if let Some(previous) = &previous_release
+            && previous != version
+            && is_older(artifact, &releases_dir.join(previous.as_str()))?
+        {
+            return Err(ResourcesError::Downgrade {
+                resource: resource.to_string(),
+                track: track.to_string(),
+                installed: previous.to_string(),
+                candidate: version.to_string(),
+            });
+        }
         if !exists && archive.is_none() {
             return Ok(None);
         }
@@ -130,7 +141,6 @@ impl ArtifactInstaller {
         }))
     }
 
-    /// Fails when `artifact` can't be installed at all, before anything is downloaded for it.
     pub fn has_valid_existing_release(
         &self,
         adapter: &ResourceAdapter,
@@ -138,12 +148,10 @@ impl ArtifactInstaller {
         artifact: &ManifestArtifact,
     ) -> Result<bool> {
         validate_artifact_matches_request(adapter.resource_name(), track, artifact)?;
-        let track_dir = self
+        let release_path = self
             .resources_dir
             .join(adapter.resource_name().as_str())
-            .join(track.as_str());
-        replaceable_release(&track_dir, artifact)?;
-        let release_path = track_dir
+            .join(track.as_str())
             .join("releases")
             .join(artifact.artifact_version().as_str());
 
@@ -459,28 +467,6 @@ fn current_release_name(
         return Err(invalid());
     }
     Ok(Some(version))
-}
-
-/// The active release, unless `artifact` is an older build than that one.
-fn replaceable_release(
-    track_dir: &Utf8Path,
-    artifact: &ManifestArtifact,
-) -> Result<Option<ArtifactVersion>> {
-    let resource = artifact.resource_name();
-    let version = artifact.artifact_version();
-    let current = current_release_name(resource, track_dir)?;
-    if let Some(current) = &current
-        && current != version
-        && is_older(artifact, &track_dir.join("releases").join(current.as_str()))?
-    {
-        return Err(ResourcesError::Downgrade {
-            resource: resource.to_string(),
-            track: artifact.track().to_string(),
-            installed: current.to_string(),
-            candidate: version.to_string(),
-        });
-    }
-    Ok(current)
 }
 
 fn prune_old_releases(

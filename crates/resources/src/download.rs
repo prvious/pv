@@ -68,6 +68,7 @@ pub enum ResourceOperation<'artifact> {
 pub enum ResourceOperationOutcome<'reason> {
     Succeeded,
     Failed,
+    Skipped,
     Fallback { reason: &'reason str },
 }
 
@@ -108,8 +109,8 @@ pub trait DownloadProgress {
     /// operation.
     fn operation_started(&self, _operation: ResourceOperation<'_>) {}
 
-    /// Receives one synchronous completion event for each started operation, including cache hits
-    /// and after all download retries.
+    /// Receives one synchronous completion event for each started operation, including cache hits,
+    /// skipped existing-release attempts, and after all download retries.
     fn operation_finished(&self, _event: ResourceOperationEvent<'_>) {}
 
     /// Reports metadata the manifest reader could not interpret.
@@ -150,46 +151,39 @@ impl ArtifactDownloader {
         progress: &(impl DownloadProgress + ?Sized),
     ) -> Result<ArtifactDownload> {
         let finish = ResourceOperation::Download(artifact).start(progress);
+        // A command and a daemon job can need the same archive at once. The second one waits here
+        // and then finds it in the cache. Every download has its own temporary file, so without
+        // this lock the archive is only transferred twice.
+        let lock = self.cache_path(artifact).ok().and_then(|path| {
+            let path = Utf8PathBuf::from(format!("{path}.lock"));
+            let file = state::fs::open_private_append_file(&path).ok()?;
+            if let Err(TryLockError::WouldBlock) = file.try_lock() {
+                progress.waiting("Waiting for another download of the same file.");
+                file.lock().ok()?;
+            }
+            Some((file, path))
+        });
         let result = (|| {
             let path = self.cache_path(artifact)?;
-            // A command and a daemon job can need the same archive at once. The second one waits
-            // here and finds it in the cache. Each download has its own partial file, so if this
-            // lock fails, the archive is only transferred twice.
-            let lock_path = Utf8PathBuf::from(format!("{path}.lock"));
-            let lock = state::fs::open_private_append_file(&lock_path).ok();
-            if let Some(lock) = &lock
-                && let Err(TryLockError::WouldBlock) = lock.try_lock()
-            {
-                progress.waiting("Waiting for another download of the same file.");
-                let _unlocked = lock.lock();
+
+            if let Some(cached) = self.cached_download(artifact, &path)? {
+                return Ok(cached);
             }
-            let result = self.cached_or_downloaded(artifact, path, client, progress);
-            let _cleanup = pv_fs::remove_file_if_exists(&lock_path);
-            result
+
+            let verified_file = VerifiedArtifactFile::new_for(&path)?;
+            write_download(artifact, client, &verified_file.path, progress)?;
+            copy_file_atomically(&verified_file.path, &path)?;
+
+            Ok(ArtifactDownload {
+                path,
+                verified_file,
+            })
         })();
+        if let Some((_locked, path)) = lock {
+            let _cleanup = pv_fs::remove_file_if_exists(&path);
+        }
         finish(ResourceOperationOutcome::from_succeeded(result.is_ok()));
         result
-    }
-
-    fn cached_or_downloaded(
-        &self,
-        artifact: &ManifestArtifact,
-        path: Utf8PathBuf,
-        client: &(impl ResourceHttpClient + ?Sized),
-        progress: &(impl DownloadProgress + ?Sized),
-    ) -> Result<ArtifactDownload> {
-        if let Some(cached) = self.cached_download(artifact, &path)? {
-            return Ok(cached);
-        }
-
-        let verified_file = VerifiedArtifactFile::new_for(&path)?;
-        write_download(artifact, client, &verified_file.path, progress)?;
-        copy_file_atomically(&verified_file.path, &path)?;
-
-        Ok(ArtifactDownload {
-            path,
-            verified_file,
-        })
     }
 
     pub(crate) fn download_many_with_progress<'a>(
@@ -252,7 +246,7 @@ impl ArtifactDownloader {
         artifact: &ManifestArtifact,
         path: &Utf8Path,
     ) -> Result<Option<ArtifactDownload>> {
-        // Another install can delete the file at any moment. Once open, it stays readable.
+        // An install that has just finished can delete the file. Once open, it stays readable.
         let Some(source) = pv_fs::optional(pv_fs::open_file(path))? else {
             return Ok(None);
         };

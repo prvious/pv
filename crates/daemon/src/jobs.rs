@@ -229,6 +229,7 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
             }
             ResourceOperationOutcome::Succeeded => (PhaseOutcome::Succeeded, &[]),
             ResourceOperationOutcome::Failed => (PhaseOutcome::Failed, &[]),
+            ResourceOperationOutcome::Skipped => (PhaseOutcome::Skipped, &[]),
             ResourceOperationOutcome::Fallback { reason } => (
                 PhaseOutcome::Fallback,
                 &[("manifest_source", "cached"), ("fallback_reason", reason)],

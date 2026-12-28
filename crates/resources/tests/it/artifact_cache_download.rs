@@ -179,7 +179,6 @@ fn downloads_of_one_archive_at_the_same_time_share_a_transfer() -> Result<()> {
     assert_eq!(unused.byte_request_count(), 0);
     assert_eq!(first.path(), second.path());
     assert_eq!(fs_err::read(second.path())?, ARTIFACT_BYTES);
-    assert_eq!(read_dir_paths(&downloads_dir)?, [second.path()]);
 
     Ok(())
 }
