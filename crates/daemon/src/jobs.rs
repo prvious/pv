@@ -1935,6 +1935,7 @@ pub(crate) mod tests {
 
     use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
     use crate::gateway::{ProjectGatewayOutcome, reconcile_project_gateway_runtimes};
+    use crate::managed_resources::tests::offline_catalog;
     use crate::managed_resources::{MailpitRuntimeAdapter, OFFLINE_MANIFEST_URL};
     use crate::test_host::{
         RuntimeGuard, assert_phase_time_within_execution, daemon_log_events,
@@ -2297,7 +2298,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn startup_waits_once_for_a_service_that_never_gets_ready() -> anyhow::Result<()> {
         let listeners = test_gateway_listeners()?;
-        let catalog = RuntimeCatalog::production()?;
+        let catalog = offline_catalog()?;
         for (resource, track, ports) in [
             ("mailpit", MAILPIT_TEST_TRACK, &["smtp", "dashboard"][..]),
             // PostgreSQL's failure also names its config and its log.

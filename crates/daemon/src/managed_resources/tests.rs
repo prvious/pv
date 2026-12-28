@@ -2918,7 +2918,7 @@ fn setup_plan(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<(RuntimeCatalo
     Ok((catalog, installs))
 }
 
-fn offline_catalog() -> Result<RuntimeCatalog> {
+pub(crate) fn offline_catalog() -> Result<RuntimeCatalog> {
     let mut catalog = RuntimeCatalog::production()?;
     catalog.manifest_url = Some(super::OFFLINE_MANIFEST_URL.to_owned());
     Ok(catalog)

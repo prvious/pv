@@ -10,7 +10,7 @@ mod runtime_contracts;
 mod rustfs;
 mod sql;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use mailpit::MailpitRuntimeAdapter;
 pub(crate) use removal::remove_uninstalled_tracks;
