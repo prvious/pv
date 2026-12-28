@@ -711,16 +711,20 @@ fn worktree_may_return(
             })
 }
 
-/// The cleanups the running daemon still has to try. One that failed waits for a later system
-/// reconciliation, so an object PV can't delete doesn't make it reconcile again and again.
-pub(crate) fn untried_due_cleanups(database: &Database) -> Result<Vec<PendingCleanupRecord>> {
+/// The due cleanups, if the running daemon still has to try one of them. One that failed waits for a
+/// later system reconciliation, so an object PV can't delete doesn't make it reconcile again and
+/// again. It's still in the list, because its failure can have kept a job from reaching the others.
+pub(crate) fn cleanups_to_request(database: &Database) -> Result<Vec<PendingCleanupRecord>> {
     let delay = database.cleanup_delay()?;
     let now = clock::system_time().into();
     let mut cleanups = database.pending_cleanups()?;
-    cleanups.retain(|cleanup| cleanup.last_error.is_none() && cleanup.is_due(delay, now));
+    cleanups.retain(|cleanup| cleanup.is_due(delay, now));
     if cleanups.iter().any(|cleanup| cleanup.worktree.is_some()) {
         let returning = returning_worktrees(database)?;
         cleanups.retain(|cleanup| !worktree_may_return(cleanup, &returning));
+    }
+    if cleanups.iter().all(|cleanup| cleanup.last_error.is_some()) {
+        cleanups.clear();
     }
     Ok(cleanups)
 }

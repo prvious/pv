@@ -19,6 +19,7 @@ use crate::{
         InstallPlan, InstallScope, MailpitRuntimeAdapter, ManagedResourceRuntimeAdapter,
         ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT,
         RESOURCE_STOP_GRACE_PERIOD, RuntimeCatalog, clean_up_removed_allocations,
+        cleanups_to_request,
         mysql_tests::{RecordingMysqlAdmin, seed_mysql_fixture_artifact},
         reconcile_persisted_resource_track, reconcile_project_resources,
         reconcile_system_resources,
@@ -26,7 +27,7 @@ use crate::{
         remove_uninstalled_tracks,
         rustfs::RustfsRuntimeAdapter,
         sql::{SqlEngine, sql_env},
-        stop_undemanded_system_resource_runtimes, untried_due_cleanups,
+        stop_undemanded_system_resource_runtimes,
     },
     project_env::{ProjectApplyStage, SystemDemand, apply_project_env},
     reconciliation::{EnqueueResult, QueueRequest, ReconciliationQueue, ReconciliationScope},
@@ -650,26 +651,38 @@ async fn a_failed_cleanup_waits_while_others_go_on() -> Result<()> {
             names.collect::<Vec<_>>().join(" ")
         };
         let left = names(database.pending_cleanups()?);
-        let untried = names(untried_due_cleanups(&database)?);
+        let requested = names(cleanups_to_request(&database)?);
         let runs = postgres_lifecycle(&fake)?.len() / 2;
-        Ok(format!("left [{left}] untried [{untried}] runs {runs}"))
+        Ok(format!("left [{left}] requested [{requested}] runs {runs}"))
     };
     assert_eq!(
         clean_up().await?,
-        "left [project_jobs project_app_db] untried [project_jobs] runs 2"
+        "left [project_jobs project_app_db] requested [project_jobs project_app_db] runs 2"
     );
-    assert_eq!(clean_up().await?, "left [project_app_db] untried [] runs 3");
+    assert_eq!(
+        clean_up().await?,
+        "left [project_app_db] requested [] runs 3"
+    );
     // Nothing else is due, so the track doesn't start.
-    assert_eq!(clean_up().await?, "left [project_app_db] untried [] runs 3");
+    assert_eq!(
+        clean_up().await?,
+        "left [project_app_db] requested [] runs 3"
+    );
     // `pv cleanup:run` gets one attempt at once.
     database.request_cleanups(&database.pending_cleanups()?)?;
-    assert_eq!(clean_up().await?, "left [project_app_db] untried [] runs 4");
+    assert_eq!(
+        clean_up().await?,
+        "left [project_app_db] requested [] runs 4"
+    );
     state::fs::delete_dir_all(&blocked)?;
-    assert_eq!(clean_up().await?, "left [project_app_db] untried [] runs 4");
+    assert_eq!(
+        clean_up().await?,
+        "left [project_app_db] requested [] runs 4"
+    );
     let pause = Limit::new("failed cleanup pause", Duration::from_secs(5 * 60));
     let (_, passed) = tokio::join!(clock::sleep(&pause), clock.advance_when_waiting(&pause));
     passed?;
-    assert_eq!(clean_up().await?, "left [] untried [] runs 5");
+    assert_eq!(clean_up().await?, "left [] requested [] runs 5");
     runtimes.cleanup().await
 }
 

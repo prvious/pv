@@ -10,6 +10,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::config::retry::{RetryPartition, TokenBucket};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::clock::real;
 use pv_fake::{FakeSettings, Persona};
 use resources::testing::real_artifact_home;
 use rustix::process::{Pid, Signal, kill_process};
@@ -375,8 +376,11 @@ async fn postgres_contract(
                     .await?;
                 let session = Pid::from_raw(session).context("invalid pid")?;
                 kill_process(session, Signal::STOP)?;
-                let dropped = adapter.delete_allocation(context, blocked, &[]).await;
+                // Without its limit, the drop would wait for this process to go on.
+                let drop = adapter.delete_allocation(context, blocked, &[]);
+                let dropped = real::timeout(Duration::from_secs(30), drop).await;
                 kill_process(session, Signal::CONT)?;
+                let dropped = dropped.context("the drop has no limit")?;
                 // query_canceled: the server gave up, not PV.
                 ensure!(
                     matches!(
@@ -519,8 +523,13 @@ async fn real_mysql_deletes_allocations(
             .await?;
         let (create, drop) = tokio::join!(
             SqlEngine::Mysql.execute(&server, DatabaseAction::Create, deleted),
-            adapter.delete_allocation(context, deleted, &[]),
+            // The drop holds up other jobs, so it must give up well before the create does.
+            real::timeout(
+                Duration::from_secs(5),
+                adapter.delete_allocation(context, deleted, &[]),
+            ),
         );
+        let drop = drop.context("the drop waited longer than its limit")?;
         for (operation, held) in [("create", create), ("drop", drop)] {
             // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
             ensure!(
