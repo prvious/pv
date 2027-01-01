@@ -24,6 +24,12 @@ expression: errors
         },
     ),
     (
+        "missing_minimum",
+        InvalidManifest {
+            reason: "missing field `minimum_pv_version` at line 1 column 307",
+        },
+    ),
+    (
         "default_track_latest",
         ReservedTrackName {
             name: "latest",

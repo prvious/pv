@@ -7,7 +7,7 @@ mod linux;
 use crate::{
     assert_command_success, sha256, write_archive, write_executable, write_file, write_tar,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::{assert_debug_snapshot, assert_snapshot};
@@ -649,146 +649,6 @@ impl RecipeFixture {
         self.tool("make", FAKE_DATABASE_MAKE)?;
         self.tool("perl", FAKE_OPENSSL_PERL)
     }
-
-    fn install_postgres_darwin_tools(&self) -> Result<()> {
-        self.install_macho_tools()?;
-        for (name, script) in [
-            ("install_name_tool", FAKE_INSTALL_NAME_TOOL),
-            ("codesign", FAKE_CODESIGN),
-            ("clang", FAKE_COMPILER),
-            ("uname", FAKE_UNAME),
-            ("xcrun", FAKE_XCRUN),
-            ("xcodebuild", FAKE_XCODEBUILD),
-        ] {
-            self.tool(name, script)?;
-        }
-        Ok(())
-    }
-
-    fn describe_postgres_dependencies(
-        &self,
-        platform: &str,
-        track: &str,
-        flags: &str,
-        directory: &str,
-    ) -> Result<Output> {
-        let mut command = Command::new(recipe_path("postgres/dependencies.sh"));
-        if platform.starts_with("darwin-") {
-            let compiler = self.bin.join("clang");
-            let arch = if platform == "darwin-arm64" {
-                "arm64"
-            } else {
-                "x86_64"
-            };
-            command
-                .env("CC", &compiler)
-                .env("PV_TEST_UNAME_ARCH", arch)
-                .env("PATH", self.path_env());
-        } else {
-            command.env("CC", "cc");
-        }
-        Ok(command
-            .arg("describe")
-            .env("CFLAGS", flags)
-            .env_remove("CPPFLAGS")
-            .env_remove("LDFLAGS")
-            .env_remove("SDKROOT")
-            .env_remove("MACOSX_DEPLOYMENT_TARGET")
-            .env("PV_BUILD_JOBS", "2")
-            .env(
-                "PV_POSTGRES_DEPENDENCY_WORK_DIR",
-                self.tempdir.path().join(directory),
-            )
-            .env("PV_RECIPE_PLATFORM", platform)
-            .env("PV_RECIPE_TRACK", track)
-            .output()?)
-    }
-
-    fn postgres_dependency_contract(&self, platform: &str) -> Result<String> {
-        let describe = |track, flags, directory| -> Result<_> {
-            let output = self.describe_postgres_dependencies(platform, track, flags, directory)?;
-            assert_command_success(&output, "Postgres dependency description")?;
-            let path = self
-                .tempdir
-                .path()
-                .join(directory)
-                .join("openssl-contract.txt");
-            let expected = format!(
-                "cache_key=postgres-openssl-v1-{platform}-{}",
-                file_sha256(&path)?
-            );
-            let description = String::from_utf8(output.stdout)?;
-            assert_eq!(description.lines().next(), Some(expected.as_str()));
-            Ok(description)
-        };
-        let first = describe("17", "", "first")?;
-        assert_eq!(first, describe("18", "", "next-track")?);
-        let optimized = describe("17", "-O2", "optimized")?;
-        assert_ne!(first.lines().next(), optimized.lines().next());
-
-        let path = self.tempdir.path().join("first/openssl-contract.txt");
-        Ok(fs_err::read_to_string(&path)?
-            .replace(&file_sha256(&recipe_path("common.sh"))?, "<common-script>")
-            .replace(
-                &file_sha256(&recipe_path("postgres/dependencies.sh"))?,
-                "<dependencies-script>",
-            ))
-    }
-}
-
-#[test]
-fn postgres_dependency_cache_contract_is_exact_and_track_independent() -> Result<()> {
-    let fixture = RecipeFixture::for_build(&[])?;
-    fixture.install_postgres_darwin_tools()?;
-    let contract = fixture
-        .postgres_dependency_contract("darwin-arm64")?
-        .replace(fixture.bin.join("clang").as_str(), "<compiler>");
-    let intel = fixture.describe_postgres_dependencies("darwin-amd64", "17", "", "intel")?;
-    assert_command_success(&intel, "Intel dependency description")?;
-    assert!(
-        intel
-            .stdout
-            .starts_with(b"cache_key=postgres-openssl-v1-darwin-amd64-")
-    );
-    let multiline_flags = fixture.describe_postgres_dependencies(
-        "darwin-arm64",
-        "17",
-        "-O2\ncppflags=-Iinvalid",
-        "multiline-flags",
-    )?;
-    assert!(!multiline_flags.status.success());
-    assert!(
-        String::from_utf8_lossy(&multiline_flags.stderr)
-            .contains("Postgres dependency build contract values must be single-line")
-    );
-
-    assert_snapshot!(contract, @r#"
-    format=1
-    source_version=3.5.8
-    source_url=https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz
-    source_sha256=a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2
-    platform=darwin-arm64
-    architecture=arm64
-    sdk_version=15.5
-    sdk_path=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk
-    sdk_root=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk
-    deployment_target=13.0
-    compiler_path=<compiler>
-    compiler_version=Apple clang version 17.0.0 (clang-1700.0.13.5)
-    xcode_version=Xcode 16.4
-    xcode_build_version=Build version 16F6
-    configure_target=darwin64-arm64-cc
-    configure_flags=no-tests
-    openssl_dir=/etc/ssl
-    common_script_sha256=<common-script>
-    dependencies_script_sha256=<dependencies-script>
-    cflags=
-    cppflags=
-    ldflags=-Wl,-headerpad_max_install_names
-    build_jobs=2
-    "#);
-
-    Ok(())
 }
 
 #[test]
@@ -831,7 +691,6 @@ fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Res
     let openssl = run.fixture.log("OPENSSL_BUILD")?;
     let codesign = run.fixture.log("CODESIGN")?;
     assert!(openssl.contains("openssldir=/etc/ssl"));
-    assert!(openssl.contains("ldflags=-Wl,-headerpad_max_install_names"));
     assert!(
         run.fixture
             .log("REMOVED_RPATHS")?
@@ -858,19 +717,12 @@ fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Res
 
 #[test]
 fn postgres_build_rejects_invalid_inputs_before_publishing() -> Result<()> {
-    let wrong_contract = "reusable OpenSSL bundle does not match the expected build contract";
     for (build, diagnostic) in [
         (
             PostgresBuild::WrongCatalog,
             "Postgres supplied extension catalog does not match track 17",
         ),
-        (PostgresBuild::ChangedFlags, wrong_contract),
-        (PostgresBuild::WrongProducerContract, wrong_contract),
         (PostgresBuild::CorruptSourceCache, "checksum mismatch"),
-        (
-            PostgresBuild::MissingOpensslHeader,
-            "OpenSSL headers not found",
-        ),
     ] {
         let run = run_postgres_build_recipe_smoke("darwin-arm64", build)?;
         assert!(
@@ -905,7 +757,9 @@ fn mysql_build_validates_dependencies_and_rejects_only_required_broken_links() -
         let output = run_mysql_build(&fixture, track, version, broken_link, &openssl)?;
         let run = fixture.finish(output, paths, broken_link != "required")?;
         if broken_link == "required" {
-            assert!(String::from_utf8(run.output.stderr)?.contains("broken MySQL install symlink"));
+            assert!(
+                String::from_utf8(run.output.stderr)?.contains("libmysqlclient-required.dylib")
+            );
             continue;
         }
 
@@ -1080,10 +934,7 @@ enum PostgresBuild {
     Valid,
     InvalidElf,
     WrongCatalog,
-    ChangedFlags,
-    WrongProducerContract,
     CorruptSourceCache,
-    MissingOpensslHeader,
 }
 
 const BACKING_RESOURCES: [&str; 4] = ["redis", "mailpit", "caddy", "rustfs"];
@@ -1243,21 +1094,15 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
     let zlib_source_archive = root.join("zlib-source.tar.gz");
     let pgvector_source_archive = root.join("pgvector-source.tar.gz");
     let artifact_basename = format!("postgres-17.12-pv1-{platform}");
-    let dependency_bundle = root.join("postgres-openssl-bundle.tar.gz");
-    let dependency_prefix = root.join("openssl-dependency");
-    let dependency_work_dir = root.join("dependency-work");
-    let source_cache_dir = fixture.out.join("sources");
-    let compiler = if platform.starts_with("linux-") {
-        Utf8PathBuf::from("/usr/bin/cc")
-    } else {
-        fixture.bin.join("clang")
-    };
     write_postgres_source_archive(&source_archive)?;
     write_openssl_source_archive(&openssl_source_archive)?;
     write_zlib_source_archive(&zlib_source_archive)?;
     write_pgvector_source_archive(&pgvector_source_archive)?;
     if !platform.starts_with("linux-") {
-        fixture.install_postgres_darwin_tools()?;
+        fixture.install_macho_tools()?;
+        fixture.tool("install_name_tool", FAKE_INSTALL_NAME_TOOL)?;
+        fixture.tool("codesign", FAKE_CODESIGN)?;
+        fixture.tool("uname", FAKE_UNAME)?;
     }
     fixture.install_database_tools()?;
     fixture.tool("shasum", FAKE_POSTGRES_SHASUM)?;
@@ -1265,67 +1110,24 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
         "sha256sum",
         "#!/bin/sh\nexec \"${0%/*}/shasum\" -a 256 \"$@\"\n",
     )?;
-    let mut command = fixture.command(&recipe_path("postgres/build.sh"), &source_archive)?;
-    let common_env = [
-        ("CC", compiler.as_str()),
-        ("PV_BUILD_JOBS", "1"),
-        ("PV_POSTGRES_SOURCE_CACHE_DIR", source_cache_dir.as_str()),
-        ("PV_RECIPE_PLATFORM", platform),
-        (
-            "PV_TEST_OPENSSL_SOURCE_ARCHIVE",
-            openssl_source_archive.as_str(),
-        ),
-    ];
-    if matches!(
-        build,
-        PostgresBuild::ChangedFlags
-            | PostgresBuild::WrongProducerContract
-            | PostgresBuild::CorruptSourceCache
-            | PostgresBuild::MissingOpensslHeader
-    ) {
-        let output = Command::new(recipe_path("postgres/dependencies.sh"))
-            .envs(common_env)
-            .arg("build")
-            .arg(&dependency_bundle)
-            .arg(&dependency_prefix)
-            .env("PATH", fixture.path_env())
-            .env("PV_POSTGRES_DEPENDENCY_WORK_DIR", &dependency_work_dir)
-            .envs(VALID_MACHO)
-            .envs(&fixture.logs)
-            .env("PV_TEST_OPENSSL_BUILD_PREFIX", &dependency_prefix)
-            .output()?;
-        assert_command_success(&output, "Postgres dependency build")?;
-        command.env("PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE", &dependency_bundle);
-    }
-
-    match build {
-        PostgresBuild::MissingOpensslHeader => {
-            remove_openssl_header_from_bundle(&dependency_bundle, &dependency_prefix, root)?
-        }
-        PostgresBuild::WrongProducerContract => {
-            let contract = dependency_work_dir.join("openssl-contract.txt");
-            fs_err::write(&contract, "wrong contract\n")?;
-            command.env("PV_POSTGRES_OPENSSL_CONTRACT_FILE", contract);
-        }
-        PostgresBuild::CorruptSourceCache => {
-            fs_err::create_dir_all(&source_cache_dir)?;
-            fs_err::write(
-                source_cache_dir.join("postgresql-17.12.tar.gz"),
-                "corrupted source cache fixture",
-            )?;
-        }
-        PostgresBuild::ChangedFlags => {
-            command.env("CFLAGS", "-O2");
-        }
-        _ => {}
+    if build == PostgresBuild::CorruptSourceCache {
+        let source_cache = fixture.out.join("sources");
+        fs_err::create_dir_all(&source_cache)?;
+        fs_err::write(
+            source_cache.join("postgresql-17.12.tar.gz"),
+            "corrupted source cache fixture",
+        )?;
     }
 
     let openssl_prefix = fixture.out.join(format!(
         "work/postgres-17-{artifact_basename}/openssl-3.5.8"
     ));
     let flag = |scenario| if build == scenario { "1" } else { "" };
-    let output = command
-        .envs(common_env)
+    let output = fixture
+        .command(&recipe_path("postgres/build.sh"), &source_archive)?
+        .env("PV_BUILD_JOBS", "1")
+        .env("PV_RECIPE_PLATFORM", platform)
+        .env("PV_TEST_OPENSSL_SOURCE_ARCHIVE", &openssl_source_archive)
         .env("PV_RECIPE_TRACK", "17")
         .env("PV_TEST_CODESIGN_REQUIRES_INSTALL_NAME", "1")
         .env(
@@ -1382,33 +1184,6 @@ fn extract_archive(archive: &Utf8Path, directory: &Utf8Path) -> Result<()> {
         .args(["-xzf", archive.as_str(), "-C", directory.as_str()])
         .output()?;
     assert_command_success(&extraction, "fixture extraction")
-}
-
-fn remove_openssl_header_from_bundle(
-    bundle: &Utf8Path,
-    build_prefix: &Utf8Path,
-    temp_dir: &Utf8Path,
-) -> Result<()> {
-    let bundle_root_name = build_prefix
-        .file_name()
-        .context("OpenSSL dependency prefix has no basename")?;
-    let extract_dir = temp_dir.join("corrupt-openssl-bundle");
-    extract_archive(bundle, &extract_dir)?;
-    fs_err::remove_file(
-        extract_dir
-            .join(bundle_root_name)
-            .join("include/openssl/ssl.h"),
-    )?;
-    let archive = Command::new("tar")
-        .args([
-            "-czf",
-            bundle.as_str(),
-            "-C",
-            extract_dir.as_str(),
-            bundle_root_name,
-        ])
-        .output()?;
-    assert_command_success(&archive, "rewriting the reusable OpenSSL bundle")
 }
 
 fn run_mysql_build(
@@ -1881,8 +1656,6 @@ case "$1" in
           digest=$PV_TEST_PHP_SOURCE_SHA256
         else
           version=$version-frankenphp$PV_TEST_FRANKENPHP_VERSION
-          echo "PV_PHP_SOURCE_URL=https://sources.example.test/php.tar.gz"
-          echo "PV_PHP_SOURCE_SHA256=$PV_TEST_PHP_SOURCE_SHA256"
         fi
         cat <<EOF
 PV_PHP_VERSION=$PV_TEST_PHP_VERSION
@@ -1890,7 +1663,6 @@ PV_RAR_SOURCE_REVISION=0123456789abcdef0123456789abcdef01234567
 PV_RAR_SOURCE_URL=https://sources.example.test/php-rar.tar.gz
 PV_RAR_SOURCE_SHA256=$PV_TEST_RAR_SOURCE_SHA256
 PV_EXPECTED_EXTENSIONS=json
-PV_DEFAULT_EXTENSIONS=json
 PV_OPTIONAL_EXTENSIONS=$PV_TEST_PHP_OPTIONAL_EXTENSIONS
 PV_BUILD_EXTENSIONS=json
 PV_DEPLOYMENT_TARGET=13.0
@@ -2337,12 +2109,11 @@ case "$PV_RECIPE_PLATFORM" in
   *) [ "$MACOSX_DEPLOYMENT_TARGET" = "13.0" ] || exit 79 ;;
 esac
 
-printf 'configure-target=%s deployment=%s prefix=%s openssldir=%s ldflags=%s\n' \
+printf 'configure-target=%s deployment=%s prefix=%s openssldir=%s\n' \
   "$configure_target" \
   "${MACOSX_DEPLOYMENT_TARGET:-}" \
   "$prefix" \
-  "$openssl_dir" \
-  "${LDFLAGS:-}" >>"$PV_TEST_OPENSSL_BUILD_LOG"
+  "$openssl_dir" >>"$PV_TEST_OPENSSL_BUILD_LOG"
 printf '%s\n' "$prefix" >.pv-openssl-prefix
 "#;
 
@@ -2503,10 +2274,11 @@ case "${1:-}" in
     [ -n "$build_dir" ] || exit 78
     install_dir=$(cat "$build_dir/install-prefix")
     mkdir -p "$install_dir/bin" "$install_dir/lib"
-    for binary in mysqld mysql mysqladmin; do
-      printf '%s fixture\n' "$binary" >"$install_dir/bin/$binary"
-      chmod 755 "$install_dir/bin/$binary"
-    done
+    # Both kinds of link must become regular files in the archive.
+    printf '%s\n' 'mysql fixture' >"$install_dir/bin/mysql"
+    chmod 755 "$install_dir/bin/mysql"
+    ln "$install_dir/bin/mysql" "$install_dir/bin/mysqladmin"
+    ln -s mysql "$install_dir/bin/mysqld"
     if [ "$PV_TEST_MYSQL_BROKEN_LINK" = plugin ]; then
       mkdir -p "$install_dir/lib/plugin"
       ln -s ../../lib/libfido2.1.dylib "$install_dir/lib/plugin/authentication_fido_client.so"
@@ -2523,39 +2295,14 @@ esac
 
 const FAKE_NPROC: &str = "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 78\nprintf '%s\\n' 1\n";
 
-const FAKE_COMPILER: &str = r#"#!/bin/sh
-set -eu
-
-[ "${1:-}" = "--version" ] || exit 78
-printf '%s\n' 'Apple clang version 17.0.0 (clang-1700.0.13.5)'
-"#;
-
 const FAKE_UNAME: &str = r#"#!/bin/sh
 set -eu
 
 case "${1:-}" in
   -s) printf '%s\n' Darwin ;;
-  -m) printf '%s\n' "${PV_TEST_UNAME_ARCH:-arm64}" ;;
+  -m) printf '%s\n' arm64 ;;
   *) exit 78 ;;
 esac
-"#;
-
-const FAKE_XCRUN: &str = r#"#!/bin/sh
-set -eu
-
-case "$*" in
-  '--sdk macosx --show-sdk-version') printf '%s\n' '15.5' ;;
-  '--sdk macosx --show-sdk-path') printf '%s\n' '/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk' ;;
-  *) exit 78 ;;
-esac
-"#;
-
-const FAKE_XCODEBUILD: &str = r#"#!/bin/sh
-set -eu
-
-[ "${1:-}" = "-version" ] || exit 78
-printf '%s\n' 'Xcode 16.4'
-printf '%s\n' 'Build version 16F6'
 "#;
 
 const FAKE_INSTALL_NAME_OTOOL: &str = r#"#!/bin/sh

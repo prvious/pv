@@ -13,12 +13,12 @@ use tokio::net::UnixStream;
 use zbus::Proxy;
 
 use super::{
-    FRAME_READ_LIMIT, HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_PROTOCOL_VERSION,
-    HELPER_SOCKET_POLL, MAX_MESSAGE_BYTES, PRIVILEGED_HELPER_VERSION,
-    PrivilegedHelperInstallOutcome, PrivilegedHelperMetadata, PrivilegedHelperStatus, RootFile,
-    exists, helper_socket_unavailable, installation_error, parse_helper_lifecycle_response,
-    record_failure, require_identity, require_matching_helper_owner, run_sudo, run_sudo_output,
-    stage_helper_file, validate_fingerprint, validate_helper_identity,
+    FRAME_READ_LIMIT, HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_SOCKET_POLL,
+    MAX_MESSAGE_BYTES, PrivilegedHelperInstallOutcome, PrivilegedHelperMetadata,
+    PrivilegedHelperStatus, RootFile, exists, helper_socket_unavailable, installation_error,
+    parse_helper_lifecycle_response, record_failure, require_identity,
+    require_matching_helper_owner, run_sudo, run_sudo_output, stage_helper_file,
+    validate_fingerprint, validate_helper_identity, validate_helper_metadata,
     validate_regular_file_owned_by, validate_staged_executable,
 };
 use crate::clock::{self, Limit};
@@ -123,10 +123,12 @@ pub fn install_privileged_helper(
         "helper-lifecycle",
         "--owner-uid",
         &owner_uid.to_string(),
+        "--helper-version",
+        helper_version,
+        "--protocol-version",
+        &protocol_version.to_string(),
     ])?;
-    let outcome: PrivilegedHelperInstallOutcome = serde_json::from_str(&response)?;
-    require_identity(&outcome.status, owner_uid, helper_version, protocol_version)?;
-    Ok(outcome)
+    Ok(serde_json::from_str(&response)?)
 }
 
 /// Reports whether any of the fixed Linux helper installation paths remains.
@@ -216,15 +218,20 @@ fn non_root_caller() -> Result<u32> {
 }
 
 /// Installs the root-staged candidate as root. A committed install may return a cleanup warning.
-pub fn run_privileged_helper_lifecycle(owner_uid: u32) -> Result<PrivilegedHelperInstallOutcome> {
+pub fn run_privileged_helper_lifecycle(
+    owner_uid: u32,
+    helper_version: String,
+    protocol_version: u32,
+) -> Result<PrivilegedHelperInstallOutcome> {
+    let requested = PrivilegedHelperMetadata {
+        owner_uid,
+        helper_version,
+        protocol_version,
+    };
+    validate_helper_metadata(&requested)?;
     if !getuid().is_root() || !geteuid().is_root() {
         return Err(PlatformError::PrivilegedHelperAuthentication(
             "helper lifecycle must run as root".to_owned(),
-        ));
-    }
-    if owner_uid == 0 {
-        return Err(PlatformError::PrivilegedHelperAuthentication(
-            "installing UID must not be root".to_owned(),
         ));
     }
     let _lock = acquire_lock(Utf8Path::new(LOCK_PATH))?;
@@ -249,7 +256,7 @@ pub fn run_privileged_helper_lifecycle(owner_uid: u32) -> Result<PrivilegedHelpe
         let mut enablement_attempted = false;
         let status = match transact(
             &manager,
-            owner_uid,
+            &requested,
             &candidate,
             &previous,
             &mut enablement_attempted,
@@ -273,7 +280,7 @@ pub fn run_privileged_helper_lifecycle(owner_uid: u32) -> Result<PrivilegedHelpe
 
 async fn transact(
     manager: &Proxy<'_>,
-    owner_uid: u32,
+    metadata: &PrivilegedHelperMetadata,
     candidate: &[u8],
     previous: &PreviousState,
     enablement_attempted: &mut bool,
@@ -287,15 +294,10 @@ async fn transact(
     for path in &previous.files {
         rename(Utf8Path::new(path), &rollback_path(path))?;
     }
-    let metadata = PrivilegedHelperMetadata {
-        owner_uid,
-        helper_version: PRIVILEGED_HELPER_VERSION.to_owned(),
-        protocol_version: HELPER_PROTOCOL_VERSION,
-    };
     for ((path, mode), content) in ARTIFACTS.into_iter().zip([
         candidate,
-        &serde_json::to_vec_pretty(&metadata)?,
-        socket_unit(owner_uid).as_bytes(),
+        &serde_json::to_vec_pretty(metadata)?,
+        socket_unit(metadata.owner_uid).as_bytes(),
         SERVICE.as_bytes(),
     ]) {
         write_root_file(Utf8Path::new(path), content, mode)?;
@@ -304,7 +306,7 @@ async fn transact(
     *enablement_attempted = true;
     enable(manager).await?;
     job(manager, "StartUnit", SOCKET_UNIT).await?;
-    wait_for_ready(owner_uid).await
+    wait_for_ready(metadata).await
 }
 
 async fn rollback(
@@ -344,15 +346,7 @@ async fn rollback(
     if previous.active {
         record_failure(&mut errors, job(manager, "StartUnit", SOCKET_UNIT).await);
         if let Some(metadata) = &previous.metadata {
-            let result = wait_for_ready(metadata.owner_uid).await.and_then(|status| {
-                require_identity(
-                    &status,
-                    metadata.owner_uid,
-                    &metadata.helper_version,
-                    metadata.protocol_version,
-                )
-            });
-            record_failure(&mut errors, result);
+            record_failure(&mut errors, wait_for_ready(metadata).await.map(drop));
         }
     }
     if errors.is_empty() {
@@ -512,7 +506,8 @@ async fn job(manager: &Proxy<'_>, operation: &str, unit: &str) -> Result<()> {
     }
 }
 
-async fn wait_for_ready(owner_uid: u32) -> Result<PrivilegedHelperStatus> {
+async fn wait_for_ready(metadata: &PrivilegedHelperMetadata) -> Result<PrivilegedHelperStatus> {
+    let owner_uid = metadata.owner_uid;
     let original_uid = geteuid();
     if original_uid.as_raw() != owner_uid {
         set_thread_res_uid(None, Some(Uid::from_raw(owner_uid)), None)
@@ -551,7 +546,14 @@ async fn wait_for_ready(owner_uid: u32) -> Result<PrivilegedHelperStatus> {
         set_thread_res_uid(None, Some(original_uid), None)
             .map_err(|error| PlatformError::PrivilegedHelperIo(error.into()))?;
     }
-    result.ok_or(PlatformError::PrivilegedHelperUnavailable)?
+    let status = result.ok_or(PlatformError::PrivilegedHelperUnavailable)??;
+    require_identity(
+        &status,
+        owner_uid,
+        &metadata.helper_version,
+        metadata.protocol_version,
+    )?;
+    Ok(status)
 }
 
 /// Puts back a file the transaction moved aside, or removes one it created. A file that existed

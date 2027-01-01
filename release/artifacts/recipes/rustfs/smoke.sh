@@ -1,28 +1,14 @@
 #!/bin/sh
 set -eu
 
+# shellcheck source=/dev/null
+. "$(dirname "$0")/../common.sh"
+
 artifact_root=$1
 rustfs_binary="$artifact_root/bin/rustfs"
 expected_version=${PV_UPSTREAM_VERSION:-}
 pid=
 tmp_dir=
-
-need() {
-  command -v "$1" >/dev/null 2>&1 || {
-    printf '%s\n' "missing required command: $1" >&2
-    exit 42
-  }
-}
-
-available_port() {
-  python3 - <<'PY'
-import socket
-
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
-}
 
 actual_rustfs_version() {
   "$rustfs_binary" --version | awk '$1 == "rustfs" { print $2; exit }'

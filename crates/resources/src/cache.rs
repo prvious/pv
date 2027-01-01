@@ -79,7 +79,6 @@ impl ArtifactManifestCache {
         };
         let manifest = match ArtifactManifest::parse_for_channel(&json, self.channel) {
             Ok(manifest) => manifest,
-            Err(error @ ResourcesError::RequiresNewerPv { .. }) => return Err(error),
             Err(error) if policy == ManifestPolicy::AllowCached => {
                 return self.fallback(manifest_url, error);
             }

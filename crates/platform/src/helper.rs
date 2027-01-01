@@ -37,7 +37,7 @@ use crate::{LocalCaMetadata, LowPortInspection, PlatformError, ResolverConfig, R
 use crate::{NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY};
 
 pub const HELPER_PROTOCOL_VERSION: u32 = 5;
-pub const PRIVILEGED_HELPER_VERSION: &str = "5.0.1";
+pub const PRIVILEGED_HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HELPER_LIFECYCLE_PROBE: &[u8] = b"PV-HELPER-LIFECYCLE-PROBE\n";
 const HELPER_LIFECYCLE_READY_PREFIX: &str = "PV-HELPER-LIFECYCLE-READY";

@@ -1,6 +1,6 @@
 [package]
 name = "pv-privileged-helper"
-version = "5.0.1"
+version.workspace = true
 edition.workspace = true
 publish.workspace = true
 

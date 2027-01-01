@@ -14,4 +14,4 @@ expression: daemon
 ✗  Worktree discovery       app.test could not read "/fixture/teams/web/projects/a long main checkout/.git/worktrees"
    Restore access to the registration directory.
 
-✗  1 failed · 1 warning · 10 passed
+✗  Summary: 10 passed, 1 warning(s), 1 failed

@@ -1,9 +1,8 @@
 #!/bin/sh
 set -eu
 
-ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../../../.." && pwd)
 # shellcheck source=/dev/null
-. "$ROOT/release/artifacts/recipes/common.sh"
+. "$(dirname "$0")/../common.sh"
 
 artifact_root=$1
 postgres="$artifact_root/bin/postgres"
@@ -17,23 +16,6 @@ admin_user=postgres
 admin_password=password
 platform=${PV_POSTGRES_PLATFORM:-}
 deployment_target=${PV_POSTGRES_DEPLOYMENT_TARGET:-}
-
-need() {
-  command -v "$1" >/dev/null 2>&1 || {
-    printf '%s\n' "missing required command: $1" >&2
-    exit 42
-  }
-}
-
-available_port() {
-  python3 - <<'PY'
-import socket
-
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
-}
 
 run_psql() (
   database=$1
@@ -63,35 +45,19 @@ wait_until_ready() {
   exit 44
 }
 
-validate_packaged_macho() {
-  macho=$1
-  pv_recipe_validate_macho_binary "$macho" "$platform" "$deployment_target"
-  codesign --verify "$macho"
-}
-
 validate_packaged_macho_tree() {
   for relative_path in \
-    bin/postgres \
-    bin/initdb \
-    bin/pg_ctl \
-    bin/psql \
-    bin/pg_dump \
-    bin/pg_restore \
-    lib/libcrypto.3.dylib \
-    lib/libssl.3.dylib \
-    lib/postgresql/pg_trgm.dylib \
-    lib/postgresql/pgcrypto.dylib \
-    lib/postgresql/sslinfo.dylib \
-    lib/postgresql/vector.dylib; do
-    [ -f "$artifact_root/$relative_path" ] || die "Postgres archive missing $relative_path"
-    validate_packaged_macho "$artifact_root/$relative_path"
+    bin/postgres bin/initdb bin/pg_ctl bin/psql bin/pg_dump bin/pg_restore \
+    lib/libcrypto.3.dylib lib/libssl.3.dylib \
+    lib/postgresql/pg_trgm.dylib lib/postgresql/pgcrypto.dylib \
+    lib/postgresql/sslinfo.dylib lib/postgresql/vector.dylib; do
+    pv_recipe_is_macho "$artifact_root/$relative_path" || die "Postgres archive missing Mach-O file $relative_path"
   done
 
-  for macho_dir in "$artifact_root/bin" "$artifact_root/lib"; do
-    find "$macho_dir" -type f | while IFS= read -r macho; do
-      pv_recipe_is_macho "$macho" || continue
-      validate_packaged_macho "$macho"
-    done
+  find "$artifact_root/bin" "$artifact_root/lib" -type f | while IFS= read -r macho; do
+    pv_recipe_is_macho "$macho" || continue
+    validate_macho_binary "$macho" "$platform" "$deployment_target"
+    codesign --verify "$macho"
   done
 }
 
@@ -115,22 +81,12 @@ cleanup() {
   exit "$status"
 }
 
-[ -x "$postgres" ] || {
-  printf '%s\n' "missing executable $postgres" >&2
-  exit 42
-}
-[ -x "$initdb" ] || {
-  printf '%s\n' "missing executable $initdb" >&2
-  exit 42
-}
-[ -x "$pg_ctl" ] || {
-  printf '%s\n' "missing executable $pg_ctl" >&2
-  exit 42
-}
-[ -x "$psql" ] || {
-  printf '%s\n' "missing executable $psql" >&2
-  exit 42
-}
+for executable in "$postgres" "$initdb" "$pg_ctl" "$psql"; do
+  [ -x "$executable" ] || {
+    printf '%s\n' "missing executable $executable" >&2
+    exit 42
+  }
+done
 
 need diff
 need file

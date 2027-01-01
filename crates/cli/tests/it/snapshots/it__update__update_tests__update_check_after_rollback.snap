@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/update.rs
+expression: snapshot
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "{\"app\":{\"status\":\"current\",\"current_version\":\"<version>\",\"latest_version\":\"<version>\",\"platform\":\"darwin-arm64\",\"asset\":{\"url\":\"https://downloads.example.test/pv/99.0.0/pv-darwin-arm64\",\"sha256\":\"<sha256>\",\"size\":12345678},\"helper\":{\"status\":\"unavailable\",\"current_version\":\"99.0.0\",\"latest_version\":\"<version>\",\"current_protocol_version\":5,\"latest_protocol_version\":5,\"url\":\"https://downloads.example.test/pv/<version>/pv-helper-darwin-arm64\",\"sha256\":\"<sha256>\",\"size\":16,\"reason\":\"missing or different from the active release. Run `pv setup` to repair it.\"},\"reason\":null},\"managed_resources\":[]}\n",
+    stderr: "",
+}

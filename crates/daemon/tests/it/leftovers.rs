@@ -46,8 +46,6 @@ async fn daemon_start_removes_expired_leftovers_of_interrupted_work() -> Result<
     let kept = [
         "config/gateway/Caddyfile.old.tmp",
         "config/gateway/projects/app.Caddyfile",
-        // PV points the user to this one after a failed rollback.
-        "downloads/pv-helper-rollback-123-0.tmp",
         "resources/postgres/18/etc/postgresql.conf.a1B2c3.tmp",
         "resources/redis/8.2/data/dump.rdb.a1B2c3.tmp",
         "resources/redis/8.2/releases/8.2.1-pv1/notes.a1B2c3.tmp",

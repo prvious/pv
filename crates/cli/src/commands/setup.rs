@@ -116,14 +116,6 @@ pub(crate) fn setup(args: SetupArgs, context: &mut CommandContext<'_>) -> Execut
     php_default_after_install?;
     let output = &mut context.out;
 
-    if output.surface.decorated {
-        output.flow_step(
-            Mark::Success,
-            "Local HTTPS, .test domains and startup configured",
-        )?;
-        output.detail("DNS resolver · ports 80 and 443 · CA trust · daemon registration")?;
-    }
-
     let summary = Line::from("System reconciliation completed: ")
         .prose_with_quoted_values(&completed.summary, Tone::Value);
     output.flow_step(Mark::Done, summary)?;
@@ -296,11 +288,6 @@ pub(crate) fn uninstall(
         "Removing privileged helper".to_string(),
     );
     environment.remove_privileged_helper()?;
-    if context.out.surface.decorated {
-        context
-            .out
-            .flow_step(Mark::Done, "privileged helper removal")?;
-    }
     context.out.success("Privileged helper removed")?;
     edit_shell_integration(None, &paths, context)?;
 
@@ -499,16 +486,9 @@ fn ensure_privileged_helper(
             )
         };
     let version = format!("{} (protocol {})", status.version, status.protocol_version);
-    if context.out.surface.decorated {
-        context
-            .out
-            .flow_step(Mark::Success, "Administrator helper installed")?;
-        context.out.detail(version)?;
-    } else {
-        context
-            .out
-            .flow_step(Mark::Done, format!("{label} {version}"))?;
-    }
+    context
+        .out
+        .flow_step(Mark::Success, format!("{label} {version}"))?;
     if let Some(warning) = warning {
         let _ = context.err.warning(&warning);
     }
@@ -826,30 +806,19 @@ end
 }
 
 fn write_manual_shell_integration(output: &mut Output<'_>, shell: Option<Shell>) -> io::Result<()> {
-    if output.surface.decorated {
-        let command = |shell| match shell {
-            Shell::Bash => r#"eval "$(pv env --shell bash)""#,
-            Shell::Zsh => r#"eval "$(pv env --shell zsh)""#,
-            Shell::Fish => "pv env --shell fish | source",
-        };
-        if let Some(shell) = shell {
-            return output.hint("Activate now", command(shell));
-        }
-        output.follow_up("Activate PV manually in this terminal:")?;
-        for shell in [Shell::Zsh, Shell::Bash, Shell::Fish] {
-            output.hint(shell.name(), command(shell))?;
-        }
-        return Ok(());
+    let command = |shell| match shell {
+        Shell::Bash => r#"eval "$("$HOME/.pv/bin/pv" env --shell bash)""#,
+        Shell::Zsh => r#"eval "$("$HOME/.pv/bin/pv" env --shell zsh)""#,
+        Shell::Fish => r#""$HOME/.pv/bin/pv" env --shell fish | source"#,
+    };
+    if let Some(shell) = shell {
+        return output.hint("Activate now", command(shell));
     }
-    match shell {
-        Some(shell) => output.follow_up(format!(
-            "Open a new terminal, or run `pv env --shell {}` for current-session shell integration.",
-            shell.name()
-        )),
-        None => output.follow_up(
-            "Run `pv env --shell zsh`, `pv env --shell bash`, or `pv env --shell fish` for manual shell integration.",
-        ),
+    output.follow_up("Activate PV manually in this terminal:")?;
+    for shell in [Shell::Zsh, Shell::Bash, Shell::Fish] {
+        output.hint(shell.name(), command(shell))?;
     }
+    Ok(())
 }
 
 // Borrow the original bytes if no block exists. A partial block cannot be edited safely.

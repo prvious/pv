@@ -13,7 +13,6 @@ PV_COMMIT=${PV_COMMIT:-}
 BUILD_RUN_ID=${PV_BUILD_RUN_ID:-local-postgres}
 BUILD_JOBS=${PV_BUILD_JOBS:-2}
 SOURCE_CACHE_DIR=${PV_POSTGRES_SOURCE_CACHE_DIR:-"$OUT_DIR/sources"}
-OPENSSL_BUNDLE_ARCHIVE=${PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE:-}
 recipe_dir="$ROOT/release/artifacts/recipes/postgres"
 # shellcheck source=/dev/null
 . "$recipe_dir/openssl.env"
@@ -33,7 +32,6 @@ need find
 need git
 need make
 need perl
-need readlink
 need sort
 need tar
 
@@ -44,10 +42,12 @@ case "$PLATFORM" in
     need file
     need patchelf
     need readelf
+    [ "$(uname -s)" = Linux ] || die "Linux Postgres artifacts require a native Linux runner"
     export LC_ALL=C
     ;;
   *) die "unsupported Postgres artifact platform: $PLATFORM" ;;
 esac
+[ "$(uname -m)" = "$(expected_arch_for_platform "$PLATFORM")" ] || die "Postgres runner architecture does not match $PLATFORM"
 
 if [ -z "$PV_COMMIT" ]; then
   PV_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
@@ -58,49 +58,6 @@ case "$BUILD_JOBS" in
 esac
 [ "$BUILD_JOBS" -ge 1 ] && [ "$BUILD_JOBS" -le 4 ] || die "Postgres build jobs must be an integer from 1 through 4"
 
-download_source() (
-  source_archive=$1
-  source_url=$2
-  source_sha256=$3
-
-  if [ -f "$source_archive" ]; then
-    require_sha256 "$source_archive" "$source_sha256"
-    return
-  fi
-
-  mkdir -p "$(dirname "$source_archive")"
-  download_tmp="$source_archive.tmp.$$"
-  rm -f "$download_tmp"
-  trap 'rm -f "$download_tmp"' 0
-  curl -L --fail --show-error --silent \
-    --retry 3 --retry-delay 2 --retry-all-errors \
-    --connect-timeout 20 --max-time 1200 \
-    "$source_url" -o "$download_tmp"
-  require_sha256 "$download_tmp" "$source_sha256"
-  mv "$download_tmp" "$source_archive"
-)
-
-extract_source() {
-  source_name=$1
-  source_archive=$2
-  source_extract_dir=$3
-
-  rm -rf "$source_extract_dir"
-  mkdir -p "$source_extract_dir"
-  tar -xzf "$source_archive" -C "$source_extract_dir"
-
-  source_entry_count=0
-  source_dir=
-  for source_entry in "$source_extract_dir"/* "$source_extract_dir"/.[!.]* "$source_extract_dir"/..?*; do
-    [ -d "$source_entry" ] || [ -f "$source_entry" ] || [ -L "$source_entry" ] || continue
-    source_entry_count=$((source_entry_count + 1))
-    source_dir=$source_entry
-  done
-  [ "$source_entry_count" -eq 1 ] || die "$source_name source archive must contain exactly one top-level source directory"
-  [ -d "$source_dir" ] || die "$source_name source archive top-level entry is not a directory"
-  printf '%s\n' "$source_dir"
-}
-
 copy_install_tree() {
   install_dir=$1
   root_dir=$2
@@ -108,28 +65,7 @@ copy_install_tree() {
   extension_catalog=$4
   actual_extension_catalog=$5
 
-  mkdir -p "$root_dir"
-  tar -cf - -C "$install_dir" . | tar -xf - -C "$root_dir"
-  find "$root_dir" -type l -exec sh -c '
-    for path do
-      target=$(readlink "$path") || exit 1
-      case "$target" in
-        /*) source=$target ;;
-        *) source=$(dirname "$path")/$target ;;
-      esac
-      tmp=$path.pv-copy.$$
-      rm "$path" || exit 1
-      cp -p "$source" "$tmp" || exit 1
-      mv "$tmp" "$path" || exit 1
-    done
-  ' sh {} +
-  find "$root_dir" -type f -links +1 -exec sh -c '
-    for path do
-      tmp=$path.pv-copy.$$
-      cp -p "$path" "$tmp" || exit 1
-      mv "$tmp" "$path" || exit 1
-    done
-  ' sh {} +
+  cp -RpL "$install_dir" "$root_dir"
   mkdir -p "$root_dir/lib"
   libraries=$(pv_recipe_openssl_library_names_for_platform "$PLATFORM")
   for library_name in $libraries; do
@@ -175,7 +111,7 @@ copy_install_tree() {
       for macho_dir in "$root_dir/bin" "$root_dir/lib"; do
         find "$macho_dir" -type f | while IFS= read -r macho; do
           pv_recipe_is_macho "$macho" || continue
-          pv_recipe_validate_macho_binary "$macho" "$PLATFORM" "$DEPLOYMENT_TARGET"
+          validate_macho_binary "$macho" "$PLATFORM" "$DEPLOYMENT_TARGET"
         done
       done
       ;;
@@ -210,8 +146,7 @@ artifact_basename=$(artifact_basename postgres "$PV_ARTIFACT_VERSION" "$PV_PLATF
 work_dir="$OUT_DIR/work/postgres-$PV_TRACK-$artifact_basename"
 source_archive="$SOURCE_CACHE_DIR/postgresql-$PV_UPSTREAM_VERSION.tar.gz"
 source_extract_dir="$work_dir/postgresql-source"
-openssl_prefix=${PV_POSTGRES_OPENSSL_PREFIX:-"$work_dir/openssl-$PV_POSTGRES_OPENSSL_VERSION"}
-local_openssl_bundle="$work_dir/postgres-openssl.tar.gz"
+openssl_prefix="$work_dir/openssl-$PV_POSTGRES_OPENSSL_VERSION"
 install_dir="$work_dir/install"
 root_dir="$work_dir/$artifact_basename"
 extension_catalog="$recipe_dir/catalogs/$PV_TRACK.txt"
@@ -223,17 +158,18 @@ object_key=$(artifact_object_key postgres "$PV_TRACK" "$PV_ARTIFACT_VERSION" "$P
 rm -rf "$work_dir"
 mkdir -p "$work_dir" "$install_dir" "$OUT_DIR"
 [ -f "$extension_catalog" ] || die "missing Postgres extension catalog for track $PV_TRACK"
-dependency_command=build
-dependency_bundle=$local_openssl_bundle
-if [ -n "$OPENSSL_BUNDLE_ARCHIVE" ]; then
-  dependency_command=use
-  dependency_bundle=$OPENSSL_BUNDLE_ARCHIVE
-fi
-PV_RECIPE_PLATFORM="$PLATFORM" \
-  PV_BUILD_JOBS="$BUILD_JOBS" \
-  PV_POSTGRES_DEPENDENCY_WORK_DIR="$work_dir/dependency-work" \
-  PV_POSTGRES_SOURCE_CACHE_DIR="$SOURCE_CACHE_DIR" \
-  "$recipe_dir/dependencies.sh" "$dependency_command" "$dependency_bundle" "$openssl_prefix"
+
+pv_recipe_build_openssl_dependency \
+  "$openssl_prefix" \
+  "$SOURCE_CACHE_DIR/openssl-$PV_POSTGRES_OPENSSL_VERSION.tar.gz" \
+  "$work_dir/openssl-source" \
+  "$PV_POSTGRES_OPENSSL_SOURCE_URL" \
+  "$PV_POSTGRES_OPENSSL_SOURCE_SHA256" \
+  "$PLATFORM" \
+  "$DEPLOYMENT_TARGET" \
+  "$BUILD_JOBS" \
+  "$PV_POSTGRES_OPENSSL_DIR"
+
 set --
 case "$PLATFORM" in
   darwin-arm64 | darwin-amd64)

@@ -2,7 +2,7 @@ use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
     ResolverFileState, TrustDomainState,
 };
-use resources::{ArtifactManifestCache, app_update};
+use resources::ArtifactManifestCache;
 use serde::Serialize;
 use state::{
     Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStateRecord, RuntimeSubject,
@@ -200,25 +200,18 @@ impl DoctorReport {
         let passed = self.count(CheckStatus::Pass);
         let warnings = self.count(CheckStatus::Warn);
         let failures = self.count(CheckStatus::Fail);
-        if !decorated {
-            output.line(&format!(
-                "Summary: {passed} passed, {warnings} warning(s), {failures} failed"
-            ))?;
-            return Ok(());
-        }
         let mark = self
             .checks()
             .map(|check| check.status)
             .max()
             .map_or(Mark::Success, CheckStatus::mark);
-        let warning_noun = if warnings == 1 { "warning" } else { "warnings" };
-        output.line("")?;
-        let summary = if failures == 0 && warnings == 0 {
-            format!("All {passed} checks passed · 0 warnings · 0 failed")
-        } else {
-            format!("{failures} failed · {warnings} {warning_noun} · {passed} passed")
-        };
-        output.status(mark, summary)?;
+        if decorated {
+            output.line("")?;
+        }
+        output.status(
+            mark,
+            format!("Summary: {passed} passed, {warnings} warning(s), {failures} failed"),
+        )?;
 
         Ok(())
     }
@@ -227,15 +220,8 @@ impl DoctorReport {
 fn privileged_helper_check(environment: &dyn Environment, paths: &PvPaths) -> DoctorCheck {
     let name = "Privileged helper";
     let reinstall = |message| DoctorCheck::fail(name, message, "reinstall PV, then run `pv setup`");
-    let version = match app_update::current_version() {
-        Ok(version) => version,
-        Err(error) => {
-            return reinstall(format!(
-                "could not determine the active PV version: {error}"
-            ));
-        }
-    };
-    let expected = match HelperReleaseMetadata::read(&paths.app_release_helper(version.as_str())) {
+    let helper = paths.app_release_helper(env!("CARGO_PKG_VERSION"));
+    let expected = match HelperReleaseMetadata::read(&helper) {
         Ok(expected) => expected,
         Err(error) => {
             return reinstall(format!(
@@ -245,11 +231,18 @@ fn privileged_helper_check(environment: &dyn Environment, paths: &PvPaths) -> Do
     };
     match environment.privileged_helper_status() {
         Ok(status) => {
-            let identity = format!("version {} with protocol {}", status.version, status.protocol_version);
+            let identity = format!(
+                "version {} with protocol {}",
+                status.version, status.protocol_version
+            );
             if expected.matches_status(&status) {
-                DoctorCheck::pass(name,format!("available at {identity}"))
+                DoctorCheck::pass(name, format!("available at {identity}"))
             } else {
-                DoctorCheck::fail(name,format!("{identity} is incompatible"),"pv setup")
+                DoctorCheck::fail(
+                    name,
+                    format!("{identity} differs from the active release"),
+                    "pv setup",
+                )
             }
         }
         Err(platform::PlatformError::PrivilegedHelperAuthentication(message)) => {

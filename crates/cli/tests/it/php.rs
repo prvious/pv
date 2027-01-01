@@ -26,7 +26,7 @@ use crate::support::resource_cli::{
 };
 use crate::support::{ExecCall, TestEnvironment, prompts::Step};
 use crate::support::{register_project, run_pv, tempdir_settings};
-use crate::support::{start_offline_daemon, test_host};
+use crate::support::{start_offline_daemon, test_host, write_helper_metadata};
 
 fn linked_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
     let (directory, paths, root) = acme_project(config)?;
@@ -616,6 +616,7 @@ fn current_app_manifest(paths: &PvPaths) -> anyhow::Result<String> {
     // Keep the test monitor as the active binary through the real app-current update phase.
     let version = env!("CARGO_PKG_VERSION");
     app_release::install_binary(paths, version, &pv_fake::example_binary("pv-monitor")?)?;
+    write_helper_metadata(&paths.app_release_helper(version), version, &"b".repeat(64))?;
     app_release::activate(paths, version)?;
     platform::write_daemon_registration_file(
         &platform::daemon_registration_path(paths.home()),

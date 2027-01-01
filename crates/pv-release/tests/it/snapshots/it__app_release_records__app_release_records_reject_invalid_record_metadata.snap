@@ -5,35 +5,39 @@ expression: failures
 [
     (
         "/version",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: invalid version: invalid PV app update version `0.02.0`\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: invalid version: invalid PV app update version `0.02.0`\n",
     ),
     (
         "/platform",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: unsupported PV app update platform `windows-amd64`\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: unsupported PV app update platform `windows-amd64`\n",
     ),
     (
         "/size",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: invalid PV app update asset size 0 for darwin-arm64\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: invalid PV app update asset size 0 for darwin-arm64\n",
     ),
     (
         "/object_key",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: object_key must be `pv/0.2.0/pv-darwin-arm64`\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: object_key must be `pv/0.2.0/pv-darwin-arm64`\n",
+    ),
+    (
+        "/helper/version",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: helper version is newer than the app\n",
     ),
     (
         "/helper/protocol_version",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: helper protocol_version must be greater than zero\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: helper protocol_version must be greater than zero\n",
     ),
     (
         "/helper/sha256",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: invalid helper sha256: invalid PV app update sha256 `not-a-sha256`\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: invalid helper sha256: invalid PV app update sha256 `not-a-sha256`\n",
     ),
     (
         "/helper/size",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: helper size must be greater than zero\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: helper size must be greater than zero\n",
     ),
     (
         "/helper/object_key",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: helper.object_key must be `pv/0.2.0/pv-helper-1.0.0-darwin-arm64`\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/candidate-records/0.json`: helper.object_key must be `pv/0.2.0/pv-helper-darwin-arm64`\n",
     ),
     (
         "duplicate_platform",
@@ -41,6 +45,6 @@ expression: failures
     ),
     (
         "inconsistent_metadata",
-        "Error: failed to stage app publication\n\nCaused by:\n    app release records must agree on version: expected `0.2.0`, got `0.3.0` in `<tempdir>/records/1.json`\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    app release records must agree on version: expected `0.2.0`, got `0.3.0` in `<tempdir>/candidate-records/1.json`\n",
     ),
 ]

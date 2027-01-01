@@ -29,7 +29,7 @@ static INTERRUPTED_WORK: LazyLock<Regex> = LazyLock::new(|| {
         r"(?x)^(?:
             # A directory that `pv_fs` was deleting.
             \.removing-.+
-            # An application download. A failed rollback keeps `pv-helper-rollback-*` for repair.
+            # An app or helper download.
             | pv-(?:app|helper)-\d.*-\d+-\d+\.tmp
             # Gateway or worker configuration being replaced.
             | .+\.(?:candidate|previous)\.\d+\.\d+\.tmp

@@ -8,14 +8,13 @@ expression: decorated.stdout
 │
 ◇  Ensured PV state layout: <tempdir>/home/.pv
 │
-✓  Administrator helper installed
-│  5.0.1 (protocol 5)
+✓  Privileged helper: current <version> (protocol 5)
 │
 ○  Shell profile integration skipped by --no-path.
 │  ↳ Activate PV manually in this terminal:
-│  ↳ zsh  eval "$(pv env --shell zsh)"
-│  ↳ bash  eval "$(pv env --shell bash)"
-│  ↳ fish  pv env --shell fish | source
+│  ↳ zsh  eval "$("$HOME/.pv/bin/pv" env --shell zsh)"
+│  ↳ bash  eval "$("$HOME/.pv/bin/pv" env --shell bash)"
+│  ↳ fish  "$HOME/.pv/bin/pv" env --shell fish | source
 │
 ✗  DNS resolver setup
 │  ✗ System resolver config is not PV-owned: <tempdir>/etc/resolver/test

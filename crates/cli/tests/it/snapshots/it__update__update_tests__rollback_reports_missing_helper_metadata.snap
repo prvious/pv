@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/update.rs
+expression: snapshot
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            1,
+        ),
+    ),
+    stdout: "PV update\nPV application: update failed; rolled back to <version>\n",
+    stderr: "error: daemon did not become healthy after update. Could not verify the helper for PV <version>: filesystem error at \"<pv-home>/bin/releases/<version>/pv-helper.json\": No such file or directory (os error 2). Reinstall PV to repair the release.\n",
+}

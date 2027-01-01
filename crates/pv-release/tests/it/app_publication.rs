@@ -131,7 +131,7 @@ fn stage_app_publication_rejects_corrupt_source_files_before_write() -> Result<(
 
     for (corrupted, bytes) in [
         ("pv/0.2.0/pv-darwin-amd64", "pv amd65"),
-        ("pv/0.2.0/pv-helper-1.0.0-darwin-amd64", "corrupt"),
+        ("pv/0.2.0/pv-helper-darwin-amd64", "corrupt"),
     ] {
         let fixture = AppPublicationFixture::valid()?;
         write_file(&fixture.source_binaries.join(corrupted), bytes)?;
@@ -146,29 +146,55 @@ fn stage_app_publication_rejects_corrupt_source_files_before_write() -> Result<(
 #[test]
 fn stage_app_publication_rejects_manifest_regressions() -> Result<()> {
     let fixture = AppPublicationFixture::valid()?;
+    let reused = AppPublicationFixture::new()?;
+    reused.write_pair(("0.1.1", 1, b"pv helper"))?;
+    let incompatible = AppPublicationFixture::new()?;
+    incompatible.write_pair(("0.2.0", 2, b"new helper"))?;
     let current = app_manifest_json("0.2.0");
-    let older = app_manifest_json("0.1.0");
+    let older = app_manifest_json("0.1.1");
     let mut failures = Vec::new();
-    for (case, manifest) in [
-        ("app downgrade", app_manifest_json("0.3.0")),
+    for (case, publication, manifest) in [
+        ("app downgrade", &fixture, app_manifest_json("0.3.0")),
+        ("incompatible helper protocol", &incompatible, older.clone()),
+        (
+            "minimum PV version lowered",
+            &fixture,
+            older.replace(
+                r#""minimum_pv_version": "0.1.0""#,
+                r#""minimum_pv_version": "0.1.1""#,
+            ),
+        ),
         (
             "helper bytes changed",
+            &reused,
             older.replace(&sha256(b"pv helper"), &"a".repeat(64)),
         ),
         (
-            "helper downgrade",
-            older.replace(r#""version": "1.0.0""#, r#""version": "1.1.0""#),
+            "helper size changed",
+            &reused,
+            older.replace(r#""size": 9"#, r#""size": 10"#),
+        ),
+        ("helper downgrade", &reused, app_manifest_json("0.1.2")),
+        (
+            "unpublished helper version",
+            &reused,
+            app_manifest_json("0.1.0"),
         ),
         (
             "minimum PV version changed",
+            &fixture,
             current.replace(
                 r#""minimum_pv_version": "0.1.0""#,
                 r#""minimum_pv_version": "0.1.1""#,
             ),
         ),
     ] {
-        failures.push((case, fixture.rejection(Some(&manifest))?));
+        failures.push((case, publication.rejection(Some(&manifest))?));
     }
+    failures.push((
+        "first release with an older helper",
+        reused.rejection(None)?,
+    ));
     assert_debug_snapshot!(failures);
     Ok(())
 }
@@ -182,13 +208,46 @@ fn stage_app_publication_allows_same_version_beta_for_retry() -> Result<()> {
 }
 
 #[test]
+fn stage_app_publication_can_add_a_target_while_reusing_an_existing_helper() -> Result<()> {
+    let mut previous: Value = serde_json::from_str(&app_manifest_json("0.1.0"))?;
+    previous["assets"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|asset| asset["platform"] == "darwin-amd64");
+    let fixture = AppPublicationFixture::new()?;
+    fixture.write_platform("amd64", ("0.1.0", 1, b"pv helper"))?;
+    let arm_helper = b"arm helper";
+    fixture.write_platform("arm64", ("0.2.0", 1, arm_helper))?;
+    let output = fixture.run(Some(&previous.to_string()))?;
+    assert_command_success(&output, "add arm64 and reuse amd64")?;
+    let plan: Value =
+        serde_json::from_slice(&fs_err::read(fixture.stage.join("publication-plan.json"))?)?;
+    let manifest = fixture
+        .stage
+        .join(plan["versioned_manifest"].as_str().unwrap());
+    let published: Value = serde_json::from_slice(&fs_err::read(manifest)?)?;
+    let mut expected: Value = serde_json::from_str(&app_manifest_json("0.2.0"))?;
+    expected["assets"][0]["helper"]["version"] = json!("0.1.0");
+    expected["assets"][1]["helper"]["sha256"] = json!(sha256(arm_helper));
+    expected["assets"][1]["helper"]["size"] = json!(arm_helper.len());
+    assert_eq!(published, expected);
+    for (target, bytes) in [("amd64", b"pv helper".as_slice()), ("arm64", arm_helper)] {
+        let path = fixture
+            .stage
+            .join(format!("pv/0.2.0/pv-helper-darwin-{target}"));
+        assert_eq!(fs_err::read(path)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn app_release_requires_all_targets_and_a_new_version_for_helper_changes() -> Result<()> {
     let current = app_manifest_json("0.2.0");
     let older = app_manifest_json("0.1.0");
     let single = AppPublicationFixture::new()?;
     single.write_platform("arm64", DEFAULT_HELPER)?;
     let changed = AppPublicationFixture::new()?;
-    changed.write_pair(("1.1.0", 2, b"new helper"))?;
+    changed.write_pair(("0.2.0", 1, b"new helper"))?;
     assert_debug_snapshot!((single.rejection(None)?, changed.rejection(Some(&current))?));
     // The build and its expected targets both come from the same checked-in matrix.
     let omitted = single.run_with_targets(Some(&older), &["--targets", "darwin-arm64"])?;
@@ -212,7 +271,18 @@ fn app_release_requires_all_targets_and_a_new_version_for_helper_changes() -> Re
     Ok(())
 }
 
-const DEFAULT_HELPER: Helper<'static> = ("1.0.0", 1, b"pv helper");
+const DEFAULT_HELPER: Helper<'static> = ("0.2.0", 1, b"pv helper");
+
+pub(super) fn rejected_publication(records: &[Value]) -> Result<String> {
+    let fixture = AppPublicationFixture::new()?;
+    for (index, record) in records.iter().enumerate() {
+        write_file(
+            &fixture.candidate_records.join(format!("{index}.json")),
+            record.to_string(),
+        )?;
+    }
+    fixture.rejection(None)
+}
 
 struct AppPublicationFixture {
     tempdir: Utf8TempDir,
@@ -305,7 +375,7 @@ impl AppPublicationFixture {
     }
 }
 
-fn app_manifest_json(version: &str) -> String {
+pub(super) fn app_manifest_json(version: &str) -> String {
     format!(
         r#"{{
   "schema_version": 2,
@@ -320,9 +390,9 @@ fn app_manifest_json(version: &str) -> String {
       "sha256": "{}",
       "size": 8,
       "helper": {{
-        "version": "1.0.0",
+        "version": "{version}",
         "protocol_version": 1,
-        "url": "{APP_PUBLICATION_BASE_URL}/pv/{version}/pv-helper-1.0.0-darwin-amd64",
+        "url": "{APP_PUBLICATION_BASE_URL}/pv/{version}/pv-helper-darwin-amd64",
         "sha256": "{}",
         "size": 9
       }}
@@ -333,9 +403,9 @@ fn app_manifest_json(version: &str) -> String {
       "sha256": "{}",
       "size": 8,
       "helper": {{
-        "version": "1.0.0",
+        "version": "{version}",
         "protocol_version": 1,
-        "url": "{APP_PUBLICATION_BASE_URL}/pv/{version}/pv-helper-1.0.0-darwin-arm64",
+        "url": "{APP_PUBLICATION_BASE_URL}/pv/{version}/pv-helper-darwin-arm64",
         "sha256": "{}",
         "size": 9
       }}

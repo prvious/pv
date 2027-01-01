@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use camino_tempfile::tempdir;
-use insta::{Settings, assert_debug_snapshot, assert_snapshot};
+use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock;
 use resources::testing::{
     FixtureArtifact, MANIFEST_URL, ObservedClient, Request, manifest_document, single_track,
@@ -79,8 +79,6 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
             status_code,
         })
     };
-    let mut newer = manifest.clone();
-    newer["minimum_pv_version"] = "999.0.0".into();
     let mut unsupported = manifest;
     unsupported["schema_version"] = 2.into();
     let cases = [
@@ -88,7 +86,6 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
         ("status_404", status(404)),
         ("status_500", status(500)),
         ("invalid_payload", Ok("{".to_owned())),
-        ("newer_minimum_pv_version", Ok(newer.to_string())),
         ("unsupported_schema_version", Ok(unsupported.to_string())),
     ];
     let results = cases
@@ -109,12 +106,7 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
         })
         .collect::<Vec<_>>();
 
-    let mut settings = Settings::clone_current();
-    settings.add_filter(
-        concat!(r#"current_pv_version: ""#, env!("CARGO_PKG_VERSION"), '"'),
-        r#"current_pv_version: "<current-pv-version>""#,
-    );
-    settings.bind(|| assert_debug_snapshot!(results));
+    assert_debug_snapshot!(results);
     assert_eq!(state::fs::read_to_string(cache.path())?, original);
 
     Ok(())
@@ -205,7 +197,6 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
     let unrelated = downloads_dir.join(format!("{}-unrelated.tar.gz", "A".repeat(64)));
     let with_query = downloads_dir.join(format!("{}-old.tar.gz?download", "3".repeat(64)));
     let manifest = downloads_dir.join("manifest.json");
-    let rollback = downloads_dir.join("pv-helper-rollback-123-0.tmp");
     let now = clock::system_time();
     for (path, hours_old) in [
         (&old, 25),
@@ -214,7 +205,6 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
         (&unrelated, 25),
         (&with_query, 25),
         (&manifest, 25),
-        (&rollback, 25),
     ] {
         let file = state::fs::open_private_append_file(path)?;
         file.set_modified(now - Duration::from_secs(hours_old * 60 * 60))?;
@@ -230,7 +220,6 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
     assert!(unrelated.exists());
     assert!(with_query.exists());
     assert!(manifest.exists());
-    assert!(rollback.exists());
 
     Ok(())
 }

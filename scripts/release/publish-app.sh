@@ -10,13 +10,7 @@ if [ "$(printf '%s\n' 0.2.6 "$minimum" | sort -V | head -n 1)" != 0.2.6 ]; then
   echo 'minimum_pv_version must be at least 0.2.6' >&2
   exit 1
 fi
-helper_version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/privileged-helper/Cargo.toml)
-identity=$(sed -n 's/^pub const PRIVILEGED_HELPER_VERSION: \&str = "\(.*\)";/\1/p' crates/platform/src/helper.rs)
-protocol=$(sed -n 's/^pub const HELPER_PROTOCOL_VERSION: u32 = \([0-9][0-9]*\);/\1/p' crates/platform/src/helper.rs)
-if [ "$identity" != "$helper_version" ]; then
-  echo 'Helper package and reported versions differ' >&2
-  exit 1
-fi
+helper_changed_in=$(jq -er '.helper_changed_in' release/app.json)
 
 beta="$RUNNER_TEMP/beta.json"
 stable="$RUNNER_TEMP/stable.json"
@@ -24,35 +18,39 @@ root="$RUNNER_TEMP/release"
 stage="$RUNNER_TEMP/stage"
 read_channel beta app "$beta"
 read_channel stable app "$stable"
+set --
+if [ -f "$beta" ]; then set -- --current-app-manifest "$beta"; fi
 mkdir -p "$root/pv/$version"
 targets=$(jq -r 'map(.platform) | join(",")' release/targets.json)
 while read -r platform; do
   binary="pv/$version/pv-$platform"
-  helper="pv/$version/pv-helper-$helper_version-$platform"
+  helper="pv/$version/pv-helper-$platform"
+  record="$root/records/$platform.json"
   cp "$RUNNER_TEMP/builds/$platform/pv" "$root/$binary"
-  # Unchanged helpers must keep their exact bytes, even across toolchain upgrades.
+  target/debug/pv-release write-app-release-record \
+    --record "$record" --binary "$root/$binary" --helper-binary "$RUNNER_TEMP/builds/$platform/pv-helper" \
+    --version "$version" --minimum-pv-version "$minimum" --published-at "$PUBLISHED_AT" \
+    --platform "$platform" --object-key "$binary" --helper-object-key "$helper" \
+    --helper-changed-in "$helper_changed_in" "$@" \
+    --source-url "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz" \
+    --source-sha256 "$SOURCE_SHA256" --recipe .github/workflows/app-release.yml \
+    --pv-commit "$GITHUB_SHA" --build-run-id "$GITHUB_RUN_ID"
+  # Fetch the exact helper selected by the record, including on a retry.
   previous=
   if [ -f "$beta" ]; then
-    previous=$(jq -r --arg platform "$platform" --arg version "$helper_version" \
-      '.assets[] | select(.platform == $platform and .helper.version == $version) | .helper.url' "$beta")
+    previous=$(jq -r --slurpfile record "$record" '
+      $record[0] as $next | .assets[]
+      | select(.platform == $next.platform and .helper.version == $next.helper.version)
+      | .helper.url
+    ' "$beta")
   fi
   if [ -n "$previous" ]; then
     curl --proto '=https' --fail --silent --show-error --retry 3 --output "$root/$helper" "$previous"
   else
     cp "$RUNNER_TEMP/builds/$platform/pv-helper" "$root/$helper"
   fi
-  target/debug/pv-release write-app-release-record \
-    --record "$root/records/$platform.json" --binary "$root/$binary" --helper-binary "$root/$helper" \
-    --version "$version" --minimum-pv-version "$minimum" --published-at "$PUBLISHED_AT" \
-    --platform "$platform" --object-key "$binary" --helper-version "$helper_version" \
-    --helper-protocol-version "$protocol" --helper-object-key "$helper" \
-    --source-url "https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz" \
-    --source-sha256 "$SOURCE_SHA256" --recipe .github/workflows/app-release.yml \
-    --pv-commit "$GITHUB_SHA" --build-run-id "$GITHUB_RUN_ID"
 done < <(jq -r '.[].platform' release/targets.json)
 
-set --
-if [ -f "$beta" ]; then set -- --current-app-manifest "$beta"; fi
 drops=$(jq -r '.drop_platforms | join(",")' release/app.json)
 if [ -n "$drops" ]; then set -- "$@" --drop-platform "$drops"; fi
 target/debug/pv-release stage-app-publication \

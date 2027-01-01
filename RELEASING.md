@@ -35,6 +35,10 @@ For a later patch, verify the upstream release URL and SHA-256, update the
 [recipe](release/artifacts/README.md) and publish only the affected resource,
 track and platforms. Bump `pv_build_revision` before
 rebuilding the same upstream version. Existing archives and records are immutable.
+Publish a new track on every supported platform before choosing it as the default.
+A rerun builds the original recipe. Start a fresh run to pick up a recipe change.
+Publication reads the current defaults and withdrawals from `main`, so a retry
+can produce a different candidate manifest.
 
 ### App
 
@@ -43,9 +47,17 @@ rebuilding the same upstream version. Existing archives and records are immutabl
    versions changed in `Cargo.lock`. Review [release settings](release/app.json).
    Keep `drop_platforms` empty unless deliberately retiring a previously
    published target. Removing it from the target list alone stops publication.
-2. If the helper changed, bump its package version and `PRIVILEGED_HELPER_VERSION`
-   together. Update the protocol when required. An unchanged helper reuses
-   the verified bytes for that target.
+2. The app and helper share the workspace version. If the helper changed,
+   including a dependency fix or a change that keeps the same protocol, set
+   `helper_changed_in` in [release/app.json](release/app.json) to the new app
+   version. Otherwise leave it alone. Each new target gets a fresh helper.
+   Existing targets reuse the previous beta's verified bytes and original
+   build version if they already include that change.
+
+   Keep the helper protocol number unchanged so a restored app can still use it.
+   Add replacement requests first. Remove old requests in a later release and
+   raise `minimum_pv_version` to the first app that no longer needs them.
+   Publication rejects a protocol change or a lower minimum.
 3. Merge the version PR and wait for checks on the chosen commit. Push the
    matching tag, for example `git tag v0.4.0 <tested-commit>` and
    `git push origin v0.4.0`. This publishes beta. Linux starts at this same

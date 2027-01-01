@@ -37,15 +37,10 @@ impl HelperReleaseMetadata {
         Ok(())
     }
 
-    pub(crate) fn verify_checksum(&self, helper_path: &Utf8Path) -> ExecuteResult<()> {
-        let bytes = pv_fs::read_bytes(helper_path).map_err(|error| error.source)?;
-        let actual = format!("{:x}", Sha256::digest(bytes));
-        let expected = &self.sha256;
-        if actual != *expected {
-            let message = format!("helper checksum mismatch: expected {expected}, got {actual}");
-            return Err(invalid(&metadata_path(helper_path), message).into());
-        }
-        Ok(())
+    pub(crate) fn matches_file(&self, path: &Utf8Path, size: u64) -> bool {
+        pv_fs::read_bytes(path).is_ok_and(|bytes| {
+            bytes.len() as u64 == size && format!("{:x}", Sha256::digest(bytes)) == self.sha256
+        })
     }
 
     pub(crate) fn matches_status(&self, status: &PrivilegedHelperStatus) -> bool {

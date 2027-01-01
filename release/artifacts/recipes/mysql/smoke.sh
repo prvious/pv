@@ -1,40 +1,20 @@
 #!/bin/sh
 set -eu
 
+# shellcheck source=/dev/null
+. "$(dirname "$0")/../common.sh"
+
 artifact_root=$1
 mysqld="$artifact_root/bin/mysqld"
 mysql="$artifact_root/bin/mysql"
 mysqladmin="$artifact_root/bin/mysqladmin"
 
-need() {
-  command -v "$1" >/dev/null 2>&1 || {
-    printf '%s\n' "missing required command: $1" >&2
+for executable in "$mysqld" "$mysql" "$mysqladmin"; do
+  [ -x "$executable" ] || {
+    printf '%s\n' "missing executable $executable" >&2
     exit 42
   }
-}
-
-available_port() {
-  python3 - <<'PY'
-import socket
-
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
-}
-
-[ -x "$mysqld" ] || {
-  printf '%s\n' "missing executable $mysqld" >&2
-  exit 42
-}
-[ -x "$mysql" ] || {
-  printf '%s\n' "missing executable $mysql" >&2
-  exit 42
-}
-[ -x "$mysqladmin" ] || {
-  printf '%s\n' "missing executable $mysqladmin" >&2
-  exit 42
-}
+done
 
 need mktemp
 need python3

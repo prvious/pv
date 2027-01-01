@@ -19,14 +19,6 @@ pub enum ResourcesError {
         supported_schema_version: u64,
     },
 
-    #[error(
-        "artifact manifest requires PV {minimum_pv_version}, current PV is {current_pv_version}"
-    )]
-    RequiresNewerPv {
-        minimum_pv_version: String,
-        current_pv_version: String,
-    },
-
     #[error("needs PV {minimum_pv_version}; run `pv update`")]
     ArtifactRequiresNewerPv {
         minimum_pv_version: String,

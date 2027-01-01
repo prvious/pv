@@ -229,25 +229,8 @@ fn promotion_requires_defaults_on_each_target_and_honors_withdrawals() -> Result
             write_redis(&request, &["darwin-arm64"], RedisRecord::Candidate)?;
         }
         let candidate = stage_and_read_manifest(&request)?;
-        validate_resource_candidate(
-            &candidate,
-            ReleaseChannel::Beta,
-            &PvVersion::current()?,
-            &request.defaults,
-            &request.withdrawals,
-            &NATIVE[..1],
-        )?;
-        errors.push(
-            validate_resource_candidate(
-                &candidate,
-                ReleaseChannel::Beta,
-                &PvVersion::current()?,
-                &request.defaults,
-                &request.withdrawals,
-                &NATIVE,
-            )
-            .unwrap_err(),
-        );
+        validate_candidate(&request, &candidate, &NATIVE[..1])?;
+        errors.push(validate_candidate(&request, &candidate, &NATIVE).unwrap_err());
     }
     assert_debug_snapshot!(errors);
     Ok(())
@@ -260,26 +243,26 @@ fn promotion_uses_saved_defaults_and_allows_an_incomplete_optional_track() -> Re
     write_redis(&request, &["darwin-arm64"], RedisRecord::OtherTrack)?;
     let candidate = stage_and_read_manifest(&request)?;
     write_file(&request.defaults, "redis = '7.2'\n")?;
-    validate_resource_candidate(
-        &candidate,
-        ReleaseChannel::Beta,
-        &PvVersion::current()?,
-        &request.defaults,
-        &request.withdrawals,
-        &NATIVE,
-    )?;
+    validate_candidate(&request, &candidate, &NATIVE)?;
     revoke_redis(&request, "darwin-amd64")?;
-    let error = validate_resource_candidate(
-        &candidate,
-        ReleaseChannel::Beta,
-        &PvVersion::current()?,
-        &request.defaults,
-        &request.withdrawals,
-        &NATIVE,
-    )
-    .unwrap_err();
+    let error = validate_candidate(&request, &candidate, &NATIVE).unwrap_err();
     snapshot_settings(tempdir.path()).bind(|| assert_debug_snapshot!(error));
     Ok(())
+}
+
+fn validate_candidate(
+    request: &PublicationRequest,
+    candidate: &str,
+    targets: &[TargetPlatform],
+) -> pv_release::Result<()> {
+    validate_resource_candidate(
+        candidate,
+        ReleaseChannel::Beta,
+        &PvVersion::current().unwrap(),
+        &request.defaults,
+        &request.withdrawals,
+        targets,
+    )
 }
 
 fn publication_fixture() -> Result<(Utf8TempDir, PublicationRequest)> {

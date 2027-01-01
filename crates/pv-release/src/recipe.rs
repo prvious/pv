@@ -123,7 +123,6 @@ pub(crate) struct RecipeHeader {
 
 #[derive(Clone, Debug)]
 struct PhpSettings {
-    default_extensions: Vec<String>,
     optional_extensions: Vec<String>,
     expected_extensions: Vec<String>,
     rar_source_revision: String,
@@ -191,7 +190,6 @@ enum LegalFilePolicy {
 #[serde(deny_unknown_fields)]
 struct RawPhpSettings {
     deployment_target: String,
-    default_extensions: Vec<String>,
     optional_extensions: Vec<String>,
     expected_extensions: Vec<String>,
     rar_source_revision: String,
@@ -367,14 +365,6 @@ impl PhpRecipe {
         Self::from_toml(path, &read_to_string(path)?)
     }
 
-    pub fn default_extensions(&self) -> &[String] {
-        &self.php.default_extensions
-    }
-
-    pub fn expected_extensions(&self) -> &[String] {
-        &self.php.expected_extensions
-    }
-
     pub fn from_toml(path: &Utf8Path, content: &str) -> crate::Result<Self> {
         let raw: RawPhpRecipe = toml::from_str(content).map_err(|error| invalid(path, error))?;
         let header = RecipeHeader::from_raw(
@@ -499,27 +489,13 @@ impl PhpSettings {
             ));
         }
         validate_expected_extensions(path, &raw.expected_extensions)?;
-        let defaults = extension_names(path, "php.default_extensions", &raw.default_extensions)?;
-        if defaults.is_empty() {
-            return Err(invalid(path, "php.default_extensions must not be empty"));
-        }
-        for extension in &raw.default_extensions {
-            if !BUILT_IN_PHP_EXTENSIONS.contains(&extension.as_str()) {
-                return Err(invalid(
-                    path,
-                    format!(
-                        "php.default_extensions contains extension `{extension}` outside expected_extensions"
-                    ),
-                ));
-            }
-        }
         extension_names(path, "php.optional_extensions", &raw.optional_extensions)?;
         for extension in &raw.optional_extensions {
-            if defaults.contains(extension.as_str()) {
+            if BUILT_IN_PHP_EXTENSIONS.contains(&extension.as_str()) {
                 return Err(invalid(
                     path,
                     format!(
-                        "php.default_extensions and php.optional_extensions both contain extension `{extension}`"
+                        "php.expected_extensions and php.optional_extensions both contain extension `{extension}`"
                     ),
                 ));
             }
@@ -528,7 +504,6 @@ impl PhpSettings {
             .map_err(|reason| invalid(path, reason))?;
         let rar = RecipeSource::parse(path, "php.rar_", raw.rar_source_url, raw.rar_source_sha256)?;
         Ok(Self {
-            default_extensions: raw.default_extensions,
             optional_extensions: raw.optional_extensions,
             expected_extensions: raw.expected_extensions,
             rar_source_revision,
@@ -628,17 +603,20 @@ impl RecipeArtifact<'_> {
         set("artifact_version", &self.version())?;
         set("source_url", &self.source.url)?;
         set("source_sha256", self.source.sha256.as_str())?;
-        if let Some((settings, track)) = php {
-            if self.resource == "frankenphp" {
-                set("php_source_url", &track.source.url)?;
-                set("php_source_sha256", track.source.sha256.as_str())?;
-            }
+        if let Some((settings, _)) = php {
             set("rar_source_revision", &settings.rar_source_revision)?;
             set("rar_source_url", &settings.rar.url)?;
             set("rar_source_sha256", settings.rar.sha256.as_str())?;
             set("deployment_target", PHP_DEPLOYMENT_TARGET)?;
 
-            let default_extensions = settings.default_extensions.join(",");
+            // PHP builds these three in unconditionally. StaticPHP takes the rest as inputs.
+            let build_extensions = settings
+                .expected_extensions
+                .iter()
+                .map(String::as_str)
+                .filter(|extension| !matches!(*extension, "hash" | "json" | "pcre"))
+                .collect::<Vec<_>>()
+                .join(",");
             // Microsoft's ODBC driver hangs with the OpenSSL statically linked into PHP on Linux.
             let linux = matches!(
                 self.platform,
@@ -651,9 +629,8 @@ impl RecipeArtifact<'_> {
                 .filter(|extension| !(linux && matches!(*extension, "sqlsrv" | "pdo_sqlsrv")))
                 .collect::<Vec<_>>()
                 .join(",");
-            set("default_extensions", &default_extensions)?;
             set("optional_extensions", &optional_extensions)?;
-            set("build_extensions", &default_extensions)?;
+            set("build_extensions", &build_extensions)?;
             set(
                 "expected_extensions",
                 &settings.expected_extensions.join(","),
@@ -902,7 +879,7 @@ fn validate_php_track_version(
 }
 
 fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Result<()> {
-    let mut unexpected: BTreeSet<_> = values.iter().map(String::as_str).collect();
+    let mut unexpected = extension_names(path, "php.expected_extensions", values)?;
     let missing = BUILT_IN_PHP_EXTENSIONS
         .iter()
         .copied()

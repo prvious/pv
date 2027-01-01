@@ -223,6 +223,13 @@ fn installer_uses_the_selected_channel_and_leaves_newer_copies_alone() -> Result
         .args(["--channel", "beta", "--yes"])
         .output()?;
     assert_command_success(&installed, "install beta")?;
+    assert_installation(
+        &fixture.home,
+        "0.10.0",
+        APP_VERSION,
+        PV_BINARY.as_bytes(),
+        HELPER_BINARY.as_bytes(),
+    )?;
     assert_eq!(
         fs_err::read_to_string(&fixture.pv_log)?.trim(),
         "setup --yes --channel beta"
@@ -283,10 +290,7 @@ impl InstallerFixture {
                 PV_BINARY
             };
             write_file(&assets.join(format!("pv-{platform}")), binary)?;
-            write_file(
-                &assets.join(format!("pv-helper-1.0.0-{platform}")),
-                HELPER_BINARY,
-            )?;
+            write_file(&assets.join(format!("pv-helper-{platform}")), HELPER_BINARY)?;
         }
         for (channel, version) in [("stable", APP_VERSION), ("beta", "0.10.0")] {
             let mut downloads = Vec::new();
@@ -298,8 +302,8 @@ impl InstallerFixture {
                     "url": format!("{base}/pv-{platform}"),
                     "sha256": sha256(&binary), "size": binary.len(),
                     "helper": {
-                        "version": "1.0.0", "protocol_version": 1,
-                        "url": format!("{base}/pv-helper-1.0.0-{platform}"),
+                        "version": APP_VERSION, "protocol_version": 1,
+                        "url": format!("{base}/pv-helper-{platform}"),
                         "sha256": sha256(HELPER_BINARY.as_bytes()), "size": HELPER_BINARY.len(),
                     },
                 }));
@@ -368,6 +372,7 @@ impl InstallerFixture {
         assert_installation(
             &self.home,
             APP_VERSION,
+            APP_VERSION,
             binary.as_bytes(),
             HELPER_BINARY.as_bytes(),
         )
@@ -401,7 +406,13 @@ fn command_output_summary(output: &Output) -> String {
     )
 }
 
-fn assert_installation(home: &Utf8Path, version: &str, binary: &[u8], helper: &[u8]) -> Result<()> {
+fn assert_installation(
+    home: &Utf8Path,
+    version: &str,
+    helper_version: &str,
+    binary: &[u8],
+    helper: &[u8],
+) -> Result<()> {
     let bin = home.join(".pv/bin");
     let relative = Utf8Path::new("releases").join(version);
     assert_eq!(fs_err::read_link(bin.join("pv"))?, relative.join("pv"));
@@ -414,7 +425,7 @@ fn assert_installation(home: &Utf8Path, version: &str, binary: &[u8], helper: &[
     let metadata = fs_err::read(release.join("pv-helper.json"))?;
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&metadata)?,
-        json!({"version":"1.0.0", "protocol_version":1, "sha256":sha256(helper)})
+        json!({"version":helper_version, "protocol_version":1, "sha256":sha256(helper)})
     );
     Ok(())
 }
@@ -428,7 +439,7 @@ pub(super) fn assert_staged_installer(stage: &Utf8Path) -> Result<()> {
         let home = tools.join(platform);
         let curl_log = home.join("curl.log");
         let app_key = format!("pv/0.2.0/pv-{platform}");
-        let helper_key = format!("pv/0.2.0/pv-helper-1.0.0-{platform}");
+        let helper_key = format!("pv/0.2.0/pv-helper-{platform}");
         let mut install = Command::new("/bin/bash");
         install
             .arg(stage.join("install"))
@@ -446,6 +457,7 @@ pub(super) fn assert_staged_installer(stage: &Utf8Path) -> Result<()> {
         assert_command_success(&output, platform)?;
         assert_installation(
             &home,
+            "0.2.0",
             "0.2.0",
             &fs_err::read(stage.join(app_key))?,
             &fs_err::read(stage.join(helper_key))?,

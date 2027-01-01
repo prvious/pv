@@ -39,13 +39,27 @@ pub fn stage_app_publication(request: &AppPublicationRequest) -> crate::Result<(
     }
     let (manifest, candidate) = crate::app::generate_app_manifest(&records, &request.base_url)?;
     validate_app_targets(&candidate, &request.targets)?;
-    if let Some(path) = &request.current_app_manifest {
+    let current = if let Some(path) = &request.current_app_manifest {
         let current = read_app_manifest(path, ReleaseChannel::Beta)?;
         validate_next_beta(&current, &candidate, path, &request.drop_platforms)?;
-    }
+        Some(current)
+    } else {
+        None
+    };
 
     let mut files = Vec::new();
     for record in records {
+        let previous = current
+            .as_ref()
+            .and_then(|manifest| manifest.asset(record.platform));
+        if record.helper_version != record.version
+            && previous.is_none_or(|asset| asset.helper().version() != &record.helper_version)
+        {
+            return Err(invalid_publication(
+                &record.path,
+                "a helper must come from this app build or the previous beta for this target",
+            ));
+        }
         let record_key = format!("pv/records/{}/pv-{}.json", record.version, record.platform);
         files.extend([
             verified_binary(&request.source_binaries, record.binary)?,
@@ -93,6 +107,12 @@ fn validate_next_beta(
             ),
         ));
     }
+    if candidate.minimum_pv_version() < current.minimum_pv_version() {
+        return Err(invalid_publication(
+            path,
+            "the minimum PV version cannot decrease and bypass an intermediate release",
+        ));
+    }
     if candidate.version() == current.version()
         && (candidate.minimum_pv_version() != current.minimum_pv_version()
             || candidate.assets() != current.assets())
@@ -117,7 +137,14 @@ fn validate_next_beta(
         };
         let old = previous.helper();
         let new = asset.helper();
-        if new.version() < old.version() || new.protocol_version() < old.protocol_version() {
+        // A rolled-back app must be able to use the helper left by this release.
+        if new.protocol_version() != old.protocol_version() {
+            return Err(invalid_publication(
+                path,
+                format!("changing the helper protocol on {platform} would break app rollback"),
+            ));
+        }
+        if new.version() < old.version() {
             return Err(invalid_publication(
                 path,
                 format!("helper downgrade on {}", asset.platform()),
@@ -125,13 +152,12 @@ fn validate_next_beta(
         }
         // An unchanged helper is bundled under the new app's directory. Its URL changes.
         if new.version() == old.version()
-            && (new.protocol_version() != old.protocol_version()
-                || new.download.sha256 != old.download.sha256
+            && (new.download.sha256 != old.download.sha256
                 || new.download.size != old.download.size)
         {
             return Err(invalid_publication(
                 path,
-                "an existing helper version must keep its published protocol, checksum, and size",
+                "an existing helper version must keep its published checksum and size",
             ));
         }
     }

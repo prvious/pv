@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# shellcheck source=/dev/null
+. "$(dirname "$0")/../common.sh"
+
 artifact_root=$1
 caddy_binary="$artifact_root/bin/caddy"
 expected_version=${PV_UPSTREAM_VERSION:-2.11.4}
@@ -10,20 +13,6 @@ tmp_dir=
 die() {
   printf '%s\n' "Caddy smoke failed: $*" >&2
   exit 43
-}
-
-need() {
-  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
-}
-
-available_port() {
-  python3 - <<'PY'
-import socket
-
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
 }
 
 actual_caddy_version() {

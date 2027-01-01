@@ -5,11 +5,11 @@ expression: "plan.strip_suffix('\\n').unwrap()"
 {
   "immutable_uploads": [
     "pv/0.2.0/pv-darwin-amd64",
-    "pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
+    "pv/0.2.0/pv-helper-darwin-amd64",
     "pv/records/0.2.0/pv-darwin-amd64.json",
     "pv/0.2.0/pv-darwin-arm64",
-    "pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
+    "pv/0.2.0/pv-helper-darwin-arm64",
     "pv/records/0.2.0/pv-darwin-arm64.json"
   ],
-  "versioned_manifest": "candidates/app/39842fcf2b5b0bd4d8f2f0c4e2855b83c885ffeaad880ea08269748785c58c4e.json"
+  "versioned_manifest": "candidates/app/6d5c852987b186595919675cce8242bfa422fb371b6d4e793d77bf0d1454b8a7.json"
 }

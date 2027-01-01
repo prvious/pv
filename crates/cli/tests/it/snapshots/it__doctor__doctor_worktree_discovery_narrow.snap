@@ -46,4 +46,5 @@ expression: worktrees
    ↳ preview
      git -C '/fixture/teams/web/projects/a long main checkout' worktree prune --dry-run --verbose
 
-⚠  0 failed · 5 warnings · 10 passed
+⚠  Summary: 10 passed, 5 warning(s),
+   0 failed

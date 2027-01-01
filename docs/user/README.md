@@ -57,7 +57,7 @@ Current default setup tracks are PHP/FrankenPHP `8.5`, Caddy `2`, Composer `2`, 
 `pv env` prints shell code for PV-managed binaries and Composer paths:
 
 ```shell
-eval "$(pv env --shell zsh)"
+eval "$("$HOME/.pv/bin/pv" env --shell zsh)"
 ```
 
 Supported shells are `zsh`, `bash`, and `fish`. PV does not auto-install shell completions; generate them with:
@@ -404,8 +404,11 @@ channel catches up. `pv update --check` reports availability without changing
 channels.
 
 An app update replaces the registered helper only when it needs to change.
-PV then updates installed resource tracks. Changing a default in a release
-does not install an additional track on an existing machine.
+After the app starts successfully, PV updates installed resource tracks. Changing
+a default in a release does not install an additional track on an existing machine.
+
+If the app rolls back, the new helper stays installed. Retry the update or run
+`pv setup` to restore the helper bundled with the active app.
 
 ## Diagnostics
 

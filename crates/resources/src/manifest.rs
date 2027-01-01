@@ -85,7 +85,6 @@ pub struct ManifestSelection<'a> {
 struct RawManifest<'a> {
     schema_version: u64,
     channel: String,
-    minimum_pv_version: String,
     #[serde(borrow)]
     resources: Vec<&'a RawValue>,
 }
@@ -118,7 +117,7 @@ struct RawPlatform {
 #[derive(Deserialize)]
 struct RawArtifactCompatibility {
     artifact_version: String,
-    minimum_pv_version: Option<String>,
+    minimum_pv_version: String,
     published_at: String,
     #[serde(default)]
     revoked: bool,
@@ -140,7 +139,7 @@ struct RawArtifact {
     #[serde(rename = "published_at")]
     _published_at: String,
     #[serde(rename = "minimum_pv_version")]
-    _minimum_pv_version: Option<String>,
+    _minimum_pv_version: String,
     #[serde(default)]
     php_extensions: Vec<RawManifestPhpExtension>,
     #[serde(default, rename = "revoked")]
@@ -356,16 +355,6 @@ impl ArtifactManifest {
                 ),
             });
         }
-        let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)?;
-        if let Some(current_pv_version) = current_pv_version
-            && &minimum_pv_version > current_pv_version
-        {
-            return Err(ResourcesError::RequiresNewerPv {
-                minimum_pv_version: minimum_pv_version.as_str().to_string(),
-                current_pv_version: current_pv_version.as_str().to_string(),
-            });
-        }
-
         let mut seen_resources = BTreeSet::new();
         let mut resources = Vec::new();
         for (index, resource) in raw.resources.into_iter().enumerate() {
@@ -506,10 +495,7 @@ impl ManifestTrack {
             };
             let compatibility: RawArtifactCompatibility = serde_json::from_str(artifact.get())?;
             let artifact_version = ArtifactVersion::new(compatibility.artifact_version)?;
-            let minimum_pv_version = compatibility
-                .minimum_pv_version
-                .map(PvVersion::parse)
-                .transpose()?;
+            let minimum_pv_version = PvVersion::parse(compatibility.minimum_pv_version)?;
             let identity = (artifact_version.clone(), platform);
             if !seen_artifacts.insert(identity) {
                 return Err(ResourcesError::InvalidManifest {
@@ -529,7 +515,6 @@ impl ManifestTrack {
             };
             // A newer PV may understand an artifact body this reader cannot decode.
             if let Some(current) = artifact_pv_version
-                && let Some(minimum_pv_version) = minimum_pv_version
                 && &minimum_pv_version > current
             {
                 if !metadata.revocation_state.is_revoked() {

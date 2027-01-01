@@ -16,7 +16,7 @@ use state::{
 
 use super::prompts::{ScriptedPrompts, Step};
 use super::resource_cli::resource_records;
-use super::{RunOutput, run_pv};
+use super::{RunOutput, current_helper, run_pv};
 
 #[derive(Debug, Default)]
 pub(crate) struct TestEnvironment {
@@ -206,11 +206,7 @@ impl Environment for TestEnvironment {
     }
 
     fn privileged_helper_status(&self) -> platform::Result<platform::PrivilegedHelperStatus> {
-        Ok(platform::PrivilegedHelperStatus {
-            version: platform::PRIVILEGED_HELPER_VERSION.to_owned(),
-            protocol_version: platform::HELPER_PROTOCOL_VERSION,
-            owner_uid: 501,
-        })
+        Ok(current_helper())
     }
 
     fn resource_http_client(&self) -> &dyn ResourceHttpClient {

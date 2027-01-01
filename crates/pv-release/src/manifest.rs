@@ -1,7 +1,7 @@
 use crate::files::{read_to_string, write};
 use crate::validation::artifact_url;
 use camino::{Utf8Path, Utf8PathBuf};
-use resources::{ArtifactManifest, PvVersion, ReleaseChannel, ResourceName, TrackName};
+use resources::{ArtifactManifest, ReleaseChannel, ResourceName, TrackName};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,8 +18,6 @@ pub(crate) fn load_withdrawals(path: &Utf8Path) -> crate::Result<Withdrawals> {
         }
     })
 }
-
-const FIRST_VERSION_WITH_PER_ARTIFACT_MINIMUMS: &str = "0.3.2";
 
 type Tracks<'a> = BTreeMap<&'a TrackName, Vec<ManifestArtifactJson<'a>>>;
 
@@ -68,16 +66,9 @@ pub(crate) fn generate_manifest(
     base_url: &str,
     channel: ReleaseChannel,
 ) -> crate::Result<String> {
-    let Some(highest_minimum) = records
-        .iter()
-        .map(|record| &record.minimum_pv_version)
-        .max()
-    else {
+    if records.is_empty() {
         return Err(invalid_manifest("release records must not be empty"));
-    };
-    let first_per_artifact_version =
-        PvVersion::parse(FIRST_VERSION_WITH_PER_ARTIFACT_MINIMUMS).map_err(invalid_manifest)?;
-    let manifest_minimum = highest_minimum.min(&first_per_artifact_version);
+    }
 
     let mut release_keys = BTreeSet::new();
     let mut grouped = BTreeMap::<&ResourceName, Tracks>::new();
@@ -110,7 +101,6 @@ pub(crate) fn generate_manifest(
     let manifest = ManifestJson {
         schema_version: 1,
         channel: channel.as_str(),
-        minimum_pv_version: manifest_minimum.as_str(),
         resources,
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(invalid_manifest)?;
@@ -122,7 +112,6 @@ pub(crate) fn generate_manifest(
 struct ManifestJson<'a> {
     schema_version: u64,
     channel: &'a str,
-    minimum_pv_version: &'a str,
     resources: Vec<ManifestResourceJson<'a>>,
 }
 
