@@ -37,7 +37,7 @@ mod update_tests {
     const NEW_HELPER: &[u8] = b"pv helper (new)\n";
     const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-    type KickstartAction = fn(&PvPaths) -> anyhow::Result<()>;
+    type StartAction = fn(&PvPaths) -> anyhow::Result<()>;
 
     enum HelperInstall {
         Succeed,
@@ -53,7 +53,7 @@ mod update_tests {
         operations: RefCell<Vec<String>>,
         execs: RefCell<Vec<(PathBuf, Vec<String>)>>,
         launch_agent_unloaded: bool,
-        first_kickstart: Cell<Option<KickstartAction>>,
+        first_start: Cell<Option<StartAction>>,
         helper_status: RefCell<Option<PrivilegedHelperStatus>>,
         trusted_certificates: RefCell<Vec<KeychainCertificate>>,
         fail_ca_install: Cell<bool>,
@@ -70,7 +70,7 @@ mod update_tests {
                 operations: RefCell::new(Vec::new()),
                 execs: RefCell::new(Vec::new()),
                 launch_agent_unloaded: false,
-                first_kickstart: Cell::new(None),
+                first_start: Cell::new(None),
                 helper_status: RefCell::new(Some(current_helper())),
                 trusted_certificates: RefCell::default(),
                 fail_ca_install: Cell::default(),
@@ -149,8 +149,8 @@ mod update_tests {
             self.execs.borrow().clone()
         }
 
-        fn on_first_kickstart(self, action: KickstartAction) -> Self {
-            self.first_kickstart.set(Some(action));
+        fn on_first_start(self, action: StartAction) -> Self {
+            self.first_start.set(Some(action));
             self
         }
 
@@ -258,7 +258,11 @@ mod update_tests {
             self.operations
                 .borrow_mut()
                 .push(format!("bootstrap {plist_path}"));
-
+            // launchd starts the daemon as soon as it loads the agent.
+            if let Some(action) = self.first_start.take() {
+                action(&self.paths)
+                    .map_err(|error| platform::PlatformError::LaunchAgent(error.to_string()))?;
+            }
             Ok(())
         }
 
@@ -280,10 +284,7 @@ mod update_tests {
             self.operations
                 .borrow_mut()
                 .push(format!("kickstart {DAEMON_REGISTRATION_LABEL}"));
-            if let Some(action) = self.first_kickstart.take() {
-                action(&self.paths)
-                    .map_err(|error| platform::PlatformError::LaunchAgent(error.to_string()))?;
-            }
+
             Ok(())
         }
 
@@ -981,7 +982,7 @@ mod update_tests {
             }
             // Activation prunes the older release and retains the one it replaced.
             install_binary(&paths, "0.0.9", b"pv 0.0.9\n")?;
-            let mut environment = TestEnvironment::new_app(&paths).on_first_kickstart(|paths| {
+            let mut environment = TestEnvironment::new_app(&paths).on_first_start(|paths| {
                 // The new binary is active before its continuation has run.
                 for file in ["env.sh", "env.fish"] {
                     assert!(!paths.bin().join(file).exists());
@@ -1236,14 +1237,14 @@ mod update_tests {
         let current = daemon::PROTOCOL_VERSION;
         let generic = "update_rolls_back_when_daemon_health_fails_after_activation";
         let migration = "update_reports_migration_failure_marker_after_health_failure";
-        let fresh: KickstartAction = |paths| {
+        let fresh: StartAction = |paths| {
             state::fs::write_sensitive_file(
                 &paths.daemon_startup_error(),
                 r#"{"kind":"migration_failed","message":"migration 7 (resource_port_roles) failed"}"#,
             )?;
             Ok(())
         };
-        let malformed: KickstartAction = |paths| {
+        let malformed: StartAction = |paths| {
             state::fs::write_sensitive_file(
                 &paths.daemon_startup_error(),
                 r#"{"kind":{"migration_failed":null},"message":"invalid marker"}"#,
@@ -1266,7 +1267,7 @@ mod update_tests {
                 )?;
             }
             if let Some(action) = action {
-                environment = environment.on_first_kickstart(action);
+                environment = environment.on_first_start(action);
             }
             let output = environment.run_with_daemon(
                 &["update"],
@@ -1320,7 +1321,7 @@ mod update_tests {
         let bin_directory = File::open(paths.bin())?;
         let environment =
             TestEnvironment::new_app_with_helper(&paths, "5.1.0", HELPER_PROTOCOL_VERSION)
-                .on_first_kickstart(|paths| {
+                .on_first_start(|paths| {
                     fs_err::set_permissions(paths.bin(), Permissions::from_mode(0o300))?;
                     Ok(())
                 });
@@ -1348,7 +1349,7 @@ mod update_tests {
         let (_tempdir, paths) = installed_app()?;
         let environment =
             TestEnvironment::new_app_with_helper(&paths, "5.1.0", HELPER_PROTOCOL_VERSION + 1)
-                .on_first_kickstart(remove_previous_binary);
+                .on_first_start(remove_previous_binary);
 
         let output = environment.run_failed_activation(None)?;
 
@@ -1403,8 +1404,7 @@ mod update_tests {
     #[test]
     fn update_reports_rollback_symlink_restore_failure() -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let environment =
-            TestEnvironment::new_app(&paths).on_first_kickstart(remove_previous_binary);
+        let environment = TestEnvironment::new_app(&paths).on_first_start(remove_previous_binary);
 
         let output = environment
             .run_with_daemon(&["update"], [daemon_error_response("daemon boot failed")])?;
@@ -1581,11 +1581,10 @@ mod update_tests {
             .join("Library/LaunchAgents/com.prvious.pv.daemon.plist")
     }
 
-    fn restart_operations(paths: &PvPaths) -> [String; 3] {
+    fn restart_operations(paths: &PvPaths) -> [String; 2] {
         [
             format!("bootout {DAEMON_REGISTRATION_LABEL}"),
             format!("bootstrap {}", daemon_registration_path(paths)),
-            format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
         ]
     }
 

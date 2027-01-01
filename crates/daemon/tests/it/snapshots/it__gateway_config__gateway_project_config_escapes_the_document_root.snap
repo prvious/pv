@@ -1,0 +1,5 @@
+---
+source: crates/daemon/tests/it/gateway_config.rs
+expression: "render(\"/a b/quo\\\"te/100%/{env.HOME}/{$HOME}/end \")?"
+---
+header_up X-Pv-Root "/a b/quo\"te/100%/\\{env.HOME\\}/\\{{env.}$HOME\\}/end /"

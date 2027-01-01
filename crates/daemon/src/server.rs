@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 #[cfg(target_os = "macos")]
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use platform::{
 };
 use state::PvPaths;
 use tokio::io::AsyncRead;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 #[cfg(target_os = "macos")]
@@ -49,6 +50,8 @@ struct ServerJobs {
     gateway_listeners: Arc<GatewayListenerHolder>,
     queue: Arc<ReconciliationQueue>,
     runtime_catalog: Arc<RuntimeCatalog>,
+    /// A report that arrives during startup or a scan is kept for the next wait.
+    runtime_crashes: Arc<Notify>,
 }
 
 pub(crate) async fn serve(
@@ -73,6 +76,7 @@ pub(crate) async fn serve(
             Some((project_config_watcher.clone(), hooks.clone())),
         ),
         runtime_catalog,
+        runtime_crashes: Arc::default(),
     };
     let paths = &jobs.queue.paths;
     let (background_shutdown, startup_shutdown_receiver) = watch::channel(false);
@@ -90,6 +94,7 @@ pub(crate) async fn serve(
     let mut recovery_backoff = RuntimeRecoveryBackoff::default();
     let mut next_health_scan: Option<Instant> = None;
     let mut requested_cleanups = Vec::new();
+    let mut requested_projects = BTreeSet::new();
     let dns_repair = host.dns_repair;
     #[cfg(target_os = "macos")]
     let openssl_ca = host.openssl_ca.map(|host| {
@@ -101,8 +106,12 @@ pub(crate) async fn serve(
     });
 
     let result = loop {
-        let health_timer =
-            next_health_scan.map(|deadline| clock::sleep_until(&RUNTIME_HEALTH_SCAN, deadline));
+        let health_timer = next_health_scan.map(async |deadline| {
+            tokio::select! {
+                () = clock::sleep_until(&RUNTIME_HEALTH_SCAN, deadline) => {}
+                () = jobs.runtime_crashes.notified() => {}
+            }
+        });
         tokio::select! {
             outcome = &mut hook_task => {
                 hook_task_finished = true;
@@ -132,6 +141,7 @@ pub(crate) async fn serve(
                 match result {
                     Ok(Ok(scan)) => {
                         jobs.recover(&mut background_tasks, &mut recovery_backoff, now, &scan);
+                        let retryable_projects = scan.retryable_projects();
                         for scope in scan.maintenance_scopes {
                             debouncer.request(scope);
                         }
@@ -143,6 +153,12 @@ pub(crate) async fn serve(
                             debouncer.request(ReconciliationScope::System);
                         }
                         requested_cleanups = scan.due_cleanups;
+                        // One job per failure. A Project that still fails while its Managed
+                        // Resources answer has another cause, which another job wouldn't fix.
+                        for scope in retryable_projects.difference(&requested_projects) {
+                            debouncer.request(scope.clone());
+                        }
+                        requested_projects = retryable_projects;
                     }
                     Ok(Err(error)) => {
                         structured_log::runtime_health_scan_failed(paths, &error.to_string());
@@ -410,7 +426,10 @@ impl ServerJobs {
         };
 
         if request.protocol_version != PROTOCOL_VERSION
-            && !matches!(request.command, DaemonCommand::Health)
+            && !matches!(
+                request.command,
+                DaemonCommand::Health | DaemonCommand::RuntimeCrashed
+            )
         {
             write_line(
                 &mut transport,
@@ -423,6 +442,10 @@ impl ServerJobs {
 
         let response = match request.command {
             DaemonCommand::Health => DaemonResponse::ok("daemon healthy"),
+            DaemonCommand::RuntimeCrashed => {
+                self.runtime_crashes.notify_one();
+                DaemonResponse::ok("runtime crash noted")
+            }
             DaemonCommand::RunJob { kind, scope } => {
                 return run_job(
                     &self.gateway_listeners,

@@ -976,7 +976,6 @@ dependencies = [
  "home",
  "indicatif",
  "insta",
- "notify",
  "platform",
  "protocol",
  "pv-fake",

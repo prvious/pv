@@ -1,9 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use camino::Utf8Path;
 use daemon::DaemonError;
 use daemon::gateway_config::{
-    GatewayUpstream, render_gateway_config, render_gateway_project_config,
-    render_php_worker_config, render_php_worker_project_config,
+    GatewayUpstream, render_gateway_config, render_gateway_project_config, render_php_worker_config,
 };
 use insta::assert_snapshot;
 use state::PvPaths;
@@ -17,11 +16,7 @@ fn gateway(paths: &PvPaths) -> daemon::Result<String> {
 }
 
 fn worker(paths: &PvPaths) -> daemon::Result<String> {
-    render_php_worker_config(
-        &paths.worker_admin_socket("8.4"),
-        45001,
-        Some(&paths.worker_projects_config_dir("8.4")),
-    )
+    render_php_worker_config(paths, "8.4", 45001)
 }
 
 #[test]
@@ -29,6 +24,11 @@ fn config_renderers_quote_path_tokens_with_spaces() -> Result<()> {
     let paths = PvPaths::for_home("/Users/Alice Smith");
     let gateway = gateway(&paths)?;
     let worker = worker(&paths)?;
+    let threads = (std::thread::available_parallelism()?.get() * 2).min(128);
+    let worker = worker.replace(
+        &format!("num_threads {threads}\n"),
+        "num_threads <two per core>\n",
+    );
     assert_snapshot!(format!("Gateway:\n{gateway}\nWorker:\n{worker}"));
 
     Ok(())
@@ -47,7 +47,8 @@ fn config_renderers_reject_control_characters_in_path_tokens() {
 #[test]
 fn gateway_project_config_renderer_outputs_project_caddyfile() -> Result<()> {
     let paths = PvPaths::for_home("/Users/alice");
-    let render = |upstream| render_gateway_project_config(&paths, "acme.test", upstream);
+    let root = Utf8Path::new("/Users/alice/Code/acme/public");
+    let render = |upstream| render_gateway_project_config(&paths, "acme.test", root, upstream);
     assert_snapshot!(render(GatewayUpstream::Php(45001))?);
     assert_snapshot!(
         "gateway_proxy_project_caddyfile",
@@ -57,9 +58,21 @@ fn gateway_project_config_renderer_outputs_project_caddyfile() -> Result<()> {
     Ok(())
 }
 
+/// Caddy would expand `{...}` and drop a trailing space. The real-artifact test serves such folders.
 #[test]
-fn worker_project_config_renderer_outputs_project_caddyfile() -> Result<()> {
-    let root = Utf8Path::new("/Users/alice/Code/acme/public");
-    assert_snapshot!(render_php_worker_project_config("acme.test", root, 45001)?);
+fn gateway_project_config_escapes_the_document_root() -> Result<()> {
+    let paths = PvPaths::for_home("/Users/alice");
+    let render = |root: &str| -> Result<String> {
+        let config = render_gateway_project_config(
+            &paths,
+            "acme.test",
+            Utf8Path::new(root),
+            GatewayUpstream::Php(45001),
+        )?;
+        let line = config.lines().find(|line| line.contains("X-Pv-Root"));
+        Ok(line.context("missing document root")?.trim().to_owned())
+    };
+    assert_snapshot!(render("/a b/quo\"te/100%/{env.HOME}/{$HOME}/end ")?);
+
     Ok(())
 }

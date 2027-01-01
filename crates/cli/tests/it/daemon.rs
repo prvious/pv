@@ -10,11 +10,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Context as _;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use cli::Environment;
-use daemon::{DAEMON_EXIT_GRACE, MonitorCleanup, ProcessSpec, block_on, supervisor};
+use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, block_on, supervisor};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
@@ -211,7 +210,6 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
         vec![
             format!("bootout {DAEMON_REGISTRATION_LABEL}"),
             format!("bootstrap {}", environment.plist),
-            format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
         ]
     );
 
@@ -366,31 +364,21 @@ fn daemon_disable_removes_records_from_an_earlier_boot_and_spares_a_reused_pid()
     let mut spec = gateway_spec(&paths);
     spec.resource_name = "postgres".to_owned();
     spec.track = "18".to_owned();
-    spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
-    let runtime = RuntimeFixture::start(&paths, spec)?;
-    runtime.cleanup()?;
     let metadata_path = paths.resource_runtime_metadata("postgres", "18");
+    spec.metadata_path = metadata_path.clone();
+    let runtime = RuntimeFixture::start(&paths, spec)?;
     let subject = "resources/postgres/18";
     let record_path = paths.monitor_dir(subject).join("monitor.json");
     let mut record: serde_json::Value =
         serde_json::from_str(&state::fs::read_to_string(&record_path)?)?;
 
-    // Simulate a reboot by releasing the fixture's monitor and restoring its record
-    // with an earlier boot ID and a PID that now belongs to another process.
-    block_on(async {
-        // The monitor notices the exit a moment after the runtime is gone.
-        let released = async {
-            while daemon::monitor_state(&paths, subject).await?.cleanup != MonitorCleanup::Complete
-            {
-                clock::poll(Duration::from_millis(10)).await;
-            }
-            daemon::release_monitor(&paths, subject).await
-        };
-        real::timeout(Duration::from_secs(20), released)
-            .await
-            .context("the monitor did not finish its cleanup")??;
-        anyhow::Ok(())
-    })?;
+    // Release the monitor but leave the runtime metadata for daemon:disable to remove.
+    let owner = supervisor::adopt_recorded(&paths, &metadata_path)?.unwrap();
+    block_on(owner.stop(Duration::from_secs(1)))?;
+    runtime.cleanup()?;
+    assert!(state::fs::path_entry_exists(&metadata_path)?);
+
+    // Restore the earlier boot's record with a PID that now belongs to another process.
     let reused = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let previous_boot =
         platform::BootSessionId::try_from("00000000-0000-0000-0000-000000000001".to_owned())?;
@@ -414,6 +402,7 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
         environment.install(&paths, tempdir.path().join("old-pv"))?;
         let previous = start_daemon_fixture(&paths)?;
         let pid = previous.pid;
+        let previous_paths = paths.clone();
         let record = serde_json::to_string(&json!({
             "pid": pid, "start_identity": platform::inspect_process_start_identity(pid)?,
         }))?;
@@ -437,6 +426,13 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
                         );
                         clock::poll_blocking(Duration::from_millis(5));
                     }
+                    // launchd stops the daemon, so its stand-in must not crash: the stand-in's
+                    // monitor would report that to the fake daemon.
+                    let metadata = previous_paths.run().join("fixture-daemon.json");
+                    block_on(async {
+                        let stop = supervisor::stop_subject(&previous_paths, &metadata);
+                        anyhow::Ok(real::timeout(Duration::from_secs(5), stop).await??)
+                    })?;
                     previous.cleanup()
                 })();
                 if result.is_err() {
@@ -463,7 +459,6 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
             [
                 format!("bootout {DAEMON_REGISTRATION_LABEL}"),
                 format!("bootstrap {}", environment.plist),
-                format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
             ]
         );
     }

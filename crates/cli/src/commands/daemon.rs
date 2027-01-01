@@ -52,8 +52,7 @@ pub(super) fn start(context: &mut CommandContext<'_>, reason: StartReason) -> Ex
             unload_and_wait_for_daemon(environment, &paths)?;
         }
         platform::write_daemon_registration_file(&path, &config)?;
-        environment.enable_daemon_registration(&path)?;
-        environment.restart_daemon_registration()?;
+        register_and_start_daemon(environment, &path)?;
         output.success(Line::field(
             &format!("{DAEMON_REGISTRATION_NAME} installed: "),
             &path,
@@ -224,9 +223,18 @@ pub(super) fn restart_daemon_without_reconciliation(
     protocol: ProtocolCheck,
 ) -> ExecuteResult<()> {
     unload_and_wait_for_daemon(environment, paths)?;
-    environment.enable_daemon_registration(daemon_registration_path)?;
+    // The new daemon writes this file when it can't start, so clear it before launchd starts one.
     state::fs::remove_file_if_exists(&paths.daemon_startup_error())?;
-    environment.restart_daemon_registration()?;
+    register_and_start_daemon(environment, daemon_registration_path)?;
     block_on(wait_until_healthy(paths, protocol))?;
+    Ok(())
+}
+
+/// Starts a daemon that isn't loaded. launchd starts a LaunchAgent as soon as it loads it. A
+/// `kickstart -k` would kill that new daemon, and launchd starts a job only once in 10 seconds.
+fn register_and_start_daemon(environment: &dyn Environment, path: &Utf8Path) -> ExecuteResult<()> {
+    environment.enable_daemon_registration(path)?;
+    #[cfg(target_os = "linux")]
+    environment.restart_daemon_registration()?;
     Ok(())
 }

@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::clock;
 use serde::{Deserialize, Serialize};
 use state::{
-    Database, ManagedResourceDesiredState, ManagedResourceTrackInstallInput,
-    ManagedResourceTrackRecord, PvPaths, ReleaseChannel, ResourceTrack, StateError,
+    Database, JobsLock, ManagedResourceDesiredState, ManagedResourceTrackInstallInput,
+    ManagedResourceTrackRecord, PvPaths, ReleaseChannel, ResourceTrack, StateError, UpdateLock,
 };
 use thiserror::Error;
 
@@ -91,10 +93,28 @@ pub struct ManagedResourceCommands {
     pub target_platform: TargetPlatform,
 }
 
+const JOBS_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 #[derive(Clone, Copy)]
 enum DownloadSource<'a> {
     Direct(&'a dyn ResourceHttpClient),
     Prefetched(Option<&'a ArtifactDownload>),
+}
+
+type Downloads<'a> = BTreeMap<ArtifactDownloadKey<'a>, ArtifactDownload>;
+
+impl<'a> DownloadSource<'a> {
+    /// Uses what [`ManagedResourceCommands::download`] fetched, and downloads anything else.
+    fn new(
+        downloads: &'a Downloads<'_>,
+        selection: ManifestSelection<'a>,
+        client: &'a dyn ResourceHttpClient,
+    ) -> Self {
+        match downloads.get(&selection.artifact.download_key()) {
+            Some(download) => Self::Prefetched(Some(download)),
+            None => Self::Direct(client),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -379,7 +399,25 @@ impl ManagedResourceCommands {
         let selection =
             manifest.select_latest(adapter.resource_name(), track, self.target_platform)?;
 
-        self.install_track(adapter, selection, client, progress)
+        let plan = self.plan_artifact(adapter, selection)?;
+        let downloads = match self.download([&plan], client, progress) {
+            Ok(downloads) => downloads,
+            Err(error) => {
+                // Reconciliation can still retry. Recorded any earlier, a daemon job would start
+                // the same download and keep the jobs lock until it is done. A PV update that
+                // started meanwhile allows no changes.
+                if UpdateLock::require_no_update_in_progress(&self.paths).is_ok() {
+                    Database::open(&self.paths)?.request_managed_resource_install(
+                        adapter.resource_name().as_str(),
+                        selection.artifact.track().as_str(),
+                    )?;
+                }
+                return Err(error);
+            }
+        };
+        let _lock = self.lock_jobs(progress)?;
+        let source = DownloadSource::new(&downloads, selection, client);
+        self.install_track(adapter, selection, source, progress)
     }
 
     pub fn install_php_pair(
@@ -392,28 +430,84 @@ impl ManagedResourceCommands {
         let track = manifest.resolve_track(&ResourceName::new("php")?, selector)?;
         let selections = manifest.select_php_pair(track, self.target_platform)?;
 
-        let pair =
-            self.prepare_php_pair(selections, [DownloadSource::Direct(client); 2], progress)?;
+        let plan = self.plan_php_pair(selections)?;
+        let downloads = self.download([&plan], client, progress)?;
+        let _lock = self.lock_jobs(progress)?;
+        let sources = selections.map(|php| DownloadSource::new(&downloads, php, client));
+        let pair = self.prepare_php_pair(selections, sources, progress)?;
         self.commit_php_pair(pair, None)
     }
 
+    /// Also returns the jobs lock, for the caller to record what uses the pair.
     pub fn use_php_pair(
         &self,
         selector: TrackSelector,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
-    ) -> ManagedResourceCommandResult<PhpPairInstall> {
+    ) -> ManagedResourceCommandResult<(PhpPairInstall, JobsLock)> {
         let manifest = self.manifest_snapshot(ManifestPolicy::AllowCached, client, progress)?;
         let track = manifest.resolve_track(&ResourceName::new("php")?, selector)?;
-        let pair = self.prepare_php_dependency(&manifest, track, client, progress)?;
-        self.commit_php_pair(pair, None)
+        let plan = self.plan_php_dependency(&manifest, track)?;
+        let downloads = self.download(&plan, client, progress)?;
+        let lock = self.lock_jobs(progress)?;
+        let pair = self.prepare_php_dependency(&manifest, track, &downloads, client, progress)?;
+        Ok((self.commit_php_pair(pair, None)?, lock))
+    }
+
+    /// Downloads what `plan` is missing, before the caller takes the jobs lock: that can take
+    /// minutes and changes nothing the daemon uses. The code under the lock checks everything
+    /// again and still downloads what isn't here.
+    fn download<'a: 'plan, 'plan>(
+        &self,
+        plan: impl IntoIterator<Item = &'plan ResolvedInstall<'a>>,
+        client: &dyn ResourceHttpClient,
+        progress: &impl DownloadProgress,
+    ) -> ManagedResourceCommandResult<Downloads<'a>> {
+        let mut downloads = Downloads::new();
+        let installed = self.list(None)?;
+        for resolved in plan.into_iter().flat_map(ResolvedInstall::artifacts) {
+            let artifact = resolved.selection.artifact;
+            // An install refuses to replace a newer build, so don't download for it.
+            let refused = installed.iter().any(|installed| {
+                &installed.resource_name == artifact.resource_name()
+                    && &installed.track == artifact.track()
+                    && matches!(installed.is_newer_than(artifact), Ok(true))
+            });
+            if resolved.download_required && !refused {
+                let download = ArtifactDownloader::new(self.paths.downloads())
+                    .download(artifact, client, progress)?;
+                downloads.insert(artifact.download_key(), download);
+            }
+        }
+        Ok(downloads)
+    }
+
+    /// Waits for a daemon job that started during the download.
+    fn lock_jobs(
+        &self,
+        progress: &impl DownloadProgress,
+    ) -> ManagedResourceCommandResult<JobsLock> {
+        let mut waiting = false;
+        loop {
+            UpdateLock::require_no_update_in_progress(&self.paths)?;
+            match JobsLock::acquire(&self.paths) {
+                Err(StateError::CoordinationLockHeld { .. }) => {
+                    if !waiting {
+                        waiting = true;
+                        progress.waiting("Waiting for the current PV job before installing.");
+                    }
+                    clock::poll_blocking(JOBS_LOCK_RETRY_INTERVAL);
+                }
+                result => return Ok(result?),
+            }
+        }
     }
 
     fn install_track(
         &self,
         adapter: &ResourceAdapter,
         selection: ManifestSelection<'_>,
-        client: &dyn ResourceHttpClient,
+        source: DownloadSource<'_>,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         // Direct installs persist desired state before fetching, so reconciliation can retry.
@@ -422,8 +516,7 @@ impl ManagedResourceCommands {
         database
             .request_managed_resource_install(adapter.resource_name().as_str(), track.as_str())?;
 
-        let install =
-            self.prepare_artifact(adapter, selection, DownloadSource::Direct(client), progress)?;
+        let install = self.prepare_artifact(adapter, selection, source, progress)?;
         self.record_install(&mut database, install)
     }
 
@@ -498,12 +591,29 @@ impl ManagedResourceCommands {
         })
     }
 
+    /// What [`Self::prepare_php_dependency`] would install now.
+    fn plan_php_dependency<'a>(
+        &self,
+        manifest: &'a ArtifactManifest,
+        track: &TrackName,
+    ) -> ManagedResourceCommandResult<Option<ResolvedInstall<'a>>> {
+        let tracks = self.list(None)?;
+        let installed = installed_php_pairs(&tracks)
+            .get(track)
+            .copied()
+            .unwrap_or_default();
+        select_php_update(manifest, track, self.target_platform, installed)?
+            .map(|pair| self.plan_php_pair(pair))
+            .transpose()
+    }
+
     // Selecting a track or installing Composer can use a working pair ahead of
     // this channel. An explicit install still refuses to activate older builds.
     fn prepare_php_dependency(
         &self,
         manifest: &ArtifactManifest,
         track: &TrackName,
+        downloads: &Downloads<'_>,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<PhpPairInstall> {
@@ -513,7 +623,8 @@ impl ManagedResourceCommands {
             .copied()
             .unwrap_or_default();
         if let Some(pair) = select_php_update(manifest, track, self.target_platform, installed)? {
-            return self.prepare_php_pair(pair, [DownloadSource::Direct(client); 2], progress);
+            let sources = pair.map(|php| DownloadSource::new(downloads, php, client));
+            return self.prepare_php_pair(pair, sources, progress);
         }
         let [Some(php), Some(frankenphp)] = installed else {
             return Err(ResourcesError::NoInstallablePhpPair {
@@ -621,6 +732,27 @@ impl ManagedResourceCommands {
 
         let manifest = self.manifest_snapshot(ManifestPolicy::LatestOnly, client, progress)?;
 
+        // The loop below reports a track that can't be resolved, after updating those before it.
+        let plan: Vec<_> = installed_tracks
+            .iter()
+            .map_while(|record| {
+                self.resolve_install_artifact(adapter, &record.track, &manifest)
+                    .ok()
+            })
+            .collect();
+        let downloads = self.download(&plan, client, progress)?;
+        let _lock = self.lock_jobs(progress)?;
+        // Read again, so a track that was uninstalled during the download stays uninstalled. One that
+        // was installed meanwhile is new, and this manifest may not have it.
+        let before_download = installed_tracks;
+        let mut installed_tracks = self.list(Some(adapter.resource_name()))?;
+        installed_tracks.retain(|record| {
+            record.supports_update()
+                && before_download
+                    .iter()
+                    .any(|before| before.track == record.track)
+        });
+
         let mut installs = Vec::new();
         for record in installed_tracks {
             let selected = manifest.select_latest(
@@ -631,7 +763,8 @@ impl ManagedResourceCommands {
             if record.is_newer_than(selected.artifact)? {
                 continue;
             }
-            installs.push(self.install_track(adapter, selected, client, progress)?);
+            let source = DownloadSource::new(&downloads, selected, client);
+            installs.push(self.install_track(adapter, selected, source, progress)?);
         }
 
         Ok(ManagedResourceUpdate {
@@ -688,12 +821,18 @@ impl ManagedResourceCommands {
             self.target_platform,
         )?;
 
-        let php_pair = self.prepare_php_dependency(&manifest, php_track, client, progress)?;
+        let php_plan = self.plan_php_dependency(&manifest, php_track)?;
+        let composer_plan = self.plan_artifact(&composer, composer_selection)?;
+        let plan = php_plan.iter().chain([&composer_plan]);
+        let downloads = self.download(plan, client, progress)?;
+        let _lock = self.lock_jobs(progress)?;
+        let php_pair =
+            self.prepare_php_dependency(&manifest, php_track, &downloads, client, progress)?;
         let mut composer = self
             .prepare_artifact(
                 &composer,
                 composer_selection,
-                DownloadSource::Direct(client),
+                DownloadSource::new(&downloads, composer_selection, client),
                 progress,
             )
             .map_err(|error| {

@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt as _;
-use std::sync::mpsc;
+use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use platform::clock;
 use resources::TrackSelector;
 use state::{Database, PvPaths};
 
@@ -15,17 +15,23 @@ use crate::error::{CliError, ExecuteResult};
 use crate::output::{CommandContext, Output, Tone};
 
 const MAX_LINE_COUNT: usize = 5000;
+/// macOS sends no file event for a write until the writer closes the file, and the daemon and
+/// every service keep their logs open. So `--follow` reads the logs instead of watching them.
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) fn run(args: LogsArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let line_count = line_count(args.lines)?;
     let paths = pv_paths(context.environment)?;
     let selection = select_sources(&args, &paths)?;
-    let logs = write_initial_tail(&selection, line_count, args.follow, &mut context.out)?;
+    let mut logs = write_initial_tail(&selection, line_count, args.follow, &mut context.out)?;
 
     if args.follow {
-        let stdout = context.out.writer();
-        let mut follower = LogFollower::start(logs, stdout)?;
-        while follower.write_next(stdout)? {}
+        loop {
+            for log in &mut logs {
+                log.write_new_lines(context.out.writer())?;
+            }
+            clock::poll_blocking(FOLLOW_INTERVAL);
+        }
     }
 
     Ok(())
@@ -154,7 +160,8 @@ fn gateway_sources(paths: &PvPaths) -> Vec<LogSource> {
         LogSource::new("gateway:error", paths.gateway_error_log()),
         LogSource::new("gateway:supervisor", paths.gateway_supervisor_log()),
     ];
-    if split.iter().any(|source| source.active_path.exists()) {
+    // PV no longer writes the combined log. With no logs yet, only the split ones can appear.
+    if !paths.gateway_log().exists() || split.iter().any(|source| source.active_path.exists()) {
         split
     } else {
         vec![LogSource::new("gateway", paths.gateway_log())]
@@ -244,7 +251,9 @@ fn write_initial_tail(
     let mut writer = io::BufWriter::new(output.writer());
     for (prefix, lines) in tails {
         for line in lines {
-            writeln!(writer, "{prefix}{line}")?;
+            writer.write_all(prefix.as_bytes())?;
+            writer.write_all(&line)?;
+            writer.write_all(b"\n")?;
         }
     }
     writer.flush()?;
@@ -255,13 +264,12 @@ fn read_tail(
     mut file: impl Read + Seek,
     end: u64,
     mut remaining: usize,
-) -> io::Result<(String, u64)> {
+) -> io::Result<(Vec<u8>, u64)> {
     const BLOCK_SIZE: u64 = 32 * 1024;
     let mut start = 0;
     let mut offset = end;
     let mut block = Vec::new();
-    // Count line boundaries before decoding. A block can start inside a UTF-8 character,
-    // and a final newline terminates the last line without starting another one.
+    // A final newline terminates the last line without starting another one.
     'blocks: while offset > BLOCK_SIZE {
         offset -= BLOCK_SIZE;
         file.seek(SeekFrom::Start(offset))?;
@@ -278,9 +286,17 @@ fn read_tail(
         }
     }
     file.seek(SeekFrom::Start(start))?;
-    let mut text = String::new();
-    let read = file.take(end - start).read_to_string(&mut text)?;
+    let mut text = Vec::new();
+    let read = file.take(end - start).read_to_end(&mut text)?;
     Ok((text, start + read as u64))
+}
+
+/// The last `count` lines of `text`, newest first, without their newlines.
+fn last_lines(text: &[u8], count: usize) -> impl Iterator<Item = Vec<u8>> {
+    text.split_inclusive(|byte| *byte == b'\n')
+        .rev()
+        .take(count)
+        .map(|line| line.strip_suffix(b"\n").unwrap_or(line).to_vec())
 }
 
 fn rotated_log_paths(active_path: &Utf8Path) -> ExecuteResult<Vec<Utf8PathBuf>> {
@@ -335,70 +351,11 @@ fn source_tone(label: &str) -> Tone {
     }
 }
 
-struct LogFollower {
-    _watcher: RecommendedWatcher,
-    events: mpsc::Receiver<notify::Result<Event>>,
-    logs: Vec<FollowedLog>,
-}
-
-impl LogFollower {
-    fn start(mut logs: Vec<FollowedLog>, stdout: &mut dyn Write) -> ExecuteResult<Self> {
-        let (sender, events) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(sender)?;
-        for log in &mut logs {
-            // File events name the canonical directory, even if the log doesn't exist yet.
-            if let (Some(directory), Some(name)) = (log.path.parent(), log.path.file_name()) {
-                log.path = state::fs::canonicalize(directory)?.join(name);
-            }
-        }
-        // Watching the directory follows a log that doesn't exist yet.
-        let directories = logs
-            .iter()
-            .filter_map(|log| log.path.parent())
-            .collect::<BTreeSet<_>>();
-        for directory in directories {
-            watcher.watch(directory.as_std_path(), RecursiveMode::NonRecursive)?;
-        }
-        // Lines appended between opening the log and watching it may have no event.
-        for log in &mut logs {
-            log.write_new_lines(stdout)?;
-        }
-        Ok(Self {
-            _watcher: watcher,
-            events,
-            logs,
-        })
-    }
-
-    /// Wait for one file event. A closed watcher ends the stream.
-    fn write_next(&mut self, stdout: &mut dyn Write) -> ExecuteResult<bool> {
-        let Ok(event) = self.events.recv() else {
-            return Ok(false);
-        };
-        let event = event?;
-        // Reading a log can itself generate access events.
-        if !matches!(event.kind, EventKind::Access(_)) {
-            for log in &mut self.logs {
-                if event.need_rescan()
-                    || event
-                        .paths
-                        .iter()
-                        .any(|path| path == log.path.as_std_path())
-                {
-                    log.write_new_lines(stdout)?;
-                }
-            }
-        }
-        Ok(true)
-    }
-}
-
 #[expect(
     clippy::disallowed_types,
     reason = "following rotation requires retaining the active log's open handle"
 )]
 struct FollowedLog {
-    /// The active log. The follower canonicalizes its directory before watching.
     path: Utf8PathBuf,
     prefix: String,
     file: Option<std::fs::File>,
@@ -430,7 +387,7 @@ impl FollowedLog {
         &mut self,
         archives: Vec<Utf8PathBuf>,
         count: usize,
-    ) -> ExecuteResult<Vec<String>> {
+    ) -> ExecuteResult<Vec<Vec<u8>>> {
         let mut lines = Vec::new();
         if count == 0 {
             return Ok(lines);
@@ -440,7 +397,7 @@ impl FollowedLog {
                 .map_err(|source| pv_fs::Error::new(&self.path, source))?;
             // In-place rotation can shorten the file between opening it and reading the tail.
             self.offset = end;
-            lines.extend(text.lines().rev().take(count).map(str::to_owned));
+            lines.extend(last_lines(&text, count));
         }
         for path in archives.into_iter().rev() {
             let remaining = count - lines.len();
@@ -451,7 +408,7 @@ impl FollowedLog {
                 let end = file.metadata()?.len();
                 let (text, _) = read_tail(file, end, remaining)
                     .map_err(|source| pv_fs::Error::new(&path, source))?;
-                lines.extend(text.lines().rev().take(remaining).map(str::to_owned));
+                lines.extend(last_lines(&text, remaining));
             }
         }
         lines.reverse();
@@ -520,40 +477,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn follow_sources_multiplexes_active_files() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let daemon_log = tempdir.path().join("daemon.log");
-        let gateway_log = tempdir.path().join("gateway.log");
-        fs_err::write(&daemon_log, "before follow\n")?;
-        fs_err::write(&gateway_log, "")?;
-        let sources = [
-            LogSource::new("daemon", daemon_log.clone()),
-            LogSource::new("gateway", gateway_log.clone()),
-        ];
-        let mut stdout = Vec::new();
-
-        let logs = sources
-            .iter()
-            .map(|source| FollowedLog::new(source, log_prefix(&source.label, true, false)))
-            .collect::<ExecuteResult<Vec<_>>>()?;
-        let mut follower = LogFollower::start(logs, &mut stdout)?;
-        append_test_file(&daemon_log, "daemon follow\n")?;
-        append_test_file(&gateway_log, "gateway follow\n")?;
-        while stdout.iter().filter(|byte| **byte == b'\n').count() < 2 {
-            assert!(follower.write_next(&mut stdout)?);
-        }
-        let output = String::from_utf8(stdout)?;
-        let mut lines = output.lines().collect::<Vec<_>>();
-        lines.sort();
-        assert_eq!(
-            lines,
-            vec!["daemon | daemon follow", "gateway | gateway follow"]
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn followed_log_resumes_after_a_rotation_truncates_the_log() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let gateway_log = tempdir.path().join("gateway.log");
@@ -562,13 +485,13 @@ mod tests {
         let mut log = FollowedLog::new(&source, String::new())?;
         truncate_test_file(&gateway_log)?;
         append_test_file(&gateway_log, "new line\n")?;
-        assert_eq!(log.tail_lines(Vec::new(), 1)?, ["new line"]);
+        assert_eq!(log.tail_lines(Vec::new(), 1)?, [b"new line"]);
         assert!(log.read_new_lines()?.is_empty());
 
         append_test_file(&gateway_log, "before rotation\n")?;
         let mut stdout = log.read_new_lines()?;
-        // Consume the first line before rotation: filesystem events may coalesce, and a
-        // follower cannot recover a line already truncated before it was read.
+        // Consume the first line before rotation: a follower cannot recover a line already
+        // truncated before it was read.
         truncate_test_file(&gateway_log)?;
         append_test_file(&gateway_log, "after\n")?;
         stdout.extend(log.read_new_lines()?);
@@ -590,7 +513,7 @@ mod tests {
         append_test_file(&daemon_log, "during tail\n")?;
         assert_eq!(
             log.tail_lines(vec![archive], 2)?,
-            ["previous file", "before follow"]
+            [b"previous file", b"before follow"]
         );
         assert_eq!(log.read_new_lines()?, b"during tail\n");
 
@@ -616,25 +539,22 @@ mod tests {
     }
 
     #[test]
-    fn follow_sources_waits_for_complete_lines_and_preserves_bytes_in_new_logs()
-    -> anyhow::Result<()> {
+    fn followed_log_waits_for_complete_lines_and_preserves_bytes() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let worker = LogSource::new("worker:8.4", tempdir.path().join("worker.log"));
-        let mut stdout = Vec::new();
-        let mut follower =
-            LogFollower::start(vec![FollowedLog::new(&worker, String::new())?], &mut stdout)?;
+        let mut log = FollowedLog::new(&worker, String::new())?;
         fs_err::write(&worker.active_path, b"first line\nsecond ")?;
-        while stdout.is_empty() {
-            assert!(follower.write_next(&mut stdout)?);
-        }
-        assert_eq!(stdout, b"first line\n");
+        assert_eq!(log.read_new_lines()?, b"first line\n");
 
         // Not UTF-8, and a Windows line ending.
         append_test_file(&worker.active_path, b"caf\xe9\r\n")?;
-        while stdout == b"first line\n" {
-            assert!(follower.write_next(&mut stdout)?);
-        }
-        assert_eq!(stdout, b"first line\nsecond caf\xe9\r\n");
+        assert_eq!(log.read_new_lines()?, b"second caf\xe9\r\n");
+
+        let mut log = FollowedLog::new(&worker, String::new())?;
+        assert_eq!(
+            log.tail_lines(Vec::new(), 2)?,
+            [b"first line".as_slice(), b"second caf\xe9\r"]
+        );
         Ok(())
     }
 

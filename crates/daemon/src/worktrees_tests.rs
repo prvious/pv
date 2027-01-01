@@ -15,9 +15,7 @@ use state::{
 };
 
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::{
-    RuntimeCatalog, clean_up_removed_allocations, untried_due_cleanups,
-};
+use crate::managed_resources::{RuntimeCatalog, clean_up_removed_allocations, cleanups_to_request};
 #[cfg(target_os = "macos")]
 use crate::test_host::test_gateway_listeners;
 use crate::worktrees::{WorktreeChange, discover_worktrees, plan_worktree_changes};
@@ -1066,9 +1064,9 @@ async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Resul
                 slugs.collect::<Vec<_>>()
             };
             let database = Database::open(&fixture.paths)?;
-            let untried = slugs(untried_due_cleanups(&database)?);
+            let untried = slugs(cleanups_to_request(&database)?);
             clean_up_removed_allocations(&fixture.paths, &catalog).await?;
-            assert!(untried_due_cleanups(&database)?.is_empty());
+            assert!(cleanups_to_request(&database)?.is_empty());
             let mut tried = database.pending_cleanups()?;
             tried.retain(|cleanup| cleanup.last_error.is_some());
             let tried = slugs(tried);

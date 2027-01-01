@@ -20,9 +20,10 @@ use state::{
 
 use crate::{DaemonError, Result};
 
+use crate::gateway::resolve_project_root;
 use crate::hooks::DaemonHooks;
 use crate::managed_resources::{RuntimeCatalog, artifact_track, reconcile_project_resources};
-use crate::structured_log;
+use crate::{served, structured_log};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectEnvReconciliationSummary {
@@ -703,6 +704,8 @@ pub(crate) fn plan_project_resources(
         database.validate_project_primary_hostname(&project.id, project.served_hostname()?)?;
         if let Some(port) = config.active_proxy_port() {
             database.validate_project_proxy_port(&project.id, port)?;
+        } else {
+            served::validate_document_root(paths, &resolve_project_root(&project.path, config)?)?;
         }
     }
     config::validate_project_env_shape(config)?;

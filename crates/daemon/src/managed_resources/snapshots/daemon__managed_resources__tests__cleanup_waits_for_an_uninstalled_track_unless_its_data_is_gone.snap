@@ -11,9 +11,10 @@ expression: waiting
         worktree: None,
         reason: WorktreeRemoved,
         queued_at: <timestamp>,
-        requested: false,
+        request_version: 0,
         last_error: Some(
             "`postgres` track `17` isn't installed, so PV can't delete this object; run `pv postgres:install 17` and PV deletes it",
         ),
+        last_failed_at: None,
     },
 ]

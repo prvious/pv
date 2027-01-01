@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::TryLockError;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -114,6 +115,9 @@ pub trait DownloadProgress {
 
     /// Reports metadata the manifest reader could not interpret.
     fn manifest_warning(&self, _warning: &str) {}
+
+    /// Reports that this operation continues only after other PV work.
+    fn waiting(&self, _reason: &str) {}
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -147,6 +151,18 @@ impl ArtifactDownloader {
         progress: &(impl DownloadProgress + ?Sized),
     ) -> Result<ArtifactDownload> {
         let finish = ResourceOperation::Download(artifact).start(progress);
+        // A command and a daemon job can need the same archive at once. The second one waits here
+        // and then finds it in the cache. Every download has its own temporary file, so without
+        // this lock the archive is only transferred twice.
+        let lock = self.cache_path(artifact).ok().and_then(|path| {
+            let path = Utf8PathBuf::from(format!("{path}.lock"));
+            let file = state::fs::open_private_append_file(&path).ok()?;
+            if let Err(TryLockError::WouldBlock) = file.try_lock() {
+                progress.waiting("Waiting for another download of the same file.");
+                file.lock().ok()?;
+            }
+            Some((file, path))
+        });
         let result = (|| {
             let path = self.cache_path(artifact)?;
 
@@ -163,6 +179,9 @@ impl ArtifactDownloader {
                 verified_file,
             })
         })();
+        if let Some((_locked, path)) = lock {
+            let _cleanup = pv_fs::remove_file_if_exists(&path);
+        }
         finish(ResourceOperationOutcome::from_succeeded(result.is_ok()));
         result
     }
@@ -227,11 +246,11 @@ impl ArtifactDownloader {
         artifact: &ManifestArtifact,
         path: &Utf8Path,
     ) -> Result<Option<ArtifactDownload>> {
-        if !path.exists() {
+        // An install that has just finished can delete the file. Once open, it stays readable.
+        let Some(source) = pv_fs::optional(pv_fs::open_file(path))? else {
             return Ok(None);
-        }
-
-        let (verified_file, actual) = VerifiedArtifactFile::copy_and_hash(path)?;
+        };
+        let (verified_file, actual) = VerifiedArtifactFile::copy_and_hash(path, source)?;
         if actual == artifact.sha256().as_str() {
             return Ok(Some(ArtifactDownload {
                 path: path.to_owned(),
@@ -317,11 +336,10 @@ impl VerifiedArtifactFile {
         })
     }
 
-    fn copy_and_hash(source_path: &Utf8Path) -> Result<(Self, String)> {
+    fn copy_and_hash(source_path: &Utf8Path, mut source_file: impl Read) -> Result<(Self, String)> {
         let verified_file = Self::new_for(source_path)?;
         let path = &verified_file.path;
         let actual = write_atomically_with(path, |writer| {
-            let mut source_file = pv_fs::open_file(source_path)?;
             let mut writer = HashingWriter::new(writer, |_| {});
             let mut buffer = [0_u8; 8192];
             loop {

@@ -32,6 +32,10 @@ pub(crate) struct Control {
     pub(crate) certificate_pending: bool,
     /// Reply to POST /stop with this status and keep serving.
     pub(crate) stop_status: Option<u16>,
+    /// Reply to requests for a PHP file with this status.
+    pub(crate) php_status: Option<u16>,
+    /// Never reply to requests for a PHP file.
+    pub(crate) php_hangs: bool,
 }
 
 /// Writes a Gateway fake's test controls next to `config_path`, rejecting keys the fake doesn't
