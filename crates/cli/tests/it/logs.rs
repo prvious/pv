@@ -1,9 +1,8 @@
-use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use crate::support::resource_cli::seed_installed_tracks;
 use crate::support::{cli_home, run_pv, start_offline_daemon};
-use insta::assert_debug_snapshot;
+use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_fake::write_fixture;
 use resources::testing::{
     FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources,
@@ -47,6 +46,24 @@ fn logs_all_prefixes_initial_tail_when_only_one_file_exists() -> anyhow::Result<
     let output = run_pv(&["logs", "--all"], &environment)?;
 
     assert_debug_snapshot!(output);
+
+    Ok(())
+}
+
+#[test]
+fn logs_color_the_source_prefix_but_never_the_body() -> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = cli_home()?;
+    let environment = environment.on_terminal(80);
+    let bodies =
+        "error: refused\n{\"level\":\"fatal\"}\n\u{1b}[31mnot PV color\u{1b}[0m [Warning]\n";
+    write_fixture(&paths.worker_log("8.3"), bodies)?;
+    write_fixture(&paths.gateway_error_log(), bodies)?;
+
+    let single = run_pv(&["logs", "--worker", "8.3"], &environment)?;
+    let combined = run_pv(&["logs", "--gateway"], &environment)?;
+
+    assert_eq!(single.stdout, bodies);
+    assert_snapshot!(combined.stdout.replace('\u{1b}', "␛"));
 
     Ok(())
 }
@@ -280,16 +297,13 @@ fn logs_resource_filters_canonical_resources_and_aliases() -> anyhow::Result<()>
             &format!("{message}\n"),
         )?;
     }
-    let mut outputs = BTreeMap::new();
 
-    for (selector, _resource_name, _track, _message) in resources {
+    for (selector, _resource_name, _track, message) in resources {
         let output = run_pv(&["logs", "--resource", selector], &environment)?;
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         assert!(output.stderr.is_empty());
-        outputs.insert(selector, output);
+        assert_eq!(output.stdout, format!("{message}\n"), "{selector}");
     }
-
-    assert_debug_snapshot!(outputs);
 
     Ok(())
 }

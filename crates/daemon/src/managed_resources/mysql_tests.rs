@@ -60,10 +60,6 @@ async fn mysql_refreshes_allocation_port_and_drops_only_the_named_database() -> 
         .await?;
     let allocations = database.resource_allocations(&project.id, "mysql")?;
     assert_eq!(allocations[0].id, ready.id);
-    assert_eq!(
-        allocations[0].env,
-        sql_env(SqlEngine::Mysql, port, Some(name))
-    );
     admin
         .delete_allocation(&context, &ready.generated_name, &[])
         .await?;

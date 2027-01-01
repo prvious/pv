@@ -34,10 +34,8 @@ fn archive_validation_accepts_single_root_archive_and_computes_digest() -> Resul
         ],
     )?;
 
-    let validation = validate_archive(&archive, &["LICENSE"], &["NOTICE"])?;
     let record = write_archive_record(&archive, serde_json::from_str(REDIS_RECORD)?)?;
     validate_archive_for_record_file(&archive, &record, None)?;
-    assert_debug_snapshot!(validation);
 
     let hook = tempdir.path().join("smoke.sh");
     write_executable(

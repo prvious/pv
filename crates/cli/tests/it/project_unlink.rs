@@ -75,8 +75,7 @@ fn unlink_resolves_resource_only_slug_and_clears_managed_env_block() -> anyhow::
 
     assert!(database.projects()?.is_empty());
     let env_after = state::fs::read_to_string(&env_path)?;
-    tempdir_settings(tempdir.path())
-        .bind(|| assert_debug_snapshot!((link, unlink, env_before, env_after)));
+    tempdir_settings(tempdir.path()).bind(|| assert_debug_snapshot!((link, unlink, env_after)));
 
     Ok(())
 }

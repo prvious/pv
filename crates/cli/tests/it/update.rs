@@ -369,7 +369,11 @@ mod update_tests {
         let mut unavailable: Value = serde_json::from_str(&available_app)?;
         unavailable["assets"].as_array_mut().unwrap().remove(0);
         let unavailable_app = unavailable.to_string();
-        let older_app = check_manifest("0.1.0", PRIVILEGED_HELPER_VERSION, HELPER_PROTOCOL_VERSION);
+        let older_app = check_manifest(
+            "0.1.0",
+            PRIVILEGED_HELPER_VERSION,
+            HELPER_PROTOCOL_VERSION + 1,
+        );
         let helper_protocol_change =
             check_manifest(CURRENT_APP_VERSION, "5.1.0", HELPER_PROTOCOL_VERSION + 1);
         let plain = &["update", "--check"][..];
@@ -1035,7 +1039,7 @@ mod update_tests {
             );
             let _update = state::UpdateLock::acquire(&paths)?;
             let _jobs = state::JobsLock::acquire(&paths)?;
-            assert_update_snapshot(name, (output, releases));
+            assert_update_snapshot(name, output);
         }
 
         Ok(())
@@ -1500,9 +1504,7 @@ mod update_tests {
             r#"/[^ \n"]+/home/Library/LaunchAgents/com\.prvious\.pv\.daemon\.plist"#,
             "<launch-agent>",
         );
-        settings.add_filter(r"/private<tempdir>", "<tempdir>");
         settings.add_filter(r"[a-f0-9]{64}", "<sha256>");
-        settings.add_filter(&CURRENT_APP_VERSION.replace('.', r"\."), "<version>");
         settings.add_filter(
             r"pv-helper-rollback-[0-9]+-[0-9]+\.tmp",
             "pv-helper-rollback-<id>.tmp",

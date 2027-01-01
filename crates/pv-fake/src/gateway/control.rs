@@ -18,7 +18,6 @@ use crate::write_fixture;
 const CONTROL_FILE: &str = "fake-admin-control.json";
 const CONTROL_LOCK_FILE: &str = "fake-admin-control.lock";
 const REQUESTS_FILE: &str = "fake-admin-requests.jsonl";
-const CURRENT_CONFIG_FILE: &str = "fake-admin-current.bin";
 const VALIDATOR_SPAWNS_FILE: &str = "fake-validator-spawns.log";
 
 /// A load consumes one status. Only an accepted load consumes an apply decision.
@@ -144,12 +143,6 @@ impl Records {
                 body: body.to_owned(),
             },
         )
-    }
-
-    /// Records the config the runtime serves: the initial config at startup, then each applied
-    /// load.
-    pub(crate) fn current(&self, config: &str) -> Result<()> {
-        write_fixture(&self.directory.join(CURRENT_CONFIG_FILE), config)
     }
 }
 

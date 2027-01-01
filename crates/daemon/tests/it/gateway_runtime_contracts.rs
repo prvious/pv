@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::host::{install_latest, runtime_log};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use camino::Utf8Path;
 use daemon::gateway::{
     PhpWorkerRuntimePlan, RuntimeProject, gateway_process_spec, gateway_readiness_check,
@@ -195,17 +195,18 @@ fn gateway_config(
     default_http_port: u16,
     default_https_port: u16,
 ) -> Result<String> {
-    with_test_global_options(
-        &render_gateway_config(
-            paths,
-            &paths.certificates().join("caddy"),
-            Some(&paths.gateway_projects_config_dir()),
-        )?,
-        &[
-            format!("http_port {default_http_port}"),
-            format!("https_port {default_https_port}"),
-        ],
-    )
+    let config = render_gateway_config(
+        paths,
+        &paths.certificates().join("caddy"),
+        Some(&paths.gateway_projects_config_dir()),
+    )?;
+    let global_options = config
+        .strip_prefix("{\n")
+        .context("rendered Caddyfile does not start with a global options block")?;
+
+    Ok(format!(
+        "{{\n    http_port {default_http_port}\n    https_port {default_https_port}\n{global_options}"
+    ))
 }
 
 fn worker_identity(port: u16) -> ReadinessCheck {
@@ -227,17 +228,4 @@ fn ensure_ports_closed(ports: &[u16]) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Adds `options` to the rendered global options block.
-fn with_test_global_options(config: &str, options: &[String]) -> Result<String> {
-    let Some(global_options) = config.strip_prefix("{\n") else {
-        bail!("rendered Caddyfile does not start with a global options block");
-    };
-    let options = options
-        .iter()
-        .map(|option| format!("    {option}\n"))
-        .collect::<String>();
-
-    Ok(format!("{{\n{options}{global_options}"))
 }

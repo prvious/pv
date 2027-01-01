@@ -226,17 +226,40 @@ fn system_ca_trust_classification_reports_current_missing_stale_denied_unspecifi
     let inspect = |metadata: &LocalCaMetadata, trust| {
         inspect_system_ca_trust(Some(&local), || Ok(vec![certificate(metadata, trust)]))
     };
-    let current = inspect(&local, KeychainTrustResult::TrustRoot);
-    let missing = inspect_system_ca_trust(Some(&local), || Ok(Vec::new()));
     let other = generate_local_ca()?.metadata;
-    let stale = inspect(&other, KeychainTrustResult::TrustRoot);
-    let denied = inspect(&local, KeychainTrustResult::Deny);
-    let unspecified = inspect(&local, KeychainTrustResult::Unspecified);
-    let unknown = inspect_system_ca_trust(None, || panic!("no local CA to look up"));
-
-    with_normalized_fingerprint_snapshots(|| {
-        assert_debug_snapshot!((current, missing, stale, denied, unspecified, unknown));
-    });
+    let fingerprint = local.fingerprint.clone();
+    let not_trusted = TrustDomainState::NotTrusted {
+        fingerprint: fingerprint.clone(),
+    };
+    let stale = TrustDomainState::Stale {
+        expected_fingerprint: fingerprint.clone(),
+        actual_fingerprint: other.fingerprint.clone(),
+    };
+    assert_eq!(
+        inspect(&local, KeychainTrustResult::TrustRoot),
+        TrustDomainState::Current {
+            fingerprint: fingerprint.clone()
+        }
+    );
+    assert_eq!(
+        inspect_system_ca_trust(Some(&local), || Ok(Vec::new())),
+        not_trusted
+    );
+    assert_eq!(inspect(&other, KeychainTrustResult::TrustRoot), stale);
+    assert_eq!(
+        inspect(&local, KeychainTrustResult::Deny),
+        TrustDomainState::Denied { fingerprint }
+    );
+    assert_eq!(
+        inspect(&local, KeychainTrustResult::Unspecified),
+        not_trusted
+    );
+    assert_eq!(
+        inspect_system_ca_trust(None, || panic!("no local CA to look up")),
+        TrustDomainState::Unknown {
+            reason: "local CA is unavailable".to_string()
+        }
+    );
 
     // An exact but unspecified certificate does not end the search.
     let state = inspect_system_ca_trust(Some(&local), || {
@@ -245,7 +268,7 @@ fn system_ca_trust_classification_reports_current_missing_stale_denied_unspecifi
             certificate(&other, KeychainTrustResult::TrustRoot),
         ])
     });
-    assert!(matches!(state, TrustDomainState::Stale { .. }));
+    assert_eq!(state, stale);
 
     for is_ca in [false, true] {
         let mut metadata = other.clone();
@@ -301,9 +324,12 @@ fn system_ca_trust_classification_reports_unreadable_inspector_errors() -> Resul
         ))
     });
 
-    with_normalized_fingerprint_snapshots(|| {
-        assert_debug_snapshot!(state);
-    });
+    assert_eq!(
+        state,
+        TrustDomainState::Unreadable {
+            message: "macOS keychain inspection failed: fixture failure".to_string()
+        }
+    );
 
     Ok(())
 }

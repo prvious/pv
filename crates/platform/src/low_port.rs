@@ -137,11 +137,11 @@ mod tests {
     use insta::assert_debug_snapshot;
 
     use super::inspect_loopback_ports;
-    use super::{LowPortInspection, LowPortState, parse_lsof_owners};
+    use super::{LowPortState, parse_lsof_owners};
 
     #[test]
     fn lsof_fields_name_and_deduplicate_owners_without_deciding_availability() {
-        for (name, fields) in [
+        let messages = [
             ("named_owner", "p412\ncnginx\nf5\nn127.0.0.1:80\n"),
             (
                 "several_pids",
@@ -151,7 +151,7 @@ mod tests {
                 "nginx_master_workers",
                 "p412\ncnginx\nn*:80\nn*:80\nn*:443\np413\ncnginx\nn*:80\nn*:443\np414\ncnginx\nn*:80\n",
             ),
-            ("no_matching_owners", ""),
+            ("no_output", ""),
             (
                 "mixed_ipv4_and_ipv6_wildcard",
                 "p412\ncnginx\nn127.0.0.1:80\np501\ncPython\nn*:80\n",
@@ -160,18 +160,14 @@ mod tests {
                 "no_matching_owners",
                 "p412\ncnginx\nn192.168.1.10:80\nn[::1]:443\nn*:48080\npinvalid\ncPython\nn*:80\np501\nn*:443\n",
             ),
-        ] {
-            let mut inspection = LowPortInspection {
-                ports: vec![LowPortState::new(80, false), LowPortState::new(443, false)],
-            };
-            parse_lsof_owners(fields, &mut inspection.ports);
-            let messages = inspection
-                .ports
-                .iter()
-                .map(LowPortState::conflict_message)
-                .collect::<Vec<_>>();
-            assert_debug_snapshot!(name, (inspection, messages));
-        }
+        ]
+        .map(|(name, fields)| {
+            let mut ports = [LowPortState::new(80, false), LowPortState::new(443, false)];
+            parse_lsof_owners(fields, &mut ports);
+            assert!(ports.iter().all(|state| !state.available), "{name}");
+            (name, ports.map(|state| state.conflict_message()))
+        });
+        assert_debug_snapshot!(messages);
     }
 
     #[test]
@@ -181,7 +177,8 @@ mod tests {
             .collect::<String>();
         let mut states = vec![LowPortState::new(80, false), LowPortState::new(443, true)];
         parse_lsof_owners(&fields, &mut states);
-        assert_debug_snapshot!(states);
+        assert!(states[0].owners.iter().map(|owner| owner.pid).eq(1..=8));
+        assert_eq!(states[1], LowPortState::new(443, true));
     }
 
     #[test]

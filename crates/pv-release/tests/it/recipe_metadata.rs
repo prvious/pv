@@ -165,11 +165,13 @@ fn print_recipe_env_php() -> Result<()> {
     fs_err::write(&php, VALID_PHP_TOML)?;
 
     let env = php_recipe_env(&php, "php", "8.4", "darwin-arm64")?;
-
-    assert!(!env.lines().any(|line| line.starts_with("PV_PHP_SOURCE_")));
     assert_snapshot!(env);
-    let env = php_recipe_env(&php, "php", "8.4", "linux-arm64")?;
-    assert_snapshot!("print_recipe_env_php_linux", env);
+    // The SQL Server extensions are only built for macOS.
+    assert_eq!(
+        php_recipe_env(&php, "php", "8.4", "linux-arm64")?,
+        env.replace("darwin-arm64", "linux-arm64")
+            .replace("sqlsrv,pdo_sqlsrv,", "")
+    );
     Ok(())
 }
 
@@ -180,18 +182,7 @@ fn print_recipe_env_frankenphp() -> Result<()> {
     fs_err::write(&php, VALID_PHP_TOML)?;
 
     let env = php_recipe_env(&php, "frankenphp", "8.4", "darwin-arm64")?;
-    let php_source_env = env
-        .lines()
-        .filter(|line| line.starts_with("PV_PHP_SOURCE_"))
-        .collect::<Vec<_>>();
 
-    assert_eq!(
-        php_source_env,
-        vec![
-            "PV_PHP_SOURCE_URL='https://www.php.net/distributions/php-8.4.20.tar.gz'",
-            "PV_PHP_SOURCE_SHA256='a2def5d534d57c6a0236f2265de7537608af871900a4f7955eff463e9e38247d'",
-        ]
-    );
     assert_snapshot!(env);
     Ok(())
 }

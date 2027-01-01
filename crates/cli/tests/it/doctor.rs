@@ -173,14 +173,32 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
         ),
     ];
 
+    let mut reports = Vec::new();
     for (name, break_check) in cases {
         let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
+        let healthy = with_healthy_daemon(&paths, &environment, &["doctor"])?;
         break_check(&environment, &paths)?;
         let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
 
-        let _settings = doctor_settings(tempdir.path()).bind_to_scope();
-        assert_debug_snapshot!(name, output);
+        assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
+        assert!(output.stderr.is_empty(), "{name}");
+        // Only the broken check's row is replaced.
+        let replaced = healthy
+            .stdout
+            .lines()
+            .filter(|line| line.starts_with('[') && !output.stdout.contains(line));
+        assert_eq!(replaced.count(), 1, "{name}");
+        // Every line that differs from the healthy report.
+        reports.push(format!("\n{name}"));
+        for line in output.stdout.lines() {
+            if !healthy.stdout.lines().any(|healthy| healthy == line) {
+                reports.push(line.replace(tempdir.path().as_str(), "<tempdir>"));
+            }
+        }
     }
+    let mut settings = Settings::clone_current();
+    settings.add_filter(r"[0-9a-f]{64}", "<fingerprint>");
+    settings.bind(|| assert_snapshot!(reports.join("\n")));
 
     Ok(())
 }
@@ -235,7 +253,8 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
             .iter()
             .filter(|check| check["name"] == "Worktree discovery")
             .collect::<Vec<_>>();
-        assert_snapshot!(format!("{name}_decorated"), decorated.stdout);
+        let (_, daemon) = decorated.stdout.split_once("DAEMON & JOBS\n").unwrap();
+        assert_snapshot!(format!("{name}_decorated"), daemon);
         assert_debug_snapshot!(format!("{name}_json"), worktrees);
         if status == WorktreeDiscoveryStatus::Partial {
             environment.terminal_width.set(Some(42));

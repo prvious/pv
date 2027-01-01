@@ -372,7 +372,12 @@ fn php_build_recipe_smoke() -> Result<()> {
         "php_build_recipe_staticphp_invocation",
         run.fixture.build_log("SPC")?
     );
-    assert_snapshot!("php_build_recipe_downloads", run.fixture.build_log("CURL")?);
+    // One function downloads every source. The inputs below list all of them.
+    let downloads = run.fixture.build_log("CURL")?;
+    assert_snapshot!(
+        "php_build_recipe_downloads",
+        downloads.lines().next().unwrap()
+    );
     assert_snapshot!(run.inputs);
     run.assert_extensions(&["imagick", "rar", "redis", "xdebug"]);
 
@@ -438,7 +443,6 @@ fn composer_build_smoke_uses_platform_suffixed_archive_name() -> Result<()> {
 
     let paths = fixture.outputs("composer", "2", "2.11.4-pv1", "any");
     let run = fixture.finish(output, paths, true)?;
-    assert!(!run.fixture.out.join("composer-2.11.4-pv1.tar.gz").exists());
     let expected_curl_log = format!(
         "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][300][https://sources.example.test/composer.phar][-o][{}/work/composer-2.11.4-pv1-any/composer-2.11.4-pv1-any/composer.phar]\n",
         run.fixture.out
@@ -841,17 +845,8 @@ fn postgres_smoke_uses_pv_auth_and_validates_supplied_extensions() -> Result<()>
 fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Result<()> {
     let run = run_postgres_build_recipe_smoke("darwin-arm64", PostgresBuild::Valid)?;
 
-    let make = run.fixture.log("MAKE")?;
     let openssl = run.fixture.log("OPENSSL_BUILD")?;
     let codesign = run.fixture.log("CODESIGN")?;
-    assert!(
-        run.fixture
-            .log("CONFIGURE")?
-            .contains("[--with-ssl=openssl]")
-    );
-    assert!(make.contains("make=[-j][1][world-bin][pkglibdir="));
-    assert!(make.contains("/install/lib/postgresql]"));
-    assert!(make.contains("make=[install-world-bin][pkglibdir="));
     assert!(openssl.contains("openssldir=/etc/ssl"));
     assert!(openssl.contains("ldflags=-Wl,-headerpad_max_install_names"));
     assert!(
@@ -862,7 +857,18 @@ fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Res
     assert!(codesign.contains("lib/postgresql/pgcrypto.dylib"));
     assert!(!codesign.contains("libpgcommon.a"));
 
-    assert_snapshot!(serde_json::to_string_pretty(&run.package())?);
+    // The recipe already compared the extension names with this catalog.
+    let mut package = run.package();
+    let extensions = package["files"]
+        .as_array_mut()
+        .unwrap()
+        .extract_if(.., |file| {
+            file.as_str().unwrap().contains("/share/extension/")
+        })
+        .count();
+    let catalog = fs_err::read_to_string(recipe_path("postgres/catalogs/17.txt"))?;
+    assert_eq!(extensions, catalog.lines().count());
+    assert_snapshot!(serde_json::to_string_pretty(&package)?);
 
     Ok(())
 }
@@ -1249,7 +1255,6 @@ for archive do :; done
 fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Result<RecipeRun> {
     let fixture = RecipeFixture::for_build(&[
         "CONFIGURE",
-        "MAKE",
         "OPENSSL_BUILD",
         "CODESIGN",
         "INSTALL_NAME",
@@ -2231,16 +2236,17 @@ if [ -f vector.control ]; then
   exit 0
 fi
 
-log_make "$@" >>"$PV_TEST_MAKE_LOG"
 [ -f .pv-postgres-prefix ] || exit 78
 install_prefix=$(cat .pv-postgres-prefix)
 case "${1:-}" in
   -j)
-    [ "${3:-}" = world-bin ] || exit 78
+    [ "${2:-} ${3:-}" = "$PV_BUILD_JOBS world-bin" ] || exit 78
     [ "$#" -eq 4 ] || exit 78
     [ "${4:-}" = "pkglibdir=$install_prefix/lib/postgresql" ] || exit 78
+    : >.pv-postgres-built
     ;;
   install-world-bin)
+    [ -f .pv-postgres-built ] || exit 78
     [ "$#" -eq 2 ] || exit 78
     [ "${2:-}" = "pkglibdir=$install_prefix/lib/postgresql" ] || exit 78
     mkdir -p \

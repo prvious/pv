@@ -1,44 +1,13 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, config, other, after, records, texts, downloads)"
+expression: output
 ---
-(
-    RunOutput {
-        exit_code: ExitCode(
-            unix_exit_status(
-                1,
-            ),
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            1,
         ),
-        stdout: "",
-        stderr: "error: Project config file conflict: both \"<tempdir>/acme/pv.yml\" and \"<tempdir>/acme/pv.yaml\" exist\n",
-    },
-    "php: '8.3'\nroot: .\n",
-    "php: '8.2'\n",
-    ProjectRecord {
-        id: "",
-        slug: "acme",
-        mode: Served,
-        proxy_port: None,
-        path: "<tempdir>/acme",
-        original_path: "<tempdir>/acme",
-        primary_hostname: Some(
-            "acme.test",
-        ),
-        config_path: "<tempdir>/acme/pv.yml",
-        php_runtime: ProjectPhpRuntimeRecord {
-            track: Some(
-                "8.3",
-            ),
-            requested_extensions: [],
-            loaded_extensions: [],
-            ignored_extensions: [],
-        },
-        worktree: None,
-        removal_at: None,
-        created_at: "",
-        updated_at: "",
-    },
-    [],
-    0,
-    0,
-)
+    ),
+    stdout: "",
+    stderr: "error: Project config file conflict: both \"<tempdir>/acme/pv.yml\" and \"<tempdir>/acme/pv.yaml\" exist\n",
+}

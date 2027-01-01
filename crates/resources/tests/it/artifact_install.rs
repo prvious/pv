@@ -54,20 +54,18 @@ fn artifact_installer_replaces_corrupt_existing_release_from_archive() -> Result
     let tempdir = tempdir()?;
     let root = tempdir.path();
     let first_install = install_redis(root, "7.2.5-pv1")?;
-    let original = install_summary(&first_install, root)?;
     let required_path = first_install.release_path().join("bin/redis-server");
     fs_err::remove_file(&required_path)?;
     let reinstalled = install_redis(root, "7.2.5-pv1")?;
-    assert_eq!(install_summary(&reinstalled, root)?, original);
-    assert_debug_snapshot!((
-        install_summary(&reinstalled, tempdir.path())?,
-        required_path.exists(),
-        reinstalled
-            .release_path()
-            .parent()
-            .map(sorted_file_names)
-            .transpose()?,
-    ));
+
+    let releases = root.join("resources/redis/7.2/releases");
+    assert_eq!(reinstalled.release_path(), releases.join("7.2.5-pv1"));
+    assert_eq!(
+        read_link(&reinstalled.current_path())?,
+        "releases/7.2.5-pv1"
+    );
+    assert!(required_path.exists());
+    assert_eq!(sorted_file_names(&releases)?, ["7.2.5-pv1"]);
 
     Ok(())
 }
@@ -219,18 +217,6 @@ fn artifact_installer_rejects_malformed_current_pointer_before_pruning() -> Resu
     assert_eq!(read_link(&current_path)?, "../outside-current");
 
     Ok(())
-}
-
-fn install_summary(install: &ArtifactInstall, root: &Utf8Path) -> Result<(String, String, String)> {
-    Ok((
-        relative_path(root, install.release_path())?,
-        relative_path(root, &install.current_path())?,
-        read_link(&install.current_path())?,
-    ))
-}
-
-fn relative_path(root: &Utf8Path, path: &Utf8Path) -> Result<String> {
-    Ok(path.strip_prefix(root)?.to_string())
 }
 
 fn sorted_file_names(path: &Utf8Path) -> Result<Vec<String>> {

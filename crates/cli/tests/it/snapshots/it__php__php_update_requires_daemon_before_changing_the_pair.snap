@@ -1,51 +1,13 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "environment.run_resource(&[\"php:update\"], tempdir.path())?"
+expression: output
 ---
-(
-    RunOutput {
-        exit_code: ExitCode(
-            unix_exit_status(
-                1,
-            ),
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            1,
         ),
-        stdout: "",
-        stderr: "error: pv php:update requires the PV daemon; run `pv daemon:restart` or `pv setup`\n",
-    },
-    [
-        ManagedResourceTrackRecord {
-            resource_name: "frankenphp",
-            track: "8.4",
-            desired_state: Installed,
-            installed_version: Some(
-                "8.4.7-pv1",
-            ),
-            current_artifact_path: Some(
-                "home/.pv/resources/frankenphp/8.4/releases/8.4.7-pv1",
-            ),
-            env: {},
-            usage_count: 0,
-            removal_prune: false,
-            removal_force: false,
-            updated_at: "",
-        },
-        ManagedResourceTrackRecord {
-            resource_name: "php",
-            track: "8.4",
-            desired_state: Installed,
-            installed_version: Some(
-                "8.4.7-pv1",
-            ),
-            current_artifact_path: Some(
-                "home/.pv/resources/php/8.4/releases/8.4.7-pv1",
-            ),
-            env: {},
-            usage_count: 0,
-            removal_prune: false,
-            removal_force: false,
-            updated_at: "",
-        },
-    ],
-    0,
-    0,
-)
+    ),
+    stdout: "",
+    stderr: "error: pv php:update requires the PV daemon; run `pv daemon:restart` or `pv setup`\n",
+}

@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, fs_err::read_to_string(project.path.join(\"pv.yml\"))?,\nconfig_file.config, project_after, records,\nenvironment.client.text_request_count(),\nenvironment.client.byte_request_count(),)"
+expression: "(output, fs_err::read_to_string(project.path.join(\"pv.yml\"))?, project_after,\nrecords, environment.client.text_request_count(),\nenvironment.client.byte_request_count(),)"
 ---
 (
     RunOutput {
@@ -13,33 +13,6 @@ expression: "(output, fs_err::read_to_string(project.path.join(\"pv.yml\"))?,\nc
         stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
     "php: '8.4'\nroot: .\nhooks:\n  prepare:\n  - cp template.env .env\n  setup:\n  - composer install\n  - pnpm build\n",
-    ProjectConfig {
-        serve: true,
-        proxy_port: None,
-        env_file: ".env",
-        php: Some(
-            PhpConfig {
-                version: Some(
-                    "8.4",
-                ),
-                extensions: [],
-            },
-        ),
-        root: Some(
-            ".",
-        ),
-        env: {},
-        hooks: ProjectHooks {
-            prepare: [
-                "cp template.env .env",
-            ],
-            setup: [
-                "composer install",
-                "pnpm build",
-            ],
-        },
-        resources: {},
-    },
     ProjectRecord {
         id: "",
         slug: "acme",

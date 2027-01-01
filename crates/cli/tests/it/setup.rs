@@ -21,11 +21,11 @@ use cli::{Answer, Environment, HelperReleaseMetadata, Prompt, Terminals, run_wit
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::{
     DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION,
-    KeychainCertificate, KeychainTrustResult, LowPortInspection, LowPortState,
-    PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
+    KeychainCertificate, LowPortInspection, LowPortState, PRIVILEGED_HELPER_VERSION,
+    PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
 };
 use protocol::{DaemonEvent, DaemonResponse};
-use pv_fake::{seed_local_ca, write_fixture};
+use pv_fake::write_fixture;
 use resources::testing::{
     FixtureArtifact, ScriptedClient, manifest_resource, manifest_track, manifest_with_resources,
 };
@@ -415,14 +415,16 @@ fn setup_records_beta_before_reconciliation() -> anyhow::Result<()> {
     manifest["channel"] = "beta".into();
     fixture.client.queue_text(Ok(manifest.to_string()));
 
-    let output = fixture.setup(&["setup", "--no-path", "--channel", "beta"])?;
+    let args = &["setup", "--no-path", "--channel", "beta"];
+    let output = fixture.setup_with_job(args, "stub job completed", || {
+        assert_eq!(ReleaseChannel::load(&fixture.paths)?, ReleaseChannel::Beta);
+        assert_setup_tracks(&fixture.paths, &DEFAULT_TRACKS)
+    })?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
-    assert_eq!(ReleaseChannel::load(&fixture.paths)?, ReleaseChannel::Beta);
     assert_eq!(
         fixture.client.text_requests(),
         ["https://blob.pv.prvious.dev/channels/beta/resources.json"]
     );
-    assert_setup_tracks(&fixture.paths, &DEFAULT_TRACKS)?;
     Ok(())
 }
 
@@ -657,7 +659,7 @@ fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyh
                 reason: "offline".to_string(),
             }));
         let args = &["setup", "--no-path"];
-        let mut output = if cached {
+        let output = if cached {
             seed_setup_manifest(&fixture)?;
             let output = fixture.setup(args)?;
             assert_setup_tracks(&fixture.paths, &DEFAULT_TRACKS)?;
@@ -667,13 +669,13 @@ fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyh
             assert!(fixture.operations().is_empty());
             assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
             assert!(fixture.certificates().is_empty());
-            assert_no_managed_resource_tracks(&fixture.paths)?;
+            assert!(!fixture.paths.db().exists());
             output
         };
         assert_eq!(fixture.client.text_requests(), [url]);
-        output.stderr = output.stderr.replace(url, "<artifact-manifest>");
+        assert_eq!(output.exit_code == ExitCode::SUCCESS, cached, "{name}");
         fixture.snapshot(|| {
-            assert_debug_snapshot!(name, (output, fixture.operations()));
+            assert_snapshot!(name, output.stderr.replace(url, "<artifact-manifest>"));
         });
     }
     Ok(())
@@ -706,8 +708,9 @@ fn setup_manifest_missing_default_continues_core_setup_and_records_remaining_def
         expected
             .retain(|&(name, _)| name != missing && !(missing == "php" && name == "frankenphp"));
         assert_setup_tracks(&fixture.paths, &expected)?;
+        let (_, failures) = output.stdout.split_once("stub job completed\n").unwrap();
         fixture.snapshot(|| {
-            assert_snapshot!(name, output.stdout);
+            assert_snapshot!(name, if terminal { &output.stdout } else { failures });
         });
     }
 
@@ -797,18 +800,15 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     app_release::activate(&fixture.paths, release_version)?;
 
     let output = fixture.setup(&["setup", "--no-path", "--yes"])?;
-    let operations = fixture.operations();
 
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(
-        operations.first(),
+        fixture.operations().first(),
         Some(&format!(
             "install helper {release_helper} prepared {}/config/helper version 5.1.0 protocol 5 sha256 {helper_sha256}",
             fixture.paths.root()
         ))
     );
-    fixture.snapshot(|| {
-        assert_debug_snapshot!((output, operations));
-    });
 
     Ok(())
 }
@@ -818,15 +818,7 @@ fn setup_non_interactive_fails_before_shell_profile_mutation() -> anyhow::Result
     let mut fixture = Fixture::online()?;
     fixture.shell = Some("/bin/zsh".into());
     let profile_path = fixture.paths.home().join(".zprofile");
-    let resolver_config = ResolverConfig::new(35353).render();
-
-    write_fixture(&fixture.system_resolver_path, &resolver_config)?;
-    let generated = seed_local_ca(&fixture.paths)?;
     write_fixture(&profile_path, "export EXISTING=1\n")?;
-    fixture.certificates.borrow_mut().push(KeychainCertificate {
-        metadata: generated.metadata,
-        trust: KeychainTrustResult::TrustRoot,
-    });
 
     let output = run_pv(&["setup", "--non-interactive"], &fixture)?;
     let profile_after_setup = state::fs::read_to_string(&profile_path)?;
@@ -1253,13 +1245,10 @@ fn setup_stops_at_a_failed_required_step_on_both_surfaces() -> anyhow::Result<()
 
     assert_eq!(plain.exit_code, ExitCode::FAILURE);
     assert_eq!(decorated.exit_code, ExitCode::FAILURE);
+    assert_eq!([plain.stderr, decorated.stderr], ["", ""]);
     fixture.snapshot(|| {
         assert_snapshot!("setup_stops_at_a_failed_required_step_plain", plain.stdout);
         assert_snapshot!("setup_stops_at_a_failed_required_step", decorated.stdout);
-        assert_snapshot!(
-            "setup_stops_at_a_failed_required_step_stderr",
-            format!("plain:\n{}decorated:\n{}", plain.stderr, decorated.stderr)
-        );
     });
 
     Ok(())
@@ -1437,16 +1426,6 @@ fn assert_setup_tracks(paths: &PvPaths, expected: &[(&str, &str)]) -> anyhow::Re
         })
         .collect::<Vec<_>>();
     assert_eq!(tracks, expected);
-    Ok(())
-}
-
-fn assert_no_managed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {
-    let Some(database) = Database::open_read_only(paths)? else {
-        return Ok(());
-    };
-
-    assert!(database.managed_resource_tracks()?.is_empty());
-
     Ok(())
 }
 

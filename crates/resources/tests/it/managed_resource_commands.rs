@@ -539,14 +539,7 @@ fn redis_update_failures_keep_the_installed_track() -> Result<()> {
     assert!(fs::path_entry_exists(installed.current_artifact_path())?);
     assert_eq!(client.byte_request_count(), 2);
     assert_eq!(download_client.byte_request_count(), 0);
-    assert_debug_snapshot!((
-        installed,
-        invalid,
-        checked,
-        failed_update,
-        failed_prefetched_update,
-        listed
-    ));
+    assert_debug_snapshot!((invalid, checked, failed_update, failed_prefetched_update));
 
     Ok(())
 }
@@ -770,10 +763,6 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
     commands.install(&adapter, TrackSelector::Latest, &client)?;
     commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
     let listed_before_check = commands.list(None)?;
-    assert_debug_snapshot!(
-        "managed_resource_commands_before_update_checks",
-        listed_before_check
-    );
     for case in [
         "managed_resource_commands_check_updates_is_read_only",
         "managed_resource_commands_check_revoked_php_pair_without_replacement",
@@ -941,13 +930,7 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
 
         if name == "different_defaults" {
             let defaults = checked_php_defaults(&paths, installed.php.track().as_str())?;
-            assert_debug_snapshot!((
-                defaults,
-                installed.php,
-                installed.frankenphp,
-                commands.list(None)?,
-                progress.events(),
-            ));
+            assert_debug_snapshot!((defaults, commands.list(None)?, progress.events()));
         }
 
         let manifest_client = ScriptedClient::default().with_text(&manifest);
@@ -1085,8 +1068,7 @@ fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair(
 
 #[test]
 fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults() -> Result<()> {
-    let (tempdir, paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
+    let (_tempdir, paths, commands) = test_commands()?;
     let composer = composer_fixture_artifact("2.8.1-pv1", "v2")?;
     let client = php_client(&php_pair()?, Some(&composer)).with_bytes(&composer.bytes);
 
@@ -1095,8 +1077,9 @@ fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults
         &client,
         &NoDownloadProgress,
     )?;
-    let defaults = checked_php_defaults(&paths, installed.php_pair.php.track().as_str())?;
-    assert_debug_snapshot!((installed, defaults));
+    checked_php_defaults(&paths, installed.php_pair.php.track().as_str())?;
+    assert_eq!(installed.composer.artifact_version().as_str(), "2.8.1-pv1");
+    assert_eq!(commands.list(None)?.len(), 3);
     Ok(())
 }
 
@@ -1161,8 +1144,7 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
 
 #[test]
 fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Result<()> {
-    let (tempdir, paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
+    let (_tempdir, paths, commands) = test_commands()?;
     let pair = php_pair()?;
     let [new_php, new_frankenphp] = php_artifacts("8.4.9-pv1", "8.4 update")?;
     let updated_manifest = manifest_with_resources(&[
@@ -1185,7 +1167,9 @@ fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Re
         fs::read_to_string(&defaults.php_ini)?,
         "memory_limit = 768M\n"
     );
-    assert_debug_snapshot!(updated.installs);
+    let [php, frankenphp]: [_; 2] = updated.installs.try_into().unwrap();
+    assert_eq!(php.artifact_version().as_str(), "8.4.9-pv1");
+    assert_eq!(frankenphp.artifact_version().as_str(), "8.4.9-pv1");
 
     Ok(())
 }
@@ -1237,7 +1221,6 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
             case,
             (
                 result,
-                state_before_update,
                 old_php_release_exists,
                 new_php_release_exists,
                 php_current_target,
@@ -1312,7 +1295,7 @@ fn php_pair_removal_is_atomic_and_requires_force_when_in_use() -> Result<()> {
             )
             .unwrap_err();
         assert_eq!(database.managed_resource_tracks()?, before);
-        Ok((error, before))
+        Ok(error)
     };
     let missing_worker = refused()?;
 
@@ -1380,7 +1363,7 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
     install("1")?;
     let database = Database::open(&paths)?;
     let original_v1 = database.managed_resource_track("composer", "1")?;
-    let installed = install(COMPOSER_TRACK)?;
+    install(COMPOSER_TRACK)?;
     let byte_downloads_before_update = client.byte_request_count();
     let updated = commands.update(&composer, &client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(Some(composer.resource_name()))?;
@@ -1398,7 +1381,6 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
     let (unchanged, state_after_uninstall) = records.split_first().unwrap();
     assert_eq!(unchanged, &original_v1);
     assert_debug_snapshot!((
-        installed,
         updated,
         listed_after_update,
         byte_downloads_during_update,
@@ -1554,13 +1536,13 @@ fn only_installs_can_use_the_cached_manifest() -> Result<()> {
 
     let install =
         || commands.install_with_progress(&adapter, TrackSelector::Latest, &client, &progress);
-    let installed = install()?;
-    let reinstalled = install()?;
+    install()?;
+    install()?;
     let update = commands.update(&adapter, &client, &NoDownloadProgress);
     let check = commands.check_updates(&client);
     assert_eq!(client.byte_request_count(), 1);
     assert_eq!(client.text_request_count(), 5);
-    assert_debug_snapshot!((installed, reinstalled, progress.events(), update, check));
+    assert_debug_snapshot!((progress.events(), update, check));
     Ok(())
 }
 
@@ -1631,6 +1613,10 @@ fn snapshot_settings(root: &Utf8Path) -> Settings {
     );
     settings.add_filter("/private<tempdir>", "<tempdir>");
     settings.add_filter(r#"updated_at: "[^"]+""#, r#"updated_at: "<timestamp>""#);
+    settings.add_filter(
+        r#"current_pv_version: "[^"]+""#,
+        r#"current_pv_version: "<current-pv-version>""#,
+    );
     settings
 }
 

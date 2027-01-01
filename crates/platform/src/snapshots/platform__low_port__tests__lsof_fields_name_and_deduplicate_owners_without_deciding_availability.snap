@@ -1,0 +1,48 @@
+---
+source: crates/platform/src/low_port.rs
+expression: messages
+---
+[
+    (
+        "named_owner",
+        [
+            "Loopback TCP port 80 is unavailable. TCP listeners reported on this port: nginx (pid 412).",
+            "Loopback TCP port 443 is unavailable; PV could not identify a listening process.",
+        ],
+    ),
+    (
+        "several_pids",
+        [
+            "Loopback TCP port 80 is unavailable. TCP listeners reported on this port: nginx (pid 412).",
+            "Loopback TCP port 443 is unavailable. TCP listeners reported on this port: Python (pid 501).",
+        ],
+    ),
+    (
+        "nginx_master_workers",
+        [
+            "Loopback TCP port 80 is unavailable. TCP listeners reported on this port: nginx (pid 412), nginx (pid 413), nginx (pid 414).",
+            "Loopback TCP port 443 is unavailable. TCP listeners reported on this port: nginx (pid 412), nginx (pid 413).",
+        ],
+    ),
+    (
+        "no_output",
+        [
+            "Loopback TCP port 80 is unavailable; PV could not identify a listening process.",
+            "Loopback TCP port 443 is unavailable; PV could not identify a listening process.",
+        ],
+    ),
+    (
+        "mixed_ipv4_and_ipv6_wildcard",
+        [
+            "Loopback TCP port 80 is unavailable. TCP listeners reported on this port: nginx (pid 412), Python (pid 501).",
+            "Loopback TCP port 443 is unavailable; PV could not identify a listening process.",
+        ],
+    ),
+    (
+        "no_matching_owners",
+        [
+            "Loopback TCP port 80 is unavailable; PV could not identify a listening process.",
+            "Loopback TCP port 443 is unavailable; PV could not identify a listening process.",
+        ],
+    ),
+]

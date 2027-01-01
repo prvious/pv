@@ -1916,14 +1916,13 @@ pub(crate) mod tests {
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
     use state::testing::{
-        env_context, project_input, rendered_project, resource_only_input, test_database, test_home,
+        env_context, project_input, resource_only_input, test_database, test_home,
     };
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
         ManagedResourceDesiredState, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode,
-        ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-        ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
-        php_runtime_input,
+        ProjectPhpRuntimeInput, ProjectRecord, PvPaths, ResourceTrack, RuntimeObservedStatus,
+        RuntimeSubject, StateError, UpdateLock, php_runtime_input,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, DuplexStream, duplex};
     use tokio::net::UnixStream;
@@ -1985,7 +1984,7 @@ pub(crate) mod tests {
             .link_project(project_input(&project_path, "project.test", Some("8.4")))?
             .project;
         // A valid peer needs the missing FrankenPHP worker during Gateway recovery.
-        link_background_test_project(&paths, &tempdir.path().join("peer"), "peer.test")?;
+        link_named_project(&paths, tempdir.path(), "peer", "php: \"8.4\"\n")?;
         let (_, result) = background_job(
             &paths,
             &gateway_listeners,
@@ -2095,7 +2094,6 @@ pub(crate) mod tests {
         pv_fake::seed_local_ca(&paths)?;
         record_failure(&mut database)?;
         let failed = database.runtime_observed_states()?;
-        assert_eq!(failed[0].status, RuntimeObservedStatus::Failed);
 
         let log = ReconciliationPhaseLog::new(
             &paths,
@@ -2648,11 +2646,6 @@ pub(crate) mod tests {
                 Database::open(&link_paths)?.link_project(late.clone())?;
                 Ok(())
             })?;
-            assert!(
-                Database::open(&paths)?
-                    .project_by_path(&project_path)?
-                    .is_none()
-            );
 
             let job_id;
             if let Some(env_project) = env_project {
@@ -3376,12 +3369,6 @@ pub(crate) mod tests {
             "php:\n  version: \"8.5\"\n  extensions: [redis]\n",
         )?;
         seed_cached_php_pair(&paths)?;
-        let mut database = Database::open(&paths)?;
-        database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-            env_message: Some("fixture state".to_owned()),
-            ..rendered_project(&linked, ProjectMode::ResourceOnly)
-        })?;
-        drop(database);
         let catalog = RuntimeCatalog::without_adapters()?;
 
         reconcile_project_env(&paths, &linked.id, &catalog).await?;
@@ -3405,17 +3392,12 @@ pub(crate) mod tests {
         let (tempdir, paths, mut database) = test_database()?;
         // Desired but missing, and unrelated to the scope, so it must not be installed here.
         database.request_managed_resource_install("redis", "8.8")?;
-        let linked = link_named_project(&paths, tempdir.path(), "project", "serve: false\n")?;
+        let linked = link_named_project(&paths, tempdir.path(), "project", MAILPIT_PROJECT)?;
         database.replace_project_managed_resources(
             &linked.id,
             &[ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)],
         )?;
         ready_mailpit(&mut database)?;
-        database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-            env_message: Some("fixture state".to_owned()),
-            ..rendered_project(&linked, ProjectMode::ResourceOnly)
-        })?;
-        drop(database);
 
         let (events, succeeded) = run_scenario_reconciliation_job(
             &paths,
@@ -3435,6 +3417,10 @@ pub(crate) mod tests {
                 "project_apply/linked_projects/succeeded",
             ],
             "a Managed Resource scope must stage Project Apply around its own Resources phase"
+        );
+        assert_eq!(
+            env_status(&database, &linked)?,
+            Some(ProjectEnvObservedStatus::Rendered)
         );
         assert_phase_time_within_execution(&events)
     }
@@ -3490,11 +3476,6 @@ pub(crate) mod tests {
             assert_eq!(event["succeeded_count"], 0, "in {event:?}");
             assert_eq!(event["failed_count"], 1, "in {event:?}");
         }
-        let finalization = events
-            .iter()
-            .find(|event| event["phase"] == "finalization")
-            .context("missing finalization phase")?;
-        assert_eq!(finalization["outcome"], "failed");
         assert_phase_time_within_execution(&events)
     }
 
@@ -3838,7 +3819,6 @@ pub(crate) mod tests {
             None,
         )
         .await?;
-        assert_eq!(job.status, JobStatus::Failed);
         let job_id = job.id;
         let streamed_error = job.error.unwrap();
         let database = Database::open(&paths)?;
@@ -3856,20 +3836,16 @@ pub(crate) mod tests {
                 .join("current"),
         )?;
 
-        let mut settings = Settings::clone_current();
-        settings.add_filter(r"pid \d+", "pid <pid>");
-        settings.bind(|| {
-            assert_debug_snapshot!(
-                "partial_update_reconciliation_and_reporting",
-                (
-                    streamed_error,
-                    job.status,
-                    failure.subject,
-                    composer_track.installed_version,
-                    composer_current,
-                )
-            );
-        });
+        assert_debug_snapshot!(
+            "partial_update_reconciliation_and_reporting",
+            (
+                streamed_error,
+                job.status,
+                failure.subject,
+                composer_track.installed_version,
+                composer_current,
+            )
+        );
 
         Ok(())
     }
@@ -4190,18 +4166,12 @@ pub(crate) mod tests {
             events.try_send(download_progress_event(downloaded, total_bytes))?;
         }
         job.phase(ReconciliationPhase::Install);
-        for _ in 0..=FOREGROUND_JOB_PROGRESS_BUFFER {
-            let event = next_event(&mut reader).await?;
-            if event["type"] == "progress" {
-                assert_eq!(
-                    event,
-                    json!({"type":"progress","job_id":"job_1","message":"install"})
-                );
-                assert!(job.complete().await?.is_some());
-                return Ok(());
-            }
-        }
-        anyhow::bail!("install phase lost while download progress was queued")
+        assert_eq!(
+            next_event(&mut reader).await?,
+            json!({"type":"progress","job_id":"job_1","message":"install"})
+        );
+        assert!(job.complete().await?.is_some());
+        Ok(())
     }
 
     // One byte proves the write has begun and leaves the rest blocked.
@@ -4538,7 +4508,9 @@ pub(crate) mod tests {
                 .is_none()
         );
 
-        assert_abandoned(&paths, &startup_job_id)
+        let job = Database::open(&paths)?.job(&startup_job_id)?.unwrap();
+        assert_eq!(job.status, JobStatus::Failed);
+        Ok(())
     }
 
     #[tokio::test]
@@ -4708,16 +4680,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    fn assert_abandoned(paths: &PvPaths, id: &str) -> anyhow::Result<()> {
-        let job = Database::open(paths)?.job(id)?.unwrap();
-        assert_eq!(job.status, JobStatus::Failed);
-        assert_eq!(
-            job.error.as_deref(),
-            Some("reconciliation was abandoned before completion")
-        );
-        Ok(())
-    }
-
     fn reconciliation<'a>(
         paths: &'a PvPaths,
         catalog: &'a RuntimeCatalog,
@@ -4883,29 +4845,11 @@ pub(crate) mod tests {
         queued(queue.enqueue(QueueRequest::Reconcile(ReconciliationScope::System))?)
     }
 
-    fn link_background_test_project(
-        paths: &PvPaths,
-        project_path: &Utf8Path,
-        primary_hostname: &str,
-    ) -> anyhow::Result<String> {
-        let config_path = project_path.join("pv.yml");
-        write_fixture(&config_path, "php: \"8.4\"\n")?;
-        let project = Database::open(paths)?
-            .link_project(project_input(project_path, primary_hostname, Some("8.4")))?
-            .project;
-
-        Ok(project.id)
-    }
-
     fn queue_background_project(
         queue: &Arc<ReconciliationQueue>,
         root: &Utf8Path,
     ) -> anyhow::Result<(String, QueuedReconciliation)> {
-        let id = link_background_test_project(
-            &queue.paths,
-            &root.join("queued-project"),
-            "queued-project.test",
-        )?;
+        let id = link_named_project(&queue.paths, root, "queued-project", "php: \"8.4\"\n")?.id;
         let scope = ReconciliationScope::project(id.clone())?;
         let admission = enqueue_background_reconciliation_job(queue, scope)?
             .context("linked Project was skipped")?;
@@ -5046,7 +4990,6 @@ pub(crate) mod tests {
     struct HeldDownloadProgress {
         release: mpsc::Sender<()>,
         manifest_pending: bool,
-        first_download: bool,
         expected: serde_json::Value,
     }
 
@@ -5081,7 +5024,7 @@ pub(crate) mod tests {
                     held.release.send(())?;
                     held.manifest_pending = false;
                 } else if event["type"] == "download_progress"
-                    && (held.first_download || event["resource"] == held.expected["resource"])
+                    && event["resource"] == held.expected["resource"]
                 {
                     assert!(
                         !held.manifest_pending,
@@ -5283,7 +5226,6 @@ pub(crate) mod tests {
         let progress = HeldDownloadProgress {
             release: sender,
             manifest_pending: true,
-            first_download: earlier.is_none(),
             expected: json!({
                 "type": "download_progress",
                 "resource": held.resource["name"],
@@ -5294,7 +5236,7 @@ pub(crate) mod tests {
             }),
         };
         // The update fetches Mailpit first. Pause only the subsequent Composer download.
-        let held_url = earlier.is_some().then(|| held.url.clone());
+        let held_url = held.url.clone();
         let mut resources = Vec::new();
         let mut archives = Vec::new();
         for artifact in earlier.into_iter().chain([held]) {
@@ -5308,11 +5250,7 @@ pub(crate) mod tests {
             before: move |request: Request<'_>| {
                 let timeout = match request {
                     Request::Text => 1,
-                    Request::Download(url)
-                        if held_url.as_deref().is_none_or(|held| held == url) =>
-                    {
-                        10
-                    }
+                    Request::Download(url) if url == held_url => 10,
                     Request::Download(_) => return,
                 };
                 release

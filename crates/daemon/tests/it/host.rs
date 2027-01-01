@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use std::process::Command;
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use resources::{
     TrackSelector, UreqResourceHttpClient, testing::postgres_support_files,
 };
 use rustix::process::{Pid, test_kill_process};
-use serde_json::{Value, json};
+use serde_json::Value;
 use state::testing::{project_input, test_home};
 use state::{Database, ProjectRecord, PvPaths, fs};
 use time::OffsetDateTime;
@@ -93,7 +92,6 @@ impl Drop for RuntimeGuard {
         let Some(paths) = self.0.take() else {
             return;
         };
-        let log_path = paths.daemon_log();
         let cleanup = || -> Result<()> {
             std::thread::Builder::new()
                 .spawn(move || block_on(stop_recorded_runtimes(&paths)))?
@@ -102,16 +100,7 @@ impl Drop for RuntimeGuard {
             Ok(())
         };
         if let Err(error) = cleanup() {
-            let record = json!({
-                "level": "error",
-                "target": "test_runtime",
-                "event": "fixture_runtime_cleanup_failed",
-                "message": format!("{error:#}"),
-            });
-            if let Ok(mut log) = fs::open_private_append_file(&log_path) {
-                let _result = writeln!(log, "{record}");
-            }
-            let _result = writeln!(std::io::stderr().lock(), "{record}");
+            eprintln!("runtime cleanup failed: {error:#}");
         }
     }
 }

@@ -3,7 +3,6 @@
 //! memory for as long as the persona runs, in Redis's default 16 logical databases.
 
 use std::collections::BTreeSet;
-use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
@@ -29,7 +28,7 @@ pub(crate) async fn start(argv: &[String]) -> Result<Started> {
     };
     let config = state::fs::read_to_string(&Utf8PathBuf::from(config_path))?;
     let (mut port, mut dir) = (None, None);
-    for (line_number, line) in config.lines().enumerate() {
+    for line in config.lines() {
         match line.trim().split_once(' ') {
             Some(("port", value)) => {
                 port = Some(
@@ -38,20 +37,20 @@ pub(crate) async fn start(argv: &[String]) -> Result<Started> {
                         .with_context(|| format!("port {value}"))?,
                 );
             }
-            Some(("dir", value)) => dir = Some((line_number + 1, line.trim(), unquote(value)?)),
+            // PV renders `dir` as a JSON string, which Redis's double-quoted values accept.
+            Some(("dir", value)) => {
+                dir = Some(
+                    serde_json::from_str::<Utf8PathBuf>(value)
+                        .with_context(|| format!("dir {value}"))?,
+                );
+            }
             _ => {}
         }
     }
-    if let Some((line_number, line, dir)) = dir
+    if let Some(dir) = dir
         && !state::fs::path_is_directory(&dir)?
     {
-        // Redis's message for a `dir` that doesn't exist.
-        let _write_result = write!(
-            io::stderr(),
-            "\n*** FATAL CONFIG FILE ERROR (Redis 8.8.0) ***\nReading the configuration file, at \
-             line {line_number}\n>>> '{line}'\nNo such file or directory\n"
-        );
-        return Ok(Started::Exited(1));
+        bail!("Redis's dir {dir} doesn't exist");
     }
     let Some(port) = port else {
         bail!("{config_path} has no `port`");
@@ -67,18 +66,6 @@ pub(crate) async fn start(argv: &[String]) -> Result<Started> {
     });
 
     Ok(Started::Serving)
-}
-
-/// PV renders `dir` as a JSON string, which Redis's double-quoted values accept.
-fn unquote(value: &str) -> Result<Utf8PathBuf> {
-    let value = value.trim();
-    if value.starts_with('"') {
-        return Ok(serde_json::from_str::<String>(value)
-            .with_context(|| format!("dir {value}"))?
-            .into());
-    }
-
-    Ok(value.into())
 }
 
 async fn serve_client(mut stream: TcpStream, keyspace: Keyspace) {
@@ -103,13 +90,12 @@ async fn serve_client(mut stream: TcpStream, keyspace: Keyspace) {
                 Err(_error) => return,
             };
             buffer.drain(..used);
-            let Some((reply, close)) = reply(&frame, &keyspace, &mut database) else {
+            let Some(reply) = reply(&frame, &keyspace, &mut database) else {
                 return;
             };
             let mut encoded = vec![0; reply.encode_len(false)];
             if encode(&mut encoded, &reply, false).is_err()
                 || stream.write_all(&encoded).await.is_err()
-                || close
             {
                 return;
             }
@@ -117,13 +103,9 @@ async fn serve_client(mut stream: TcpStream, keyspace: Keyspace) {
     }
 }
 
-/// Redis's reply to one command, and whether to close the connection after it. `database` is the
-/// connection's selected logical database.
-fn reply(
-    frame: &OwnedFrame,
-    keyspace: &Keyspace,
-    database: &mut usize,
-) -> Option<(OwnedFrame, bool)> {
+/// Redis's reply to one of the commands PV and its tests send. `database` is the connection's
+/// selected logical database.
+fn reply(frame: &OwnedFrame, keyspace: &Keyspace, database: &mut usize) -> Option<OwnedFrame> {
     let OwnedFrame::Array(parts) = frame else {
         return None;
     };
@@ -137,26 +119,16 @@ fn reply(
     let mut keyspace = keyspace.lock().unwrap_or_else(PoisonError::into_inner);
     let keys = &mut keyspace[*database];
     let ok = || OwnedFrame::SimpleString(b"OK".to_vec());
-    let reply = match (command.to_ascii_uppercase().as_str(), rest) {
+    Some(match (command.to_ascii_uppercase().as_str(), rest) {
         ("PING", []) => OwnedFrame::SimpleString(b"PONG".to_vec()),
-        ("PING", [message]) => OwnedFrame::BulkString(message.clone().into_bytes()),
-        ("CLIENT", [name, ..])
-            if name.eq_ignore_ascii_case("SETINFO") || name.eq_ignore_ascii_case("SETNAME") =>
+        ("CLIENT", [name, ..]) if name.eq_ignore_ascii_case("SETINFO") => ok(),
+        ("SELECT", [index])
+            if let Ok(index) = index.parse::<usize>()
+                && index < DATABASES =>
         {
+            *database = index;
             ok()
         }
-        ("CLIENT", [name, ..]) => error(&format!(
-            "ERR unknown subcommand '{name}'. Try CLIENT HELP."
-        )),
-        ("QUIT", _) => return Some((ok(), true)),
-        ("SELECT", [index]) => match index.parse::<usize>() {
-            Ok(index) if index < DATABASES => {
-                *database = index;
-                ok()
-            }
-            Ok(_) => error("ERR DB index is out of range"),
-            Err(_) => error("ERR value is not an integer or out of range"),
-        },
         ("SET", [key, _]) => {
             keys.insert(key.clone());
             ok()
@@ -164,23 +136,10 @@ fn reply(
         ("EXISTS", [_, ..]) => count(rest.iter().filter(|key| keys.contains(*key)).count()),
         ("UNLINK", [_, ..]) => count(rest.iter().filter(|key| keys.remove(*key)).count()),
         ("SCAN", [cursor, options @ ..]) => scan(keys, cursor, options),
-        ("PING" | "CLIENT" | "SELECT" | "SET" | "EXISTS" | "UNLINK" | "SCAN", _) => {
-            error(&format!(
-                "ERR wrong number of arguments for '{}' command",
-                command.to_ascii_lowercase()
-            ))
-        }
-        _ => {
-            let quoted = rest
-                .iter()
-                .map(|argument| format!("'{argument}' "))
-                .collect::<String>();
-            error(&format!(
-                "ERR unknown command '{command}', with args beginning with: {quoted}"
-            ))
-        }
-    };
-    Some((reply, false))
+        _ => error(&format!(
+            "ERR the pv-fake redis persona doesn't run {arguments:?}"
+        )),
+    })
 }
 
 /// `SCAN 0 MATCH <prefix>* COUNT <count>`: every matching key in one reply, with cursor 0 to end

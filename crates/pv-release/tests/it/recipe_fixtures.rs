@@ -4,7 +4,7 @@ use camino_tempfile::tempdir;
 use pv_release::record::load_release_records;
 use resources::{ArtifactManifest, ArtifactPlatform};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use crate::{assert_command_success, run_pv_release};
 
@@ -71,12 +71,15 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
     assert_command_success(&manifest_output, "generate-manifest")?;
     let json = fs_err::read_to_string(&manifest)?;
     let catalog = ArtifactManifest::parse(&json)?;
-    let platforms: BTreeSet<_> = catalog
-        .artifacts()
-        .map(|artifact| artifact.platform())
-        .filter(|platform| *platform != ArtifactPlatform::Any)
-        .map(ArtifactPlatform::as_str)
-        .collect();
+    let mut platforms = BTreeMap::<_, Vec<_>>::new();
+    for artifact in catalog.artifacts() {
+        if artifact.platform() != ArtifactPlatform::Any {
+            platforms
+                .entry((artifact.resource_name(), artifact.track()))
+                .or_default()
+                .push(artifact.platform().as_str());
+        }
+    }
     let matrix: Vec<Value> =
         serde_json::from_slice(&fs_err::read(artifacts.join("../targets.json"))?)?;
     let mut targets: Vec<_> = matrix
@@ -84,7 +87,9 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         .map(|row| row["platform"].as_str().unwrap())
         .collect();
     targets.sort_unstable();
-    assert_eq!(targets, Vec::from_iter(platforms));
+    for (track, platforms) in platforms {
+        assert_eq!(platforms, targets, "{track:?}");
+    }
     let targets = targets.join(",");
     let app_version = env!("CARGO_PKG_VERSION");
 

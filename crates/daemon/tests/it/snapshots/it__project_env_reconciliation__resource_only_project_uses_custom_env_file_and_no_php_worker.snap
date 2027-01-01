@@ -1,63 +1,8 @@
 ---
 source: crates/daemon/tests/it/project_env_reconciliation.rs
-expression: "(lines, reconciled, database.project_env_observed_state(&project.id)?,)"
+expression: "(reconciled, database.project_env_observed_state(&project.id)?,)"
 ---
 (
-    [
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("job accepted"),
-            "protocol_version": Number(4),
-            "status": String("accepted"),
-            "type": String("response"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "kind": String("reconcile"),
-            "scope": String("project:<project_id>"),
-            "type": String("job_started"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("Project env reconciliation started"),
-            "type": String("log"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("project_apply"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("resources"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("project_apply"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("workers"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("gateway"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("finalization"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "summary": String("Project env rendered"),
-            "type": String("job_completed"),
-        },
-    ],
     ProjectRecord {
         id: "<project_id>",
         slug: "resource-project",

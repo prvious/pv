@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use camino_tempfile::tempdir;
-use insta::assert_debug_snapshot;
 use platform::browser_ca_databases;
 use state::fs;
 
@@ -32,13 +31,6 @@ fn linux_browser_ca_discovery_uses_existing_profiles_without_creating_files() ->
     fs::write_sensitive_file(&home.join(".mozilla/firefox/profiles.ini"), "fixture")?;
     let observed = browser_ca_databases(home, &home.join(".config"))?;
     assert!(!fs::path_entry_exists(&home.join(".pki"))?);
-    let names = observed
-        .iter()
-        .map(|path| {
-            path.strip_prefix(home)
-                .map(|relative| relative.as_str().to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_debug_snapshot!(names);
+    assert_eq!(observed, expected.map(|relative| home.join(relative)));
     Ok(())
 }

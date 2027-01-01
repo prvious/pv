@@ -185,23 +185,18 @@ fn in_use(bind: io::Result<()>) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::io::Read;
     use std::net::{TcpListener, TcpStream};
-    use std::process::{Command, Stdio};
 
-    use anyhow::{Context, Result, bail};
-    use camino::Utf8PathBuf;
+    use anyhow::Result;
     use camino_tempfile::tempdir;
 
     use super::{BLOCK_SIZE, Pool, is_free, port};
-    use crate::ChildGuard;
 
     /// A private pool of two blocks outside the shared pool's ports, so these tests never probe a
     /// port another test was handed.
     const TEST_FIRST_PORT: u16 = 33_000;
     const TEST_LAST_PORT: u16 = TEST_FIRST_PORT + 2 * BLOCK_SIZE - 1;
-    const CHILD_POOL_DIRECTORY: &str = "PV_FAKE_TEST_PORT_POOL";
-    const CHILD_TEST: &str = "port::tests::holds_a_block_until_its_input_closes";
 
     #[test]
     fn a_port_with_closing_connections_is_not_free() -> Result<()> {
@@ -213,68 +208,25 @@ mod tests {
         Ok(())
     }
 
+    /// A file lock belongs to the open file, so two pools here exclude each other as two processes do.
     #[test]
-    fn another_process_holds_its_block_until_it_exits() -> Result<()> {
+    fn a_pool_holds_its_block_until_it_is_dropped() -> Result<()> {
         let directory = tempdir()?;
-        let test_binary = std::env::args_os()
-            .next()
-            .context("test binary path was missing")?;
-        let mut child = ChildGuard::spawn(
-            Command::new(test_binary)
-                .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
-                .env(CHILD_POOL_DIRECTORY, directory.path())
-                // One test thread makes libtest print the test name before the child's report, on the
-                // same line, so the parser always handles that format.
-                .env("RUST_TEST_THREADS", "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped()),
-        )?;
-        let mut child_output = BufReader::new(
-            child
-                .0
-                .stdout
-                .take()
-                .context("child stdout was not piped")?,
-        );
-        let child_port = read_child_port(&mut child_output)?;
-
-        let mut pool = test_pool(directory.path().to_owned());
-        let port_while_child_runs = pool.port()?;
+        let new_pool = || Pool::new(directory.path().to_owned(), TEST_FIRST_PORT, TEST_LAST_PORT);
+        let mut pool = new_pool();
+        let held = pool.port()?;
+        let meanwhile = new_pool().port()?;
         drop(pool);
-        drop(child.0.stdin.take());
-        // Reading to the end lets the child report its result before it exits.
-        io::copy(&mut child_output, &mut io::sink())?;
-        let child_status = child.0.wait()?;
-        let port_after_child_exits = test_pool(directory.path().to_owned()).port()?;
+        let after_drop = new_pool().port()?;
 
-        assert!(child_status.success());
-        assert_eq!(block_start(child_port), TEST_FIRST_PORT);
         assert_eq!(
-            block_start(port_while_child_runs),
-            TEST_FIRST_PORT + BLOCK_SIZE
+            [held, meanwhile, after_drop].map(block_start),
+            [
+                TEST_FIRST_PORT,
+                TEST_FIRST_PORT + BLOCK_SIZE,
+                TEST_FIRST_PORT
+            ]
         );
-        assert_eq!(block_start(port_after_child_exits), TEST_FIRST_PORT);
-
-        Ok(())
-    }
-
-    /// Run by `another_process_holds_its_block_until_it_exits` as its second process: claims a
-    /// port, reports it, and keeps its block until its input closes.
-    #[test]
-    #[ignore = "another_process_holds_its_block_until_it_exits runs it"]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the parent test passes its pool directory through the environment"
-    )]
-    fn holds_a_block_until_its_input_closes() -> Result<()> {
-        let directory = std::env::var(CHILD_POOL_DIRECTORY)
-            .with_context(|| format!("{CHILD_POOL_DIRECTORY} was not set"))?;
-        let mut pool = test_pool(Utf8PathBuf::from(directory));
-        let port = pool.port()?;
-
-        writeln!(io::stdout(), "port={port}")?;
-        io::stdout().flush()?;
-        io::stdin().read_to_end(&mut Vec::new())?;
 
         Ok(())
     }
@@ -290,23 +242,7 @@ mod tests {
         Ok(())
     }
 
-    fn test_pool(directory: Utf8PathBuf) -> Pool {
-        Pool::new(directory, TEST_FIRST_PORT, TEST_LAST_PORT)
-    }
-
     const fn block_start(port: u16) -> u16 {
         port - (port - TEST_FIRST_PORT) % BLOCK_SIZE
-    }
-
-    fn read_child_port(child_output: &mut impl BufRead) -> Result<u16> {
-        let mut line = String::new();
-        while child_output.read_line(&mut line)? > 0 {
-            if let Some((_test_name, port)) = line.trim_end().split_once("port=") {
-                return Ok(port.parse()?);
-            }
-            line.clear();
-        }
-
-        bail!("child test exited without reporting its port")
     }
 }

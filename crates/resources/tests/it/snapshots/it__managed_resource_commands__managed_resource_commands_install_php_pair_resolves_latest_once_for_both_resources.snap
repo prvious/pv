@@ -1,38 +1,12 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(defaults, installed.php, installed.frankenphp, commands.list(None)?,\nprogress.events(),)"
+expression: "(defaults, commands.list(None)?, progress.events(),)"
 ---
 (
     PhpTrackDefaults {
         etc_dir: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/etc",
         php_ini: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/etc/php.ini",
         conf_dir: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/etc/conf.d",
-    },
-    ManagedResourceInstall {
-        revoked_latest: None,
-        download_path: None,
-        artifact_install: ArtifactInstall {
-            resource_name: ResourceName("php"),
-            track: TrackName("8.4"),
-            artifact_version: ArtifactVersion("8.4.8-pv1"),
-            release_path: "<tempdir>/different_defaults/home/.pv/resources/php/8.4/releases/8.4.8-pv1",
-            track_dir: "<tempdir>/different_defaults/home/.pv/resources/php/8.4",
-            previous_release: None,
-            release_existed_before: false,
-        },
-    },
-    ManagedResourceInstall {
-        revoked_latest: None,
-        download_path: None,
-        artifact_install: ArtifactInstall {
-            resource_name: ResourceName("frankenphp"),
-            track: TrackName("8.4"),
-            artifact_version: ArtifactVersion("8.4.8-pv1"),
-            release_path: "<tempdir>/different_defaults/home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
-            track_dir: "<tempdir>/different_defaults/home/.pv/resources/frankenphp/8.4",
-            previous_release: None,
-            release_existed_before: false,
-        },
     },
     [
         ManagedResourceTrack {

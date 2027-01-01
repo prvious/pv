@@ -43,7 +43,7 @@ pub(super) fn generate_manifest(
 fn manifest_generator_includes_withdrawal_reason() -> Result<()> {
     let directory = tempdir()?;
     let generate = |minimum: &str, floor: &str| -> Result<String> {
-        let mut replacement: Value = serde_json::from_str(REDIS_7_2_6_ARM64)?;
+        let mut replacement: Value = serde_json::from_str(&redis_7_2_6())?;
         replacement["minimum_pv_version"] = json!(minimum);
         let output = generate_manifest(
             directory.path(),
@@ -84,7 +84,7 @@ fn manifest_generator_includes_php_extension_metadata() -> Result<()> {
 fn withdrawals_reject_unknown_builds_and_empty_reasons() {
     let directory = tempdir().unwrap();
     let reject = |withdrawals| {
-        generate_manifest(directory.path(), &[REDIS_7_2_6_ARM64], withdrawals, None).unwrap_err()
+        generate_manifest(directory.path(), &[&redis_7_2_6()], withdrawals, None).unwrap_err()
     };
     assert_debug_snapshot!((
         reject(WITHDRAW_REDIS),
@@ -104,27 +104,13 @@ fn withdrawing_the_last_build_can_be_reversed() -> Result<()> {
     Ok(())
 }
 
-const REDIS_7_2_6_ARM64: &str = r#"{
-  "resource": "redis",
-  "track": "7.2",
-  "upstream_version": "7.2.6",
-  "pv_build_revision": "pv1",
-  "artifact_version": "7.2.6-pv1",
-  "platform": "darwin-arm64",
-  "object_key": "resources/redis/7.2/7.2.6-pv1/darwin-arm64/redis-7.2.6-pv1-darwin-arm64.tar.gz",
-  "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-  "size": 84,
-  "published_at": "2026-06-06T13:00:00Z",
-  "minimum_pv_version": "0.1.0",
-  "license_files": ["LICENSE"],
-  "notice_files": ["NOTICE"],
-  "provenance": {
-    "source_url": "https://download.redis.io/releases/redis-7.2.6.tar.gz",
-    "source_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-    "recipe": "release/artifacts/recipes/redis/build.sh",
-    "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-    "build_run_id": "local-test"
-  }
-}"#;
+fn redis_7_2_6() -> String {
+    REDIS_RECORD
+        .replace("7.2.5", "7.2.6")
+        .replace("T12:00:00Z", "T13:00:00Z")
+        .replace(&"a".repeat(64), &"c".repeat(64))
+        .replace(&"b".repeat(64), &"d".repeat(64))
+        .replace("\"size\": 42", "\"size\": 84")
+}
 
 const WITHDRAW_REDIS: &str = r#""redis:7.2:7.2.5-pv1:darwin-arm64" = "security issue""#;

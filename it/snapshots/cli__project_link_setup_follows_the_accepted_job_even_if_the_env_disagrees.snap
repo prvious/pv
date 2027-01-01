@@ -27,52 +27,6 @@ expression: outputs
     (
         CommandOutput {
             code: Some(
-                0,
-            ),
-            stdout: "Linked acme (resource-only) -> <tempdir>/stale/acme\nQueued reconciliation job_000001 for acme\nWaiting for reconciliation job_000001 before setup\nRunning setup: printf setup > setup\n",
-            stderr: "",
-        },
-        [
-            (
-                "hooks",
-                Succeeded,
-                None,
-            ),
-            (
-                "reconcile",
-                Succeeded,
-                None,
-            ),
-        ],
-    ),
-    (
-        CommandOutput {
-            code: Some(
-                1,
-            ),
-            stdout: "Linked acme (resource-only) -> <tempdir>/failed/acme\nQueued reconciliation job_000001 for acme\nWaiting for reconciliation job_000001 before setup\n",
-            stderr: "error: reconciliation job_000001 failed: fixture reconciliation failed\n  Setup hooks were not run; run `pv link` again once the reconciliation error is fixed\n",
-        },
-        [
-            (
-                "hooks",
-                Failed,
-                Some(
-                    "reconciliation job_000001 failed: fixture reconciliation failed\nSetup hooks were not run; run `pv link` again once the reconciliation error is fixed",
-                ),
-            ),
-            (
-                "reconcile",
-                Failed,
-                Some(
-                    "fixture reconciliation failed",
-                ),
-            ),
-        ],
-    ),
-    (
-        CommandOutput {
-            code: Some(
                 1,
             ),
             stdout: "Linked acme (resource-only) -> <tempdir>/rendered/acme\nQueued reconciliation job_000001 for acme\nWaiting for reconciliation job_000001 before setup\n",

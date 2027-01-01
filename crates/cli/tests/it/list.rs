@@ -229,17 +229,22 @@ fn resource_list_json_outputs_installed_tracks_and_aliases() -> anyhow::Result<(
         "redis:list",
         "mysql:list",
         "postgres:list",
-        "pg:list",
         "mailpit:list",
-        "mail:list",
         "rustfs:list",
-        "s3:list",
     ];
     let mut outputs = BTreeMap::new();
 
     for command in commands {
         let output = run_pv(&[command, "--json"], &environment)?;
         outputs.insert(command, parse_json_output(output)?);
+    }
+    for (alias, command) in [
+        ("pg:list", "postgres:list"),
+        ("mail:list", "mailpit:list"),
+        ("s3:list", "rustfs:list"),
+    ] {
+        let output = run_pv(&[alias, "--json"], &environment)?;
+        assert_eq!(parse_json_output(output)?, outputs[command], "{alias}");
     }
 
     assert_list_json_snapshot(

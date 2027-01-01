@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use camino::{Utf8Path, Utf8PathBuf};
 use futures_util::stream;
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
-use pgwire::api::auth::sasl::scram::{ScramAuth, gen_salted_password};
+use pgwire::api::auth::sasl::scram::{SCRAM_ITERATIONS, ScramAuth, gen_salted_password};
 use pgwire::api::auth::{
     AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler,
 };
@@ -25,7 +25,7 @@ use pgwire::api::results::{
     Response, Tag,
 };
 use pgwire::api::stmt::{NoopQueryParser, StoredStatement};
-use pgwire::api::{ClientInfo, ErrorHandler, PgWireServerHandlers, Type};
+use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::tokio::process_socket;
 use tokio::net::TcpListener;
@@ -35,9 +35,6 @@ use tokio::task::JoinHandle;
 use crate::{FakeSettings, accept, fake::Started, write_fixture};
 
 const PG_VERSION: &str = "18\n";
-const SERVER_VERSION: &str = "18.4";
-/// PostgreSQL's default `scram_iterations`.
-const SCRAM_ITERATIONS: usize = 4096;
 const SCRAM_SALT: &[u8] = b"pv-fake-postgres";
 /// The databases `initdb` creates.
 const INITIAL_DATABASES: [&str; 3] = ["postgres", "template0", "template1"];
@@ -92,14 +89,7 @@ pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
     };
     if state::fs::path_is_directory(&data_dir)? && !state::fs::read_dir_paths(&data_dir)?.is_empty()
     {
-        // initdb's message for a data directory that isn't empty.
-        let _write_result = write!(
-            io::stderr(),
-            "initdb: error: directory \"{data_dir}\" exists but is not empty\ninitdb: hint: If \
-             you want to create a new database system, either remove or empty the directory \
-             \"{data_dir}\" or run initdb with an argument other than \"{data_dir}\".\n"
-        );
-        return Ok(1);
+        bail!("initdb can't use {data_dir}, because it isn't empty");
     }
     let password = state::fs::read_to_string(&password_file)?;
     // initdb reads the password from the file's first line.
@@ -312,7 +302,6 @@ impl Cluster {
         };
         if path.exists() {
             return Err(error(
-                "ERROR",
                 "42P04",
                 format!("database \"{name}\" already exists"),
             ));
@@ -486,7 +475,6 @@ impl ExtendedQueryHandler for Cluster {
             Statement::ShadowedSettings | Statement::UnappliedSettings => {
                 if self.reject_file_settings_lookup {
                     return Err(error(
-                        "ERROR",
                         "42501",
                         "permission denied for view pg_file_settings".to_owned(),
                     ));
@@ -552,40 +540,16 @@ impl PgWireServerHandlers for Handlers {
     }
 
     fn startup_handler(&self) -> Arc<impl StartupHandler> {
-        let mut scram = ScramAuth::new(self.cluster.clone());
-        scram.set_iterations(SCRAM_ITERATIONS);
-        let mut parameters = DefaultServerParameterProvider::default();
-        parameters.server_version = SERVER_VERSION.to_owned();
-
-        Arc::new(SASLAuthStartupHandler::new(Arc::new(parameters)).with_scram(scram))
-    }
-
-    fn error_handler(&self) -> Arc<impl ErrorHandler> {
-        Arc::new(PostgresWording)
+        Arc::new(
+            SASLAuthStartupHandler::new(Arc::new(DefaultServerParameterProvider::default()))
+                .with_scram(ScramAuth::new(self.cluster.clone())),
+        )
     }
 }
 
-/// Rewords pgwire's errors as PostgreSQL words them.
-struct PostgresWording;
-
-impl ErrorHandler for PostgresWording {
-    fn on_error<C>(&self, _client: &C, error: &mut PgWireError)
-    where
-        C: ClientInfo,
-    {
-        if let PgWireError::InvalidPassword(user) = error {
-            *error = self::error(
-                "FATAL",
-                "28P01",
-                format!("password authentication failed for user \"{user}\""),
-            );
-        }
-    }
-}
-
-fn error(severity: &str, code: &str, message: String) -> PgWireError {
+fn error(code: &str, message: String) -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new(
-        severity.to_owned(),
+        "ERROR".to_owned(),
         code.to_owned(),
         message,
     )))
@@ -594,7 +558,6 @@ fn error(severity: &str, code: &str, message: String) -> PgWireError {
 /// PV never sends anything else.
 fn unsupported(sql: &str) -> PgWireError {
     error(
-        "ERROR",
         "0A000",
         format!("the pv-fake postgres persona doesn't run {sql:?}"),
     )

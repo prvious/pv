@@ -1,4 +1,4 @@
-use crate::REDIS_RECORD;
+use crate::{PHP_8_4_RECORD, REDIS_RECORD};
 use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -9,7 +9,11 @@ use serde_json::{Value, json};
 #[test]
 fn release_records_reject_invalid_object_key_and_provenance_metadata() -> Result<()> {
     let redis: Value = serde_json::from_str(REDIS_RECORD)?;
-    let php: Value = serde_json::from_str(FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS)?;
+    let mut php: Value = serde_json::from_str(PHP_8_4_RECORD)?;
+    php["provenance"]["source_inputs"] = json!([
+        {"name":"rar","source_url":"https://example.test/rar.tar.gz","source_sha256":"a".repeat(64)},
+        {"name":"php","source_url":"https://example.test/php.tar.gz","source_sha256":"b".repeat(64)}
+    ]);
     let mut errors = Vec::new();
     let mut reject = |name, original: &Value, field: &str, replacement: Value| {
         let mut record = original.clone();
@@ -66,7 +70,7 @@ fn release_records_reject_invalid_object_key_and_provenance_metadata() -> Result
 
 #[test]
 fn release_records_reject_invalid_php_extension_metadata() -> Result<()> {
-    let mut valid: Value = serde_json::from_str(FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS)?;
+    let mut valid: Value = serde_json::from_str(PHP_8_4_RECORD)?;
     valid["php_extensions"] = json!([
         {"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"},
         {"name":"xdebug","load_kind":"zend_extension","path":"lib/php/extensions/xdebug.so"}
@@ -109,38 +113,3 @@ fn release_record_loader_rejects_duplicate_artifact_identity() -> Result<()> {
 
     Ok(())
 }
-
-const FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS: &str = r#"{
-  "resource": "frankenphp",
-  "track": "8.4",
-  "upstream_version": "8.4.20-frankenphp1.12.3",
-  "pv_build_revision": "pv1",
-  "artifact_version": "8.4.20-frankenphp1.12.3-pv1",
-  "platform": "darwin-arm64",
-  "object_key": "resources/frankenphp/8.4/8.4.20-frankenphp1.12.3-pv1/darwin-arm64/frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64.tar.gz",
-  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "size": 42,
-  "published_at": "2026-06-06T12:00:00Z",
-  "minimum_pv_version": "0.1.0",
-  "license_files": ["LICENSE"],
-  "notice_files": ["NOTICE"],
-  "provenance": {
-    "source_url": "https://github.com/php/frankenphp/archive/refs/tags/v1.12.3.tar.gz",
-    "source_sha256": "2996fb95bbdf8410847fdcd59df04cd2e297568f6472ebe488af5fb5f3c79363",
-    "source_inputs": [
-      {
-        "name": "frankenphp",
-        "source_url": "https://github.com/php/frankenphp/archive/refs/tags/v1.12.3.tar.gz",
-        "source_sha256": "2996fb95bbdf8410847fdcd59df04cd2e297568f6472ebe488af5fb5f3c79363"
-      },
-      {
-        "name": "php",
-        "source_url": "https://www.php.net/distributions/php-8.4.20.tar.gz",
-        "source_sha256": "a2def5d534d57c6a0236f2265de7537608af871900a4f7955eff463e9e38247d"
-      }
-    ],
-    "recipe": "release/artifacts/recipes/php/build.sh",
-    "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-    "build_run_id": "local-test"
-  }
-}"#;

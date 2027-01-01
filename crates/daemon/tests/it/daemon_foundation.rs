@@ -45,7 +45,6 @@ use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
-use std::process::Stdio;
 use std::str::FromStr;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
@@ -88,10 +87,12 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
     let mut phase_events = reconciliation_phase_events(&paths, job_id)?;
     assert_phase_time_within_execution(&phase_events)?;
     for event in &mut phase_events {
+        assert_eq!(event["kind"], "reconcile");
+        assert_eq!(event["scope"], "system");
         let record = event.as_object_mut().context("expected a phase object")?;
-        for field in ["timestamp", "job_id", "elapsed_ms", "total_execution_ms"] {
-            record.remove(field);
-        }
+        record.retain(|field, _| {
+            matches!(field.as_str(), "phase" | "subject" | "outcome") || field.ends_with("_count")
+        });
     }
     assert_debug_snapshot!("system_reconciliation_phases", phase_events);
 
@@ -1311,13 +1312,9 @@ async fn with_gateway<T>(
     // Runtimes outlive their daemon. Stop them even if an assertion unwinds the test.
     let result = AssertUnwindSafe(test(&mut gateway)).catch_unwind().await;
     let shutdown = gateway.shutdown_daemon().await;
-    let stop = daemon::stop_recorded_runtimes(paths).await;
-    let stop = if let Err(DaemonError::State(StateError::CoordinationLockHeld { path })) = &stop {
-        let diagnostics = cleanup_lock_diagnostics(paths, path).await;
-        stop.context(diagnostics)
-    } else {
-        stop.context("runtime cleanup failed")
-    };
+    let stop = daemon::stop_recorded_runtimes(paths)
+        .await
+        .context("runtime cleanup failed");
     let cleanup = propagate_after_cleanup(shutdown, stop);
     finish_checks(result, cleanup)
 }
@@ -1341,64 +1338,6 @@ impl SeededGateway<'_> {
         }
         Ok(())
     }
-}
-
-async fn cleanup_lock_diagnostics(paths: &PvPaths, lock_path: &Utf8Path) -> String {
-    let jobs = Database::open(paths).and_then(|database| database.recent_jobs());
-    let events = state::fs::read_to_string(&paths.daemon_log()).map_or_else(
-        |error| format!("daemon log unavailable ({error})"),
-        |log| {
-            log.lines()
-                .filter(|line| {
-                    serde_json::from_str::<Value>(line).is_ok_and(|event| {
-                        matches!(
-                            event["event"].as_str(),
-                            Some(
-                                "daemon_started"
-                                    | "daemon_stopped"
-                                    | "job_started"
-                                    | "job_completed"
-                                    | "job_failed"
-                            )
-                        )
-                    })
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        },
-    );
-    let open_files = inspect_open_lock_files(lock_path)
-        .await
-        .unwrap_or_else(|error| format!("lsof unavailable ({error:#})"));
-
-    format!(
-        "coordination lock diagnostics for {lock_path}\n\
-         Recent fixture jobs\n{jobs:#?}\nDaemon lifecycle events\n{events}\n\
-         Open descriptors do not prove lock ownership.\n{open_files}"
-    )
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "fixture diagnostics run lsof with an explicit deadline and kill it on timeout"
-)]
-async fn inspect_open_lock_files(lock_path: &Utf8Path) -> Result<String> {
-    let child = tokio::process::Command::new("lsof")
-        .args(["-nP", "--", lock_path.as_str()])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let timeout = Duration::from_secs(2);
-    let output = real::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| anyhow!("timed out after {timeout:?}"))??;
-    Ok(format!(
-        "lsof {}\n{}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    ))
 }
 
 #[tokio::test]

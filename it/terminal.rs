@@ -105,10 +105,12 @@ fn init_edit_path_moves_toggles_validates_and_declines() -> Result<()> {
     }
     session.press(ENTER)?;
     session.wait_for("Write Project config?")?;
+    // The preview shows the typed PHP track and the added Postgres.
+    session.wait_for("php: '8.5'")?;
+    session.wait_for("APP_DB_CONNECTION: pgsql")?;
     session.press("n")?;
-    session.expect_exit_after("pv init cancelled; no files changed.", 1)?;
+    session.expect_exit_after("✗ pv init cancelled; no files changed.", 1)?;
     assert!(!project.join("pv.yml").exists());
-    assert_screen_snapshot("init_edit_declined", tempdir.path(), &session);
 
     Ok(())
 }

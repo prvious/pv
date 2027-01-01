@@ -1,53 +1,8 @@
 ---
 source: crates/daemon/tests/it/project_env_reconciliation.rs
-expression: snapshot
+expression: "(read_optional_dotenv(project)?,\ndatabase.project_managed_resources(&project.id)?,\ndatabase.resource_allocations(&project.id, \"postgres\")?,\ndatabase.project_env_observed_state(&project.id)?,\nlatest_job(&database, project)?,)"
 ---
 (
-    [
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("job accepted"),
-            "protocol_version": Number(4),
-            "status": String("accepted"),
-            "type": String("response"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "kind": String("reconcile"),
-            "scope": String("project:<project_id>"),
-            "type": String("job_started"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("Project env reconciliation started"),
-            "type": String("log"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("project_apply"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("workers"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("gateway"),
-            "type": String("progress"),
-        },
-        Object {
-            "job_id": String("job_000002"),
-            "message": String("finalization"),
-            "type": String("progress"),
-        },
-        Object {
-            "error": String("Managed Resource error: generated Resource allocation name `project_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` for `postgres` allocation `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` exceeds 55 characters"),
-            "job_id": String("job_000002"),
-            "type": String("job_failed"),
-        },
-    ],
     None,
     [],
     [],

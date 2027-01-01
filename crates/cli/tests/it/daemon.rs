@@ -364,18 +364,21 @@ fn daemon_disable_removes_records_from_an_earlier_boot_and_spares_a_reused_pid()
     let mut spec = gateway_spec(&paths);
     spec.resource_name = "postgres".to_owned();
     spec.track = "18".to_owned();
-    spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
-    let runtime = RuntimeFixture::start(&paths, spec)?;
-    runtime.cleanup()?;
     let metadata_path = paths.resource_runtime_metadata("postgres", "18");
+    spec.metadata_path = metadata_path.clone();
+    let runtime = RuntimeFixture::start(&paths, spec)?;
     let subject = "resources/postgres/18";
     let record_path = paths.monitor_dir(subject).join("monitor.json");
     let mut record: serde_json::Value =
         serde_json::from_str(&state::fs::read_to_string(&record_path)?)?;
 
-    // Simulate a reboot by ending the fixture's monitor, once it has cleaned up, and restoring its
-    // record with an earlier boot ID and a PID that now belongs to another process.
-    assert!(block_on(supervisor::stop_subject(&paths, &metadata_path))?);
+    // Release the monitor but leave the runtime metadata for daemon:disable to remove.
+    let owner = supervisor::adopt_recorded(&paths, &metadata_path)?.unwrap();
+    block_on(owner.stop(Duration::from_secs(1)))?;
+    runtime.cleanup()?;
+    assert!(state::fs::path_entry_exists(&metadata_path)?);
+
+    // Restore the earlier boot's record with a PID that now belongs to another process.
     let reused = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let previous_boot =
         platform::BootSessionId::try_from("00000000-0000-0000-0000-000000000001".to_owned())?;

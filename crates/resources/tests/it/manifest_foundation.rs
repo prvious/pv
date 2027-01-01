@@ -38,9 +38,21 @@ fn latest_selection_prefers_newer_any_artifacts_on_the_default_track() -> Result
 fn manifest_rejects_newer_minimum_pv_versions() {
     let mut manifest = valid_manifest();
     manifest["minimum_pv_version"] = json!("999.0.0");
-    assert_debug_snapshot!(parse_error(&manifest));
+    assert_eq!(
+        parse_error(&manifest),
+        ResourcesError::RequiresNewerPv {
+            minimum_pv_version: "999.0.0".to_owned(),
+            current_pv_version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    );
     manifest["minimum_pv_version"] = json!("0.01.0");
-    assert_debug_snapshot!(parse_error(&manifest));
+    assert_eq!(
+        parse_error(&manifest),
+        ResourcesError::InvalidIdentity {
+            kind: "PV version",
+            value: "0.01.0".to_owned(),
+        }
+    );
 }
 
 #[test]
