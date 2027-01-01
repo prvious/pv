@@ -711,7 +711,7 @@ fn worktree_may_return(
     cleanup: &PendingCleanupRecord,
     returning: &BTreeSet<(Option<String>, String)>,
 ) -> bool {
-    !cleanup.requested
+    !cleanup.requested()
         && cleanup
             .worktree
             .as_ref()
@@ -835,11 +835,11 @@ async fn clean_up_track(
 
     for cleanup in cleanups {
         // Starting the track and earlier deletions take time, so check again.
-        if !database.begin_cleanup(cleanup, clock::system_time().into())? {
+        let Some(cleanup) = database.begin_cleanup(cleanup, clock::system_time().into())? else {
             continue;
-        }
+        };
         // Read for each cleanup: the previous one may have just given up its name.
-        let other_names = database.other_recorded_names(cleanup)?;
+        let other_names = database.other_recorded_names(&cleanup)?;
         match adapter
             .delete_allocation(&context, &cleanup.generated_name, &other_names)
             .await
@@ -851,11 +851,11 @@ async fn clean_up_track(
                     &cleanup.track,
                     &cleanup.generated_name,
                 );
-                database.complete_cleanup(cleanup)?;
+                database.complete_cleanup(&cleanup)?;
             }
             Err(error) => {
                 let tried_at = Some(clock::system_time().into());
-                database.record_cleanup_failure(cleanup, &error.to_string(), tried_at)?;
+                database.record_cleanup_failure(&cleanup, &error.to_string(), tried_at)?;
                 // One client can block every drop on its server, and other jobs wait for each. The
                 // next health scan requests a job for the objects PV hasn't tried yet.
                 break;

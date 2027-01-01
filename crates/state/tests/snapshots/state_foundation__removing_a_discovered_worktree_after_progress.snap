@@ -16,7 +16,7 @@ expression: after_progress
         ),
         reason: WorktreeRemoved,
         queued_at: <timestamp>,
-        requested: false,
+        request_version: 0,
         last_error: None,
         last_failed_at: None,
     },
@@ -33,7 +33,7 @@ expression: after_progress
         ),
         reason: WorktreeRemoved,
         queued_at: <timestamp>,
-        requested: false,
+        request_version: 0,
         last_error: Some(
             "mysql 8.0 is locked",
         ),

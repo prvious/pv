@@ -773,12 +773,21 @@ macro_rules! select_allocations {
     };
 }
 
-// Keep the projection paired with pending_cleanup_from_row.
+// Keep the projection paired with pending_cleanup_from_row. Only a missing track leaves an
+// error without an attempt time. Once it has its desired artifact, that error no longer
+// applies to either `pv status` or the daemon's next scan.
 macro_rules! select_pending_cleanups {
     ($clause:literal) => {
         concat!(
             "SELECT resource_name, track, generated_name, project_slug, reason, created_at,
-                requested, last_error, iif(started, NULL, worktree_id), source_slug, last_failed_at
+                requested,
+                CASE WHEN last_error IS NOT NULL AND last_failed_at IS NULL AND EXISTS (
+                    SELECT 1 FROM managed_resource_tracks
+                    WHERE resource_name = pending_cleanups.resource_name
+                        AND track = pending_cleanups.track
+                        AND desired_state = 'installed' AND current_artifact_path IS NOT NULL
+                ) THEN NULL ELSE last_error END,
+                iif(started, NULL, worktree_id), source_slug, last_failed_at
             FROM pending_cleanups ",
             $clause
         )
@@ -1537,7 +1546,7 @@ impl Database {
             requested += transaction
                 .prepare_cached(
                     "UPDATE pending_cleanups
-                    SET requested = 1, last_error = NULL, last_failed_at = NULL
+                    SET requested = requested + 1, last_error = NULL, last_failed_at = NULL
                     WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3
                         AND created_at = ?4",
                 )?
@@ -1553,14 +1562,14 @@ impl Database {
     }
 
     /// Claims a listed object right before PV deletes it. From then on nothing may hand the object
-    /// back to a Project, even if the deletion fails partway. Returns false, and then PV must not
-    /// delete the object, when the entry is gone or no longer due: the user may have linked the
-    /// Project again or turned automatic deletion off since the entry was read.
+    /// back to a Project, even if the deletion fails partway. Returns `None` if the entry is
+    /// gone, was queued again or is no longer due. The returned entry covers every manual
+    /// request up to this claim, including those made while the track was starting.
     pub fn begin_cleanup(
         &mut self,
         cleanup: &PendingCleanupRecord,
         now: OffsetDateTime,
-    ) -> Result<bool> {
+    ) -> Result<Option<PendingCleanupRecord>> {
         let key = [
             &cleanup.resource_name,
             &cleanup.track,
@@ -1575,8 +1584,8 @@ impl Database {
             .query_and_then(key, pending_cleanup_from_row)?
             .next()
             .transpose()?
-            .is_some_and(|current| current.is_due(delay, now));
-        if due {
+            .filter(|current| current.queued_at == cleanup.queued_at && current.is_due(delay, now));
+        if due.is_some() {
             transaction.execute(
                 "UPDATE pending_cleanups SET started = 1
                 WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3",
@@ -1640,8 +1649,8 @@ impl Database {
         Ok(())
     }
 
-    /// Keeps the error of a cleanup that didn't delete its object. `tried_at` is when PV tried, or
-    /// `None` when it didn't get that far, so that nothing delays the next attempt.
+    /// Records a failure only while it still belongs to the same entry and manual request.
+    /// A missing track has no attempt time, so installing it lets PV try immediately.
     pub fn record_cleanup_failure(
         &mut self,
         cleanup: &PendingCleanupRecord,
@@ -1651,13 +1660,16 @@ impl Database {
         self.connection.execute(
             "UPDATE pending_cleanups
             SET last_error = ?4, last_failed_at = ?5
-            WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3",
+            WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3
+                AND created_at = ?6 AND requested = ?7",
             params![
                 cleanup.resource_name,
                 cleanup.track,
                 cleanup.generated_name,
                 error,
                 tried_at.map(format_timestamp).transpose()?,
+                format_timestamp(cleanup.queued_at)?,
+                cleanup.request_version,
             ],
         )?;
 
@@ -3360,7 +3372,7 @@ fn pending_cleanup_from_row(row: &Row<'_>) -> Result<PendingCleanupRecord> {
             CleanupReason::WorktreeRemoved
         },
         queued_at: parse_timestamp(&row.get::<_, String>(5)?)?,
-        requested: row.get(6)?,
+        request_version: row.get(6)?,
         last_error: row.get(7)?,
         worktree: row.get::<_, Option<_>>(8)?.zip(row.get(9)?),
         last_failed_at: row

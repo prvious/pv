@@ -109,8 +109,8 @@ pub struct PendingCleanupRecord {
     pub worktree: Option<(String, String)>,
     pub reason: CleanupReason,
     pub queued_at: OffsetDateTime,
-    /// `pv cleanup:run` asked for it, so it doesn't wait.
-    pub requested: bool,
+    /// Counts manual requests so an older attempt can't put a newer request on hold.
+    pub(crate) request_version: i64,
     /// Why the last attempt didn't delete it, if one failed.
     pub last_error: Option<String>,
     /// When PV last tried and failed. `pv cleanup:run` clears it.
@@ -118,10 +118,15 @@ pub struct PendingCleanupRecord {
 }
 
 impl PendingCleanupRecord {
+    /// Whether `pv cleanup:run` asked for this object, even with automatic deletion off.
+    pub fn requested(&self) -> bool {
+        self.request_version > 0
+    }
+
     /// When PV deletes the object, or `None` while it waits for `pv cleanup:run`. The period is
     /// applied here, not when the object is queued, so changing it covers objects already waiting.
     pub fn due_at(&self, delay: CleanupDelay) -> Option<OffsetDateTime> {
-        if self.requested {
+        if self.requested() {
             return Some(self.queued_at);
         }
         let CleanupDelay::Minutes(minutes) = delay else {

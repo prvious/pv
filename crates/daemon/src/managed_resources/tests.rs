@@ -620,7 +620,7 @@ async fn cleanup_spares_data_the_user_keeps_while_its_track_starts() -> Result<(
 async fn a_failed_cleanup_waits_while_others_go_on() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let catalog = RuntimeCatalog::production()?;
-    let (project, fake, _) = postgres_fixture(&paths, tempdir.path())?;
+    let (project, _, _) = postgres_fixture(&paths, tempdir.path())?;
     reconcile_project_env(&paths, &project.id, &catalog).await?;
     let mut database = Database::open(&paths)?;
     let allocations = [("app-db", "project_app_db"), ("jobs", "project_jobs")];
@@ -633,6 +633,20 @@ async fn a_failed_cleanup_waits_while_others_go_on() -> Result<()> {
     database.remove_discovered_project(&project.id)?;
     database.record_cleanup_delay(CleanupDelay::Minutes(0))?;
     stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+
+    // Both objects waited for this track. Once it's back, a blocked first drop must
+    // still leave the second one for the next health scan.
+    database.record_managed_resource_tracks_removal_intent(
+        &[ResourceTrack::new("postgres", POSTGRES_TRACK)],
+        false,
+        false,
+    )?;
+    remove_uninstalled_tracks(&paths, true).await?;
+    clean_up_removed_allocations(&paths, &catalog).await?;
+    database.request_managed_resource_install("postgres", POSTGRES_TRACK)?;
+    assert!(cleanups_to_request(&database)?.is_empty());
+    let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+
     // The fake can't drop a database whose file is a directory.
     let blocked = paths
         .resource_data_dir("postgres", POSTGRES_TRACK)
@@ -657,32 +671,32 @@ async fn a_failed_cleanup_waits_while_others_go_on() -> Result<()> {
     };
     assert_eq!(
         clean_up().await?,
-        "left [project_jobs project_app_db] requested [project_jobs project_app_db] runs 2"
+        "left [project_jobs project_app_db] requested [project_jobs project_app_db] runs 1"
     );
     assert_eq!(
         clean_up().await?,
-        "left [project_app_db] requested [] runs 3"
+        "left [project_app_db] requested [] runs 2"
     );
     // Nothing else is due, so the track doesn't start.
     assert_eq!(
         clean_up().await?,
-        "left [project_app_db] requested [] runs 3"
+        "left [project_app_db] requested [] runs 2"
     );
     // `pv cleanup:run` gets one attempt at once.
     database.request_cleanups(&database.pending_cleanups()?)?;
     assert_eq!(
         clean_up().await?,
-        "left [project_app_db] requested [] runs 4"
+        "left [project_app_db] requested [] runs 3"
     );
     state::fs::delete_dir_all(&blocked)?;
     assert_eq!(
         clean_up().await?,
-        "left [project_app_db] requested [] runs 4"
+        "left [project_app_db] requested [] runs 3"
     );
     let pause = Limit::new("failed cleanup pause", Duration::from_secs(5 * 60));
     let (_, passed) = tokio::join!(clock::sleep(&pause), clock.advance_when_waiting(&pause));
     passed?;
-    assert_eq!(clean_up().await?, "left [] requested [] runs 5");
+    assert_eq!(clean_up().await?, "left [] requested [] runs 4");
     runtimes.cleanup().await
 }
 
