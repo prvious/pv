@@ -85,7 +85,7 @@ fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> 
 #[test]
 fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
     type BreakCheck = fn(&DiagnosticEnvironment, &PvPaths) -> anyhow::Result<()>;
-    let cases: [(&'static str, BreakCheck); 12] = [
+    let cases: [(&'static str, BreakCheck); 13] = [
         (
             "doctor_fails_when_a_state_directory_is_shared",
             |_, paths| {
@@ -97,6 +97,12 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
             fs_err::remove_dir(paths.composer())?;
             // A system file also has the wrong owner, but changing ownership cannot fix its type.
             state::fs::symlink_file(Utf8Path::new("/bin/sh"), paths.composer())?;
+            Ok(())
+        }),
+        ("doctor_reports_a_broken_state_symlink", |_, paths| {
+            fs_err::remove_dir(paths.composer())?;
+            state::fs::symlink_file(&paths.home().join("missing"), paths.composer())?;
+            assert!(state::fs::ensure_layout(paths).is_err());
             Ok(())
         }),
         (

@@ -354,11 +354,6 @@ impl DoctorCheck {
 }
 
 fn layout_check(paths: &PvPaths) -> DoctorCheck {
-    if !paths.root().exists() {
-        return DoctorCheck::fail("State layout", "missing ~/.pv state directory", "pv setup")
-            .with_detail(format!("path: {}", paths.root()));
-    }
-
     match state::fs::inspect_layout(paths) {
         Ok(count) => DoctorCheck::pass(
             "State layout",
@@ -373,6 +368,21 @@ fn layout_check(paths: &PvPaths) -> DoctorCheck {
                     if source.kind() == ErrorKind::NotADirectory =>
                 {
                     "Move the conflicting file aside, then run `pv setup`"
+                }
+                StateError::Filesystem { path, source }
+                    if source.kind() == ErrorKind::NotFound && path.is_symlink() =>
+                {
+                    "Restore the symlink target or move the link aside, then run `pv setup`"
+                }
+                StateError::Filesystem { path, source }
+                    if source.kind() == ErrorKind::NotFound && path == paths.root() =>
+                {
+                    return DoctorCheck::fail(
+                        "State layout",
+                        "missing ~/.pv state directory",
+                        "pv setup",
+                    )
+                    .with_detail(format!("path: {path}"));
                 }
                 _ => "pv setup",
             };
