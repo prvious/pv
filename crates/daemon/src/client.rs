@@ -128,6 +128,14 @@ pub async fn health(paths: &PvPaths) -> Result<()> {
         .map(drop)
 }
 
+/// Asks a running daemon to run its health scan now. A daemon that isn't running needs no notice:
+/// its startup reconciliation finds the crash.
+pub(crate) async fn report_runtime_crash(paths: &PvPaths) -> Result<()> {
+    request(paths, DaemonCommand::RuntimeCrashed, ProtocolCheck::Current)
+        .await
+        .map(drop)
+}
+
 async fn request(
     paths: &PvPaths,
     command: DaemonCommand,

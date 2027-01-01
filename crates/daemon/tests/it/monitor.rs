@@ -5,9 +5,10 @@
 
 use std::assert_matches;
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{self, BufRead as _, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd as _;
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::pin::pin;
 use std::process::Command;
@@ -166,6 +167,8 @@ async fn gate_death_before_exec_is_a_startup_failure() -> Result<()> {
 #[tokio::test]
 async fn exec_then_exit_before_confirmation_preserves_the_status() -> Result<()> {
     let harness = Harness::pausing_at(MonitorPause::AfterPermission)?;
+    let listener = StdUnixListener::bind(harness.paths.daemon_socket())?;
+    listener.set_nonblocking(true)?;
     let start = harness.start_for(Utf8Path::new("/bin/sh"), &["-c", "exit 7"])?;
     let (started, resumed) = tokio::join!(harness.start(start), async {
         harness.reached(MonitorPause::AfterPermission).await?;
@@ -182,6 +185,9 @@ async fn exec_then_exit_before_confirmation_preserves_the_status() -> Result<()>
     assert_eq!(started.exit, Some(MonitorExit::Code(7)));
     assert_eq!(stopped.exit, Some(MonitorExit::Code(7)));
     assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
+    listener
+        .accept()
+        .context("the monitor didn't report the crash")?;
     daemon::release_monitor(&harness.paths, SUBJECT).await?;
     assert!(harness.reservation_is_free()?);
     Ok(())
@@ -384,6 +390,64 @@ async fn monitor_escalates_postgres_shutdown_only_after_each_grace_period() -> R
         assert_eq!(stopped.exit, Some(expected_exit));
         assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
         assert_eq!(signals(&fake)?, expected_signals);
+    }
+
+    Ok(())
+}
+
+/// Something asked for every exit that isn't a crash, such as a logout, and PV must not start the
+/// runtime again right away then.
+#[tokio::test]
+async fn monitor_tells_the_daemon_only_about_a_crash() -> Result<()> {
+    for (fake, signal, exit, reported) in [
+        (false, Some(Signal::KILL), MonitorExit::Signal(9), true),
+        (false, Some(Signal::TERM), MonitorExit::Signal(15), false),
+        (true, Some(Signal::TERM), MonitorExit::Code(0), false),
+        // PV's own stop, with an exit that would otherwise be a crash.
+        (false, None, MonitorExit::Signal(2), false),
+    ] {
+        let harness = Harness::new()?;
+        // This daemon never answers, which must not keep the monitor from its work.
+        let listener = StdUnixListener::bind(harness.paths.daemon_socket())?;
+        listener.set_nonblocking(true)?;
+        let started = if fake {
+            let (fake, started) = harness.start_fake().await?;
+            fake.wait_for_start().await?;
+            started
+        } else {
+            let start = harness.start_for(Utf8Path::new("/bin/sleep"), &["150"])?;
+            harness.start(start).await?
+        };
+        if let Some(signal) = signal {
+            kill(started.runtime_pid, signal)?;
+        } else {
+            let stop = MonitorStop {
+                signal: StopSignal::Interrupt,
+                ..STOP
+            };
+            daemon::stop_monitor(&harness.paths, SUBJECT, stop).await?;
+        }
+        let exited = harness.wait_for_cleanup().await?;
+        // The monitor connects before it answers a request with the exit.
+        let report = match listener.accept() {
+            Ok((stream, _address)) => {
+                stream.set_nonblocking(false)?;
+                let mut line = String::new();
+                io::BufReader::new(stream).read_line(&mut line)?;
+                Some(serde_json::from_str::<serde_json::Value>(&line)?)
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+            Err(error) => return Err(error.into()),
+        };
+        daemon::release_monitor(&harness.paths, SUBJECT).await?;
+
+        assert_eq!(exited.exit, Some(exit));
+        assert_eq!(exited.cleanup, MonitorCleanup::Complete);
+        let expected = serde_json::json!({
+            "protocol_version": daemon::PROTOCOL_VERSION,
+            "command": "runtime_crashed",
+        });
+        assert_eq!(report, reported.then_some(expected), "{exit:?}");
     }
 
     Ok(())
