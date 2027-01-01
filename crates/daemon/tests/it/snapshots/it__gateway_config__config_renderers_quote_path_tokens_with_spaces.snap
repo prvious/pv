@@ -91,6 +91,10 @@ Worker:
 {
     admin "unix//Users/Alice Smith/.pv/run/worker-admin-163c820d9576.sock|0600"
     persist_config off
+    frankenphp {
+        num_threads <two per core>
+        max_threads 128
+    }
 }
 
 http://pv-worker.localhost:45001 {
