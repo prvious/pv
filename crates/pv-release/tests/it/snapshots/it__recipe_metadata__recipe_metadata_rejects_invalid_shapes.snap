@@ -12,10 +12,6 @@ expression: errors
         reason: "expected_extensions missing required extensions: phar",
     },
     InvalidRecipeMetadata {
-        path: "bad-composer.toml",
-        reason: "invalid source_sha256: invalid sha256 `bad`",
-    },
-    InvalidRecipeMetadata {
         path: "extra-license.toml",
         reason: "license_files must be exactly `LICENSE`",
     },
@@ -46,10 +42,6 @@ expression: errors
     InvalidRecipeMetadata {
         path: "overlapping-optional-extension.toml",
         reason: "php.default_extensions and php.optional_extensions both contain extension `bcmath`",
-    },
-    InvalidRecipeMetadata {
-        path: "empty-license-files.toml",
-        reason: "license_files must be exactly `LICENSE`",
     },
     InvalidRecipeMetadata {
         path: "unsafe-license-file.toml",

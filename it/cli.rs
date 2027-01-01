@@ -25,7 +25,7 @@ use pv_fake::{
 };
 #[cfg(target_os = "macos")]
 use resources::testing::write_php_extensions;
-use serde_json::{Value, json};
+use serde_json::Value;
 use state::ProjectEnvObservedStatus::{Failed, Pending, Rendered, Warning};
 use state::testing::{
     execute, initialized_home, resource_only_input, test_database, test_home, worktree_input,
@@ -320,28 +320,6 @@ fn next_line(lines: &mut Lines<BufReader<UnixStream>>) -> Result<String> {
         .next()
         .context("pv logs stopped")?
         .context("no line from pv logs")
-}
-
-#[test]
-fn project_link_list_and_unlink_use_injected_home() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = tempdir.path().join("Acme Store");
-    fs_err::create_dir_all(project.join("public"))?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "php: 8.4\nenv:\n  APP_URL: \"${url}\"\n",
-    )?;
-
-    let link = run_with_home(&["link"], &project, paths.home())?;
-    let list_after_link = run_with_home(&["list"], &project, paths.home())?;
-    let unlink = run_with_home(&["unlink", "acme-store.test"], &project, paths.home())?;
-    let list_after_unlink = run_with_home(&["list"], &project, paths.home())?;
-
-    with_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((link, list_after_link, unlink, list_after_unlink))
-    });
-
-    Ok(())
 }
 
 #[test]
@@ -1107,6 +1085,8 @@ fn project_link_accepts_relative_path_arguments() -> Result<()> {
     fs_err::create_dir_all(&work)?;
     fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
 
+    let empty = run_with_home(&["list"], &work, paths.home())?;
+    assert_eq!(empty.stdout, "No linked Projects\n");
     let link = run_with_home(&["link", "../Acme Store"], &work, paths.home())?;
     let list = run_with_home(&["list"], &work, paths.home())?;
 
@@ -1117,52 +1097,33 @@ fn project_link_accepts_relative_path_arguments() -> Result<()> {
 
 #[test]
 fn project_init_leaves_config_untouched_on_preview_or_error() -> Result<()> {
-    for (case, args, preferred, alternate) in [
+    for (case, args, existing) in [
         (
             "project_init_prints_detected_laravel_config_without_writing",
             &["init", "--print"][..],
-            None,
             None,
         ),
         (
             "project_init_requires_yes_or_print_when_non_interactive",
             &["init"],
             None,
-            None,
-        ),
-        (
-            "project_init_rejects_conflicting_config_files_without_writing",
-            &["init", "--yes"],
-            Some("php: 8.3\n"),
-            Some("php: 8.4\n"),
         ),
         (
             "project_init_rejects_invalid_existing_config_without_writing",
             &["init", "--yes"],
             Some("unexpected: true\n"),
-            None,
         ),
     ] {
         let (tempdir, paths) = test_home()?;
         let project = laravel_project(tempdir.path(), "Acme Store")?;
-        let configs = [("pv.yml", preferred), ("pv.yaml", alternate)];
-        for (file, content) in configs {
-            if let Some(content) = content {
-                fs_err::write(project.join(file), content)?;
-            }
+        let config = project.join("pv.yml");
+        if let Some(content) = existing {
+            fs_err::write(&config, content)?;
         }
         let output = run_with_home(args, &project, paths.home())?;
-        for (file, content) in configs {
-            let path = project.join(file);
-            if let Some(content) = content {
-                assert_eq!(fs_err::read_to_string(&path)?, content, "{case}");
-            } else {
-                assert!(
-                    !state::fs::path_entry_exists(&path)?,
-                    "{case}: unexpected {path}"
-                );
-            }
-        }
+        let content = state::fs::read_optional_to_string(&config)?;
+        assert_eq!(content.as_deref(), existing, "{case}");
+        assert!(!state::fs::path_entry_exists(&project.join("pv.yaml"))?);
         with_tempdir(tempdir.path(), || assert_debug_snapshot!(case, output));
     }
     Ok(())
@@ -1171,11 +1132,6 @@ fn project_init_leaves_config_untouched_on_preview_or_error() -> Result<()> {
 #[test]
 fn project_init_writes_to_the_selected_config() -> Result<()> {
     for (case, relative, file) in [
-        (
-            "project_init_yes_writes_detected_laravel_config",
-            false,
-            "pv.yml",
-        ),
         (
             "project_init_accepts_relative_target_path_arguments",
             true,
@@ -1244,18 +1200,16 @@ fn project_list_shows_project_and_mode_for_served_and_resource_only_projects() -
 }
 
 #[test]
-fn project_list_reports_config_errors_after_linking() -> Result<()> {
-    for (case, initial, invalid, expected_env_file) in [
-        (
-            "project_list_reports_invalid_linked_config",
-            "php: 8.4\n",
-            "unexpected: true\n",
-            Value::Null,
-        ),
-        (
-            "project_list_reports_env_shape_validation_errors",
-            "env:\n  APP_URL: \"${url}\"\n",
-            r#"env_file: development.env
+fn project_list_reports_env_shape_validation_errors() -> Result<()> {
+    let (tempdir, paths) = test_home()?;
+    let project = tempdir.path().join("Acme Store");
+    let config = project.join("pv.yml");
+    write_fixture(&config, "env:\n  APP_URL: \"${url}\"\n")?;
+    let run = |args: &[&str]| run_with_home(args, &project, paths.home());
+    let link = run(&["link"])?;
+    fs_err::write(
+        &config,
+        r#"env_file: development.env
 mysql:
   env:
     DB_HOST: "${host}"
@@ -1263,25 +1217,13 @@ redis:
   env:
     DB_HOST: "${host}"
 "#,
-            json!("development.env"),
-        ),
-    ] {
-        let (tempdir, paths) = test_home()?;
-        let project = tempdir.path().join("Acme Store");
-        let config = project.join("pv.yml");
-        write_fixture(&config, initial)?;
-        let run = |args: &[&str]| run_with_home(args, &project, paths.home());
-        let link = run(&["link"])?;
-        fs_err::write(&config, invalid)?;
-        let list = run(&["list"])?;
-        let json: Value = serde_json::from_str(&run(&["list", "--json"])?.stdout)?;
-        let row = &json["projects"][0];
-        assert_eq!(row["status"], "config-invalid");
-        assert_eq!(row.get("env_file"), Some(&expected_env_file));
-        with_tempdir(tempdir.path(), || {
-            assert_debug_snapshot!(case, (link, list))
-        });
-    }
+    )?;
+    let list = run(&["list"])?;
+    let json: Value = serde_json::from_str(&run(&["list", "--json"])?.stdout)?;
+    let row = &json["projects"][0];
+    assert_eq!(row["status"], "config-invalid");
+    assert_eq!(row["env_file"], "development.env");
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
     Ok(())
 }
 

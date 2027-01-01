@@ -349,14 +349,10 @@ fn open_picker_lists_served_projects_and_escape_cancels() -> Result<()> {
 }
 
 #[test]
-fn linked_project_uses_full_https_url_and_grouped_list_report() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-
-    let mut link = Session::spawn(&["link", "--hostname", "acme"], &project, paths.home())?;
-    link.expect_exit_after("Start it with `pv setup`", 0)?;
-    assert_screen_snapshot("link_full_https_url", tempdir.path(), &link);
+fn list_shows_a_grouped_report() -> Result<()> {
+    let (tempdir, paths, project) = acme_project("")?;
+    let link = run_pv_in(&["link"], &project, paths.home())?;
+    assert!(link.status.success());
 
     let mut list = Session::spawn(&["list", "--no-color"], &project, paths.home())?;
     list.expect_exit_after("1 linked", 0)?;

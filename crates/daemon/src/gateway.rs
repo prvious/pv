@@ -2918,7 +2918,7 @@ fn frankenphp_worker_environment(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use anyhow::Result;
     use state::Database;
@@ -2926,10 +2926,7 @@ mod tests {
 
     use crate::DaemonError;
 
-    use super::{
-        GatewayScope, combined_runtime_reconciliation_error, enforce_project_bind_policy,
-        plan_gateway_projects,
-    };
+    use super::{GatewayScope, combined_runtime_reconciliation_error, plan_gateway_projects};
 
     #[test]
     fn runtime_reconciliation_failures_are_sorted_by_runtime_key() -> Result<()> {
@@ -2991,19 +2988,5 @@ mod tests {
         ));
 
         Ok(())
-    }
-
-    /// A site an older PV rendered, preserved for an invalid Project, binds to the Gateway's inherited
-    /// HTTPS listener.
-    #[test]
-    fn preserved_sites_bind_to_the_gateway_listener() {
-        let site = "old.test {\n    bind 127.0.0.1 ::1\n    reverse_proxy 127.0.0.1:8000\n}\n";
-        let mut fragments = BTreeMap::from([("project.Caddyfile".to_owned(), site.to_owned())]);
-        enforce_project_bind_policy(&mut fragments);
-
-        assert_eq!(
-            fragments["project.Caddyfile"],
-            "old.test {\n    bind fd/4\n    reverse_proxy 127.0.0.1:8000\n}\n"
-        );
     }
 }

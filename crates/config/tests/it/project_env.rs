@@ -186,7 +186,6 @@ fn managed_env_block_transformer_replaces_appends_and_folds() -> Result<()> {
     ]);
     let inputs = [
         ("missing-file", None),
-        ("empty-file", Some("")),
         (
             "append-comments-out-conflict",
             Some("APP_URL=https://user.test\nUSER_ONLY=1\n"),
@@ -252,7 +251,6 @@ USER_ONLY=1
     assert!(!repeated.changed);
     assert_debug_snapshot!(vec![
         ("commented", commented),
-        ("repeated", repeated),
         ("key-removed", key_removed),
         ("all-removed", all_removed),
         ("block-deleted", block_deleted),

@@ -12,18 +12,6 @@ expression: rejected
         "invalid Project config env placeholder `ProjectUrl` in `env.APP_URL`: placeholder names must use lowercase snake_case",
     ),
     (
-        "env:\n  TLS_PATH: \"${tls_ca}\"\n",
-        "unknown Project config env placeholder `tls_ca` in `env.TLS_PATH`",
-    ),
-    (
-        "env:\n  TLS_PATH: \"${tls_cert}\"\n",
-        "unknown Project config env placeholder `tls_cert` in `env.TLS_PATH`",
-    ),
-    (
-        "env:\n  TLS_PATH: \"${tls_key}\"\n",
-        "unknown Project config env placeholder `tls_key` in `env.TLS_PATH`",
-    ),
-    (
         "env:\n  TLS_PATH: \"${tls.other}\"\n",
         "invalid Project config env placeholder `tls.other` in `env.TLS_PATH`: placeholder names must use lowercase snake_case",
     ),

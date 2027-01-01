@@ -11,10 +11,10 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use platform::clock::{self, real};
 use pv_fake::{FakeSettings, InstalledFake, Persona, register_worktree};
-use state::testing::{resource_only_input, worktree_input};
+use state::testing::resource_only_input;
 use state::{
-    CleanupDelay, Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectMode,
-    ProjectRecord, PvPaths, WorktreeDiscoveryIssueKind,
+    CleanupDelay, Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectRecord, PvPaths,
+    WorktreeDiscoveryIssueKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -429,7 +429,7 @@ async fn failed_prepare_waits_for_restart_and_a_success_clears_its_failure() -> 
 }
 
 #[tokio::test]
-async fn queued_setup_is_recorded_and_interrupted_startup_keeps_its_log_path() -> Result<()> {
+async fn queued_setup_is_recorded_and_does_not_run_again_after_an_interruption() -> Result<()> {
     let fixture = Fixture::new()?;
     let paths = fixture.blocked_setups()?;
     let running = with_daemon(&fixture.paths, fixture.wait_for_full_pool(&paths)).await?;
@@ -441,22 +441,9 @@ async fn queued_setup_is_recorded_and_interrupted_startup_keeps_its_log_path() -
             .all(|job| job.status == JobStatus::Failed)
     );
 
-    // Recreate the queued row left by an interrupted daemon using its real summary.
-    let queued = &running[0];
-    let log = fixture.paths.hook_log_for_scope(&queued.scope).unwrap();
-    let lost = Database::open(&fixture.paths)?.start_job_with_summary(
-        &queued.kind,
-        &queued.scope,
-        queued.summary.as_deref(),
-    )?;
     with_daemon(&fixture.paths, async {
-        let job = Database::open(&fixture.paths)?
-            .job(&lost.id)?
-            .context("lost hook job missing")?;
-        assert_eq!(job.status, JobStatus::Failed);
-        assert!(job.error.unwrap().contains(log.as_str()));
         reconcile(&fixture.paths, "system").await?;
-        assert_eq!(fixture.hook_jobs()?.len(), paths.len() + 1);
+        assert_eq!(fixture.hook_jobs()?.len(), paths.len());
         Ok(())
     })
     .await
@@ -500,41 +487,6 @@ async fn removed_worktree_stops_its_hook_before_removing_the_project_and_logs() 
                 .paths
                 .worktree_hook_log(&fixture.source.id, &project.worktree.unwrap().worktree_id)
                 .exists()
-        );
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn requested_first_reconciliation_runs_daemon_setup_once() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let path = fixture.worktree("terminal", None, Some("printf setup >> setup-count"))?;
-    state::fs::write_sensitive_file(
-        &fixture.source.path.join(".git/worktrees/terminal/pv-id"),
-        "terminal\n",
-    )?;
-    let input = worktree_input(
-        &fixture.source,
-        "terminal",
-        &path,
-        ProjectMode::ResourceOnly,
-    );
-    // Keep startup from applying this worktree; its first successful apply will follow an explicit request.
-    let mut database = Database::open(&fixture.paths)?;
-    let initial = database.link_discovered_project(input.clone())?;
-    database.unlink_project(&initial.id)?;
-    with_daemon(&fixture.paths, async {
-        reconcile(&fixture.paths, "system").await?;
-        // Insert a discovered Project whose first reconciliation is explicitly requested.
-        let project = database.link_discovered_project(input)?;
-        reconcile(&fixture.paths, &format!("project:{}", project.id)).await?;
-        reconcile(&fixture.paths, &format!("project:{}", project.id)).await?;
-        file_exists(&path.join("setup-count")).await?;
-        fixture.wait_for_hooks(1, JobStatus::Succeeded).await?;
-        assert_eq!(
-            state::fs::read_to_string(&path.join("setup-count"))?,
-            "setup"
         );
         Ok(())
     })

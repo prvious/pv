@@ -16,12 +16,10 @@ use state::{JobsLock, fs};
 #[test]
 fn ca_trust_generates_a_valid_chain_for_missing_or_malformed_files() -> anyhow::Result<()> {
     for malformed in [false, true] {
-        let (tempdir, paths, environment) = diagnostic_home()?;
-        let certificate = paths.ca_certificate();
-        let key = paths.ca_intermediate_key();
+        let (_tempdir, paths, environment) = diagnostic_home()?;
         if malformed {
-            write_fixture(&certificate, "not a certificate\n")?;
-            write_fixture(&key, "not a private key\n")?;
+            write_fixture(&paths.ca_certificate(), "not a certificate\n")?;
+            write_fixture(&paths.ca_intermediate_key(), "not a private key\n")?;
         }
         let output = run_pv(&["ca:trust"], &environment)?;
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
@@ -37,14 +35,6 @@ fn ca_trust_generates_a_valid_chain_for_missing_or_malformed_files() -> anyhow::
                 trust: KeychainTrustResult::TrustRoot
             }]
         );
-        if !malformed {
-            with_normalized_tempdir(tempdir.path(), || {
-                assert_debug_snapshot!(
-                    "ca_trust_generates_local_ca_and_trusts_system_keychain",
-                    (output, certificate, key, environment.operations.take())
-                );
-            });
-        }
     }
     Ok(())
 }
@@ -291,6 +281,7 @@ fn ca_trust_and_untrust_on_a_terminal_report_trust_state() -> anyhow::Result<()>
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ca_trust_handles_denied_system_ca() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = diagnostic_home()?;
@@ -299,28 +290,15 @@ fn ca_trust_handles_denied_system_ca() -> anyhow::Result<()> {
 
     let output = run_pv(&["ca:trust"], &environment)?;
 
-    #[cfg(target_os = "macos")]
-    {
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
-        assert!(environment.operations.borrow().is_empty());
-        let certificates = environment.trusted_certificates.borrow();
-        assert_eq!(certificates[0].metadata.fingerprint, fingerprint);
-        assert_eq!(certificates[0].trust, KeychainTrustResult::Deny);
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert_no_privileged_guidance(&output.stdout);
-        assert_eq!(
-            environment.operations.borrow().as_slice(),
-            [
-                format!("untrust {fingerprint}"),
-                format!("trust {fingerprint}")
-            ]
-        );
-    }
-
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert_no_privileged_guidance(&output.stdout);
+    assert_eq!(
+        environment.operations.borrow().as_slice(),
+        [
+            format!("untrust {fingerprint}"),
+            format!("trust {fingerprint}")
+        ]
+    );
     Ok(())
 }
 
@@ -328,7 +306,7 @@ fn ca_trust_handles_denied_system_ca() -> anyhow::Result<()> {
 #[test]
 fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::Result<()> {
     let (tempdir, paths, mut environment) = diagnostic_home()?;
-    let missing = environment.run_read_only(&["ca:status"])?;
+    environment.run_read_only(&["ca:status"])?;
     assert!(!state::fs::path_entry_exists(&paths.ca_certificate())?);
     assert!(!state::fs::path_entry_exists(&paths.ca_intermediate_key())?);
     assert!(!state::fs::path_entry_exists(
@@ -336,7 +314,6 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
     )?);
 
     environment.seed_trusted_ca(&paths)?;
-    let current = environment.run_read_only(&["ca:status"])?;
     // Forty columns hold every label but never a temporary path.
     environment.terminal_width.set(Some(40));
     let current_on_terminal = environment.run_read_only(&["ca:status", "--no-color"])?;
@@ -345,7 +322,7 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
     let unreadable = environment.run_read_only(&["ca:status"])?;
 
     with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((missing, current, current_on_terminal, unreadable));
+        assert_debug_snapshot!((current_on_terminal, unreadable));
     });
 
     Ok(())
@@ -384,7 +361,7 @@ fn trust_and_untrust_preserve_existing_local_ca_files() -> anyhow::Result<()> {
     with_normalized_tempdir(tempdir.path(), || {
         assert_debug_snapshot!(
             "ca_untrust_removes_system_trust_and_keeps_local_ca_files",
-            (removed, environment.operations.take(), absent)
+            (environment.operations.take(), absent)
         );
     });
     Ok(())

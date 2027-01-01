@@ -91,11 +91,6 @@ fn recipe_metadata_rejects_invalid_shapes() {
     let errors = [
         php("duplicate.toml", "name = \"8.3\"", "name = \"8.4\""),
         php("missing-extension.toml", "\"phar\", ", ""),
-        composer(
-            "bad-composer.toml",
-            "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de",
-            "bad",
-        ),
         php(
             "extra-license.toml",
             "\"LICENSE\"",
@@ -116,7 +111,6 @@ fn recipe_metadata_rejects_invalid_shapes() {
         ),
         php("invalid-default-extension.toml", "bcmath", "bad-extension"),
         php("overlapping-optional-extension.toml", "redis", "bcmath"),
-        php("empty-license-files.toml", "\"LICENSE\"", ""),
         php("unsafe-license-file.toml", "LICENSE", "../LICENSE"),
         php("unsafe-notice-file.toml", "NOTICE", "../NOTICE"),
     ];

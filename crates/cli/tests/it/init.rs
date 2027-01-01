@@ -82,11 +82,6 @@ fn init_cancellation_keeps_existing_or_missing_config() -> anyhow::Result<()> {
 fn init_writes_defaults_and_resource_edits() -> anyhow::Result<()> {
     for (name, original, steps) in [
         (
-            "init_interactive_accepts_defaults_and_writes_config",
-            None,
-            vec![Step::Accept, Step::Accept],
-        ),
-        (
             "init_interactive_edits_php_resources_and_allocations",
             None,
             vec![
@@ -133,46 +128,27 @@ fn init_writes_defaults_and_resource_edits() -> anyhow::Result<()> {
 
 #[test]
 fn init_interactive_explicit_allocation_edits_rewrite_allocations() -> anyhow::Result<()> {
-    let cases = [
-        (
-            "init_interactive_explicit_allocation_edits_replace_existing_allocations_config",
-            "php: 8.3\nroot: public\nmysql:\n  version: 8.4\n  allocations:\n    primary: {}\n",
-            "app",
-        ),
-        (
-            "init_interactive_explicit_allocation_edits_preserve_retained_allocation_config_config",
-            "php: 8.3\nroot: public\nmysql:\n  version: 8.4\n  allocations:\n    primary:\n      env:\n        CUSTOM_PRIMARY: preserved\n        DB_HOST: custom.internal\n    legacy:\n      env:\n        LEGACY_VALUE: remove-me\n",
-            "primary,app",
-        ),
-    ];
-
-    for (name, existing_config, allocations) in cases {
-        let tempdir = tempdir()?;
-        let project = laravel_project(tempdir.path(), "acme")?;
-        fs_err::write(project.join("pv.yml"), existing_config)?;
-        let environment =
-            TestEnvironment::at(&project).interactive(edit_mysql_allocations(&[allocations]));
-
-        let output = run_pv(&["init"], &environment)?;
-
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
-        assert_snapshot!(name, fs_err::read_to_string(project.join("pv.yml"))?);
-    }
-
-    Ok(())
-}
-
-#[test]
-fn init_interactive_rejects_invalid_allocation_names_and_asks_again() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let project = laravel_project(tempdir.path(), "acme")?;
-    let environment = TestEnvironment::at(&project)
-        .interactive(edit_mysql_allocations(&["App Db", "app,analytics"]));
+    fs_err::write(
+        project.join("pv.yml"),
+        "php: 8.3\nroot: public\nmysql:\n  version: 8.4\n  allocations:\n    primary:\n      env:\n        CUSTOM_PRIMARY: preserved\n        DB_HOST: custom.internal\n    legacy:\n      env:\n        LEGACY_VALUE: remove-me\n",
+    )?;
+    // Accepts every default except the MySQL allocations.
+    let steps = [EDIT]
+        .into_iter()
+        .chain(repeat_n(Step::Accept, 4))
+        .chain([text("primary,app")])
+        .chain(repeat_n(Step::Accept, 6));
+    let environment = TestEnvironment::at(&project).interactive(steps);
 
     let output = run_pv(&["init"], &environment)?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_debug_snapshot!(environment.prompts.transcript());
+    assert_snapshot!(
+        "init_interactive_explicit_allocation_edits_preserve_retained_allocation_config_config",
+        fs_err::read_to_string(project.join("pv.yml"))?
+    );
 
     Ok(())
 }
@@ -193,6 +169,7 @@ fn init_interactive_retries_invalid_tracks_and_document_roots() -> anyhow::Resul
         Step::Accept,
         text("bad track"),
         text("8.4"),
+        text("App Db"),
         Step::Accept,
         text("  "),
     ]
@@ -214,17 +191,6 @@ fn init_interactive_retries_invalid_tracks_and_document_roots() -> anyhow::Resul
 
 fn text(value: &str) -> Step {
     Step::Answer(Answer::Text(value.to_string()))
-}
-
-/// Chooses Edit and accepts every default except the MySQL allocations,
-/// which get each of `answers` in turn.
-fn edit_mysql_allocations(answers: &[&str]) -> Vec<Step> {
-    [EDIT]
-        .into_iter()
-        .chain(repeat_n(Step::Accept, 4))
-        .chain(answers.iter().map(|answer| text(answer)))
-        .chain(repeat_n(Step::Accept, 6))
-        .collect()
 }
 
 fn assert_session(

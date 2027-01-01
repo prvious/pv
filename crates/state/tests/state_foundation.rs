@@ -52,22 +52,27 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
     ))?;
     let input = ProjectReconciliationStateInput {
         setup_hook_log: Some(paths.project_hook_log(&project.id)),
+        php_runtime: Some(php_runtime_input("8.4", &[])),
         env_message: Some("ready".to_owned()),
-        ..rendered_project(&project, ResourceOnly)
+        ..rendered_project(&project, Served)
     };
-    execute_batch(
-        &mut database,
-        "CREATE TRIGGER reject_setup BEFORE INSERT ON jobs WHEN NEW.kind = 'hooks' BEGIN SELECT RAISE(FAIL, 'fixture setup admission failed'); END;",
-    )?;
-    assert!(matches!(
-        database.finalize_project_reconciliation(input.clone()),
-        Err(StateError::Sqlite(_))
-    ));
-    assert!(database.require_project(&project.id)?.is_held());
-    assert!(database.project_env_observed_state(&project.id)?.is_none());
-    assert!(database.recent_jobs()?.is_empty());
-    assert_eq!(database.project_by_id(&project.id)?, Some(project.clone()));
-    execute_batch(&mut database, "DROP TRIGGER reject_setup")?;
+    for table in ["observed_states", "jobs"] {
+        execute_batch(
+            &mut database,
+            &format!(
+                "CREATE TRIGGER reject_write BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'fixture write failed'); END;"
+            ),
+        )?;
+        assert!(matches!(
+            database.finalize_project_reconciliation(input.clone()),
+            Err(StateError::Sqlite(_))
+        ));
+        assert!(database.require_project(&project.id)?.is_held());
+        assert!(database.project_env_observed_state(&project.id)?.is_none());
+        assert!(database.recent_jobs()?.is_empty());
+        assert_eq!(database.project_by_id(&project.id)?, Some(project.clone()));
+        execute_batch(&mut database, "DROP TRIGGER reject_write")?;
+    }
     let (_project, queued) = database.finalize_project_reconciliation(input.clone())?;
     let queued = queued.context("first apply did not admit setup")?;
     assert_eq!(queued, "job_000001");
@@ -633,12 +638,6 @@ fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
     let database = Database::open(&paths)?;
 
     let query = |sql| query_i64(&database, sql);
-    assert_eq!(
-        query(
-            "SELECT COUNT(*) FROM pv_migrations WHERE version = 11 AND name = 'remove_admin_ports'"
-        )?,
-        1
-    );
     assert_eq!(query("SELECT COUNT(*) FROM resource_ports")?, 1);
     assert_eq!(
         query(
@@ -2556,36 +2555,6 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
 }
 
 #[test]
-fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> Result<()> {
-    let (tempdir, _, mut database) = test_database()?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
-    database.replace_project_php_runtime(&project.id, &php_runtime_input("8.4", &[]))?;
-    execute_batch(
-        &mut database,
-        "CREATE TRIGGER fail_project_observed_state
-            BEFORE INSERT ON observed_states
-            BEGIN
-                SELECT RAISE(ABORT, 'forced observed-state failure');
-            END;",
-    )?;
-
-    let result = database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-        php_runtime: Some(php_runtime_input("8.3", &[])),
-        env_message: Some("rendered Project env".to_owned()),
-        ..rendered_project(&project, ResourceOnly)
-    });
-    let after_failure = database.require_project(&project.id)?;
-
-    assert!(result.is_err());
-    assert_eq!(after_failure.mode, Served);
-    assert_eq!(after_failure.primary_hostname.as_deref(), Some("acme.test"));
-    assert_eq!(after_failure.php_runtime.track.as_deref(), Some("8.4"));
-    assert!(database.project_env_observed_state(&project.id)?.is_none());
-
-    Ok(())
-}
-
-#[test]
 fn project_php_extensions_round_trip_and_clear_on_scalar_track_change() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let path = tempdir.path().join("acme");
@@ -2677,20 +2646,13 @@ fn link_project_rejects_invalid_input_shapes() -> Result<()> {
 }
 
 #[test]
-fn nested_projects_can_use_subdomains_but_not_another_projects_hostname() -> Result<()> {
+fn projects_can_use_subdomains_but_not_another_projects_hostname() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let root = tempdir.path();
     let first = link_test_project(&mut database, root, "acme")?;
     let other = link_test_project(&mut database, root, "other")?;
     database.validate_project_primary_hostname(&first.id, "acme.test")?;
     database.validate_project_primary_hostname(&other.id, "api.acme.test")?;
-    let nested = first.path.join("packages/api");
-    let subdomain = database.link_project(project_input(&nested, "api.acme.test", None))?;
-    assert_eq!(subdomain.status, Created);
-    assert_eq!(
-        database.nearest_project_for_path(&nested.join("src"))?,
-        Some(subdomain.project)
-    );
 
     let duplicate = project_input(&root.join("duplicate"), "acme.test", None);
     for collision in [

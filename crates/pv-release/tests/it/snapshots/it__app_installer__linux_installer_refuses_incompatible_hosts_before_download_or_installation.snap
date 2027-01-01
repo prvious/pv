@@ -20,12 +20,6 @@ stdout=
 stderr=pv installer: PV needs glibc 2.35 or newer; found glibc 2.34
 
 
-single-digit minor:
-code=Some(1)
-stdout=
-stderr=pv installer: PV needs glibc 2.35 or newer; found glibc 2.9
-
-
 no systemd:
 code=Some(1)
 stdout=

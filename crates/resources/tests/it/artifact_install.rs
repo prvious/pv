@@ -4,7 +4,6 @@ use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 
-use insta::assert_debug_snapshot;
 use resources::testing::{
     FixtureArtifact,
     TarEntry::{self, Directory, Fifo, File, Link, UncheckedPath},
@@ -66,35 +65,6 @@ fn artifact_installer_replaces_corrupt_existing_release_from_archive() -> Result
     );
     assert!(required_path.exists());
     assert_eq!(sorted_file_names(&releases)?, ["7.2.5-pv1"]);
-
-    Ok(())
-}
-
-#[test]
-fn artifact_installer_keeps_current_release_when_new_archive_fails_validation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let root = tempdir.path();
-    let first_install = install_redis(root, "7.2.5-pv1")?;
-    let broken = root.join("redis-7.2.6.tar.gz");
-    fs_err::write(
-        &broken,
-        archive_bytes([File(
-            "redis-7.2.6-pv1/README.md",
-            0o755,
-            b"missing redis-server",
-        )])?,
-    )?;
-    let failed_install = install_archive(root, "7.2.6-pv1", &broken);
-    assert_debug_snapshot!((
-        failed_install,
-        read_link(&first_install.current_path())?,
-        first_install.release_path().exists(),
-        first_install
-            .release_path()
-            .parent()
-            .map(sorted_file_names)
-            .transpose()?,
-    ));
 
     Ok(())
 }

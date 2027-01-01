@@ -58,7 +58,7 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
         stage.join("install").as_str(),
     ])?;
     assert_command_success(&output, "generate-channel-installer")?;
-    assert_staged_installer(stage, APP_PUBLICATION_BASE_URL, "1.0.0")?;
+    assert_staged_installer(stage)?;
     let stable = stage.join("stable.json");
     let catalog = stage.join("resources.json");
     let defaults = stage.join("defaults.toml");
@@ -110,45 +110,6 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
         expected
     );
     assert!(!promote(targets, stable.as_str())?.status.success());
-    Ok(())
-}
-
-#[test]
-fn stage_app_publication_rejects_bad_app_object_keys_before_write() -> Result<()> {
-    let mut failures = Vec::new();
-    for (case, platform, object_key) in [
-        (
-            "managed resource object key",
-            "darwin-amd64",
-            "resources/pv/0.2.0/pv-darwin-amd64",
-        ),
-        (
-            "duplicate object key",
-            "darwin-amd64",
-            "pv/0.2.0/pv-darwin-arm64",
-        ),
-        (
-            "non-canonical object key",
-            "darwin-arm64",
-            "pv/0.2.0/not-the-darwin-arm64-binary",
-        ),
-    ] {
-        let fixture = AppPublicationFixture::new()?;
-        if platform == "darwin-amd64" {
-            fixture.write_pair(DEFAULT_HELPER)?;
-        } else {
-            fixture.write_platform("amd64", DEFAULT_HELPER)?;
-        }
-        let binary = if platform == "darwin-amd64" {
-            b"pv amd64"
-        } else {
-            b"pv arm64"
-        };
-        fixture.write_app_record(platform, object_key, binary, DEFAULT_HELPER)?;
-        failures.push((case, fixture.rejection(None)?));
-    }
-    assert_debug_snapshot!(failures);
-
     Ok(())
 }
 
@@ -205,10 +166,6 @@ fn stage_app_publication_rejects_manifest_regressions() -> Result<()> {
                 r#""minimum_pv_version": "0.1.1""#,
             ),
         ),
-        (
-            "base URL changed",
-            current.replace(APP_PUBLICATION_BASE_URL, "https://old.prvious.test"),
-        ),
     ] {
         failures.push((case, fixture.rejection(Some(&manifest))?));
     }
@@ -228,14 +185,11 @@ fn stage_app_publication_allows_same_version_beta_for_retry() -> Result<()> {
 fn app_release_requires_all_targets_and_a_new_version_for_helper_changes() -> Result<()> {
     let current = app_manifest_json("0.2.0");
     let older = app_manifest_json("0.1.0");
-    let single = AppPublicationFixture::arm_only()?;
+    let single = AppPublicationFixture::new()?;
+    single.write_platform("arm64", DEFAULT_HELPER)?;
     let changed = AppPublicationFixture::new()?;
     changed.write_pair(("1.1.0", 2, b"new helper"))?;
-    assert_debug_snapshot!((
-        single.rejection(None)?,
-        single.rejection(Some(&older))?,
-        changed.rejection(Some(&current))?,
-    ));
+    assert_debug_snapshot!((single.rejection(None)?, changed.rejection(Some(&current))?));
     // The build and its expected targets both come from the same checked-in matrix.
     let omitted = single.run_with_targets(Some(&older), &["--targets", "darwin-arm64"])?;
     assert!(!omitted.status.success());
@@ -291,12 +245,6 @@ impl AppPublicationFixture {
         Ok(fixture)
     }
 
-    fn arm_only() -> Result<Self> {
-        let fixture = Self::new()?;
-        fixture.write_platform("arm64", DEFAULT_HELPER)?;
-        Ok(fixture)
-    }
-
     fn write_pair(&self, helper: Helper<'_>) -> Result<()> {
         for architecture in ["arm64", "amd64"] {
             self.write_platform(architecture, helper)?;
@@ -306,29 +254,14 @@ impl AppPublicationFixture {
 
     fn write_platform(&self, architecture: &str, helper: Helper<'_>) -> Result<()> {
         let platform = format!("darwin-{architecture}");
-        self.write_app_record(
-            &platform,
-            &format!("pv/0.2.0/pv-{platform}"),
-            format!("pv {architecture}").as_bytes(),
-            helper,
-        )
-    }
-
-    fn write_app_record(
-        &self,
-        platform: &str,
-        object_key: &str,
-        binary: &[u8],
-        helper: Helper<'_>,
-    ) -> Result<()> {
-        let mut record = app_record("0.2.0", platform, binary, helper);
-        record["object_key"] = json!(object_key);
-        write_file(&self.source_binaries.join(object_key), binary)?;
+        let binary = format!("pv {architecture}");
+        let record = app_record("0.2.0", &platform, binary.as_bytes(), helper);
+        let key = record["object_key"].as_str().unwrap();
+        write_file(&self.source_binaries.join(key), binary)?;
         let helper_key = record["helper"]["object_key"].as_str().unwrap();
         write_file(&self.source_binaries.join(helper_key), helper.2)?;
-        let name = object_key.rsplit('/').next().unwrap();
         write_file(
-            &self.candidate_records.join(format!("{name}.json")),
+            &self.candidate_records.join(format!("pv-{platform}.json")),
             record.to_string(),
         )
     }

@@ -38,10 +38,10 @@ fn archive_validation_accepts_single_root_archive_and_computes_digest() -> Resul
     validate_archive_for_record_file(&archive, &record, None)?;
 
     let hook = tempdir.path().join("smoke.sh");
-    write_executable(
-        &hook,
-        "#!/bin/sh\ntest -f \"$1/bin/redis-server\" || exit 43\nexit 42\n",
-    )?;
+    let script = "#!/bin/sh\ntest -f \"$1/bin/redis-server\" || exit 43\n";
+    write_executable(&hook, script)?;
+    validate_archive_for_record_file(&archive, &record, Some(&hook))?;
+    write_executable(&hook, &format!("{script}exit 42\n"))?;
     assert_debug_snapshot!(
         "archive_validation_runs_smoke_hook_against_extracted_archive_root",
         validate_archive_for_record_file(&archive, &record, Some(&hook)).unwrap_err()

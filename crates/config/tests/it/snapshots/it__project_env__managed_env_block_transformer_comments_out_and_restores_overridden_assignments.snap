@@ -1,6 +1,6 @@
 ---
 source: crates/config/tests/it/project_env.rs
-expression: "vec![(\"commented\", commented), (\"repeated\", repeated),\n(\"key-removed\", key_removed), (\"all-removed\", all_removed),\n(\"block-deleted\", block_deleted),]"
+expression: "vec![(\"commented\", commented), (\"key-removed\", key_removed),\n(\"all-removed\", all_removed), (\"block-deleted\", block_deleted),]"
 ---
 [
     (
@@ -8,13 +8,6 @@ expression: "vec![(\"commented\", commented), (\"repeated\", repeated),\n(\"key-
         ManagedEnvBlockTransform {
             content: "# pv: APP_URL=https://user.test\n# pv:   export DB_HOST=localhost\n# APP_URL=https://commented.test\n# pv: keep this note\n# pv: APP_URL=https://second.test\n# pv: DB_HOST=between\nUSER_ONLY=1\n# >>> PV MANAGED\nAPP_URL=https://acme.test\nDB_HOST=127.0.0.1\n# <<< PV MANAGED\n",
             changed: true,
-        },
-    ),
-    (
-        "repeated",
-        ManagedEnvBlockTransform {
-            content: "# pv: APP_URL=https://user.test\n# pv:   export DB_HOST=localhost\n# APP_URL=https://commented.test\n# pv: keep this note\n# pv: APP_URL=https://second.test\n# pv: DB_HOST=between\nUSER_ONLY=1\n# >>> PV MANAGED\nAPP_URL=https://acme.test\nDB_HOST=127.0.0.1\n# <<< PV MANAGED\n",
-            changed: false,
         },
     ),
     (

@@ -27,14 +27,14 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
     let (tempdir, paths) = test_home()?;
     let _jobs_lock = JobsLock::acquire(&paths)?;
     let environment = TestEnvironment::offline(paths.home(), tempdir.path());
-    let mut outputs = Vec::new();
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
     for command in DIRECT_ARTIFACT_MUTATIONS {
         let output = run_pv(command, &environment)?;
 
-        outputs.push((
-            command.join(" "),
-            format!("{output:?}").replace(tempdir.path().as_str(), "<tempdir>"),
-        ));
+        assert_debug_snapshot!(
+            "direct_artifact_mutations_reject_active_daemon_jobs_lock",
+            output
+        );
         environment.assert_offline();
         let database = Database::open(&paths)?;
         assert!(
@@ -43,8 +43,6 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
         );
         assert_eq!(database.global_php_default_track()?, None, "{command:?}");
     }
-
-    assert_debug_snapshot!(outputs);
 
     Ok(())
 }

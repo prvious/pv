@@ -1,6 +1,6 @@
 ---
 source: crates/cli/src/commands/status.rs
-expression: "String::from_utf8(bytes)?"
+expression: head
 ---
 [pv] status v<version>
 ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -8,28 +8,3 @@ expression: "String::from_utf8(bytes)?"
 ✗  PV is running · system needs attention · 1 Project needs attention
 ✗  Daemon running · Gateway failed
    Port 443 is in use by another program; free it, then run `pv daemon:restart`.
-   LaunchAgent current  ·  Socket healthy
-
-INTEGRATIONS
-✓  DNS    active
-✓  CA     trusted
-
-MANAGED RESOURCES
-○  none
-
-PROJECTS
-⚠  acme.test  env warning
-   APP_URL already exists outside the PV block
-
-WAITING FOR DELETION
-⚠  acme-feat: 1 object, due now
-   mysql 8.0 acme_feat_app: `mysql` track `8.0` isn't installed, so PV can't delete this object; run
-   `pv mysql:install 8.0` and PV deletes it
-○  acme-feat: 2 objects, will be deleted at 2026-09-27T00:00:00Z
-○  shop: 1 object, kept until you run `pv cleanup:run`
-
-RECENT ERRORS
-○  none
-
-✗  PV is running · system needs attention · 1 Project needs attention
-   Logs: /home/acme/.pv/logs

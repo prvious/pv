@@ -1,6 +1,6 @@
 ---
 source: crates/daemon/src/managed_resources/tests.rs
-expression: snapshot
+expression: observed
 ---
 (
     "# PostgreSQL settings shared by every Project using track 16.\n# To apply changes, run pv postgres:restart 16.\n",
@@ -68,14 +68,6 @@ expression: snapshot
     [
         Object {
             "message": String("Managed Resource `postgres` track `18` is not installed"),
-            "protocol_version": Number(4),
-            "status": String("error"),
-            "type": String("response"),
-        },
-    ],
-    [
-        Object {
-            "message": String("Managed Resource `postgres` track `19` is not installed"),
             "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),

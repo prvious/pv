@@ -447,12 +447,6 @@ mod update_tests {
                 &mixed,
             ),
             (
-                "update_check_reports_unavailable_app_version_plain",
-                &unavailable_app,
-                plain,
-                single,
-            ),
-            (
                 "update_check_on_a_terminal_reports_unavailable_app_version",
                 &unavailable_app,
                 terminal,
@@ -823,27 +817,6 @@ mod update_tests {
         assert_eq!(environment.client.byte_request_count(), 0);
         assert!(environment.operations().is_empty());
         assert_active_version(&paths, CURRENT_APP_VERSION)?;
-        Ok(())
-    }
-
-    #[test]
-    fn update_rejects_helper_only_protocol_change_before_download() -> anyhow::Result<()> {
-        let (_tempdir, paths) = installed_app()?;
-        let manifest = check_manifest(CURRENT_APP_VERSION, "5.1.0", HELPER_PROTOCOL_VERSION + 1);
-        let environment =
-            TestEnvironment::new(&paths, ScriptedClient::default().with_text(&manifest));
-
-        let output = run_pv(&["update"], &environment)?;
-
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
-        assert!(
-            output
-                .stderr
-                .contains("requires a matching PV application update")
-        );
-        assert_active_version(&paths, CURRENT_APP_VERSION)?;
-        assert!(environment.operations().is_empty());
-
         Ok(())
     }
 

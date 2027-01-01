@@ -12,12 +12,12 @@ expression: failures
         "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: unsupported PV app update platform `windows-amd64`\n",
     ),
     (
-        "/sha256",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: invalid PV app update sha256 `not-a-sha256`\n",
-    ),
-    (
         "/size",
         "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: invalid PV app update asset size 0 for darwin-arm64\n",
+    ),
+    (
+        "/object_key",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid app release record `<tempdir>/records/0.json`: object_key must be `pv/0.2.0/pv-darwin-arm64`\n",
     ),
     (
         "/helper/protocol_version",

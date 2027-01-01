@@ -35,27 +35,6 @@ fn latest_selection_prefers_newer_any_artifacts_on_the_default_track() -> Result
 }
 
 #[test]
-fn manifest_rejects_newer_minimum_pv_versions() {
-    let mut manifest = valid_manifest();
-    manifest["minimum_pv_version"] = json!("999.0.0");
-    assert_eq!(
-        parse_error(&manifest),
-        ResourcesError::RequiresNewerPv {
-            minimum_pv_version: "999.0.0".to_owned(),
-            current_pv_version: env!("CARGO_PKG_VERSION").to_owned(),
-        }
-    );
-    manifest["minimum_pv_version"] = json!("0.01.0");
-    assert_eq!(
-        parse_error(&manifest),
-        ResourcesError::InvalidIdentity {
-            kind: "PV version",
-            value: "0.01.0".to_owned(),
-        }
-    );
-}
-
-#[test]
 fn latest_selection_reports_revoked_newest_fallback() -> Result<()> {
     let revoked_version = ArtifactVersion::new("7.2.6-pv1")?;
     let mut too_new = revoked_manifest();
@@ -96,6 +75,8 @@ fn latest_selection_distinguishes_missing_resource_track_and_usable_artifact() -
     older["revocation_reason"] = json!("bad package");
     let mut amd64_only = valid_manifest();
     artifacts(&mut amd64_only)[0]["platform"] = json!("darwin-amd64");
+    let mut skipped_only = valid_manifest();
+    artifacts(&mut skipped_only)[0]["platform"] = json!("windows-amd64");
 
     let unavailable = "latest_selection_errors_when_no_installable_artifact_exists";
     for (name, document, resource, track) in [
@@ -113,6 +94,7 @@ fn latest_selection_distinguishes_missing_resource_track_and_usable_artifact() -
         ),
         (unavailable, revoked_only, "redis", "7"),
         (unavailable, amd64_only, "redis", "7"),
+        (unavailable, skipped_only, "redis", "7"),
     ] {
         let manifest = ArtifactManifest::parse(&document.to_string())?;
         let error = manifest
@@ -190,6 +172,9 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
     check("unsupported_schema_version", valid_manifest(), |doc| {
         doc["schema_version"] = json!(2)
     });
+    check("non_canonical_minimum", valid_manifest(), |doc| {
+        doc["minimum_pv_version"] = json!("0.01.0")
+    });
     check("default_track_latest", valid_manifest(), |doc| {
         doc["resources"][0]["default_track"] = json!("latest")
     });
@@ -261,8 +246,16 @@ fn manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
     artifacts(&mut platform).insert(0, json!({"platform":"windows-amd64"}));
     let mut field = valid_manifest();
     artifacts(&mut field)[0]["extra_metadata"] = json!(true);
+    let mut php = FixtureArtifact::new("php", "8.4.8-pv1", "darwin-arm64");
+    php.entry["php_extensions"] =
+        json!([{"name":"redis","load_kind":"future_extension","path":"lib/redis.so"}]);
+    let mut load_kind = valid_manifest();
+    load_kind["resources"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, single_track("php", "8.4", &[&php]));
     let mut warnings = Vec::new();
-    for document in [resource, platform, field] {
+    for document in [resource, platform, field, load_kind] {
         let json = document.to_string();
         let manifest = ArtifactManifest::parse(&json)?;
         manifest.select_latest(
