@@ -210,7 +210,6 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
         vec![
             format!("bootout {DAEMON_REGISTRATION_LABEL}"),
             format!("bootstrap {}", environment.plist),
-            format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
         ]
     );
 
@@ -457,7 +456,6 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
             [
                 format!("bootout {DAEMON_REGISTRATION_LABEL}"),
                 format!("bootstrap {}", environment.plist),
-                format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
             ]
         );
     }
