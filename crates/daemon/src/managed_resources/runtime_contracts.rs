@@ -10,6 +10,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::config::retry::{RetryPartition, TokenBucket};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::clock::real;
 use pv_fake::{FakeSettings, Persona};
 use resources::testing::real_artifact_home;
 use rustix::process::{Pid, Signal, kill_process};
@@ -362,7 +363,41 @@ async fn postgres_contract(
                     .await?;
                 2
             }
-            Artifact::Real => 1,
+            Artifact::Real => {
+                // A session that can't notice a drop blocks it, even one of another database. An app
+                // gets there by not reading a large result; a stopped process does so reliably.
+                let blocked = "pv_contract_blocked";
+                SqlEngine::Postgres
+                    .execute(&server, DatabaseAction::Create, blocked)
+                    .await?;
+                let mut client = pool.acquire().await?;
+                let session = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *client)
+                    .await?;
+                let session = Pid::from_raw(session).context("invalid pid")?;
+                kill_process(session, Signal::STOP)?;
+                // Without its limit, the drop would wait for this process to go on.
+                let drop = adapter.delete_allocation(context, blocked, &[]);
+                let dropped = real::timeout(Duration::from_secs(30), drop).await;
+                kill_process(session, Signal::CONT)?;
+                let dropped = dropped.context("the drop has no limit")?;
+                // query_canceled: the server gave up, not PV.
+                ensure!(
+                    matches!(
+                        &dropped,
+                        Err(DaemonError::SqlAdmin(sqlx::Error::Database(error)))
+                            if error.code().as_deref() == Some("57014")
+                    ),
+                    "the drop didn't give up: {dropped:?}"
+                );
+                let admin = context.postgres_admin.as_ref().context("no admin pool")?;
+                let limit = sqlx::query_scalar::<_, String>("SHOW statement_timeout")
+                    .fetch_one(admin)
+                    .await?;
+                ensure!(limit == "0", "the next statement would get {limit}");
+                adapter.delete_allocation(context, blocked, &[]).await?;
+                1
+            }
         };
         for name in TEST_COPIES.iter().chain(&KEPT_DATABASES) {
             SqlEngine::Postgres
@@ -478,7 +513,7 @@ async fn real_mysql_deletes_allocations(
             .await
             .context("reconciliation left the MySQL time zone tables empty")?;
 
-        // A text query in an open transaction holds a schema lock that blocks both statements.
+        // A text query in an open transaction holds a schema lock that blocks CREATE and DROP.
         sqlx::query("CREATE TABLE pv_contract.items (id INT)")
             .execute(&pool)
             .await?;
@@ -486,21 +521,24 @@ async fn real_mysql_deletes_allocations(
         sqlx::raw_sql("SELECT * FROM pv_contract.items")
             .execute(&mut *transaction)
             .await?;
-        let (create, drop) = tokio::join!(
-            SqlEngine::Mysql.execute(&server, DatabaseAction::Create, deleted),
-            adapter.delete_allocation(context, deleted, &[]),
+        SqlEngine::Mysql
+            .execute(&server, DatabaseAction::Create, deleted)
+            .await
+            .context("an app's open transaction blocked a database that already exists")?;
+        // The drop holds up other jobs, so it must give up soon.
+        let drop = adapter.delete_allocation(context, deleted, &[]);
+        let drop = real::timeout(Duration::from_secs(5), drop)
+            .await
+            .context("the drop waited longer than its limit")?;
+        // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
+        ensure!(
+            matches!(
+                &drop,
+                Err(DaemonError::SqlAdmin(sqlx::Error::Database(error)))
+                    if error.downcast_ref::<MySqlDatabaseError>().number() == 1205
+            ),
+            "drop didn't give up on a held database: {drop:?}"
         );
-        for (operation, held) in [("create", create), ("drop", drop)] {
-            // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
-            ensure!(
-                matches!(
-                    &held,
-                    Err(DaemonError::SqlAdmin(sqlx::Error::Database(error)))
-                        if error.downcast_ref::<MySqlDatabaseError>().number() == 1205
-                ),
-                "{operation} didn't give up on a held database: {held:?}"
-            );
-        }
         transaction.rollback().await?;
         for name in TEST_COPIES.iter().chain(&KEPT_DATABASES) {
             SqlEngine::Mysql

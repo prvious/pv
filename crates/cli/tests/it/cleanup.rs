@@ -52,7 +52,7 @@ fn requested(paths: &PvPaths) -> Result<Vec<bool>> {
     Ok(Database::open(paths)?
         .pending_cleanups()?
         .into_iter()
-        .map(|cleanup| cleanup.requested)
+        .map(|cleanup| cleanup.requested())
         .collect())
 }
 

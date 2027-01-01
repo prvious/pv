@@ -38,7 +38,7 @@ use state::{
     StateError, UNLINKED_CLEANUP_DELAY, UnlinkedProject, UpdateLock, app_release,
     php_runtime_input,
 };
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 
 #[test]
 fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> {
@@ -1630,7 +1630,8 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
         Err(StateError::ResourceAllocationGeneratedNameCollision { track, .. }) if track == "8.4"
     ));
 
-    database.record_cleanup_failure(&listed[0], "mysql 8.0 isn't installed")?;
+    let failed_at = Some(OffsetDateTime::UNIX_EPOCH);
+    database.record_cleanup_failure(&listed[0], "mysql 8.0 is locked", failed_at)?;
     let connection = Connection::open(paths.db())?;
     connection.execute_batch("CREATE TEMP TABLE saved AS SELECT * FROM pending_cleanups;")?;
     database.complete_cleanup(&listed[1])?;
@@ -1738,19 +1739,67 @@ fn cleanups_come_due_by_reason_and_period() -> Result<()> {
     // `pv cleanup:run` applies even while automatic deletion is off, but only to what it listed: one
     // entry was queued again while the user was asked.
     let listed = database.pending_cleanups()?;
-    database.record_cleanup_failure(&listed[0], "redis stopped")?;
-    // What failed is tried last.
-    assert_eq!(
-        database.pending_cleanups()?[1].generated_name,
-        listed[0].generated_name
-    );
+    let failed_at = listed[0].queued_at;
+    database.record_cleanup_failure(&listed[0], "redis stopped", Some(failed_at))?;
+    // What failed is tried last, and not right away. A clock that went back doesn't extend that.
+    let failed = database.pending_cleanups()?[1].clone();
+    assert_eq!(failed.generated_name, listed[0].generated_name);
+    for (waited, paused) in [
+        (-second, false),
+        (Duration::ZERO, true),
+        (Duration::minutes(5) - second, true),
+        (Duration::minutes(5), false),
+    ] {
+        assert_eq!(
+            failed.failed_recently(failed_at + waited),
+            paused,
+            "{waited}"
+        );
+    }
     let mut requeued = listed.clone();
     requeued[1].queued_at += second;
     assert_eq!(database.request_cleanups(&requeued)?, 1);
     assert_eq!(due(&database, Duration::ZERO)?, [true, false]);
-    assert_eq!(database.pending_cleanups()?[0].last_error, None);
+    let requested = &database.pending_cleanups()?[0];
+    assert_eq!(requested.last_error, None);
+    assert!(!requested.failed_recently(failed_at));
     assert_eq!(database.request_cleanups(&listed)?, 2);
     assert_eq!(due(&database, Duration::ZERO)?, [true, true]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_deletion_cannot_cancel_a_newer_manual_retry() -> Result<()> {
+    let (tempdir, paths, mut daemon) = test_database()?;
+    let project = link_test_project(&mut daemon, tempdir.path(), "acme")?;
+    daemon.replace_project_resource_allocations(
+        &project.id,
+        "redis",
+        "8.8",
+        &[("cache", "acme.cache.")],
+    )?;
+    daemon.unlink_project(&project.id)?;
+    daemon.record_cleanup_delay(CleanupDelay::Never)?;
+    let mut cli = Database::open(&paths)?;
+    let listed = cli.pending_cleanups()?;
+    let now = listed[0].queued_at;
+    cli.request_cleanups(&listed)?;
+    let attempt = daemon
+        .begin_cleanup(&listed[0], now)?
+        .expect("requested cleanup");
+
+    // The user requests cleanup again while the first deletion is blocked.
+    cli.request_cleanups(&listed)?;
+    daemon.record_cleanup_failure(&attempt, "blocked", Some(now))?;
+    let retry = daemon.pending_cleanups()?.remove(0);
+    assert_eq!(retry.last_error, None);
+    assert!(!retry.failed_recently(now));
+    assert!(retry.is_due(CleanupDelay::Never, now));
+
+    // Claiming from an older list still covers the request that arrived before this claim.
+    let claimed = daemon.begin_cleanup(&attempt, now)?.expect("manual retry");
+    daemon.record_cleanup_failure(&claimed, "still blocked", Some(now))?;
+    assert!(daemon.pending_cleanups()?[0].failed_recently(now));
     Ok(())
 }
 
@@ -1768,22 +1817,24 @@ fn a_cleanup_is_claimed_only_while_it_is_still_due() -> Result<()> {
         .try_into()
         .expect("one cleanup");
     let due = read.queued_at + Duration::minutes(5);
-    assert!(database.begin_cleanup(&read, due)?);
+    assert!(database.begin_cleanup(&read, due)?.is_some());
     // A failed deletion is claimed again by the next attempt.
-    assert!(database.begin_cleanup(&read, due)?);
+    assert!(database.begin_cleanup(&read, due)?.is_some());
 
     // What was read is still due by the period it was read with.
     database.record_cleanup_delay(CleanupDelay::Never)?;
-    assert!(!database.begin_cleanup(&read, due)?);
+    assert!(database.begin_cleanup(&read, due)?.is_none());
     database.record_cleanup_delay(CleanupDelay::default())?;
-    // Queued again since it was read.
+    // A new entry with the same name may itself be due by the time the old list is used.
     Connection::open(paths.db())?.execute(
         "UPDATE pending_cleanups SET created_at = '2099-01-01T00:00:00Z'",
         [],
     )?;
-    assert!(!database.begin_cleanup(&read, due)?);
-    database.complete_cleanup(&read)?;
-    assert!(!database.begin_cleanup(&read, due)?);
+    let requeued = database.pending_cleanups()?.remove(0);
+    let due = requeued.queued_at + Duration::minutes(5);
+    assert!(database.begin_cleanup(&read, due)?.is_none());
+    database.complete_cleanup(&requeued)?;
+    assert!(database.begin_cleanup(&requeued, due)?.is_none());
     Ok(())
 }
 
@@ -1977,7 +2028,7 @@ fn an_object_whose_deletion_began_never_comes_back() -> Result<()> {
     database.unlink_project(&project.id)?;
     let begun = database.pending_cleanups()?[0].clone();
     let due = begun.queued_at + UNLINKED_CLEANUP_DELAY;
-    assert!(database.begin_cleanup(&begun, due)?);
+    assert!(database.begin_cleanup(&begun, due)?.is_some());
     // An object that only waits for its deletion still comes back.
     database.request_cleanups(&database.pending_cleanups()?)?;
 

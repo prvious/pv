@@ -1,7 +1,8 @@
 #![cfg(test)]
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Lines, Write};
+use std::os::fd::OwnedFd;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -26,7 +27,9 @@ use pv_fake::{
 use resources::testing::write_php_extensions;
 use serde_json::Value;
 use state::ProjectEnvObservedStatus::{Failed, Pending, Rendered, Warning};
-use state::testing::{execute, initialized_home, resource_only_input, test_home, worktree_input};
+use state::testing::{
+    execute, initialized_home, resource_only_input, test_database, test_home, worktree_input,
+};
 use state::{
     Database, JobRecord, JobStatus, LinkDiscoveredProjectInput, MonitorReservation,
     ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock, UpdateLock,
@@ -248,6 +251,75 @@ fn completions_generate_scripts() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[test]
+fn logs_follow_shows_lines_from_a_log_its_writer_keeps_open() -> Result<()> {
+    let (_tempdir, paths) = test_home()?;
+    // The daemon and every service keep their logs open. macOS sends no file event until they close.
+    let mut log = state::fs::open_private_append_file(&paths.daemon_log())?;
+    writeln!(log, "before follow")?;
+    let (mut follower, mut lines) = follow_logs(&paths, &[])?;
+    assert_eq!(next_line(&mut lines)?, "daemon | before follow");
+
+    // `pv logs` can still pick up the first line while it starts. It has to notice the second.
+    for line in ["first", "second"] {
+        writeln!(log, "{line}")?;
+        assert_eq!(next_line(&mut lines)?, format!("daemon | {line}"));
+    }
+
+    // As in `pv logs --follow | head -1`.
+    drop(lines);
+    writeln!(log, "after the reader left")?;
+    let status = follower.wait_for_exit(Duration::from_secs(10))?;
+    assert_eq!(status.code(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn logs_follow_all_starts_before_a_log_folder_exists() -> Result<()> {
+    let (_tempdir, paths, mut database) = test_database()?;
+    let release = paths.resources().join("redis/7/releases/7.4.0-pv1");
+    database.record_managed_resource_track_installed("redis", "7", "7.4.0-pv1", &release)?;
+    let mut daemon_log = state::fs::open_private_append_file(&paths.daemon_log())?;
+    writeln!(daemon_log, "before follow")?;
+    let (_follower, mut lines) = follow_logs(&paths, &["--all"])?;
+    assert_eq!(next_line(&mut lines)?, "daemon | before follow");
+
+    for (label, path) in [
+        ("gateway:access", paths.gateway_access_log()),
+        ("redis:7", paths.resource_log("redis", "7")),
+    ] {
+        let mut log = state::fs::open_private_append_file(&path)?;
+        writeln!(log, "ready")?;
+        assert_eq!(next_line(&mut lines)?, format!("{label} | ready"));
+    }
+    Ok(())
+}
+
+/// Starts `pv logs --follow` with its output on a socket, so a missing line fails the read.
+fn follow_logs(
+    paths: &PvPaths,
+    args: &[&str],
+) -> Result<(ChildGuard, Lines<BufReader<UnixStream>>)> {
+    let (output, stdout) = UnixStream::pair()?;
+    output.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let follower = ChildGuard::spawn(
+        StdCommand::new(env!("CARGO_BIN_EXE_pv"))
+            .args(["logs", "--follow"])
+            .args(args)
+            .env("HOME", paths.home())
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(stdout)),
+    )?;
+    Ok((follower, BufReader::new(output).lines()))
+}
+
+fn next_line(lines: &mut Lines<BufReader<UnixStream>>) -> Result<String> {
+    lines
+        .next()
+        .context("pv logs stopped")?
+        .context("no line from pv logs")
 }
 
 #[test]
@@ -1049,7 +1121,7 @@ fn project_init_leaves_config_untouched_on_preview_or_error() -> Result<()> {
             fs_err::write(&config, content)?;
         }
         let output = run_with_home(args, &project, paths.home())?;
-        let content = fs_err::read_to_string(&config).ok();
+        let content = state::fs::read_optional_to_string(&config)?;
         assert_eq!(content.as_deref(), existing, "{case}");
         assert!(!state::fs::path_entry_exists(&project.join("pv.yaml"))?);
         with_tempdir(tempdir.path(), || assert_debug_snapshot!(case, output));

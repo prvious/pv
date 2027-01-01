@@ -72,6 +72,7 @@ pv_layout! {
     config => "config" {
         gateway_root_config => "gateway/Caddyfile",
         gateway_projects_config_dir => "gateway/projects",
+        worker_scripts => "worker-scripts",
         php_runtime_overlays => "php-runtimes",
     }
     certificates => "certificates" {
@@ -187,6 +188,17 @@ impl PvPaths {
         } else {
             "launchd.err.log"
         })
+    }
+
+    /// PV creates it with the first marker. It is not under `config`, where old names that look like
+    /// interrupted work are deleted, because the markers' paths contain the names of the user's folders.
+    pub fn served(&self) -> Utf8PathBuf {
+        self.root.join("served")
+    }
+
+    /// Marks the folders that the PHP worker on `port` may serve.
+    pub fn worker_served_dir(&self, port: u16) -> Utf8PathBuf {
+        self.served().join(port.to_string())
     }
 
     pub fn worker_config_dir(&self, php_runtime: &str) -> Utf8PathBuf {

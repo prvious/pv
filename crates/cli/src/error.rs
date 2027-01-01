@@ -307,9 +307,6 @@ pub(crate) enum ExecuteError {
 
     #[error(transparent)]
     SelfUpdate(#[from] resources::app_update::AppUpdateManifestError),
-
-    #[error("file watcher error: {0}")]
-    Watch(#[from] notify::Error),
 }
 
 impl From<pv_fs::Error> for ExecuteError {

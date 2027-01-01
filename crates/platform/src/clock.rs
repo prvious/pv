@@ -348,7 +348,13 @@ mod fake {
         /// Whether PV is waiting on `limit` right now, for a test that must act once PV waits,
         /// without moving time.
         pub fn is_waiting(&self, limit: &Limit) -> bool {
-            self.lock().due(limit.name).is_some()
+            self.remaining(limit).is_some()
+        }
+
+        /// How long PV still waits on `limit`, for a test of a wait that PV cut short.
+        pub fn remaining(&self, limit: &Limit) -> Option<Duration> {
+            let state = self.lock();
+            state.due(limit.name).map(|due| due - state.elapsed)
         }
 
         async fn advance_when_waiting_except(

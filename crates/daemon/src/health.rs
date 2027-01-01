@@ -9,14 +9,15 @@ use platform::LocalCa;
 use platform::clock::{self, Limit};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PendingCleanupRecord,
-    PortAssignment, ProjectMode, ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+    PortAssignment, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
+    RuntimeObservedStatus, RuntimeSubject, fs,
 };
 
 use crate::ReadinessCheck;
 use crate::Result;
 use crate::gateway::{gateway_readiness_check, worker_readiness_check};
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::{RuntimeCatalog, untried_due_cleanups};
+use crate::managed_resources::{RuntimeCatalog, cleanups_to_request};
 use crate::project_env::{project_tls_artifact_exists, project_tls_files_are_current};
 use crate::reconciliation::ReconciliationScope;
 use crate::supervisor;
@@ -43,8 +44,10 @@ const RUNTIME_RETRY_DELAYS: [Duration; 3] = [
 pub(crate) struct RuntimeHealthScan {
     /// Sorted by subject so recovery can drop obsolete entries without building a second index.
     observations: Vec<RuntimeHealthObservation>,
+    /// Projects whose last reconciliation failed, with the Managed Resources they need.
+    failed_projects: Vec<(ReconciliationScope, Vec<RuntimeSubject>)>,
     pub(crate) maintenance_scopes: Vec<ReconciliationScope>,
-    /// Data whose period has passed and that PV hasn't tried to delete since.
+    /// Data whose period has passed, if PV hasn't tried to delete all of it since.
     pub(crate) due_cleanups: Vec<PendingCleanupRecord>,
     pub(crate) errors: Vec<RuntimeHealthScanError>,
 }
@@ -52,6 +55,22 @@ pub(crate) struct RuntimeHealthScan {
 impl RuntimeHealthScan {
     fn unhealthy(&self) -> impl Iterator<Item = &RuntimeHealthObservation> {
         self.observations.iter().filter(|entry| !entry.healthy)
+    }
+
+    /// Failed Projects whose Managed Resources all answer, so that a resource that recovered no
+    /// longer stands in their way.
+    pub(crate) fn retryable_projects(&self) -> BTreeSet<ReconciliationScope> {
+        self.failed_projects
+            .iter()
+            .filter(|(_, resources)| {
+                resources.iter().all(|resource| {
+                    self.observations
+                        .iter()
+                        .any(|entry| entry.healthy && entry.subject == *resource)
+                })
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect()
     }
 }
 
@@ -326,7 +345,9 @@ fn collect_runtime_health_probes(
         else {
             continue;
         };
-        let port = PortAssignment::worker_port(&assignments, &runtime_key);
+        // Without its markers a worker answers 404 for every Project. Any pass writes them again.
+        let port = PortAssignment::worker_port(&assignments, &runtime_key)
+            .filter(|port| fs::path_is_directory(&paths.worker_served_dir(*port)).unwrap_or(true));
         probes.push(DesiredRuntimeProbe {
             subject: RuntimeSubject::php_worker(&runtime_key),
             scopes,
@@ -372,8 +393,27 @@ fn collect_runtime_health_probes(
             }],
             ..Default::default()
         });
+    for observed in database
+        .project_env_issues()?
+        .into_iter()
+        .filter_map(|issue| issue.observed)
+        .filter(|observed| observed.status == ProjectEnvObservedStatus::Failed)
+    {
+        let resources = database.project_managed_resources(&observed.project_id)?;
+        if !resources.is_empty() {
+            scan.failed_projects.push((
+                ReconciliationScope::project(observed.project_id)?,
+                resources
+                    .into_iter()
+                    .map(|resource| {
+                        RuntimeSubject::resource(resource.resource_name, resource.track)
+                    })
+                    .collect(),
+            ));
+        }
+    }
     // A cleanup must not keep the scan from finding crashed runtimes.
-    match untried_due_cleanups(&database) {
+    match cleanups_to_request(&database) {
         Ok(due_cleanups) => scan.due_cleanups = due_cleanups,
         Err(error) => scan.errors.push(RuntimeHealthScanError {
             subject: "cleanups".to_owned(),
@@ -904,6 +944,12 @@ mod tests {
         Restored(Some("sha256:v1:applied")).record(&paths, &spec)?;
         let unapplied_scan = scan_read_only(&paths).await?;
         record_applied_fixture_config(&paths, &spec, "sha256:v1:staged").await?;
+        let served_dirs = state::fs::read_dir_paths(&paths.served())?;
+        state::fs::remove_dir_all_if_exists(&paths.served())?;
+        let unmarked_scan = scan_read_only(&paths).await?;
+        for served_dir in &served_dirs {
+            state::fs::ensure_user_dir(served_dir)?;
+        }
         let mut database = Database::open(&paths)?;
         let new_artifact_root = tempdir.path().join("frankenphp-8.4-new");
         database.record_managed_resource_track_installed(
@@ -920,6 +966,7 @@ mod tests {
             unrecorded_scan,
             replacement_scan,
             unapplied_scan,
+            unmarked_scan,
             stale_scan,
         ] {
             assert_unhealthy(
@@ -991,10 +1038,15 @@ mod tests {
     }
 
     /// Holds the assigned PHP worker port and answers its health route, as a running worker does.
-    fn assign_php_worker_listener(database: &mut Database, php_track: &str) -> anyhow::Result<()> {
+    fn assign_php_worker_listener(
+        paths: &PvPaths,
+        database: &mut Database,
+        php_track: &str,
+    ) -> anyhow::Result<()> {
         let port = pv_fake::port()?;
         let assignment =
             database.assign_port(PortRequest::php_worker(php_track, port), |_port| true)?;
+        state::fs::ensure_user_dir(&paths.worker_served_dir(assignment.port))?;
         let listener = StdTcpListener::bind(("127.0.0.1", assignment.port))?;
         let body = worker_health_response(listener.local_addr()?.port());
         listener.set_nonblocking(true)?;
@@ -1043,7 +1095,7 @@ mod tests {
             &artifact_root,
         )?;
 
-        assign_php_worker_listener(database, php_track)?;
+        assign_php_worker_listener(paths, database, php_track)?;
         Ok(ProcessSpec {
             name: format!("php-worker-{php_track}"),
             command: runtime,

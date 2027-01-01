@@ -209,6 +209,15 @@ fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Re
 #[test]
 fn installer_uses_the_selected_channel_and_leaves_newer_copies_alone() -> Result<()> {
     let mut fixture = InstallerFixture::new()?;
+    let root = fixture.tempdir.path();
+    let mut stable_install = Command::new("/bin/bash");
+    stable_install
+        .arg(root.join("install.sh"))
+        .arg("--yes")
+        .env_clear();
+    for (key, value) in fixture.command.get_envs() {
+        stable_install.env(key, value.unwrap());
+    }
     let installed = fixture
         .command
         .args(["--channel", "beta", "--yes"])
@@ -220,7 +229,7 @@ fn installer_uses_the_selected_channel_and_leaves_newer_copies_alone() -> Result
     );
     let before = fs_err::read_to_string(&fixture.curl_log)?;
     assert!(before.contains("/pv/0.10.0/"));
-    let stable = fixture.command.args(["--channel", "stable"]).output()?;
+    let stable = stable_install.output()?;
     assert!(!stable.status.success());
     assert_snapshot!(String::from_utf8(stable.stderr)?, @"pv installer: PV 0.10.0 is newer than stable (0.9.0). Use pv update --channel stable to switch without downgrading.");
     assert_eq!(fs_err::read_to_string(&fixture.curl_log)?, before);
