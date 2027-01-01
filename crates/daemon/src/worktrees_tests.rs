@@ -5,6 +5,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use platform::clock::{self, Limit};
 use pv_fake::register_worktree;
+use resources::testing::ScriptedClient;
 use state::WorktreeDiscoveryIssueKind::{
     GitdirMissing, GitdirUnreadable, InvalidPvId, RegistrationDirectoryUnreadable, RepeatedPvId,
 };
@@ -917,8 +918,9 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
         )?;
     }
     let hooks = DaemonHooks::new(fixture.paths.clone());
-    let catalog =
-        std::sync::Arc::new(crate::managed_resources::RuntimeCatalog::without_adapters()?);
+    let catalog = std::sync::Arc::new(crate::managed_resources::RuntimeCatalog::new(
+        ScriptedClient::default(),
+    )?);
     let gateway_ports = test_gateway_listeners()?.source().ports();
     let scan = || {
         crate::health::scan_runtime_health(
@@ -988,7 +990,9 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
     assert!(hooks.prepare_is_blocked(&source.id, &worktree));
     let scan = crate::health::scan_runtime_health(
         fixture.paths.clone(),
-        std::sync::Arc::new(crate::managed_resources::RuntimeCatalog::without_adapters()?),
+        std::sync::Arc::new(crate::managed_resources::RuntimeCatalog::new(
+            ScriptedClient::default(),
+        )?),
         Some(hooks.clone()),
         test_gateway_listeners()?.source().ports(),
     )
@@ -1011,7 +1015,7 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
 #[tokio::test]
 async fn data_waits_while_its_returning_worktree_cannot_be_linked_yet() -> Result<()> {
     type Hold = fn(&Utf8Path, &Utf8Path) -> state::Result<()>;
-    let catalog = RuntimeCatalog::without_adapters()?;
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?;
     // What keeps PV from linking the worktree, given its checkout and its Git entry, and whether
     // that also leaves open if another source's worktree in the repository returns.
     let holds: [(&str, bool, Hold); 4] = [

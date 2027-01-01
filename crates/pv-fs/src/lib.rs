@@ -92,6 +92,12 @@ pub fn read_link(path: &Utf8Path) -> Result<PathBuf> {
     path.read_link().map_err(|source| Error::new(path, source))
 }
 
+/// Keep the native path so callers can report a non-UTF-8 destination.
+pub fn canonicalize(path: &Utf8Path) -> Result<PathBuf> {
+    path.canonicalize()
+        .map_err(|source| Error::new(path, source))
+}
+
 /// Preserve native entry names until the caller has filtered by name or file type.
 #[expect(
     clippy::disallowed_types,

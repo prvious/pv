@@ -3,4 +3,4 @@ source: crates/cli/tests/it/list.rs
 expression: empty
 ---
 ○  No linked Projects
-   ↳ In your Project directory, run  pv link
+   ↳ link this directory  pv link

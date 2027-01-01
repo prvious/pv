@@ -16,6 +16,7 @@ use config::ProjectConfigFile;
 pub(crate) use environment::{ExecCall, TestEnvironment, cli_home};
 use insta::Settings;
 use platform::{KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError};
+use resources::testing::ScriptedClient;
 #[cfg(target_os = "macos")]
 use state::WorktreeDiscoveryIssueKind::{
     CheckoutUnreadable, GitdirMissing, GitdirUnreadable, InvalidPvId,
@@ -101,7 +102,7 @@ pub(crate) async fn start_offline_daemon(paths: &PvPaths) -> anyhow::Result<daem
     Ok(daemon::RunningDaemon::start_with_catalog(
         paths.clone(),
         host,
-        daemon::RuntimeCatalog::without_adapters()?,
+        daemon::RuntimeCatalog::new(ScriptedClient::default())?,
     )
     .await?)
 }

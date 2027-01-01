@@ -41,8 +41,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 pub use caddy_admin::{
-    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, CaddyLoad,
-    MAX_RESPONSE_DETAIL_BYTES, load_caddyfile, wait_until_ready,
+    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyLoad, MAX_RESPONSE_DETAIL_BYTES,
+    load_caddyfile, wait_until_ready,
 };
 pub use client::{
     AcceptedJob, CompletedJob, DAEMON_RESPONSE_TIMEOUT, JobDownloadProgress, JobEventHandler,
@@ -303,47 +303,29 @@ mod tests {
 
     use std::{future, io, time::Duration};
 
-    use insta::assert_debug_snapshot;
+    use insta::{assert_debug_snapshot, assert_snapshot};
     use platform::clock::real;
+    use resources::testing::ScriptedClient;
+    use state::StateError;
     use state::testing::{initialized_home, test_home};
 
     use super::{
         DaemonError, DaemonTask, RunningDaemon, RuntimeCatalog, publish_started_daemon,
-        startup_error_after_cleanup, wait_for_shutdown,
+        startup_error_after_cleanup, startup_failure_kind, wait_for_shutdown,
     };
 
     #[test]
     fn startup_cleanup_failure_keeps_startup_error_primary() {
-        let startup_error = DaemonError::DnsBind {
-            protocol: "UDP",
-            port: 5353,
-            source: io::Error::new(io::ErrorKind::AddrInUse, "dns port is busy"),
+        let startup_error = StateError::MigrationNameMismatch {
+            version: 1,
+            expected: "initial",
+            actual: "other".into(),
         };
         let cleanup_error = DaemonError::Io(io::Error::other("socket cleanup failed"));
+        let error = startup_error_after_cleanup(startup_error.into(), Err(cleanup_error));
 
-        let error = startup_error_after_cleanup(startup_error, Err(cleanup_error));
-        let message = error.to_string();
-
-        assert!(matches!(
-            error,
-            DaemonError::StartupCleanupFailed { source, .. }
-                if matches!(
-                    *source,
-                    DaemonError::DnsBind {
-                        protocol: "UDP",
-                        port: 5353,
-                        ..
-                    }
-                )
-        ));
-        let address = platform::DNS_LISTEN_ADDRESS;
-        assert!(
-            message.starts_with(&format!(
-                "DNS resolver failed to bind UDP on {address}:5353"
-            )),
-            "{message}"
-        );
-        assert!(message.contains("socket cleanup failed"), "{message}");
+        assert_eq!(startup_failure_kind(&error), "migration_failed");
+        assert_snapshot!(error, @"state error: migration 1 name mismatch: expected initial, found other; additionally failed to remove daemon socket during startup cleanup: I/O error: socket cleanup failed");
     }
 
     #[tokio::test]
@@ -459,7 +441,7 @@ mod tests {
         let daemon = RunningDaemon::start_with_catalog(
             paths.clone(),
             test_host()?,
-            RuntimeCatalog::without_adapters()?,
+            RuntimeCatalog::new(ScriptedClient::default())?,
         )
         .await?;
 

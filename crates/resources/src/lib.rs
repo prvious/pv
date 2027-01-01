@@ -35,7 +35,7 @@ pub use download::{
     DownloadProgressEvent, NoDownloadProgress, ResourceOperation, ResourceOperationEvent,
     ResourceOperationOutcome,
 };
-pub use endpoint::{STABLE_ARTIFACT_MANIFEST_URL, default_artifact_manifest_url};
+pub use endpoint::default_artifact_manifest_url;
 pub use error::{ResourcesError, Result};
 pub use http::{ResourceHttpClient, UreqResourceHttpClient};
 pub use identity::{

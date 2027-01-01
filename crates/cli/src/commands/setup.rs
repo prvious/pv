@@ -9,7 +9,7 @@ use resources::{
 };
 use state::{Database, PortOwner, PvPaths, ReleaseChannel, app_release};
 
-use super::{RECONCILE_KIND, pv_paths, run_system_job, with_resource_http_client};
+use super::{RECONCILE_KIND, pv_paths, run_system_job};
 use super::{ca, daemon as daemon_command, dns, env};
 use crate::args::{SetupArgs, UninstallArgs};
 use crate::environment::Environment;
@@ -155,9 +155,11 @@ fn refresh_setup_artifact_manifest(
     let cache = ArtifactManifestCache::for_channel(paths.downloads(), channel);
     let manifest_url = resources::endpoint::artifact_manifest_url(channel);
 
-    let refresh = with_resource_http_client(context.environment, |client| {
-        cache.refresh(ManifestPolicy::AllowCached, manifest_url, client)
-    })?;
+    let refresh = cache.refresh(
+        ManifestPolicy::AllowCached,
+        manifest_url,
+        context.environment.resource_http_client(),
+    )?;
 
     if let ArtifactManifestSource::Cached { reason } = &refresh.source {
         let _ = context.err.warning(&format!(
@@ -236,7 +238,10 @@ pub(crate) fn uninstall(
         && !args.force
         && !prompt::confirm_or(
             context,
-            CliError::PruneRequiresTerminal,
+            CliError::PruneRequiresTerminal {
+                subject: "PV state under ~/.pv".to_owned(),
+                command: "uninstall".to_owned(),
+            },
             "Permanently remove all PV-owned state under ~/.pv?",
             false,
         )?
@@ -320,7 +325,7 @@ fn ensure_low_ports(paths: &PvPaths, context: &mut CommandContext<'_>) -> Execut
     let environment = context.environment;
     let output = &mut context.out;
     let registration = platform::inspect_daemon_registration_file(
-        &daemon_command::daemon_registration_path(environment)?,
+        &platform::daemon_registration_path(paths.home()),
         Some(&platform::DaemonRegistrationConfig::for_paths(paths)),
     );
     // PV's own registered daemon may hold the ports. A conflict then shows on the Gateway and in
@@ -721,12 +726,10 @@ fn edit_shell_integration(
     pv_fs::write_creating_parents(&profile_path, &next_content).map_err(path_io_error)?;
 
     let output = &mut context.out;
-    let (mark, message) = if output.surface.decorated {
-        (Mark::Success, "Shell profile updated: ")
-    } else {
-        (Mark::Done, "Updated shell profile integration: ")
-    };
-    output.flow_step(mark, Line::field(message, &profile_path))?;
+    output.flow_step(
+        Mark::Success,
+        Line::field("Shell profile updated: ", &profile_path),
+    )?;
     write_manual_shell_integration(output, Some(shell))?;
 
     Ok(())

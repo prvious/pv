@@ -10,7 +10,7 @@ expression: "(output, environment.operations())"
             ),
         ),
         stdout: "",
-        stderr: "error: LaunchAgent file is unreadable; leaving it unchanged\n  filesystem error at \"<tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist\": stream did not contain valid UTF-8\n",
+        stderr: "error: LaunchAgent file is unreadable; leaving it unchanged\n  filesystem error at \"<tempdir>/home/Library/LaunchAgents/com.prvious.pv.daemon.plist\": stream did not contain valid UTF-8\n",
     },
     [],
 )

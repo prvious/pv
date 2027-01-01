@@ -9,7 +9,7 @@ expression: "(current_on_terminal, unreadable)"
                 0,
             ),
         ),
-        stdout: "[pv] ca:status\n────────────────────────────────────────\n✓  Local CA files: current\n   root certificate:\n   <tempdir>/home/.pv/certificates/ca.pem\n   intermediate:\n   <tempdir>/home/.pv/certificates/intermediate.pem\n   signing key:\n   <tempdir>/home/.pv/certificates/intermediate-key.pem\n   common name: PV Local Development CA\n   fingerprint:\n   <fingerprint>\n✓  System keychain trust: current\n   fingerprint:\n   <fingerprint>\n",
+        stdout: "[pv] ca:status v<version>\n────────────────────────────────────────\n✓  Local CA files: current\n   root certificate:\n   <tempdir>/home/.pv/certificates/ca.pem\n   intermediate:\n   <tempdir>/home/.pv/certificates/intermediate.pem\n   signing key:\n   <tempdir>/home/.pv/certificates/intermediate-key.pem\n   common name: PV Local Development CA\n   fingerprint:\n   <fingerprint>\n✓  System keychain trust: current\n   fingerprint:\n   <fingerprint>\n",
         stderr: "",
     },
     RunOutput {

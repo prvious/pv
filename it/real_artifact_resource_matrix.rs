@@ -1,7 +1,7 @@
 use std::time::Duration;
 use tokio::process::Command;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use camino::Utf8Path;
 use platform::clock::real;
 use resources::testing::real_artifact_home;
@@ -123,23 +123,11 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
             .context("cleanup reconciliation timed out")??;
         Ok::<(), anyhow::Error>(())
     }
-    .await;
-    let shutdown = daemon.shutdown().await.map_err(anyhow::Error::from);
-    let failures = [
-        ("demand cleanup", demand_cleanup),
-        ("daemon shutdown", shutdown),
-    ]
-    .into_iter()
-    .filter_map(|(label, outcome)| outcome.err().map(|error| format!("{label}: {error:#}")))
-    .collect::<Vec<_>>();
-    if failures.is_empty() {
-        return result;
-    }
-    let cleanup = format!("cleanup also failed:\n{}", failures.join("\n"));
-    match result {
-        Ok(()) => bail!("{cleanup}"),
-        Err(error) => Err(error.context(cleanup)),
-    }
+    .await
+    .context("demand cleanup");
+    let shutdown = daemon.shutdown().await.context("daemon shutdown");
+    let cleanup = pv_fake::propagate_after_cleanup(demand_cleanup, shutdown);
+    pv_fake::propagate_after_cleanup(result, cleanup)
 }
 
 fn link_resource_matrix_project(paths: &PvPaths, project_path: &Utf8Path) -> Result<ProjectRecord> {

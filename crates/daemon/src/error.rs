@@ -3,7 +3,6 @@ use std::io;
 
 use config::ConfigError;
 use hickory_proto::ProtoError;
-use hickory_proto::serialize::binary::DecodeError;
 use platform::DNS_LISTEN_ADDRESS;
 use protocol::ProtocolError;
 use resources::{ManagedResourceCommandError, ManagedResourceUpdate, ResourcesError};
@@ -121,7 +120,7 @@ pub enum DaemonError {
     ProtocolTimedOut { phase: &'static str },
 
     #[error("daemon protocol error: daemon protocol mismatch; run `pv daemon:restart`")]
-    ProtocolMismatch { expected: u16, actual: u16 },
+    ProtocolMismatch,
 
     #[error("daemon protocol error: {reason}")]
     UnexpectedProtocolResponse { reason: String },
@@ -132,11 +131,8 @@ pub enum DaemonError {
     #[error("Caddy admin error: {0}")]
     CaddyAdmin(#[from] CaddyAdminError),
 
-    #[error("DNS request decode error: {0}")]
-    DnsDecode(#[from] DecodeError),
-
-    #[error("DNS response encode error: {0}")]
-    DnsEncode(#[from] ProtoError),
+    #[error("DNS message error: {0}")]
+    DnsMessage(#[from] ProtoError),
 
     #[error("DNS resolver failed to bind {protocol} on {DNS_LISTEN_ADDRESS}:{port}: {source}")]
     DnsBind {
@@ -264,7 +260,7 @@ pub enum DaemonError {
     #[error("the monitor of `{subject}` is unavailable: {reason}")]
     MonitorUnavailable { subject: String, reason: String },
 
-    #[error("the monitor of `{subject}` rejected the request ({kind}): {message}")]
+    #[error("the monitor of `{subject}` rejected the request: {message}")]
     MonitorRejected {
         subject: String,
         kind: crate::monitor::MonitorErrorKind,
@@ -400,15 +396,6 @@ pub enum DaemonError {
     },
 
     #[error(
-        "Managed Resource runtime `{resource}` track `{track}` uses reserved port name `{port}`"
-    )]
-    ManagedResourcePortNameReserved {
-        resource: String,
-        track: String,
-        port: String,
-    },
-
-    #[error(
         "invalid SQL database identifier `{identifier}`: identifiers must use ASCII alphanumeric characters and underscores"
     )]
     InvalidSqlIdentifier { identifier: String },
@@ -427,6 +414,14 @@ impl From<pv_fs::Error> for DaemonError {
 }
 
 impl DaemonError {
+    pub(crate) fn runtime_cleanup_failed(runtime: &str, source: Self, cleanup: Self) -> Self {
+        Self::RuntimeCleanupFailed {
+            runtime: runtime.to_owned(),
+            source: Box::new(source),
+            cleanup: Box::new(cleanup),
+        }
+    }
+
     pub(crate) fn with_recovery_failure(self, recovery: impl Into<Self>) -> Self {
         Self::UpdateRecoveryFailed {
             source: Box::new(self),

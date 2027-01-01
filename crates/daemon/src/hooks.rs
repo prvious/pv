@@ -13,8 +13,8 @@ use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+use crate::Result;
 use crate::reconciliation::ReconciliationDebouncer;
-use crate::{DaemonError, Result};
 use crate::{structured_log, worktrees};
 
 const CONCURRENCY: usize = 4;
@@ -128,10 +128,8 @@ impl DaemonHooks {
         let source = database.require_project(source_project_id)?;
         let scope = worktree_scope(source_project_id, worktree_id);
         let mut state = self.state();
-        if state.prepares.contains_key(&scope)
-            || state.active.contains_key(&scope)
-            || state.queued.iter().any(|run| run.scope == scope)
-        {
+        // Another Project in the same checkout may have restored the ID since discovery.
+        if state.prepares.contains_key(&scope) || state.active.contains_key(&scope) {
             return Ok(());
         }
         let log = self.paths.worktree_hook_log(source_project_id, worktree_id);
@@ -244,7 +242,7 @@ impl DaemonHooks {
                 _ => true,
             };
             if !linked {
-                delete_log(&log)?;
+                state::fs::remove_file_if_exists(&log)?;
             }
         }
         Ok(())
@@ -346,7 +344,7 @@ impl DaemonHooks {
         if active.is_none()
             && let Some(log) = self.paths.hook_log_for_scope(scope)
         {
-            delete_log(&log)?;
+            state::fs::remove_file_if_exists(&log)?;
         }
         Ok(())
     }
@@ -503,7 +501,7 @@ impl DaemonHooks {
                         &error.to_string(),
                     );
                 }
-                if let Err(error) = delete_log(&run.log) {
+                if let Err(error) = state::fs::remove_file_if_exists(&run.log) {
                     structured_log::cleanup_failed(&self.paths, &error.to_string());
                 }
                 return;
@@ -602,10 +600,6 @@ async fn execute(paths: &PvPaths, run: &HookRun) -> std::result::Result<(), Hook
         |_announcement| Ok(()),
     )
     .await
-}
-
-pub(crate) fn delete_log(path: &Utf8Path) -> Result<()> {
-    state::fs::remove_file_if_exists(path).map_err(DaemonError::from)
 }
 
 #[cfg(all(test, target_os = "macos"))]

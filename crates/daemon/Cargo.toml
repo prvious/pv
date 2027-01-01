@@ -44,7 +44,6 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-camino = { workspace = true }
 camino-tempfile = { workspace = true }
 flate2 = { workspace = true }
 fs-err = { workspace = true }
@@ -55,8 +54,6 @@ resources = { path = "../resources", features = ["test-support"] }
 rcgen = { workspace = true }
 regex = { workspace = true }
 rusqlite = { workspace = true }
-serde_json = { workspace = true }
 socket2 = { workspace = true }
 state = { path = "../state", features = ["test-support"] }
 tar = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }

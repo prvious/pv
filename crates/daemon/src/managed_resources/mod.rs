@@ -56,17 +56,12 @@ pub(crate) const RESOURCE_STARTUP_TIMEOUT: Limit =
 /// Adoption and checks of an already running resource use the shorter budget.
 pub(crate) const RESOURCE_READINESS_TIMEOUT: Limit =
     Limit::new("resource readiness", Duration::from_secs(15));
-const RESOURCE_STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const RESOURCE_PROCESS_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESOURCE_START_ATTEMPTS: usize = 10;
 const UNDEMANDED_RUNTIME: &str = "Managed Resource runtime stopped; no Projects require this track";
-const RESERVED_RESOURCE_PORT_NAME: &str = "default";
 /// How many allocation objects one job deletes, so unlinking many Projects at once can't hold up
 /// other jobs. The next health scan requests a job for the rest.
 const CLEANUPS_PER_JOB: usize = 50;
-/// Nothing listens on loopback port 9, so a test daemon's manifest fetch fails at once. The
-/// compiled default is a `.test` host, which a Mac with PV installed resolves to its own Gateway.
-pub(crate) const OFFLINE_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
 
 #[derive(Clone, Debug)]
 pub(crate) struct ManagedResourceRuntimeContext {
@@ -117,35 +112,13 @@ impl ManagedResourceRuntimeContext {
         Ok(self.artifact_path.join(descriptor.executable))
     }
 
-    fn json_process_spec(
-        &self,
-        paths: &PvPaths,
-        settings: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
-        arguments: Vec<String>,
-    ) -> Result<ProcessSpec> {
-        let mut config = BTreeMap::from([
-            ("resource", self.resource_name.as_str().into()),
-            ("track", self.track.as_str().into()),
-            ("data_dir", self.data_dir.as_str().into()),
-        ]);
-        config.extend(settings);
-        let config_path = paths.resource_runtime_config(&self.resource_name, &self.track);
-        write_runtime_config(&config_path, &serde_json::to_string_pretty(&config)?)?;
-        self.process_spec(paths, config_path, arguments)
-    }
-
-    fn process_spec(
-        &self,
-        paths: &PvPaths,
-        config_path: Utf8PathBuf,
-        arguments: Vec<String>,
-    ) -> Result<ProcessSpec> {
+    fn process_spec(&self, paths: &PvPaths, arguments: Vec<String>) -> Result<ProcessSpec> {
         Ok(ProcessSpec {
             name: format!("{}-{}", self.resource_name, self.track),
             command: self.executable()?,
             arguments,
             private_environment: BTreeMap::new(),
-            config_path,
+            config_path: paths.resource_runtime_config(&self.resource_name, &self.track),
             config_fingerprint: None,
             log_path: paths.resource_log(&self.resource_name, &self.track),
             metadata_path: paths.resource_runtime_metadata(&self.resource_name, &self.track),
@@ -219,7 +192,6 @@ pub struct RuntimeCatalog {
     // Initializers can run together, but the server must drain them, and the deletion of
     // uninstalled tracks, before cancelling jobs.
     pub(crate) initializers: RwLock<()>,
-    manifest_url: Option<String>,
     pub(crate) target_platform: resources::TargetPlatform,
     http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
 }
@@ -233,7 +205,7 @@ pub(crate) struct ManagedResourceUpdateReport {
 
 impl RuntimeCatalog {
     pub(crate) fn production() -> Result<Self> {
-        let catalog = Self::with_client(None, resources::UreqResourceHttpClient::default())?;
+        let catalog = Self::new(resources::UreqResourceHttpClient::default())?;
         Ok(catalog
             .with_adapter(MailpitRuntimeAdapter)
             .with_adapter(redis::RedisRuntimeAdapter::DEFAULT)
@@ -242,31 +214,11 @@ impl RuntimeCatalog {
             .with_adapter(sql::SqlEngine::Postgres))
     }
 
-    /// An empty catalog whose artifact manifest is offline.
-    pub fn without_adapters() -> Result<Self> {
-        Self::for_manifest(OFFLINE_MANIFEST_URL)
-    }
-
-    pub(crate) fn for_manifest(manifest_url: impl Into<String>) -> Result<Self> {
-        Self::new(manifest_url, resources::UreqResourceHttpClient::default())
-    }
-
-    /// An empty catalog using the supplied manifest and HTTP client.
-    pub fn new(
-        manifest_url: impl Into<String>,
-        client: impl resources::ResourceHttpClient + Send + Sync + 'static,
-    ) -> Result<Self> {
-        Self::with_client(Some(manifest_url.into()), client)
-    }
-
-    fn with_client(
-        manifest_url: Option<String>,
-        client: impl resources::ResourceHttpClient + Send + Sync + 'static,
-    ) -> Result<Self> {
+    /// An empty catalog using the supplied HTTP client.
+    pub fn new(client: impl resources::ResourceHttpClient + Send + Sync + 'static) -> Result<Self> {
         Ok(Self {
             adapters: BTreeMap::new(),
             initializers: RwLock::new(()),
-            manifest_url,
             target_platform: resources::TargetPlatform::current()?,
             http_client: Arc::new(client),
         })
@@ -283,17 +235,10 @@ impl RuntimeCatalog {
 
     fn commands(&self, paths: PvPaths) -> Result<ManagedResourceCommands> {
         // A channel switch need not replace the running daemon.
-        match &self.manifest_url {
-            Some(url) => Ok(ManagedResourceCommands::new(
-                paths,
-                url,
-                self.target_platform,
-            )),
-            None => Ok(ManagedResourceCommands::for_machine(
-                paths,
-                self.target_platform,
-            )?),
-        }
+        Ok(ManagedResourceCommands::for_machine(
+            paths,
+            self.target_platform,
+        )?)
     }
 
     fn adapter(&self, resource_name: &str) -> Option<&dyn ManagedResourceRuntimeAdapter> {
@@ -1392,14 +1337,6 @@ fn assign_named_ports(
         .port_specs()
         .iter()
         .map(|&(name, preferred_port)| {
-            if name == RESERVED_RESOURCE_PORT_NAME {
-                return Err(DaemonError::ManagedResourcePortNameReserved {
-                    resource: resource_name.to_string(),
-                    track: track.to_string(),
-                    port: name.to_string(),
-                });
-            }
-
             let assignment = database.assign_port(
                 PortRequest::resource(resource_name, track, name, preferred_port)
                     .with_fallback(RUNTIME_PORTS),
@@ -1485,7 +1422,7 @@ async fn start_or_adopt_runtime<'a>(
             }
         };
         // Release the monitor even when the process has already exited.
-        process.stop(RESOURCE_STOP_GRACE_PERIOD).await?;
+        process.stop().await?;
         state::fs::remove_file_if_exists(&spec.metadata_path)?;
         state::fs::remove_file_if_exists(&spec.config_path)?;
         Err(error)

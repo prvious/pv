@@ -217,9 +217,6 @@ impl ReconciliationPhaseLog {
     }
 
     pub(crate) fn report_progress(&self, phase: ReconciliationPhase) {
-        if phase == ReconciliationPhase::Queue {
-            return;
-        }
         let Some(progress) = &self.progress else {
             return;
         };
@@ -477,27 +474,12 @@ event!(
 // the next system reconciliation.
 event!(cleanup_failed(error), "warn", "cleanup", "cleanup failed");
 
-/// Records how a monitored runtime exited before its monitor is released and forgets it.
-pub(crate) fn runtime_exited(paths: &PvPaths, subject: &str, exit: &str) {
-    let _append_result =
-        runtime_exit_line(subject, exit).and_then(|line| append_line(paths, &line));
-}
-
-/// Records a foreground stop after the daemon has exited.
-pub(crate) fn shutdown_runtime_exited(paths: &PvPaths, subject: &str, exit: &str) {
-    let _append_result =
-        runtime_exit_line(subject, exit).and_then(|line| append_unrotated_line(paths, &line));
-}
-
-fn runtime_exit_line(subject: &str, exit: &str) -> Result<String> {
-    event_line(
-        "info",
-        "runtime",
-        "runtime_exited",
-        "runtime exited",
-        &[("subject", subject), ("exit", exit)],
-    )
-}
+event!(
+    runtime_exited(subject, exit),
+    "info",
+    "runtime",
+    "runtime exited"
+);
 
 // Records a reconciliation that found the jobs lock held by another process. It retries until the
 // lock frees or the daemon shuts down.
@@ -636,16 +618,6 @@ fn append(
     message: &str,
     fields: &[(&str, &str)],
 ) -> Result<()> {
-    append_line(paths, &event_line(level, target, event, message, fields)?)
-}
-
-fn event_line(
-    level: &str,
-    target: &str,
-    event: &str,
-    message: &str,
-    fields: &[(&str, &str)],
-) -> Result<String> {
     let timestamp = timestamp()?;
     let record = [
         ("timestamp", timestamp.as_str()),
@@ -657,7 +629,7 @@ fn event_line(
     .into_iter()
     .chain(fields.iter().copied())
     .collect();
-    record_line(record)
+    append_line(paths, &record_line(record)?)
 }
 
 fn record_line(record: BTreeMap<&str, impl Serialize>) -> Result<String> {
@@ -695,14 +667,6 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<()> {
         *cached = Some(DaemonLog::open(path)?);
         rotation::prune(paths.logs(), "daemon")?;
     }
-
-    Ok(())
-}
-
-fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<()> {
-    let mut file = state::fs::open_private_append_file(&paths.daemon_log())?;
-
-    file.write_all(line.as_bytes())?;
 
     Ok(())
 }

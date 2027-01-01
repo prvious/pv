@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use daemon::{JobDownloadProgress, JobEventHandler};
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use platform::clock;
 use resources::{
     DownloadProgress, DownloadProgressEvent, ManifestArtifact, ResourceOperation,
@@ -27,7 +27,7 @@ impl DownloadProgressRenderer<'static> {
     /// Live download bars when `stderr` is a terminal; nothing otherwise.
     pub(crate) fn new(stderr: &Output<'_>) -> Self {
         let enabled = stderr.surface.decorated;
-        Self::with_progress(enabled, None, progress_target(enabled))
+        Self::with_progress(enabled, None, MultiProgress::new())
     }
 }
 
@@ -38,7 +38,7 @@ impl<'output> DownloadProgressRenderer<'output> {
         let surface = stderr.surface;
         let enabled = surface.decorated;
         let output = Output::new(stderr.writer(), surface);
-        Self::with_progress(enabled, Some(output), progress_target(enabled))
+        Self::with_progress(enabled, Some(output), MultiProgress::new())
     }
 
     fn with_progress(
@@ -62,12 +62,7 @@ impl<'output> DownloadProgressRenderer<'output> {
         downloaded_bytes: u64,
         total_bytes: u64,
     ) {
-        if !self.enabled {
-            return;
-        }
-
         self.update_progress(
-            format!("pv:app:{version}"),
             || format!("Downloading PV {version}"),
             downloaded_bytes,
             total_bytes,
@@ -82,38 +77,40 @@ impl<'output> DownloadProgressRenderer<'output> {
         downloaded_bytes: u64,
         total_bytes: u64,
     ) {
-        if !self.enabled {
-            return;
-        }
-
-        let key = format!("{resource}:{track}:{artifact_version}");
-        let label = || {
-            format!(
-                "Downloading {} track {track} ({artifact_version})",
-                display_resource(resource)
-            )
-        };
-        self.update_progress(key, label, downloaded_bytes, total_bytes);
+        self.update_progress(
+            || {
+                format!(
+                    "Downloading {} track {track} ({artifact_version})",
+                    display_resource(resource)
+                )
+            },
+            downloaded_bytes,
+            total_bytes,
+        );
     }
 
     fn update_progress(
         &self,
-        key: String,
         label: impl FnOnce() -> String,
         downloaded_bytes: u64,
         total_bytes: u64,
     ) {
+        if !self.enabled {
+            return;
+        }
+
+        let label = label();
         let mut bars = self.bars.borrow_mut();
         // A report for a finished download must not bring its cleared bar back.
         if downloaded_bytes >= total_bytes {
-            if let Some(bar) = bars.remove(&key) {
+            if let Some(bar) = bars.remove(&label) {
                 bar.finish_and_clear();
             }
             return;
         }
 
-        bars.entry(key)
-            .or_insert_with(|| self.progress.add(progress_bar(total_bytes, label())))
+        bars.entry(label)
+            .or_insert_with_key(|label| self.progress.add(progress_bar(total_bytes, label.clone())))
             .set_position(downloaded_bytes);
     }
 
@@ -179,11 +176,7 @@ impl DownloadProgress for DownloadProgressRenderer<'_> {
 impl JobEventHandler for DownloadProgressRenderer<'_> {
     fn job_accepted(&mut self, _job_id: &str) {
         self.waiting_since = Some(clock::now());
-        if self.enabled {
-            self.transition(WAITING_MESSAGE, true);
-        } else {
-            self.transition(&format!("{WAITING_MESSAGE} (elapsed: 0s)"), false);
-        }
+        self.transition(WAITING_MESSAGE, true);
     }
 
     fn job_started(&mut self, kind: &str, _scope: &str) {
@@ -243,19 +236,6 @@ impl JobEventHandler for DownloadProgressRenderer<'_> {
     }
 }
 
-impl Drop for DownloadProgressRenderer<'_> {
-    fn drop(&mut self) {
-        if let Some(status) = self.status.take() {
-            status.finish_and_clear();
-        }
-        let bars = self.bars.get_mut();
-        for bar in bars.values() {
-            bar.finish_and_clear();
-        }
-        bars.clear();
-    }
-}
-
 /// A spinner naming a step while it runs, for steps whose rows appear only
 /// once they finish. It is hidden unless `stderr` is a terminal; the caller
 /// clears it with `finish_and_clear`.
@@ -263,22 +243,12 @@ pub(crate) fn step_spinner(stderr: &Output<'_>, label: &str) -> ProgressBar {
     if !stderr.surface.decorated {
         return ProgressBar::hidden();
     }
-    let spinner = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
+    let spinner = ProgressBar::new_spinner();
     spinner.set_style(status_style(false));
     spinner.set_message(label.to_string());
     spinner.enable_steady_tick(Duration::from_millis(100));
 
     spinner
-}
-
-/// Live progress draws on stderr, so redirected stdout only receives the
-/// durable result.
-fn progress_target(enabled: bool) -> MultiProgress {
-    if enabled {
-        MultiProgress::with_draw_target(ProgressDrawTarget::stderr())
-    } else {
-        MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
-    }
 }
 
 /// The terminal design's spinner frames; the last one is the finished state.
@@ -362,8 +332,8 @@ mod tests {
         }
         let output = String::from_utf8(output)?;
 
-        assert_snapshot!(output, @r"
-        Waiting for the reconciliation slot (elapsed: 0s)
+        assert_snapshot!(output, @"
+        Waiting for the reconciliation slot
         Reconciliation slot acquired after <1s
         System reconciliation started
         Reconciliation phase: Demand discovery

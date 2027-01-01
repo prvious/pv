@@ -16,11 +16,7 @@ pub(crate) enum Shell {
 
 impl Shell {
     pub(crate) fn detect(shell_path: &OsStr) -> Option<Self> {
-        let name = Path::new(shell_path).file_name()?;
-        Self::value_variants()
-            .iter()
-            .copied()
-            .find(|shell| name == shell.name())
+        Self::from_str(Path::new(shell_path).file_name()?.to_str()?, false).ok()
     }
 
     pub(crate) fn name(self) -> &'static str {

@@ -9,7 +9,7 @@ use ::daemon::{
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
     ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceCommands, ManagedResourceInstall,
-    PhpPairInstall, ResourceHttpClient, ResourceName, TrackSelector, UreqResourceHttpClient,
+    PhpPairInstall, ResourceHttpClient, ResourceName, TrackSelector,
 };
 use state::{Database, PvPaths, RuntimeObservedStatus, RuntimeSubject, StateError};
 
@@ -102,15 +102,12 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
             Service::Composer.uninstall(COMPOSER_TRACK, args.prune, args.force, context)
         }
         Command::Mailpit(args) => service::MAILPIT.run(args.into(), context),
-        Command::Mail(args) => service::MAILPIT.run(args.into(), context),
         Command::Redis(args) => service::REDIS.run(args.into(), context),
         Command::Rustfs(args) => service::RUSTFS.run(args.into(), context),
-        Command::S3(args) => service::RUSTFS.run(args.into(), context),
         Command::Mysql(args) => service::MYSQL.run(args.into(), context),
         Command::Postgres(args) => service::POSTGRES.run(args.into(), context),
-        Command::Pg(args) => service::POSTGRES.run(args.into(), context),
-        Command::MailpitOpen | Command::MailOpen => service::open_mailpit(context),
-        Command::RustfsOpen | Command::S3Open => service::open_rustfs(context),
+        Command::MailpitOpen => service::open_mailpit(context),
+        Command::RustfsOpen => service::open_rustfs(context),
     };
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
@@ -144,20 +141,15 @@ fn admit_command(
         | Command::ProjectEnv(_)
         | Command::List(_)
         | Command::MailpitOpen
-        | Command::MailOpen
-        | Command::RustfsOpen
-        | Command::S3Open => false,
+        | Command::RustfsOpen => false,
         Command::Update(args) => args.check,
         Command::CleanupDelay(args) => args.period.is_some(),
         Command::Php(args) => args.blocks_update(),
         Command::Mailpit(args) => args.blocks_update(),
-        Command::Mail(args) => args.blocks_update(),
         Command::Redis(args) => args.blocks_update(),
         Command::Rustfs(args) => args.blocks_update(),
-        Command::S3(args) => args.blocks_update(),
         Command::Mysql(args) => args.blocks_update(),
         Command::Postgres(args) => args.blocks_update(),
-        Command::Pg(args) => args.blocks_update(),
         Command::Setup(_)
         | Command::Uninstall(_)
         | Command::InternalUpdateManagedResources
@@ -210,12 +202,14 @@ async fn start_job_after_mutation(
     scope: &str,
     stderr: &mut Output<'_>,
 ) -> ::daemon::Result<AcceptedJob> {
+    let held = StateError::CoordinationLockHeld {
+        path: paths.jobs_lock(),
+    }
+    .to_string();
     let mut deferred = false;
     loop {
         match start_job(paths, kind, scope).await {
-            Err(DaemonError::DaemonRejected { message })
-                if message.contains(paths.jobs_lock().as_str()) =>
-            {
+            Err(DaemonError::DaemonRejected { message }) if message == held => {
                 if !deferred {
                     deferred = true;
                     let _ = stderr.warning(DEFERRED_RECONCILIATION_WARNING);
@@ -247,11 +241,7 @@ async fn submit_reconciliation(
     match start_job_after_mutation(paths, RECONCILE_KIND, scope, stderr).await {
         Ok(job) => Ok(Some(job.id)),
         Err(DaemonError::Io(error)) if daemon_is_unavailable(&error) => {
-            if stderr.surface.decorated {
-                let _ = stderr.warning("PV is not running. Start it with `pv setup`");
-            } else {
-                let _ = stderr.warning(DAEMON_UNAVAILABLE_WARNING);
-            }
+            let _ = stderr.warning(DAEMON_UNAVAILABLE_WARNING);
             Ok(None)
         }
         Err(error) => Err(error.into()),
@@ -359,12 +349,7 @@ fn write_left_in_place(
 
 /// Reports a declined `--prune` confirmation, which changes nothing.
 fn write_cancelled(output: &mut Output<'_>, action: &str) -> io::Result<()> {
-    output.note(format!("{action} cancelled."))?;
-    if output.surface.decorated {
-        output.detail("·  nothing changed")?;
-    }
-
-    Ok(())
+    output.note(format!("{action} cancelled."))
 }
 
 /// The follow-up line for an accepted system reconciliation request.
@@ -372,57 +357,25 @@ fn write_reconciliation_requested(output: &mut Output<'_>, job_id: &str) -> io::
     output.follow_up(Line::field("System reconciliation requested: ", job_id))
 }
 
-enum PhpAction {
-    Install,
-    Use,
-}
-
 fn write_php_install(
     installed: &PhpPairInstall,
-    action: PhpAction,
     context: &mut CommandContext<'_>,
 ) -> io::Result<()> {
-    write_revoked_latest_warning(&installed.php, &mut context.err);
-    write_revoked_latest_warning(&installed.frankenphp, &mut context.err);
-    let output = &mut context.out;
-    let track = installed.php.track();
-    let version = installed.php.artifact_version().as_str();
-    if !output.surface.decorated {
-        output.success(Line::field(
-            "Installed PHP track ",
-            format!("{track} ({version})"),
-        ))?;
-        return output.success(Line::field(
-            "Installed FrankenPHP track ",
-            installed.frankenphp.track(),
-        ));
+    for install in [&installed.php, &installed.frankenphp] {
+        write_revoked_latest_warning(install, &mut context.err);
     }
-    match action {
-        PhpAction::Install => {
-            output.success(Line::field("PHP ", track).text(" installed · includes FrankenPHP"))
-        }
-        PhpAction::Use => {
-            output.success(Line::field("Installed PHP and FrankenPHP track ", track))?;
-            output.detail(Line::field("·  ", version))
-        }
-    }
+    write_track_install("PHP", &installed.php, &mut context.out)?;
+    write_track_install("FrankenPHP", &installed.frankenphp, &mut context.out)
 }
 
 fn write_track_install(
     name: &str,
     installed: &ManagedResourceInstall,
-    context: &mut CommandContext<'_>,
+    output: &mut Output<'_>,
 ) -> io::Result<()> {
-    write_revoked_latest_warning(installed, &mut context.err);
-    let output = &mut context.out;
     let summary = Line::field(&format!("Installed {name} track "), installed.track());
     let version = installed.artifact_version().as_str();
-    if output.surface.decorated {
-        output.success(summary)?;
-        output.detail(Line::field("·  ", version))
-    } else {
-        output.success(summary.text(" (").value(version).text(")"))
-    }
+    output.success(summary.text(" (").value(version).text(")"))
 }
 
 fn write_track_update(
@@ -430,17 +383,16 @@ fn write_track_update(
     installs: &[ManagedResourceInstall],
     context: &mut CommandContext<'_>,
 ) -> io::Result<()> {
-    write_revoked_latest_warnings(installs, &mut context.err);
-    let output = &mut context.out;
-    if output.surface.decorated
-        && let [install] = installs
-    {
-        return output.success(Line::field(
-            &format!("{name} updated · "),
-            install.artifact_version().as_str(),
-        ));
+    for install in installs {
+        write_revoked_latest_warning(install, &mut context.err);
     }
-    write_updated(output, installs.len(), &format!("{name} track(s)"))?;
+    let output = &mut context.out;
+    let mark = if installs.is_empty() {
+        Mark::Idle
+    } else {
+        Mark::Success
+    };
+    output.status(mark, format!("Updated {} {name} track(s)", installs.len()))?;
     for install in installs {
         output.detail(Line::field(
             &format!("{}  ", install.track()),
@@ -485,14 +437,24 @@ fn write_administrator_step(stderr: &mut Output<'_>, stdout_decorated: bool, lin
     };
 }
 
-/// Reports how many tracks an update changed; nothing changed is a no-op.
-fn write_updated(output: &mut Output<'_>, count: usize, what: &str) -> io::Result<()> {
-    let mark = if count == 0 {
-        Mark::Idle
-    } else {
-        Mark::Success
-    };
-    output.status(mark, format!("Updated {count} {what}"))
+fn daemon_job_error(
+    error: DaemonError,
+    command: &str,
+    action: &str,
+    unavailable: fn(&io::Error) -> bool,
+) -> ExecuteError {
+    match error {
+        DaemonError::DaemonRejected { message } => CliError::DaemonJobFailed {
+            action: action.to_owned(),
+            message,
+        }
+        .into(),
+        DaemonError::Io(source) if unavailable(&source) => CliError::DaemonRequired {
+            command: command.to_owned(),
+        }
+        .into(),
+        error => error.into(),
+    }
 }
 
 fn daemon_is_unavailable(error: &io::Error) -> bool {
@@ -568,25 +530,7 @@ fn download_resource<T>(
     let commands = resource_commands(paths, environment)?;
     drop(acquire_jobs_lock(paths)?);
     let progress = DownloadProgressRenderer::with_output(stderr);
-    with_resource_http_client(environment, |client| {
-        operation(&commands, client, &progress)
-    })
-}
-
-fn with_resource_http_client<T>(
-    environment: &dyn Environment,
-    operation: impl FnOnce(&dyn ResourceHttpClient) -> T,
-) -> T {
-    match environment.resource_http_client() {
-        Some(client) => operation(client),
-        None => operation(&UreqResourceHttpClient::default()),
-    }
-}
-
-fn write_revoked_latest_warnings(installs: &[ManagedResourceInstall], stderr: &mut Output<'_>) {
-    for install in installs {
-        write_revoked_latest_warning(install, stderr);
-    }
+    operation(&commands, environment.resource_http_client(), &progress)
 }
 
 fn write_revoked_latest_warning(install: &ManagedResourceInstall, stderr: &mut Output<'_>) {

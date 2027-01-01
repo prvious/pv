@@ -4,7 +4,7 @@ expression: session.screen()
 ---
 ✓  Wrote Project config:
    <tempdir>/acme/pv.yml
-   ↳ Link this Project:  pv link
+   ↳ Run from the Project directory  pv link
    Laravel: Detected composer.json, artisan, and Laravel project files
    Vite: Detected Vite in package.json
    Selected Project resources:

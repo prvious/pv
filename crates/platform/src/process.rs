@@ -7,6 +7,8 @@ use std::process::{Command, ExitCode};
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 
+use crate::PlatformError;
+
 #[cfg(target_os = "macos")]
 #[path = "process/macos.rs"]
 mod implementation;
@@ -29,7 +31,7 @@ pub struct ProcessIdentity {
     /// ` (deleted)` can be literal or kernel-added; the value need not resolve to
     /// the running image or prove the pathname used at execution.
     pub executable: Utf8PathBuf,
-    pub argument_zero: String,
+    /// The arguments following `argv[0]`, preserving their original boundaries.
     pub arguments: Vec<String>,
     pub start_identity: ProcessStartIdentity,
 }
@@ -86,8 +88,10 @@ impl From<BootSessionId> for String {
     }
 }
 
-pub fn exec_replace(program: &Path, args: &[String]) -> io::Result<ExitCode> {
-    exec_replace_with_env(program, args, &[])
+fn inspection_error(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> PlatformError {
+    PlatformError::ProcessIdentityInspection {
+        source: source.into(),
+    }
 }
 
 pub fn exec_replace_with_env(

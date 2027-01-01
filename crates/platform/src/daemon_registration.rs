@@ -1,5 +1,4 @@
 use std::convert::identity;
-use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -54,7 +53,7 @@ impl DaemonRegistrationFileState {
 /// The registration file under `home`. On Linux this is the per-user unit directory systemd
 /// searches unless its own login environment moves `XDG_CONFIG_HOME`, which a shell profile
 /// can't do, so PV doesn't follow the shell's value.
-pub fn daemon_registration_path(home: &Path) -> PathBuf {
+pub fn daemon_registration_path(home: &Utf8Path) -> Utf8PathBuf {
     let directory = if cfg!(target_os = "linux") {
         ".config/systemd/user"
     } else {

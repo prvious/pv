@@ -79,7 +79,7 @@ fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow:
                 // Keep the competing mutation live through the rejection.
                 competing_lock = Some(JobsLock::acquire(&paths)?);
                 let error = JobsLock::acquire(&paths).unwrap_err();
-                DaemonResponse::error(daemon::DaemonError::from(error).to_string())
+                DaemonResponse::error(error.to_string())
             } else {
                 drop(competing_lock.take());
                 DaemonResponse::accepted("job accepted", "job_lock_2")

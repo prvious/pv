@@ -1,7 +1,7 @@
 use std::io;
 
+use comfy_table::Table as ComfyTable;
 use comfy_table::presets::NOTHING;
-use comfy_table::{ContentArrangement, Table as ComfyTable};
 use textwrap::core::display_width;
 
 use super::{INDENT, Line, Output, Tone};
@@ -67,20 +67,17 @@ impl Output<'_> {
 
         let color = self.surface.color;
         let mut columns = ComfyTable::new();
-        columns
-            .load_style(NOTHING)
-            .set_content_arrangement(ContentArrangement::Disabled)
-            .set_header(
-                table
-                    .headers
-                    .iter()
-                    .map(|header| Tone::Dim.paint(&header.to_uppercase(), color)),
-            );
+        columns.load_style(NOTHING).set_header(
+            table
+                .headers
+                .iter()
+                .map(|header| Tone::Dim.paint(&header.to_uppercase(), color)),
+        );
         for row in &table.rows {
             columns.add_row(
                 row.cells
                     .iter()
-                    .map(|cell| cell_text(cell, Tone::Plain, color)),
+                    .map(|cell| cell_text(cell, Tone::Plain, color, None)),
             );
         }
         for column in columns.column_iter_mut() {
@@ -121,18 +118,15 @@ impl Output<'_> {
             }
             let mut cells = row.cells.iter();
             if let Some(title) = cells.next() {
-                self.line(&cell_text(title, Tone::Strong, color))?;
+                self.line(&cell_text(title, Tone::Strong, color, None))?;
             }
             for (header, cell) in table.headers.iter().skip(1).zip(cells) {
                 let label = format!("{:label_width$}", header.to_lowercase());
-                let value = cell_text(cell, Tone::Plain, color);
                 let first = format!("{INDENT}{}  ", Tone::Dim.paint(&label, color));
-                if header.eq_ignore_ascii_case("summary") {
-                    let rest = format!("{INDENT}{:label_width$}  ", "");
-                    self.write_wrapped(&first, &rest, &value, None)?;
-                } else {
-                    writeln!(self.writer, "{first}{value}")?;
-                }
+                let rest = format!("{INDENT}{:label_width$}  ", "");
+                let space = cell.protected_space();
+                let value = cell_text(cell, Tone::Plain, color, space);
+                self.write_wrapped(&first, &rest, &value, space)?;
             }
             self.row_details(row)?;
         }
@@ -151,8 +145,8 @@ impl Output<'_> {
 
 /// A decorated cell on one line: comfy-table would split a multi-line cell
 /// across rows and shift every detail after it.
-fn cell_text(cell: &Line, base: Tone, color: bool) -> String {
-    cell.paint(base, color, None).replace('\n', " ")
+fn cell_text(cell: &Line, base: Tone, color: bool, space: Option<char>) -> String {
+    cell.paint(base, color, space).replace('\n', " ")
 }
 
 #[cfg(test)]

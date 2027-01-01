@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/init.rs
-expression: "(output, environment.prompts.transcript())"
+expression: "(&output, environment.prompts.transcript())"
 ---
 (
     RunOutput {
@@ -9,7 +9,7 @@ expression: "(output, environment.prompts.transcript())"
                 0,
             ),
         ),
-        stdout: "PV init\nDetected Project signals:\n  Vite: Detected Vite in package.json\nResource checklist:\n  [ ] MySQL\n  [ ] Postgres\n  [ ] Redis\n  [ ] Mailpit\n  [ ] RustFS/S3\nProject config preview:\nproxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: custom.crt\n  VITE_DEV_SERVER_KEY: ${tls.key}\nWrote Project config: <tempdir>/acme/pv.yml\n",
+        stdout: "PV init\nDetected Project signals:\n  Vite: Detected Vite in package.json\nResource checklist:\n  [ ] MySQL\n  [ ] Postgres\n  [ ] Redis\n  [ ] Mailpit\n  [ ] RustFS/S3\nProject config preview:\nproxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: custom.crt\n  VITE_DEV_SERVER_KEY: ${tls.key}\nWrote Project config: <tempdir>/acme/pv.yml\n  Run from the Project directory: pv link\n",
         stderr: "",
     },
     [

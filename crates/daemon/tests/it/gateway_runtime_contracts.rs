@@ -12,12 +12,12 @@ use anyhow::{Context, Result, ensure};
 use camino::Utf8Path;
 use daemon::gateway::{
     PhpWorkerRuntimePlan, RuntimeProject, gateway_process_spec, gateway_readiness_check,
-    validate_config, worker_process_spec,
+    validate_config, worker_process_spec, worker_readiness_check,
 };
 use daemon::gateway_config::{
     GatewayUpstream, render_gateway_config, render_gateway_project_config, render_php_worker_config,
 };
-use daemon::{CaddyLoad, ReadinessCheck, load_caddyfile, supervisor, wait_until_ready};
+use daemon::{CaddyLoad, load_caddyfile, supervisor, wait_until_ready};
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
 use pv_fake::Persona;
@@ -28,7 +28,6 @@ use state::testing::initialized_home;
 
 const READINESS: Limit = Limit::new("contract readiness", Duration::from_secs(30));
 const RELOAD: Limit = Limit::new("contract reload readiness", Duration::from_secs(5));
-const STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const WORKER_PHP_TRACK: &str = "8.4";
 
 #[tokio::test]
@@ -140,7 +139,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    process.stop(STOP_GRACE_PERIOD).await?;
+    process.stop().await?;
     serving.with_context(|| runtime_log(&paths.gateway_supervisor_log()))
 }
 
@@ -172,7 +171,7 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     let process = supervisor::start(paths, &spec).await?;
     let serving = async {
         wait_until_ready(&endpoint, &READINESS).await?;
-        worker_identity(port).wait(&READINESS).await?;
+        worker_readiness_check(port).wait(&READINESS).await?;
 
         load_caddyfile(
             &endpoint,
@@ -180,11 +179,11 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
             CaddyLoad::IfChanged,
         )
         .await?;
-        worker_identity(moved_port).wait(&RELOAD).await?;
+        worker_readiness_check(moved_port).wait(&RELOAD).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    process.stop(STOP_GRACE_PERIOD).await?;
+    process.stop().await?;
     serving.with_context(|| runtime_log(&paths.worker_log(&runtime_key)))
 }
 
@@ -207,16 +206,6 @@ fn gateway_config(
     Ok(format!(
         "{{\n    http_port {default_http_port}\n    https_port {default_https_port}\n{global_options}"
     ))
-}
-
-fn worker_identity(port: u16) -> ReadinessCheck {
-    ReadinessCheck::WorkerIdentity {
-        host: Ipv4Addr::LOCALHOST.to_string(),
-        port,
-        server_name: "pv-worker.localhost".to_owned(),
-        path: "/__pv/health".to_owned(),
-        expected_body: format!("pv-worker-health-v1:{port}"),
-    }
 }
 
 fn ensure_ports_closed(ports: &[u16]) -> Result<()> {

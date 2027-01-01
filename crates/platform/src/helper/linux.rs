@@ -1,5 +1,5 @@
 use std::fs::DirBuilder;
-use std::io::{self, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixListener;
 use std::time::Duration;
@@ -13,12 +13,13 @@ use tokio::net::UnixStream;
 use zbus::Proxy;
 
 use super::{
-    HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_PROTOCOL_VERSION, MAX_MESSAGE_BYTES,
-    PRIVILEGED_HELPER_VERSION, PrivilegedHelperInstallOutcome, PrivilegedHelperMetadata,
-    PrivilegedHelperStatus, installation_error, parse_helper_lifecycle_response, record_failure,
-    require_identity, require_matching_helper_owner, run_sudo, run_sudo_output, stage_helper_file,
-    validate_fingerprint, validate_helper_identity, validate_regular_file_owned_by,
-    validate_staged_executable,
+    FRAME_READ_LIMIT, HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_PROTOCOL_VERSION,
+    HELPER_SOCKET_POLL, MAX_MESSAGE_BYTES, PRIVILEGED_HELPER_VERSION,
+    PrivilegedHelperInstallOutcome, PrivilegedHelperMetadata, PrivilegedHelperStatus, RootFile,
+    exists, helper_socket_unavailable, installation_error, parse_helper_lifecycle_response,
+    record_failure, require_identity, require_matching_helper_owner, run_sudo, run_sudo_output,
+    stage_helper_file, validate_fingerprint, validate_helper_identity,
+    validate_regular_file_owned_by, validate_staged_executable,
 };
 use crate::clock::{self, Limit};
 use crate::systemd::{self, within};
@@ -45,12 +46,6 @@ const SERVICE_UNIT_PATH: &str = "/etc/systemd/system/pv-helper.service";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const MARKER: &str = "# Managed by PV\n";
 const SERVICE: &str = "# Managed by PV\n[Unit]\nDescription=PV privileged helper\n\n[Service]\nExecStart=/usr/local/libexec/pv/pv-helper\nStandardError=append:/var/log/pv-helper.err.log\n";
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "root helper owns validated native file descriptors"
-)]
-pub(crate) type RootFile = std::fs::File;
 
 const ARTIFACTS: [(&str, u32); 4] = [
     (HELPER_EXECUTABLE_PATH, 0o755),
@@ -97,11 +92,6 @@ fn socket_unit(owner_uid: u32) -> String {
 
 fn rollback_path(path: &str) -> Utf8PathBuf {
     Utf8PathBuf::from(format!("{path}.rollback"))
-}
-
-fn exists(path: &str) -> Result<bool> {
-    state::fs::path_entry_exists(Utf8Path::new(path))
-        .map_err(|error| installation_error(error.to_string()))
 }
 
 pub fn install_privileged_helper(
@@ -531,51 +521,37 @@ async fn wait_for_ready(owner_uid: u32) -> Result<PrivilegedHelperStatus> {
     // This block runs on the lifecycle's current-thread executor. The saved UID is retained;
     // no root filesystem operation happens until the effective UID has been restored below.
     let result = within(&HELPER_READINESS_TIMEOUT, async {
-        loop {
+        let mut stream = loop {
             match UnixStream::connect(HELPER_SOCKET_PATH).await {
-                Ok(mut stream) => {
-                    stream
-                        .write_all(HELPER_LIFECYCLE_PROBE)
-                        .await
-                        .map_err(PlatformError::PrivilegedHelperIo)?;
-                    let mut reader = BufReader::new(
-                        stream.take(
-                            u64::try_from(MAX_MESSAGE_BYTES + 1)
-                                .map_err(|error| installation_error(error.to_string()))?,
-                        ),
-                    );
-                    let mut response = Vec::new();
-                    reader
-                        .read_until(b'\n', &mut response)
-                        .await
-                        .map_err(PlatformError::PrivilegedHelperIo)?;
-                    if response.len() > MAX_MESSAGE_BYTES {
-                        return Err(installation_error(
-                            "helper lifecycle response exceeds size limit",
-                        ));
-                    }
-                    return parse_helper_lifecycle_response(&response);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    clock::poll(Duration::from_millis(25)).await;
+                Ok(stream) => break stream,
+                Err(error) if helper_socket_unavailable(&error) => {
+                    clock::poll(HELPER_SOCKET_POLL).await;
                 }
                 Err(error) => return Err(PlatformError::PrivilegedHelperIo(error)),
             }
+        };
+        stream
+            .write_all(HELPER_LIFECYCLE_PROBE)
+            .await
+            .map_err(PlatformError::PrivilegedHelperIo)?;
+        let mut response = Vec::new();
+        BufReader::new(stream.take(FRAME_READ_LIMIT))
+            .read_until(b'\n', &mut response)
+            .await
+            .map_err(PlatformError::PrivilegedHelperIo)?;
+        if response.len() > MAX_MESSAGE_BYTES {
+            return Err(installation_error(
+                "helper lifecycle response exceeds size limit",
+            ));
         }
+        parse_helper_lifecycle_response(&response)
     })
-    .await
-    .ok_or(PlatformError::PrivilegedHelperUnavailable)
-    .and_then(|result| result);
+    .await;
     if original_uid.as_raw() != owner_uid {
         set_thread_res_uid(None, Some(original_uid), None)
             .map_err(|error| PlatformError::PrivilegedHelperIo(error.into()))?;
     }
-    result
+    result.ok_or(PlatformError::PrivilegedHelperUnavailable)?
 }
 
 /// Puts back a file the transaction moved aside, or removes one it created. A file that existed

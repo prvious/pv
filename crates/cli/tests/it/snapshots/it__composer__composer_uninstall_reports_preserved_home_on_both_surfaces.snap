@@ -18,7 +18,7 @@ expression: "(plain, terminal)"
                 0,
             ),
         ),
-        stdout: "✓  Removal requested for Composer track 2\n   ·  home and cache preserved\n",
-        stderr: "⚠  warning: PV is not running. Start it with `pv setup`\n",
+        stdout: "✓  Queued removal for Composer track 2\n   home and cache preserved\n",
+        stderr: "⚠  warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
 )

@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufWriter, Write};
 
-use anstyle::{Effects, Style};
 use serde::Serialize;
 use textwrap::{Options, WordSeparator, WordSplitter};
 
@@ -213,6 +212,20 @@ impl Line {
                 Span::Mark(_mark) => None,
             })
             .collect()
+    }
+
+    fn protected_space(&self) -> Option<char> {
+        // Only protect spaces inside values, so paths stay together when prose wraps.
+        if self
+            .spans
+            .iter()
+            .any(|span| matches!(span, Span::Value(text) if text.contains(' ')))
+        {
+            let plain = self.plain();
+            ('\u{e000}'..='\u{f8ff}').find(|space| !plain.contains(*space))
+        } else {
+            None
+        }
     }
 
     /// Paints every span, using `base` for spans without their own tone.
@@ -481,39 +494,29 @@ impl<'writer> Output<'writer> {
         )
     }
 
-    /// A report heading: the `pv` badge and the command, then a rule. A plain
-    /// surface gets `plain_title` when the command documents one.
-    pub(crate) fn heading(&mut self, command: &str, plain_title: Option<&str>) -> io::Result<()> {
+    /// Fit the version beside the command when the terminal has room.
+    pub(crate) fn report_heading(
+        &mut self,
+        command: &str,
+        plain_title: Option<&str>,
+    ) -> io::Result<()> {
         if !self.surface.decorated {
             return match plain_title {
                 Some(title) => self.line(title),
                 None => Ok(()),
             };
         }
-        self.line(&self.badge(command))?;
-        self.rule()
-    }
-
-    fn rule(&mut self) -> io::Result<()> {
-        self.line(&Tone::Dim.paint(&"─".repeat(self.surface.width), self.surface.color))
-    }
-
-    /// A full report heading includes the version shown in the terminal designs.
-    pub(crate) fn report_heading(
-        &mut self,
-        command: &str,
-        plain_title: Option<&str>,
-    ) -> io::Result<()> {
+        let badge = self.badge(command);
         let version = concat!("v", env!("CARGO_PKG_VERSION"));
         let label_width = 5 + command.chars().count();
-        if !self.surface.decorated || label_width + version.len() + 1 > self.surface.width {
-            return self.heading(command, plain_title);
+        if label_width + version.len() < self.surface.width {
+            let padding = " ".repeat(self.surface.width - label_width - version.len());
+            let version = Tone::Dim.paint(version, self.surface.color);
+            writeln!(self.writer, "{badge}{padding}{version}")?;
+        } else {
+            self.line(&badge)?;
         }
-        let padding = " ".repeat(self.surface.width - label_width - version.len());
-        let badge = self.badge(command);
-        let version = Tone::Dim.paint(version, self.surface.color);
-        writeln!(self.writer, "{badge}{padding}{version}")?;
-        self.rule()
+        self.line(&Tone::Dim.paint(&"─".repeat(self.surface.width), self.surface.color))
     }
 
     /// A section heading, uppercase in a terminal or a label in plain text.
@@ -521,13 +524,11 @@ impl<'writer> Output<'writer> {
         if !self.surface.decorated {
             return writeln!(self.writer, "{title}:");
         }
-        let title = title.to_uppercase();
-        let title = if self.surface.color {
-            let style = Style::new().effects(Effects::DIMMED | Effects::BOLD);
-            format!("{style}{title}{style:#}")
-        } else {
-            title
-        };
+        let title = Tone::Dim
+            .console()
+            .bold()
+            .force_styling(self.surface.color)
+            .apply_to(title.to_uppercase());
         self.continuation = INDENT.to_string();
         writeln!(self.writer)?;
         writeln!(self.writer, "{title}")
@@ -648,8 +649,13 @@ impl<'writer> Output<'writer> {
     fn badge(&self, command: &str) -> String {
         let color = self.surface.color;
         let badge = if color {
-            let effects = (Effects::INVERT | Effects::BOLD).render();
-            format!("{effects}{}", Tone::Accent.paint(" pv ", color))
+            Tone::Accent
+                .console()
+                .bold()
+                .reverse()
+                .force_styling(true)
+                .apply_to(" pv ")
+                .to_string()
         } else {
             "[pv]".to_string()
         };
@@ -668,26 +674,8 @@ impl<'writer> Output<'writer> {
         line: &Line,
         base: Tone,
     ) -> io::Result<()> {
-        // Protect spaces inside indivisible values with a private-use character
-        // absent from the line. If all are taken, preserve the line as-is.
-        let color = self.surface.color;
-        let mut space = None;
-        if line
-            .spans
-            .iter()
-            .any(|span| matches!(span, Span::Value(text) if text.contains(' ')))
-        {
-            let plain = line.plain();
-            space = ('\u{e000}'..='\u{f8ff}').find(|space| !plain.contains(*space));
-            if space.is_none() {
-                return writeln!(
-                    self.writer,
-                    "{first}{leading}{}",
-                    line.paint(base, color, None)
-                );
-            }
-        }
-        let body = format!("{leading}{}", line.paint(base, color, space));
+        let space = line.protected_space();
+        let body = format!("{leading}{}", line.paint(base, self.surface.color, space));
         self.write_wrapped(first, rest, &body, space)
     }
 
@@ -839,7 +827,7 @@ mod tests {
         assert_snapshot!(render(Surface::terminal(true, 40), write), @"
         ␛[32m◇␛[0m  Wrote Project config:
            ␛[36m/Users/me/My Project/pv.yml␛[0m
-        ␛[1m␛[7m␛[35m pv ␛[0m ␛[1minit␛[0m
+        ␛[35m␛[1m␛[7m pv ␛[0m ␛[1minit␛[0m
 
         ␛[2m┌␛[0m  ␛[1mpv init␛[0m
         ␛[2m│␛[0m

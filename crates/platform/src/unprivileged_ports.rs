@@ -64,8 +64,7 @@ pub fn inspect_unprivileged_ports() -> UnprivilegedPortsState {
     })
 }
 
-/// Writes PV's file and applies it now. A value that is already lower, such as one a rootless
-/// container setup chose, is kept now and persisted, since PV's file sorts last at boot.
+/// Preserve a lower live value so PV's file won't raise it at boot.
 pub(crate) fn apply_unprivileged_ports_privileged() -> Result<()> {
     let live = live_value()?;
     let persisted = live.min(PV_PORT_START);

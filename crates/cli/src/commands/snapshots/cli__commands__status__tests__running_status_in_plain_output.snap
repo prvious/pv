@@ -3,20 +3,20 @@ source: crates/cli/src/commands/status.rs
 expression: "String::from_utf8(bytes)?"
 ---
 PV status
-Overall: ok
+Overall: ok, 1 Project needs attention
 Daemon: running
   LaunchAgent: current
   Socket: healthy
 Integrations:
   DNS: active
   CA: trusted
-Logs: /home/acme/.pv/logs
 Managed Resources:
   none
 Runtimes:
-  gateway running -
+  gateway running
 Projects:
-  acme.test env=warning APP_URL already exists outside the PV block
+  acme.test env=warning
+    APP_URL already exists outside the PV block
 Waiting for deletion:
   acme-feat: 1 object, due now
     mysql 8.0 acme_feat_app: `mysql` track `8.0` isn't installed, so PV can't delete this object; run `pv mysql:install 8.0` and PV deletes it
@@ -24,3 +24,5 @@ Waiting for deletion:
   shop: 1 object, kept until you run `pv cleanup:run`
 Recent errors:
   none
+
+Logs: /home/acme/.pv/logs

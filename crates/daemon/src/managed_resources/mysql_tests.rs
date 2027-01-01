@@ -6,6 +6,7 @@ use anyhow::Result;
 use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot};
 use pv_fake::Persona;
+use resources::testing::ScriptedClient;
 use state::testing::test_home;
 use state::{Database, ProjectRecord, PvPaths, ResourceTrack};
 use tokio::net::TcpStream;
@@ -121,7 +122,7 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_mysql_database_env(&paths, &tempdir.path().join("project"))?;
     let admin = Arc::new(RecordingMysqlAdmin::default());
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(admin.clone());
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(admin.clone());
     pv_fake::seed_resource_port(&mut Database::open(&paths)?, "mysql", MYSQL_TRACK, "mysql")?;
     seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
 
@@ -162,8 +163,8 @@ fn mysql_context(paths: &PvPaths, root: &Utf8Path, port: u16) -> ManagedResource
 async fn stopping_mysql_removes_its_socket_and_init_file() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_mysql_database_env(&paths, &tempdir.path().join("project"))?;
-    let catalog =
-        RuntimeCatalog::without_adapters()?.with_adapter(Arc::new(RecordingMysqlAdmin::default()));
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?
+        .with_adapter(Arc::new(RecordingMysqlAdmin::default()));
     pv_fake::seed_resource_port(&mut Database::open(&paths)?, "mysql", MYSQL_TRACK, "mysql")?;
     seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
     crate::jobs::tests::reconcile_project_env(&paths, &project.id, &catalog).await?;

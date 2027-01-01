@@ -213,8 +213,8 @@ impl Environment for TestEnvironment {
         })
     }
 
-    fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
-        self.resource_target.map(|_| &self.client as _)
+    fn resource_http_client(&self) -> &dyn ResourceHttpClient {
+        &self.client
     }
 
     fn target_platform(&self) -> resources::Result<TargetPlatform> {

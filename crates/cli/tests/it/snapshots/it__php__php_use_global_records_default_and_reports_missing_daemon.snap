@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, default_track, records, environment.text_request_count(),\nenvironment.byte_request_count(),)"
+expression: "(output, database.global_php_default_track()?,\nresource_records(&database, tempdir.path())?,\nenvironment.client.text_request_count(),\nenvironment.client.byte_request_count(),)"
 ---
 (
     RunOutput {
@@ -9,7 +9,7 @@ expression: "(output, default_track, records, environment.text_request_count(),\
                 0,
             ),
         ),
-        stdout: "Set global PHP track to 8.4\nInstalled PHP track 8.4 (8.4.8-pv1)\nInstalled FrankenPHP track 8.4\n",
+        stdout: "Set global PHP track to 8.4\nInstalled PHP track 8.4 (8.4.8-pv1)\nInstalled FrankenPHP track 8.4 (8.4.8-pv1)\n",
         stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
     Some(

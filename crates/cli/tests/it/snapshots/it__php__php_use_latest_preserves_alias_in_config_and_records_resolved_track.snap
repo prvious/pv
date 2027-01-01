@@ -9,7 +9,7 @@ expression: "(output, fs_err::read_to_string(project.path.join(\"pv.yml\"))?, pr
                 0,
             ),
         ),
-        stdout: "Set acme.test PHP track to 8.4\n  Updated Project config: <tempdir>/acme/pv.yml\nInstalled PHP track 8.4 (8.4.8-pv1)\nInstalled FrankenPHP track 8.4\n",
+        stdout: "Set acme.test PHP track to 8.4\n  Updated Project config: <tempdir>/acme/pv.yml\nInstalled PHP track 8.4 (8.4.8-pv1)\nInstalled FrankenPHP track 8.4 (8.4.8-pv1)\n",
         stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
     "php: latest\nroot: .\n",

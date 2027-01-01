@@ -9,7 +9,7 @@ expression: "(output, environment.operations(), plist_after_disable)"
                 0,
             ),
         ),
-        stdout: "Daemon disabled\nLaunchAgent removed: <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist\n",
+        stdout: "Daemon disabled\nLaunchAgent removed: <tempdir>/home/Library/LaunchAgents/com.prvious.pv.daemon.plist\n",
         stderr: "",
     },
     [

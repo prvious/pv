@@ -179,7 +179,7 @@ On macOS, PV-managed PHP and Composer trust `.test` certificates after `pv ca:tr
 
 For another authority, such as a corporate proxy or internal CA, set both `openssl.cafile` and `curl.cainfo` in `~/.pv/resources/php/<track>/etc/php.ini` to a PEM bundle that includes that authority and the roots you still need.
 
-Running PHP workers may keep trusting a removed CA until they restart. Run `pv php:restart` to restart them, or let the daemon restart them.
+Running PHP workers may keep trusting a removed CA until they restart. Run `pv php:restart <track>` for each affected PHP track.
 
 For Node.js, start the process with `NODE_EXTRA_CA_CERTS="$HOME/.pv/certificates/ca.pem"`.
 
@@ -204,7 +204,7 @@ Some development servers told to use `localhost` listen only on IPv6 `::1`, whic
 
 ## Project Config: `pv.yml`
 
-PV reads Project config from `pv.yml` or `pv.yaml` in the Project root. Documentation should prefer `pv.yml`. If both files exist, PV reports a config conflict.
+PV reads Project config from `pv.yml` or `pv.yaml` in the Project root. If both files exist, PV reports a config conflict.
 
 Example:
 
@@ -282,7 +282,7 @@ php:
     - pdo_sqlsrv
 ```
 
-If you already have a PHP track installed, run `pv php:update` once the PHP artifacts with this fix are published so your served pages use the updated FrankenPHP build.
+Run `pv php:update` to update PHP and FrankenPHP together.
 
 In Laravel's `config/database.php`, use the `sqlsrv` driver and set `host` and `port` separately, for example `127.0.0.1` and `1433`. The connector uses SQL Server's `host,port` format in the PDO connection string. Set `encrypt` to `'yes'`. For a local server with a self-signed certificate, set `trust_server_certificate` to `'yes'`. Use `'no'` or omit it for a server with a trusted certificate. [Laravel's SQL Server connector](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Connectors/SqlServerConnector.php)
 

@@ -9,23 +9,23 @@ use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    HELPER_LAUNCH_DAEMON_PATH, HELPER_LIFECYCLE_PROBE, PrivilegedHelperInstallOutcome,
-    PrivilegedHelperMetadata, PrivilegedHelperStatus, connect_helper, installation_error,
-    owner_ca_certificate_path, parse_helper_lifecycle_response, read_frame, read_root_owned_text,
-    record_failure, require_identity, require_matching_helper_owner, run_sudo, sha256_file,
-    stage_helper_file, validate_fingerprint, validate_helper_identity,
+    HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_SOCKET_POLL, PrivilegedHelperInstallOutcome,
+    PrivilegedHelperMetadata, PrivilegedHelperStatus, RootFile, connect_helper, exists,
+    installation_error, owner_ca_certificate, parse_helper_lifecycle_response, read_frame,
+    read_root_owned_text, record_failure, require_identity, require_matching_helper_owner,
+    run_sudo, stage_helper_file, validate_fingerprint, validate_helper_identity,
     validate_regular_file_owned_by, validate_root_owned_regular_file, validate_staged_executable,
+    verify_helper_checksum,
 };
-use crate::ca::{certificate_der_from_pem, certificate_pem, local_root_metadata};
 use crate::clock::{self, Deadline, Limit};
+use crate::managed_file::marked_plist;
 use crate::trust::openssl;
-use crate::{
-    LocalCaMetadata, NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PlatformError, Result,
-};
+use crate::{NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PlatformError, Result};
 
 pub const HELPER_EXECUTABLE_PATH: &str = "/Library/PrivilegedHelperTools/com.prvious.pv.helper";
 pub const HELPER_METADATA_PATH: &str = "/Library/Application Support/PV/helper.json";
 pub const HELPER_SOCKET_PATH: &str = "/var/run/com.prvious.pv.helper.sock";
+const HELPER_LAUNCH_DAEMON_PATH: &str = "/Library/LaunchDaemons/com.prvious.pv.helper.plist";
 const HELPER_SOCKET_NAME: &str = "Control";
 const HELPER_LABEL: &str = "com.prvious.pv.helper";
 const HELPER_STANDARD_ERROR_PATH: &str = "/var/log/com.prvious.pv.helper.err.log";
@@ -44,7 +44,6 @@ const HELPER_LIFECYCLE_LOCK_PATH: &str =
 const HELPER_METADATA_ROLLBACK_PATH: &str = "/Library/Application Support/PV/.helper.json.rollback";
 const HELPER_PLIST_ROLLBACK_PATH: &str =
     "/Library/LaunchDaemons/.com.prvious.pv.helper.rollback.plist";
-const HELPER_PLIST_MARKER: &str = "<!-- Managed by PV -->";
 
 /// How long PV waits for launchd to create the helper's control socket after bootstrap.
 const HELPER_SOCKET_WAIT: Limit = Limit::new("helper socket", Duration::from_secs(5));
@@ -54,14 +53,6 @@ struct HelperBackup {
     rollback: &'static str,
     mode: u32,
     existed: bool,
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "machine-wide helper lifecycle lock guard owns the OS-locked file handle"
-)]
-struct MachineHelperLifecycleLock {
-    _file: std::fs::File,
 }
 
 pub fn remove_privileged_helper() -> Result<()> {
@@ -180,7 +171,7 @@ pub fn install_privileged_helper(
     }
 }
 
-fn acquire_machine_helper_lifecycle_lock() -> Result<MachineHelperLifecycleLock> {
+fn acquire_machine_helper_lifecycle_lock() -> Result<RootFile> {
     run_sudo(&[
         "/usr/bin/install",
         "-d",
@@ -199,18 +190,15 @@ fn acquire_machine_helper_lifecycle_lock() -> Result<MachineHelperLifecycleLock>
     lock_machine_helper_lifecycle_file(Utf8Path::new(HELPER_LIFECYCLE_LOCK_PATH))
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "machine-wide helper lifecycle coordination opens and owns a fixed root-owned lock file"
-)]
-fn lock_machine_helper_lifecycle_file(path: &Utf8Path) -> Result<MachineHelperLifecycleLock> {
-    let file = std::fs::File::open(path).map_err(|error| {
+fn lock_machine_helper_lifecycle_file(path: &Utf8Path) -> Result<RootFile> {
+    let file = pv_fs::open_file(path).map_err(|error| {
         installation_error(format!(
-            "could not open machine-wide helper lifecycle lock {path}: {error}"
+            "could not open machine-wide helper lifecycle lock {path}: {}",
+            error.source
         ))
     })?;
     match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(MachineHelperLifecycleLock { _file: file }),
+        Ok(()) => Ok(file),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err(installation_error(
             "another privileged-helper lifecycle operation is already in progress",
         )),
@@ -342,10 +330,7 @@ fn validate_root_staged_helper(
 ) -> Result<()> {
     let executable_path = Utf8Path::new(HELPER_EXECUTABLE_CANDIDATE_PATH);
     validate_staged_executable(executable_path, expected_sha256)?;
-    crate::command::run_system_command(
-        "/usr/bin/codesign",
-        &["--verify", "--strict", executable_path.as_str()],
-    )?;
+    verify_helper_signature(executable_path)?;
     validate_root_staged_file(
         Utf8Path::new(HELPER_METADATA_CANDIDATE_PATH),
         expected_metadata,
@@ -365,19 +350,8 @@ fn validate_root_staged_file(path: &Utf8Path, expected: &str) -> Result<()> {
 }
 
 fn validate_existing_helper_owner(owner_uid: u32) -> Result<()> {
-    let exists = |path, label| {
-        pv_fs::path_entry_exists(Utf8Path::new(path)).map_err(|error| {
-            installation_error(format!(
-                "could not inspect existing {label}: {}",
-                error.source
-            ))
-        })
-    };
-    for (path, label) in [
-        (HELPER_METADATA_PATH, "helper metadata"),
-        (HELPER_METADATA_CANDIDATE_PATH, "staged helper metadata"),
-    ] {
-        if !exists(path, label)? {
+    for path in [HELPER_METADATA_PATH, HELPER_METADATA_CANDIDATE_PATH] {
+        if !exists(path)? {
             continue;
         }
         let content = read_root_owned_text(Utf8Path::new(path), 0o644)?;
@@ -389,8 +363,8 @@ fn validate_existing_helper_owner(owner_uid: u32) -> Result<()> {
             ))),
         };
     }
-    let executable_exists = exists(HELPER_EXECUTABLE_PATH, "helper executable")?;
-    if exists(HELPER_LAUNCH_DAEMON_PATH, "helper LaunchDaemon")? {
+    let executable_exists = exists(HELPER_EXECUTABLE_PATH)?;
+    if exists(HELPER_LAUNCH_DAEMON_PATH)? {
         require_matching_plist_owner(owner_uid)
     } else if executable_exists {
         Err(installation_error(
@@ -418,15 +392,14 @@ fn require_matching_plist_owner(owner_uid: u32) -> Result<()> {
 fn validate_helper_candidate(candidate_path: &Utf8Path, expected_sha256: &str) -> Result<()> {
     validate_regular_file_owned_by(candidate_path, rustix::process::getuid().as_raw())?;
     validate_fingerprint(expected_sha256)?;
-    let actual_sha256 = sha256_file(candidate_path)?;
-    if actual_sha256 != expected_sha256 {
-        return Err(installation_error(format!(
-            "helper checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
-        )));
-    }
+    verify_helper_checksum(candidate_path, expected_sha256, "helper")?;
+    verify_helper_signature(candidate_path)
+}
+
+fn verify_helper_signature(path: &Utf8Path) -> Result<()> {
     crate::command::run_system_command(
         "/usr/bin/codesign",
-        &["--verify", "--strict", candidate_path.as_str()],
+        &["--verify", "--strict", path.as_str()],
     )
 }
 
@@ -479,16 +452,8 @@ fn render_launch_daemon_plist(owner_uid: u32, owner_gid: u32) -> Result<String> 
     let content = String::from_utf8(content).map_err(|error| {
         installation_error(format!("LaunchDaemon plist was not UTF-8: {error}"))
     })?;
-    let declaration_end = content
-        .find("?>")
-        .ok_or_else(|| installation_error("LaunchDaemon plist is missing its XML declaration"))?
-        + 2;
-
-    Ok(format!(
-        "{}\n{HELPER_PLIST_MARKER}{}",
-        &content[..declaration_end],
-        &content[declaration_end..]
-    ))
+    marked_plist(&content)
+        .ok_or_else(|| installation_error("LaunchDaemon plist is missing its XML declaration"))
 }
 
 fn bootstrap_helper() -> Result<()> {
@@ -534,12 +499,7 @@ fn installed_helper_artifacts_present() -> Result<bool> {
         HELPER_EXECUTABLE_ROLLBACK_PATH,
         HELPER_PLIST_ROLLBACK_PATH,
     ] {
-        if pv_fs::path_entry_exists(Utf8Path::new(path)).map_err(|error| {
-            installation_error(format!(
-                "could not inspect helper artifact {path}: {}",
-                error.source
-            ))
-        })? {
+        if exists(path)? {
             return Ok(true);
         }
     }
@@ -568,7 +528,7 @@ fn validate_helper_support_directory_for_removal() -> Result<()> {
 }
 
 fn probe_helper_lifecycle(socket_path: &Utf8Path) -> Result<PrivilegedHelperStatus> {
-    let mut stream = connect_helper(socket_path)?;
+    let mut stream = connect_helper(socket_path, HELPER_IO_TIMEOUT)?;
     stream
         .write_all(HELPER_LIFECYCLE_PROBE)
         .map_err(PlatformError::PrivilegedHelperIo)?;
@@ -582,7 +542,7 @@ fn wait_for_helper_lifecycle(socket_path: &Utf8Path) -> Result<PrivilegedHelperS
     loop {
         match probe_helper_lifecycle(socket_path) {
             Err(PlatformError::PrivilegedHelperUnavailable) if !deadline.is_expired() => {
-                clock::poll_blocking(Duration::from_millis(25));
+                clock::poll_blocking(HELPER_SOCKET_POLL);
             }
             result => return result,
         }
@@ -611,34 +571,16 @@ pub(super) fn publish_staged_ca(
     publication: openssl::Publication,
 ) -> Result<()> {
     validate_fingerprint(fingerprint)?;
-    let certificate_path = owner_ca_certificate_path(owner_uid)?;
-    let pem = state::fs::read_to_string(&certificate_path)?;
-    let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
-    let local = local_root_metadata(&der)?;
-    if local.fingerprint != fingerprint {
-        return Err(PlatformError::PrivilegedHelperRejected {
-            message: "local CA does not match the requested PV fingerprint".to_string(),
-        });
-    }
-
+    let (pem, local) = owner_ca_certificate(owner_uid, fingerprint)?;
     let root_candidate = Utf8Path::new(HELPER_CA_CANDIDATE_PATH);
-    write_root_work_file(root_candidate, &certificate_pem(der))?;
-    let result = (|| {
-        let staged_pem = state::fs::read_to_string(root_candidate)?;
-        let staged = LocalCaMetadata::from_certificate_pem(&staged_pem)?;
-        if staged != local {
-            return Err(PlatformError::SystemIntegration(
-                "root-staged local CA changed before trust installation".to_string(),
-            ));
-        }
-        openssl::publish(
-            Utf8Path::new(OPENSSL_CA_DIRECTORY),
-            root_candidate,
-            fingerprint,
-            publication,
-            &NativeSystemTrustInspector,
-        )
-    })();
+    write_root_work_file(root_candidate, &pem)?;
+    let result = openssl::publish(
+        Utf8Path::new(OPENSSL_CA_DIRECTORY),
+        root_candidate,
+        &local,
+        publication,
+        &NativeSystemTrustInspector,
+    );
     let cleanup_result =
         crate::command::run_system_command("/bin/rm", &["-f", root_candidate.as_str()]);
     match (result, cleanup_result) {
@@ -650,9 +592,7 @@ pub(super) fn publish_staged_ca(
 }
 
 fn root_owned_regular_file_present(path: &Utf8Path, expected_mode: u32) -> Result<bool> {
-    let present = pv_fs::path_entry_exists(path).map_err(|error| {
-        installation_error(format!("could not inspect {path}: {}", error.source))
-    })?;
+    let present = exists(path.as_str())?;
     if present {
         validate_root_owned_regular_file(path, expected_mode)?;
     }

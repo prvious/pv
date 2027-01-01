@@ -9,5 +9,5 @@ RunOutput {
         ),
     ),
     stdout: "",
-    stderr: "Waiting for the reconciliation slot (elapsed: 0s)\nManaged Resource restart slot acquired after <1s\nChecking PostgreSQL configuration\nerror: Postgres restart failed: PostgreSQL configuration check failed\n",
+    stderr: "Waiting for the reconciliation slot\nManaged Resource restart slot acquired after <1s\nChecking PostgreSQL configuration\nerror: Postgres restart failed: PostgreSQL configuration check failed\n",
 }

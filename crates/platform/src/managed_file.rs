@@ -1,6 +1,15 @@
 //! Registration and resolver files share the ownership check and classification rules.
 //! Keep the field names in diagnostics and resolver messages specific to each file.
 
+#[cfg(target_os = "macos")]
+pub(crate) const PLIST_MARKER: &str = "<!-- Managed by PV -->";
+
+#[cfg(target_os = "macos")]
+pub(crate) fn marked_plist(content: &str) -> Option<String> {
+    let (declaration, body) = content.split_once("?>")?;
+    Some(format!("{declaration}?>\n{PLIST_MARKER}{body}"))
+}
+
 macro_rules! managed_file_state {
     (
         $(#[$attribute:meta])*

@@ -162,7 +162,7 @@ impl Fixture {
         Ok(Self {
             paths: PvPaths::for_home(root.join("home")),
             current_exe: root.join("bin/pv"),
-            daemon_registration_path: root.join("Library/LaunchAgents/com.prvious.pv.daemon.plist"),
+            daemon_registration_path: platform::daemon_registration_path(&root.join("home")),
             system_resolver_path: root.join("etc/resolver/test"),
             openssl_ca_directory: root.join("home/etc/ssl/certs"),
             shell: None,
@@ -271,10 +271,6 @@ impl Environment for Fixture {
     ) -> io::Result<ExitCode> {
         self.record(format!("exec {} {}", program.display(), args.join(" ")));
         Ok(ExitCode::SUCCESS)
-    }
-
-    fn daemon_registration_path(&self) -> PathBuf {
-        self.daemon_registration_path.clone().into_std_path_buf()
     }
 
     fn enable_daemon_registration(&self, plist_path: &Utf8Path) -> platform::Result<()> {
@@ -398,8 +394,8 @@ impl Environment for Fixture {
         Ok(())
     }
 
-    fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
-        Some(&self.client)
+    fn resource_http_client(&self) -> &dyn ResourceHttpClient {
+        &self.client
     }
 
     fn target_platform(&self) -> resources::Result<TargetPlatform> {
@@ -907,7 +903,11 @@ fn uninstall_deletes_binaries_and_setup_brings_back_the_same_tracks() -> anyhow:
         write_fixture(&release.join("bin").join(name), "binary\n")?;
         let track_dir = paths.resource_track_dir(name, track);
         state::fs::symlink_file(&release, &track_dir.join("current"))?;
-        for file in [".installing-1/partial", "data/saved", "etc/settings.conf"] {
+        for file in [
+            ".installing-1.a1B2c3.tmp/partial",
+            "data/saved",
+            "etc/settings.conf",
+        ] {
             write_fixture(&track_dir.join(file), "\n")?;
         }
     }

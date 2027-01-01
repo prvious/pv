@@ -2,7 +2,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use camino_tempfile::{Utf8TempDir, tempdir};
 use cli::{Answer, run_with_environment};
 use config::ProjectConfigFile;
@@ -618,9 +618,7 @@ fn current_app_manifest(paths: &PvPaths) -> anyhow::Result<String> {
     app_release::install_binary(paths, version, &pv_fake::example_binary("pv-monitor")?)?;
     app_release::activate(paths, version)?;
     platform::write_daemon_registration_file(
-        &Utf8PathBuf::try_from(platform::daemon_registration_path(
-            paths.home().as_std_path(),
-        ))?,
+        &platform::daemon_registration_path(paths.home()),
         &platform::DaemonRegistrationConfig::for_paths(paths),
     )?;
     Ok(json!({
@@ -831,7 +829,7 @@ async fn exercise_php_update(command: &'static str, outcome: WorkerUpdate) -> an
     let client = ScriptedClient::serving(manifest, [])
         .with_download_status(404)
         .with_download_status(404);
-    let catalog = daemon::RuntimeCatalog::new("https://example.test/manifest.json", client)?;
+    let catalog = daemon::RuntimeCatalog::new(client)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start_with_catalog(paths.clone(), host, catalog).await?;
     let outcome = async {

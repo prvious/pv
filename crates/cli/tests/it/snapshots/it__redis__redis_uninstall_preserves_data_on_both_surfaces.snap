@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/redis.rs
-expression: snapshot
+expression: "(output, terminal)"
 ---
 (
     RunOutput {
@@ -18,7 +18,7 @@ expression: snapshot
                 0,
             ),
         ),
-        stdout: "✓  Removal requested for Redis track 7\n   ·  data preserved under\n   <tempdir>/terminal-home/.pv/resources/redis/7/data\n",
+        stdout: "✓  Queued removal for Redis track 7\n   data preserved under\n   <tempdir>/terminal-home/.pv/resources/redis/7/data\n",
         stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
 )

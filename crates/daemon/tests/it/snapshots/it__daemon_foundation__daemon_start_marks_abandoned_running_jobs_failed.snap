@@ -1,6 +1,5 @@
 ---
 source: crates/daemon/tests/it/daemon_foundation.rs
-assertion_line: 973
 expression: snapshot
 ---
 [

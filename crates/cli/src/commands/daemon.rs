@@ -1,18 +1,16 @@
 use std::io::ErrorKind;
 
 use ::daemon::{DaemonError, ProtocolCheck, block_on, health, submit_job, wait_until_healthy};
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use platform::{
     DAEMON_REGISTRATION_NAME, DaemonRegistrationConfig, DaemonRegistrationFileState as Registration,
 };
 use state::PvPaths;
 
-use super::pv_paths;
+use super::{RECONCILE_KIND, pv_paths};
 use crate::environment::Environment;
-use crate::error::{CliError, ExecuteError, ExecuteResult};
+use crate::error::{ExecuteError, ExecuteResult};
 use crate::output::{CommandContext, Line, Output};
-
-const RECONCILE_KIND: &str = "reconcile";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum StartReason {
@@ -26,7 +24,7 @@ pub(super) fn start(context: &mut CommandContext<'_>, reason: StartReason) -> Ex
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
     let config = DaemonRegistrationConfig::for_paths(&paths);
-    let path = daemon_registration_path(environment)?;
+    let path = platform::daemon_registration_path(paths.home());
     let state = editable_registration(&path, Some(&config), &mut context.err)?;
     let output = &mut context.out;
     let restart = reason == StartReason::Restart;
@@ -59,11 +57,10 @@ pub(super) fn start(context: &mut CommandContext<'_>, reason: StartReason) -> Ex
         ))?;
     }
 
-    output.success(match (restart, output.surface.decorated) {
-        (true, true) => "PV restarted",
-        (true, false) => "Daemon restarted",
-        (false, true) => "PV started · starts at login",
-        (false, false) => "Daemon started",
+    output.success(if restart {
+        "Daemon restarted"
+    } else {
+        "Daemon started"
     })?;
     block_on(wait_until_healthy(&paths, ProtocolCheck::Current))?;
     output.success("Daemon healthy")?;
@@ -78,26 +75,18 @@ pub(super) fn start(context: &mut CommandContext<'_>, reason: StartReason) -> Ex
 
 pub(crate) fn disable(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let environment = context.environment;
-    let path = daemon_registration_path(environment)?;
-    let state = editable_registration(&path, None, &mut context.err)?;
     let paths = pv_paths(environment)?;
+    let path = platform::daemon_registration_path(paths.home());
+    let state = editable_registration(&path, None, &mut context.err)?;
     unload_and_wait_for_daemon(environment, &paths)?;
     block_on(::daemon::stop_recorded_runtimes(&paths))?;
 
     let output = &mut context.out;
     if matches!(state, Registration::Missing { .. }) {
-        output.note(if output.surface.decorated {
-            "PV is already disabled".to_string()
-        } else {
-            format!("{DAEMON_REGISTRATION_NAME} already absent")
-        })?;
+        output.note(format!("{DAEMON_REGISTRATION_NAME} already absent"))?;
     } else {
         environment.remove_daemon_registration(&path)?;
-        output.success(if output.surface.decorated {
-            "PV stopped · automatic startup disabled"
-        } else {
-            "Daemon disabled"
-        })?;
+        output.success("Daemon disabled")?;
         output.success(Line::field(
             &format!("{DAEMON_REGISTRATION_NAME} removed: "),
             &path,
@@ -178,13 +167,6 @@ fn daemon_registration_is_already_stopped(error: &platform::PlatformError) -> bo
     .any(|reason| message.contains(reason))
 }
 
-pub(super) fn daemon_registration_path(
-    environment: &dyn Environment,
-) -> ExecuteResult<Utf8PathBuf> {
-    Utf8PathBuf::from_path_buf(environment.daemon_registration_path())
-        .map_err(|path| CliError::NonUtf8Path { path }.into())
-}
-
 pub(super) enum SocketHealth {
     Missing,
     Healthy,
@@ -192,11 +174,8 @@ pub(super) enum SocketHealth {
     Unhealthy(DaemonError),
 }
 
-pub(super) fn inspect_daemon(
-    environment: &dyn Environment,
-    paths: &PvPaths,
-) -> ExecuteResult<(Registration, SocketHealth)> {
-    let path = daemon_registration_path(environment)?;
+pub(super) fn inspect_daemon(paths: &PvPaths) -> (Registration, SocketHealth) {
+    let path = platform::daemon_registration_path(paths.home());
     let registration = platform::inspect_daemon_registration_file(&path, None);
     let socket = if paths.daemon_socket().exists() {
         match block_on(health(paths)) {
@@ -210,7 +189,7 @@ pub(super) fn inspect_daemon(
     } else {
         SocketHealth::Missing
     };
-    Ok((registration, socket))
+    (registration, socket)
 }
 
 /// Unloads the daemon, waits for it to exit, and loads its registration again. launchd opens a

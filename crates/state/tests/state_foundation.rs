@@ -897,12 +897,13 @@ fn project_demand_and_artifact_rollback_preserve_an_explicit_removal() -> Result
     };
     database.record_managed_resource_tracks_removal_intent(&tracks, true, true)?;
     let demand = database.record_managed_resource_tracks_desired(&tracks)?;
-    let active = database.record_managed_resource_track_installed(
+    database.record_managed_resource_track_installed(
         "redis",
         "7.2",
         previous.installed_version,
         previous.current_artifact_path,
     )?;
+    let active = database.managed_resource_track("redis", "7.2")?;
     for track in [&demand[0], &active] {
         assert_eq!(track.desired_state, ManagedResourceDesiredState::Removed);
         assert!(track.removal_prune && track.removal_force);
@@ -911,12 +912,13 @@ fn project_demand_and_artifact_rollback_preserve_an_explicit_removal() -> Result
         active.installed_version.as_deref(),
         Some(previous.installed_version)
     );
-    let reinstalled = database.record_managed_resource_tracks_desired_and_installed(&[previous])?;
+    database.record_managed_resource_tracks_desired_and_installed(&[previous])?;
+    let reinstalled = database.managed_resource_track("redis", "7.2")?;
     assert_eq!(
-        reinstalled[0].desired_state,
+        reinstalled.desired_state,
         ManagedResourceDesiredState::Installed
     );
-    assert!(!reinstalled[0].removal_prune && !reinstalled[0].removal_force);
+    assert!(!reinstalled.removal_prune && !reinstalled.removal_force);
     Ok(())
 }
 
@@ -1041,7 +1043,7 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     )?;
     let ready_allocation = mark_app_database_ready(&mut database, &desired_allocations[0])?;
     let env_state = database.project_env_context(project_id)?;
-    let observed_state = database.record_project_env_observed_snapshot(
+    database.record_project_env_observed_snapshot(
         project_id,
         ProjectEnvObservedStatus::Warning,
         Some("rendered with warnings after migration"),
@@ -1050,6 +1052,7 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
             message: "APP_URL already exists outside the PV block".to_string(),
         }],
     )?;
+    let observed_state = database.project_env_observed_state(project_id)?.unwrap();
     drop(database);
     let database = Database::open(&paths)?;
     assert_eq!(
@@ -1894,6 +1897,7 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
     let kept = database.link_discovered_project(input("w3"))?;
     let gone = database.link_discovered_project(input("w4"))?;
     let kept_cache = [("cache", "acme-w3.cache.")];
+    database.replace_project_managed_resources(&kept.id, &[ResourceTrack::new("redis", "8.8")])?;
     database.replace_project_resource_allocations(&kept.id, "redis", "8.8", &kept_cache)?;
     database.unlink_project(&gone.id)?;
     database.record_project_env_observed_snapshot(
@@ -1914,6 +1918,10 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
         ["acme-w1.cache.", "acme-w3.cache."]
     );
     assert!(database.project_by_id(&kept.id)?.is_none());
+    assert_eq!(
+        database.managed_resource_track("redis", "8.8")?.usage_count,
+        0
+    );
     assert!(database.project_env_observed_state(&kept.id)?.is_none());
     assert!(database.discovered_projects(&source.id)?.is_empty());
     assert!(database.worktree_opt_outs()?.is_empty());

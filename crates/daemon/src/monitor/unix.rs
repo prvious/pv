@@ -759,12 +759,11 @@ async fn next_events(watch: &mut AsyncFd<ProcessExitWatch>) -> Result<ProcessEve
 
 /// Kills a gate whose startup failed, reaps it, and removes the records once its group is gone.
 async fn abandon_gate(paths: &PvPaths, subject: &str, pid: u32) {
-    let stop = MonitorStop {
-        signal: StopSignal::Terminate,
-        grace_ms: 0,
-    };
-    let stopped =
-        stop_process_group(pid, stop.signal, &stop.deadline(), false, None, || Ok(true)).await;
+    let deadline = Deadline::after(&Limit::new("abandoned gate", Duration::ZERO));
+    let stopped = stop_process_group(pid, StopSignal::Terminate, &deadline, false, None, || {
+        Ok(true)
+    })
+    .await;
     if stopped.is_ok() && reap_process_if_child(pid).is_ok() {
         let _remove_result = remove_monitor_dir(paths, subject);
     }
@@ -857,7 +856,7 @@ struct Monitor {
 enum Command {
     State(oneshot::Sender<MonitorState>),
     Stop(MonitorStop),
-    Release(oneshot::Sender<std::result::Result<(), String>>),
+    Release(oneshot::Sender<bool>),
     Exit,
 }
 
@@ -930,7 +929,7 @@ impl Monitor {
                         self.start_cleanup(stop);
                     }
                     Command::Release(reply) => {
-                        let _send_result = reply.send(self.releasable());
+                        let _send_result = reply.send(self.cleanup == MonitorCleanup::Complete);
                     }
                     // The reservation is still held, so no replacement can own these records.
                     Command::Exit => {
@@ -1008,25 +1007,6 @@ impl Monitor {
                 )
             });
         let postgres = subject_resource_name(&self.record.subject) == "postgres";
-        // ponytail: Linux contains runtimes with process groups only, the same as macOS.
-        // The original plan (2026-09-29, step 8) was a child subreaper plus cgroups:
-        // - prctl(PR_SET_CHILD_SUBREAPER) in `pv monitor:run`, so descendants that
-        //   leave the group (Postgres backends call setsid(), double-forked daemons)
-        //   re-parent to the monitor instead of systemd/init. The monitor would then
-        //   have to reap them and SIGKILL any survivors after the group kill. "No
-        //   children left" (waitpid ECHILD) would prove the whole tree is gone.
-        // - One cgroup v2 leaf per runtime under a delegated subtree: either
-        //   `Delegate=yes` on pv-daemon.service, or one `systemd-run --user --scope`
-        //   per monitor. `cgroup.kill` (kernel >= 5.14) is an atomic force-kill of
-        //   every descendant, and `cgroup.events` `populated 0` proves the tree is
-        //   empty even after the monitor dies. This interacts with
-        //   `KillMode=process` (D18): a delegated subtree under pv-daemon.service
-        //   is still inside the service's cgroup.
-        // Revisit if any of these show up on Linux:
-        // - processes survive `pv daemon:disable` / `pv uninstall`
-        // - MySQL helpers outlive a reported stop (Postgres's hold a lock that shows it)
-        // - a port is still held after a stop reported success
-        // - "cleanup unproven" errors appear
         // The unreaped leader pins the group's id, so the group is still the runtime's.
         let leader_exit = self.leader_exit.clone();
         self.executor = Some(tokio::spawn(async move {
@@ -1069,7 +1049,7 @@ impl Monitor {
         }
     }
 
-    /// Proves the group empty one final time, then reaps the leader, exactly once.
+    /// After the leader exits, prove the group empty one final time and reap the leader.
     fn complete_cleanup(&mut self, hooks: &MonitorHooks) {
         let pid = self.record.runtime.pid;
         let group_empty = hooks
@@ -1082,14 +1062,6 @@ impl Monitor {
         } else {
             MonitorCleanup::Unproven
         };
-    }
-
-    fn releasable(&self) -> std::result::Result<(), String> {
-        if self.exit.is_some() && self.cleanup == MonitorCleanup::Complete {
-            return Ok(());
-        }
-
-        Err("the runtime has not exited with its cleanup complete".to_owned())
     }
 
     fn start_rotation(&self, hooks: &MonitorHooks) -> Result<JoinHandle<Result<()>>> {
@@ -1139,15 +1111,14 @@ async fn answer(
         Ok(Operation::Release) => {
             let (reply, releasable) = oneshot::channel();
             send(&commands, Command::Release(reply)).await?;
-            match releasable.await.map_err(|_closed| monitor_closing())? {
-                Ok(()) => {
-                    released = true;
-                    ReplyResult::Accepted
-                }
-                Err(message) => ReplyResult::Error {
+            released = releasable.await.map_err(|_closed| monitor_closing())?;
+            if released {
+                ReplyResult::Accepted
+            } else {
+                ReplyResult::Error {
                     kind: MonitorErrorKind::NotReleasable,
-                    message,
-                },
+                    message: "the runtime has not exited with its cleanup complete".to_owned(),
+                }
             }
         }
     };
@@ -1256,7 +1227,8 @@ fn pause_files(hooks: &MonitorHooks, point: MonitorPause) -> Option<(Utf8PathBuf
     if !hooks.pauses.contains(&point) {
         return None;
     }
-    let name = point.name();
+    let name = serde_json::to_value(point).expect("pause points are unit variants");
+    let name = name.as_str().expect("pause points serialize as strings");
 
     Some((
         dir.join(format!("{name}.reached")),

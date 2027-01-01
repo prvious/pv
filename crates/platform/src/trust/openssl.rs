@@ -51,16 +51,22 @@ pub(crate) enum Publication {
 pub(crate) fn publish(
     directory: &Utf8Path,
     certificate: &Utf8Path,
-    fingerprint: &str,
+    expected: &LocalCaMetadata,
     publication: Publication,
     keychain: &impl SystemCaTrust,
 ) -> Result<()> {
     let pem = state::fs::read_to_string(certificate)?;
     let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
     let metadata = LocalCaMetadata::from_certificate_der(&der)?;
-    if metadata.fingerprint != fingerprint || !is_pv_ca_metadata(&metadata) {
+    if &metadata != expected {
+        return Err(PlatformError::SystemIntegration(
+            "root-staged local CA changed before trust installation".to_owned(),
+        ));
+    }
+    if !is_pv_ca_metadata(&metadata) {
         return Err(PlatformError::InvalidCaShape);
     }
+    let fingerprint = metadata.fingerprint.as_str();
     let keychain_certificate = certificate_from_der(&der)?;
     let mut settings = admin_ca_settings(keychain, &keychain_certificate)?;
     if publication == Publication::Apply && !matches!(settings, AdminTrustSettings::Present(_)) {
@@ -430,7 +436,7 @@ mod tests {
         let fingerprint = &ca.metadata.fingerprint;
         let installed_for_ca = || openssl_ca_is_installed(&directory, &certificate, fingerprint);
         let keychain = FakeKeychain::default();
-        let apply = |requested: &str| {
+        let apply = |requested| {
             publish(
                 &directory,
                 &certificate,
@@ -441,16 +447,16 @@ mod tests {
         };
         assert!(!installed_for_ca()?);
         assert!(matches!(
-            apply(&generate_local_ca()?.metadata.fingerprint),
-            Err(PlatformError::InvalidCaShape)
+            apply(&old.metadata),
+            Err(PlatformError::SystemIntegration(_))
         ));
         assert!(!keychain.applied.get());
         assert_eq!(state::fs::read_to_string(&installed)?, old.certificate_pem);
 
-        apply(fingerprint)?;
+        apply(&ca.metadata)?;
         assert!(keychain.applied.get());
         assert!(!state::fs::path_entry_exists(&after_gap)?);
-        apply(fingerprint)?;
+        apply(&ca.metadata)?;
         assert_eq!(
             super::certificate_der_from_pem(&state::fs::read_to_string(&installed)?)?,
             super::certificate_der_from_pem(&ca.certificate_pem)?
@@ -468,7 +474,7 @@ mod tests {
         assert!(keychain.certificate.borrow().is_none());
         assert!(keychain.settings.borrow().is_none());
         assert_eq!(state::fs::read_to_string(&foreign_path)?, other_ca);
-        apply(fingerprint)?;
+        apply(&ca.metadata)?;
         assert_eq!(keychain.admin_certificates()?.count(), 1);
         assert_eq!(
             keychain.settings.borrow().as_ref().map(CFArray::len),
@@ -506,7 +512,7 @@ mod tests {
         let fingerprint = &ca.metadata.fingerprint;
         state::fs::write_sensitive_file(&certificate, &ca.certificate_pem)?;
         let publish_as = |operation, keychain: &FakeKeychain| {
-            publish(&directory, &certificate, fingerprint, operation, keychain)
+            publish(&directory, &certificate, &ca.metadata, operation, keychain)
         };
         let installed = || openssl_ca_is_installed(&directory, &certificate, fingerprint);
         let restricted = || ssl_server_settings(Some("only-this.test"), false);

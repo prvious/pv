@@ -1,5 +1,3 @@
-use std::io;
-
 use camino::Utf8PathBuf;
 use thiserror::Error;
 
@@ -14,12 +12,8 @@ pub enum ConfigError {
         alternate: Utf8PathBuf,
     },
 
-    #[error("filesystem error at {path:?}: {source}")]
-    Filesystem {
-        path: Utf8PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Filesystem(#[from] pv_fs::Error),
 
     #[error("Project root must be an existing directory: {path:?}")]
     ProjectRootNotDirectory { path: Utf8PathBuf },
@@ -27,10 +21,10 @@ pub enum ConfigError {
     #[error("Project config symlink escapes the Project root: {path:?}")]
     ConfigPathEscapesRoot { path: Utf8PathBuf },
 
-    #[error("Project config YAML parse error: {source}")]
+    #[error("Project config YAML parse error: {error}")]
     Parse {
-        #[source]
-        source: yaml_serde::Error,
+        #[from]
+        error: yaml_serde::Error,
     },
 
     #[error("Project init could not parse JSON file {path:?}: {reason}")]
@@ -40,19 +34,13 @@ pub enum ConfigError {
     RootMustBeMapping { found: &'static str },
 
     #[error("unknown Project config key `{key}`")]
-    UnknownTopLevelKey { key: String },
+    UnknownKey { key: String },
 
     #[error("`proxy` must be an integer port from 1 to 65535")]
     InvalidProxyPort,
 
     #[error("`proxy` cannot be combined with `{field}` while serving")]
     ConflictingProxySetting { field: &'static str },
-
-    #[error("unknown Project config key `php.{key}`")]
-    UnknownPhpKey { key: String },
-
-    #[error("unknown Project config key `hooks.{key}`")]
-    UnknownHookKey { key: String },
 
     #[error("unknown Project config key `{key}` under resource `{resource}`")]
     UnknownResourceKey { resource: String, key: String },
@@ -90,20 +78,20 @@ pub enum ConfigError {
         reason: &'static str,
     },
 
-    #[error("Project config root must be relative to the Project root: {root:?}")]
-    AbsoluteRoot { root: Utf8PathBuf },
+    #[error("Project config {field} must be relative to the Project root: {path:?}")]
+    AbsolutePath {
+        field: &'static str,
+        path: Utf8PathBuf,
+    },
 
-    #[error("Project config root escapes the Project root: {root:?}")]
-    RootEscapesProject { root: Utf8PathBuf },
+    #[error("Project config {field} escapes the Project root: {path:?}")]
+    EscapesProject {
+        field: &'static str,
+        path: Utf8PathBuf,
+    },
 
     #[error("Project config root must be an existing directory: {root:?}")]
     RootNotDirectory { root: Utf8PathBuf },
-
-    #[error("Project config env_file must be relative to the Project root: {env_file:?}")]
-    AbsoluteEnvFile { env_file: Utf8PathBuf },
-
-    #[error("Project config env_file escapes the Project root: {env_file:?}")]
-    EnvFileEscapesProject { env_file: Utf8PathBuf },
 
     #[error("Project config env_file parent must be an existing directory: {env_file:?}")]
     EnvFileParentNotDirectory { env_file: Utf8PathBuf },
@@ -165,21 +153,6 @@ pub enum ConfigError {
 
     #[error("malformed PV-managed .env block: {reason}")]
     MalformedManagedEnvBlock { reason: &'static str },
-}
-
-impl From<yaml_serde::Error> for ConfigError {
-    fn from(source: yaml_serde::Error) -> Self {
-        Self::Parse { source }
-    }
-}
-
-impl From<pv_fs::Error> for ConfigError {
-    fn from(error: pv_fs::Error) -> Self {
-        Self::Filesystem {
-            path: error.path,
-            source: error.source,
-        }
-    }
 }
 
 pub type Result<T> = std::result::Result<T, ConfigError>;

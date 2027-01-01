@@ -1,17 +1,17 @@
 ---
 source: crates/cli/tests/it/status.rs
-expression: output.stdout
+expression: terminal.stdout
 ---
 [pv] status v<version>
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-✗  PV is disabled · system needs attention
-○  Daemon disabled
-   LaunchAgent missing  ·  Socket missing
+✗  Overall: failed, system needs attention
+○  Daemon: disabled
+   LaunchAgent: missing
+   Socket: missing
 
 INTEGRATIONS
-○  DNS    missing
-○  CA     missing
+○  DNS: missing
+○  CA: missing
 
 MANAGED RESOURCES
 RESOURCE  TRACK  STATE          PROJECTS  VERSION
@@ -19,12 +19,12 @@ mailpit   1      ● running      0         1.20.0-pv1
 mysql     8.0    ● running      0         8.0.36-pv1
 php       8.4    ○ not-running  0         8.4.8-pv1
 postgres  16     ✗ failed       0         16.4-pv1
+   Cannot prove Postgres stopped. Restart your computer, then run `pv setup`.
 redis     7      ● running      0         7.2.5-pv1
 rustfs    1      ● running      0         1.0.0-pv1
-   postgres 16: Cannot prove Postgres stopped. Restart your computer, then run `pv setup`.
 
 RUNTIMES
-●  worker:8.4  running
+●  worker:8.4 running
    PHP worker is ready
 
 PROJECTS
@@ -34,5 +34,4 @@ RECENT ERRORS
 ✗  job_000001 reconcile resource:redis:7 failed at <timestamp>
    Redis failed readiness
 
-✗  PV is disabled · system needs attention
-   Logs: <tempdir>/home/.pv/logs
+Logs: <tempdir>/home/.pv/logs

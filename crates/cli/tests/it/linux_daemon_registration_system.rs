@@ -33,8 +33,7 @@ fn systemd_user_registration_preserves_monitors_and_refuses_foreign_units() -> R
         .map_err(|path| anyhow!("non-UTF-8 PV executable: {path:?}"))?;
     ensure!(binary.is_absolute(), "PV_LINUX_SYSTEM_PV must be absolute");
     let paths = PvPaths::default_home()?;
-    let unit = Utf8PathBuf::from_path_buf(environment.daemon_registration_path())
-        .map_err(|path| anyhow!("non-UTF-8 unit path: {path:?}"))?;
+    let unit = platform::daemon_registration_path(paths.home());
     ensure!(
         !fs::path_entry_exists(paths.root())?,
         "refusing an existing PV home"

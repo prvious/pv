@@ -29,8 +29,7 @@ use pv_fake::{
 };
 use resources::ResourceHttpClient;
 use resources::testing::{
-    FixtureArtifact, MANIFEST_URL, ObservedClient, Request, ScriptedClient,
-    manifest_with_resources, single_track,
+    FixtureArtifact, ObservedClient, Request, ScriptedClient, manifest_with_resources, single_track,
 };
 use rusqlite::{Connection, params};
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -228,14 +227,6 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
         wait_for_scope(&paths, 1, "system", JobStatus::Succeeded).await?;
 
         let database = Database::open(&paths)?;
-        let run_job_lines =
-            normalize_lock_path(run_job_lines, paths.jobs_lock().as_str(), "<jobs-lock>");
-        let update_check_lines = normalize_lock_path(
-            update_check_lines,
-            paths.update_lock().as_str(),
-            "<update-lock>",
-        );
-
         Ok((
             run_job_lines,
             health_lines,
@@ -245,7 +236,7 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
     })
     .await?;
 
-    let _settings = timestamp_settings().bind_to_scope();
+    let _settings = lock_settings(&paths).bind_to_scope();
     assert_debug_snapshot!(snapshot);
     Ok(())
 }
@@ -516,7 +507,7 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
             daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
                 .context("Gateway was not running after startup")?;
         let gateway_pid = gateway.pid();
-        gateway.stop(Duration::from_secs(1)).await?;
+        gateway.stop().await?;
 
         let jobs = Database::open(&paths)?.recent_jobs()?;
         assert_eq!(jobs.len(), 1);
@@ -595,7 +586,7 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
         let worker =
             daemon::supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
                 .context("worker was not running before health recovery")?;
-        worker.stop(Duration::from_secs(1)).await?;
+        worker.stop().await?;
         state::fs::remove_file_if_exists(&paths.worker_runtime_metadata("8.4"))?;
 
         advance_to_health_recovery(clock).await?;
@@ -1007,8 +998,7 @@ async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Re
             }
 
             assert!(responses.iter().all(|response| {
-                response["job_id"] == "job_000002"
-                    && matches!(response["status"].as_str(), Some("accepted" | "coalesced"))
+                response["job_id"] == "job_000002" && response["status"] == "accepted"
             }));
             write_fixture(&release_validation, "release\n")?;
             for mut lines in readers {
@@ -1043,9 +1033,12 @@ async fn daemon_start_writes_migration_failed_startup_marker() -> Result<()> {
     )?;
 
     crate::file_events::wait_for_file_events_before_now().await?;
-    let result =
-        RunningDaemon::start_with_catalog(paths.clone(), host, RuntimeCatalog::without_adapters()?)
-            .await;
+    let result = RunningDaemon::start_with_catalog(
+        paths.clone(),
+        host,
+        RuntimeCatalog::new(ScriptedClient::default())?,
+    )
+    .await;
 
     assert!(result.is_err());
     let marker = state::fs::read_to_string(&paths.daemon_startup_error())?;
@@ -1064,7 +1057,7 @@ async fn startup_only_fails_abandoned_jobs_after_claiming_the_socket() -> Result
     let attempted = RunningDaemon::start_with_catalog(
         paths.clone(),
         crate::host::test_host()?,
-        RuntimeCatalog::without_adapters()?,
+        RuntimeCatalog::new(ScriptedClient::default())?,
     )
     .await;
     assert!(
@@ -1100,11 +1093,11 @@ async fn jobs_lock_blocks_updates_but_allows_manifest_checks() -> Result<()> {
 
     let lines = request_lines(&paths, job_request("update", "system")).await?;
     {
-        let _settings = timestamp_settings().bind_to_scope();
+        let _settings = lock_settings(&paths).bind_to_scope();
         assert_debug_snapshot!(
             "jobs_lock_rejects_update_jobs_before_manifest_refresh",
             (
-                normalize_lock_path(lines, paths.jobs_lock().as_str(), "<jobs-lock>"),
+                lines,
                 Database::open(&paths)?.recent_jobs()?,
                 manifest_client.text_request_count(),
             )
@@ -1137,16 +1130,14 @@ async fn jobs_lock_blocks_updates_but_allows_manifest_checks() -> Result<()> {
     Ok(())
 }
 
-fn normalize_lock_path(mut lines: Vec<Value>, lock_path: &str, placeholder: &str) -> Vec<Value> {
-    for line in &mut lines {
-        if let Some(message) = line.get_mut("message")
-            && let Some(text) = message.as_str()
-        {
-            *message = json!(text.replace(lock_path, placeholder));
-        }
-    }
-
-    lines
+fn lock_settings(paths: &PvPaths) -> insta::Settings {
+    let mut settings = timestamp_settings();
+    settings.add_filter(&regex::escape(paths.jobs_lock().as_str()), "<jobs-lock>");
+    settings.add_filter(
+        &regex::escape(paths.update_lock().as_str()),
+        "<update-lock>",
+    );
+    settings
 }
 
 struct ServedProject {
@@ -1211,7 +1202,6 @@ fn fake_ran_after_hold(fake: &InstalledFake) -> Result<bool> {
 async fn wait_for_gateway_health(host: &HostIntegration) -> Result<()> {
     let (http_port, _https_port) = host.gateway_listeners.ports();
     daemon::ReadinessCheck::Http {
-        host: "127.0.0.1".to_owned(),
         port: http_port,
         path: "/__pv/health".to_owned(),
     }
@@ -1227,12 +1217,9 @@ async fn wait_for_seeded_worker(paths: &PvPaths, php_track: &str, port: u16) -> 
         daemon::supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(php_track))?
             .context("seeded FrankenPHP runtime was not adoptable")?
             .pid();
-    daemon::ReadinessCheck::Tcp {
-        host: Ipv4Addr::LOCALHOST.to_string(),
-        port,
-    }
-    .wait(&RUNTIME_READINESS)
-    .await?;
+    daemon::ReadinessCheck::Tcp { port }
+        .wait(&RUNTIME_READINESS)
+        .await?;
     let published_pid =
         daemon::supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(php_track))?
             .context("seeded FrankenPHP runtime was not adoptable after readiness")?
@@ -1364,7 +1351,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
 
         gateway.start(host.clone()).await?;
         wait_for_scope(&paths, 1, "system", JobStatus::Failed).await?;
-        initial_worker.stop(Duration::from_secs(1)).await?;
+        initial_worker.stop().await?;
 
         advance_to_health_recovery(clock).await?;
         let job = wait_for_scope(
@@ -1432,9 +1419,7 @@ async fn client_rejects_a_protocol_mismatch_and_times_out_on_silence() -> Result
         .await?;
         server?;
         match reply {
-            Some(_) => assert!(matches!(result, Err(DaemonError::ProtocolMismatch {
-                expected: daemon::PROTOCOL_VERSION, actual,
-            }) if actual == daemon::PROTOCOL_VERSION + 1)),
+            Some(_) => assert!(matches!(result, Err(DaemonError::ProtocolMismatch))),
             None => assert!(matches!(
                 result,
                 Err(DaemonError::ProtocolTimedOut { phase: "response" })
@@ -1508,7 +1493,7 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
         let started = RunningDaemon::start_with_catalog(
             paths.clone(),
             host.clone(),
-            RuntimeCatalog::without_adapters()?,
+            RuntimeCatalog::new(ScriptedClient::default())?,
         )
         .await;
 
@@ -1741,7 +1726,7 @@ async fn start_with_manifest(
 ) -> Result<RunningDaemon> {
     pv_fake::seed_dns_port(paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    let catalog = RuntimeCatalog::new(MANIFEST_URL, client)?;
+    let catalog = RuntimeCatalog::new(client)?;
     Ok(RunningDaemon::start_with_catalog(paths.clone(), host, catalog).await?)
 }
 

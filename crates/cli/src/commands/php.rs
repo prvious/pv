@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-use daemon::{DaemonError, block_on};
+use daemon::block_on;
 use platform::hooks::composer_env_overlay;
 use resources::{
     ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceTrack, TrackName, TrackSelector,
@@ -12,7 +12,7 @@ use state::{
     installed_release, php_runtime_input,
 };
 
-use super::{PhpAction, current_dir, pv_paths, resource_commands, with_resource_http_client};
+use super::{current_dir, pv_paths, resource_commands};
 use crate::args::{ListArgs, PhpUseArgs};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
@@ -26,12 +26,10 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
     let selector = TrackSelector::parse(requested_track.as_str())?;
     let commands = resource_commands(&paths, environment)?;
     drop(super::acquire_jobs_lock(&paths)?);
-    let progress = DownloadProgressRenderer::with_output(&mut context.err);
-
     if args.global {
-        let (installed, jobs_lock) = with_resource_http_client(environment, |client| {
-            commands.use_php_pair(selector, client, &progress)
-        })?;
+        let progress = DownloadProgressRenderer::with_output(&mut context.err);
+        let (installed, jobs_lock) =
+            commands.use_php_pair(selector, environment.resource_http_client(), &progress)?;
         drop(progress);
         let output = &mut context.out;
         let track = installed.php.track().as_str();
@@ -39,28 +37,23 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
         database.record_global_php_default_track(track)?;
         drop(jobs_lock);
 
-        let label = if output.surface.decorated {
-            "Global PHP set to "
-        } else {
-            "Set global PHP track to "
-        };
-        output.success(Line::field(label, track))?;
-        super::write_php_install(&installed, PhpAction::Use, context)?;
+        output.success(Line::field("Set global PHP track to ", track))?;
+        super::write_php_install(&installed, context)?;
         super::request_system_reconciliation(&paths, context)?;
 
         return Ok(());
     }
 
     let mut database = Database::open(&paths)?;
-    let project = resolve_current_project(&database, environment)?;
+    let project = super::project::resolve_project(&database, None, context, false)?;
     let config = config::ProjectConfigFile::read_from_root(&project.path)?.config;
     if config.active_proxy_port().is_some() {
         return Err(config::ConfigError::ConflictingProxySetting { field: "php" }.into());
     }
     let previous_tracks = database.managed_resource_tracks()?;
-    let (installed, jobs_lock) = with_resource_http_client(environment, |client| {
-        commands.use_php_pair(selector, client, &progress)
-    })?;
+    let progress = DownloadProgressRenderer::with_output(&mut context.err);
+    let (installed, jobs_lock) =
+        commands.use_php_pair(selector, environment.resource_http_client(), &progress)?;
     let artifacts_changed = [&installed.php, &installed.frankenphp]
         .into_iter()
         .any(|artifact| {
@@ -81,14 +74,9 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
     drop(jobs_lock);
 
     let name = super::project_display_name(&project);
-    let label = if output.surface.decorated {
-        format!("{name} · PHP ")
-    } else {
-        format!("Set {name} PHP track to ")
-    };
-    output.success(Line::field(&label, track))?;
+    output.success(Line::field(&format!("Set {name} PHP track to "), track))?;
     output.detail(Line::field("Updated Project config: ", config_file.path))?;
-    super::write_php_install(&installed, PhpAction::Use, context)?;
+    super::write_php_install(&installed, context)?;
     if artifacts_changed {
         super::request_system_reconciliation(&paths, context)?;
     } else {
@@ -97,24 +85,6 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
         ))?;
     }
 
-    Ok(())
-}
-
-pub(super) fn update(paths: &PvPaths, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
-    let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
-    let job =
-        block_on(daemon::run_job(paths, "update", "php", &mut progress)).map_err(|error| {
-            match error {
-                DaemonError::DaemonRejected { message } => {
-                    CliError::PhpUpdateFailed { message }.into()
-                }
-                DaemonError::Io(source) if super::daemon_is_unavailable(&source) => {
-                    CliError::PhpUpdateDaemonUnavailable.into()
-                }
-                error => ExecuteError::from(error),
-            }
-        })?;
-    context.out.success(job.summary)?;
     Ok(())
 }
 
@@ -364,18 +334,6 @@ fn effective_global_php_default_track(
         return Ok(None);
     }
     super::cached_default_track(paths, "php").map(Some)
-}
-
-fn resolve_current_project(
-    database: &Database,
-    environment: &dyn Environment,
-) -> ExecuteResult<ProjectRecord> {
-    let current_dir = current_dir(environment)?;
-
-    match database.nearest_project_for_path(&current_dir)? {
-        Some(project) => Ok(project),
-        None => Err(super::unresolved_project_error(database, &current_dir)?),
-    }
 }
 
 fn php_project_selection_counts(

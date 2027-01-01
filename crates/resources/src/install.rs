@@ -1,7 +1,7 @@
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use camino_tempfile::Builder;
 use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 
@@ -11,7 +11,6 @@ use crate::{
 };
 use pv_fs as fs;
 
-static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const PUBLICATION_TIME: &str = ".pv-published-at";
 const STAGING_PREFIX: &str = ".installing-";
 
@@ -48,13 +47,34 @@ impl ArtifactInstaller {
     pub fn install(
         &self,
         adapter: &ResourceAdapter,
-        track: &TrackName,
         artifact: &ManifestArtifact,
         archive_path: &Utf8Path,
     ) -> Result<ArtifactInstall> {
         Ok(self
-            .try_install(adapter, track, artifact, Some(archive_path))?
+            .try_install(adapter, artifact, Some(archive_path))?
             .expect("an archive was supplied for a missing or corrupt release"))
+    }
+
+    fn artifact_track_dir(
+        &self,
+        adapter: &ResourceAdapter,
+        artifact: &ManifestArtifact,
+    ) -> Result<Utf8PathBuf> {
+        let resource = adapter.resource_name();
+        if artifact.resource_name() != resource {
+            return Err(ResourcesError::InvalidArtifactLayout {
+                resource: resource.to_string(),
+                reason: format!(
+                    "artifact belongs to `{}` track `{}`",
+                    artifact.resource_name(),
+                    artifact.track()
+                ),
+            });
+        }
+        Ok(self
+            .resources_dir
+            .join(resource.as_str())
+            .join(artifact.track().as_str()))
     }
 
     /// With no archive, activate an existing release or return None to request a download.
@@ -62,17 +82,13 @@ impl ArtifactInstaller {
     pub(crate) fn try_install(
         &self,
         adapter: &ResourceAdapter,
-        track: &TrackName,
         artifact: &ManifestArtifact,
         archive: Option<&Utf8Path>,
     ) -> Result<Option<ArtifactInstall>> {
         let resource = adapter.resource_name();
-        validate_artifact_matches_request(resource, track, artifact)?;
+        let track = artifact.track();
         let version = artifact.artifact_version();
-        let track_dir = self
-            .resources_dir
-            .join(resource.as_str())
-            .join(track.as_str());
+        let track_dir = self.artifact_track_dir(adapter, artifact)?;
         let releases_dir = track_dir.join("releases");
         let release_path = releases_dir.join(version.as_str());
         let exists = release_path.exists();
@@ -109,17 +125,7 @@ impl ArtifactInstaller {
                 previous_release = current_release_name(resource, &track_dir)?;
             }
             fs::create_dir_all(&releases_dir)?;
-            let staging_dir = staging_dir(&track_dir, version);
-            let result = unpack_validate_and_promote(
-                archive,
-                &staging_dir,
-                &release_path,
-                adapter,
-                artifact,
-            );
-            let cleanup = fs::remove_dir_all_if_exists(&staging_dir);
-            result?;
-            cleanup?;
+            unpack_validate_and_promote(archive, &track_dir, &release_path, adapter, artifact)?;
         }
 
         prune_old_releases(
@@ -141,17 +147,13 @@ impl ArtifactInstaller {
         }))
     }
 
-    pub fn has_valid_existing_release(
+    pub(crate) fn has_valid_existing_release(
         &self,
         adapter: &ResourceAdapter,
-        track: &TrackName,
         artifact: &ManifestArtifact,
     ) -> Result<bool> {
-        validate_artifact_matches_request(adapter.resource_name(), track, artifact)?;
         let release_path = self
-            .resources_dir
-            .join(adapter.resource_name().as_str())
-            .join(track.as_str())
+            .artifact_track_dir(adapter, artifact)?
             .join("releases")
             .join(artifact.artifact_version().as_str());
 
@@ -194,27 +196,6 @@ impl ArtifactInstaller {
             ),
         })
     }
-}
-
-fn validate_artifact_matches_request(
-    resource_name: &ResourceName,
-    track: &TrackName,
-    artifact: &ManifestArtifact,
-) -> Result<()> {
-    if artifact.resource_name() == resource_name && artifact.track() == track {
-        return Ok(());
-    }
-
-    Err(ResourcesError::InvalidArtifactLayout {
-        resource: resource_name.as_str().to_string(),
-        reason: format!(
-            "artifact belongs to `{}` track `{}`, not `{}` track `{}`",
-            artifact.resource_name(),
-            artifact.track(),
-            resource_name,
-            track
-        ),
-    })
 }
 
 impl ArtifactInstall {
@@ -272,15 +253,18 @@ impl ArtifactInstall {
 
 fn unpack_validate_and_promote(
     archive_path: &Utf8Path,
-    staging_dir: &Utf8Path,
+    track_dir: &Utf8Path,
     release_path: &Utf8Path,
     adapter: &ResourceAdapter,
     artifact: &ManifestArtifact,
 ) -> Result<()> {
-    let artifact_version = artifact.artifact_version();
-    fs::remove_dir_all_if_exists(staging_dir)?;
-    fs::create_dir_all(staging_dir)?;
-    let root = unpack_single_root_archive(archive_path, staging_dir)?;
+    // Uninstall recognizes the prefix. The daemon sweeps interrupted .<random>.tmp writes.
+    let staging = Builder::new()
+        .prefix(&format!("{STAGING_PREFIX}{}.", artifact.artifact_version()))
+        .suffix(".tmp")
+        .tempdir_in(track_dir)
+        .map_err(|source| fs::Error::new(track_dir, source))?;
+    let root = unpack_single_root_archive(archive_path, staging.path())?;
     adapter.validate_installation(&root)?;
     fs::write_with_mode(
         &root.join(PUBLICATION_TIME),
@@ -293,13 +277,10 @@ fn unpack_validate_and_promote(
         fs::sync_directory(parent)?;
     }
 
-    if !release_path.exists() {
-        return Err(ResourcesError::InvalidArtifactLayout {
-            resource: adapter.resource_name().as_str().to_string(),
-            reason: format!("artifact `{artifact_version}` was not installed"),
-        });
-    }
-
+    let path = staging.path().to_owned();
+    staging
+        .close()
+        .map_err(|source| fs::Error::new(&path, source))?;
     Ok(())
 }
 
@@ -426,16 +407,6 @@ pub fn remove_track_releases(track_dir: &Utf8Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn staging_dir(track_dir: &Utf8Path, artifact_version: &ArtifactVersion) -> Utf8PathBuf {
-    let process_id = std::process::id();
-    let counter = INSTALL_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    track_dir.join(format!(
-        "{STAGING_PREFIX}{}-{process_id}-{counter}",
-        artifact_version.as_str()
-    ))
 }
 
 fn update_current_pointer(track_dir: &Utf8Path, artifact_version: &ArtifactVersion) -> Result<()> {

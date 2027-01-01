@@ -45,7 +45,7 @@ impl TestEnvironment {
         let environment = Self {
             home: paths.home().as_std_path().to_owned(),
             current_exe: root.join("pv"),
-            plist: root.join("Library/LaunchAgents/com.prvious.pv.daemon.plist"),
+            plist: platform::daemon_registration_path(paths.home()),
             ..Self::default()
         };
         Ok((directory, paths, environment))
@@ -88,10 +88,6 @@ impl Environment for TestEnvironment {
 
     fn current_exe(&self) -> io::Result<PathBuf> {
         Ok(self.current_exe.clone().into_std_path_buf())
-    }
-
-    fn daemon_registration_path(&self) -> PathBuf {
-        self.plist.clone().into_std_path_buf()
     }
 
     fn enable_daemon_registration(&self, plist_path: &Utf8Path) -> platform::Result<()> {
@@ -360,7 +356,7 @@ fn daemon_disable_removes_records_from_an_earlier_boot_and_spares_a_reused_pid()
 
     // Release the monitor but leave the runtime metadata for daemon:disable to remove.
     let owner = supervisor::adopt_recorded(&paths, &metadata_path)?.unwrap();
-    block_on(owner.stop(Duration::from_secs(1)))?;
+    block_on(owner.stop())?;
     runtime.cleanup()?;
     assert!(state::fs::path_entry_exists(&metadata_path)?);
 

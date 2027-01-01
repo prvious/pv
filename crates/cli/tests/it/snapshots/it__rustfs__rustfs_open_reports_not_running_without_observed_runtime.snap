@@ -8,6 +8,6 @@ RunOutput {
             0,
         ),
     ),
-    stdout: "RustFS is not running for any linked Project\n",
+    stdout: "RustFS is not running for any linked Project\n  inspect: pv status\n",
     stderr: "",
 }

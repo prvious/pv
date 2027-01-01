@@ -2,7 +2,8 @@ use std::io;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
 
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::ProtoError;
+use hickory_proto::op::Message;
 use hickory_proto::rr::rdata::{A, SOA};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::BinEncodable;
@@ -197,13 +198,11 @@ fn dns_bind_error_is_addr_in_use(error: &DaemonError) -> bool {
     )
 }
 
-fn response_bytes(request: &[u8]) -> Result<Vec<u8>> {
+fn response_bytes(request: &[u8]) -> std::result::Result<Vec<u8>, ProtoError> {
     let request = Message::from_vec(request)?;
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata.recursion_desired = request.metadata.recursion_desired;
     response.metadata.authoritative = true;
-    response.metadata.recursion_available = false;
-    response.metadata.response_code = ResponseCode::NoError;
     response.add_queries(request.queries.iter().cloned());
 
     let zone = Name::from_ascii("test.")?;
@@ -221,7 +220,7 @@ fn response_bytes(request: &[u8]) -> Result<Vec<u8>> {
         )),
     );
     for query in &request.queries {
-        if !is_test_name(query.name()) {
+        if !zone.zone_of(query.name()) {
             continue;
         }
         if query.query_type() == RecordType::A {
@@ -238,7 +237,7 @@ fn response_bytes(request: &[u8]) -> Result<Vec<u8>> {
         }
     }
 
-    Ok(response.to_bytes()?)
+    response.to_bytes()
 }
 
 async fn run_dns_resolver(
@@ -252,9 +251,7 @@ async fn run_dns_resolver(
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                tcp_connections.abort_all();
-                while tcp_connections.join_next().await.is_some() {}
-
+                tcp_connections.shutdown().await;
                 return Ok(());
             }
             received = udp_socket.recv_from(&mut udp_buffer) => {
@@ -271,12 +268,9 @@ async fn run_dns_resolver(
                     }
                 }
             }
-            joined = tcp_connections.join_next(), if !tcp_connections.is_empty() => {
-                match joined {
-                    Some(Ok(Ok(()))) | None => {}
-                    Some(Ok(Err(_error))) => {}
-                    Some(Err(error)) if error.is_panic() => return Err(error.into()),
-                    Some(Err(_error)) => {}
+            Some(joined) = tcp_connections.join_next() => {
+                if let Err(error) = joined && error.is_panic() {
+                    return Err(error.into());
                 }
             }
         }
@@ -319,13 +313,6 @@ pub fn dns_port_available(port: u16) -> bool {
     };
 
     loopback_tcp_port_available(port)
-}
-
-fn is_test_name(name: &Name) -> bool {
-    let ascii_name = name.to_ascii();
-    let normalized_name = ascii_name.trim_end_matches('.').to_ascii_lowercase();
-
-    normalized_name == "test" || normalized_name.ends_with(".test")
 }
 
 #[cfg(test)]

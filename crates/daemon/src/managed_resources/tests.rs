@@ -18,8 +18,7 @@ use crate::{
     managed_resources::{
         InstallPlan, InstallScope, MailpitRuntimeAdapter, ManagedResourceRuntimeAdapter,
         ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT,
-        RESOURCE_STOP_GRACE_PERIOD, RuntimeCatalog, clean_up_removed_allocations,
-        cleanups_to_request,
+        RuntimeCatalog, clean_up_removed_allocations, cleanups_to_request,
         mysql_tests::{RecordingMysqlAdmin, seed_mysql_fixture_artifact},
         reconcile_persisted_resource_track, reconcile_project_resources,
         reconcile_system_resources,
@@ -47,8 +46,7 @@ use pv_fake::{
 };
 use regex::escape;
 use resources::testing::{
-    MANIFEST_URL, ScriptedClient, fixture_executable, manifest_document,
-    manifest_with_resources as manifest,
+    ScriptedClient, fixture_executable, manifest_document, manifest_with_resources as manifest,
 };
 use resources::{ManagedResourceCommandError, ResourcesError};
 use rusqlite::{Connection, TransactionBehavior};
@@ -133,7 +131,8 @@ fn setup_key((name, track, _): SetupDefault) -> (&'static str, &'static str) {
 
 #[test]
 fn caddy_updates_after_other_managed_resources() -> Result<()> {
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+    let catalog =
+        RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(MailpitRuntimeAdapter);
     let resource_names = super::update_artifact_adapters(&catalog)?
         .into_iter()
         .map(|adapter| adapter.resource_name().as_str().to_owned())
@@ -230,13 +229,8 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
         database.runtime_observed_states()?,
     );
     let data_dir = paths.resource_data_dir("postgres", POSTGRES_TRACK);
-    let runtime_config =
-        state::fs::read_to_string(&paths.resource_runtime_config("postgres", POSTGRES_TRACK))?;
+    let runtime_config = state::fs::read_to_string(&data_dir.join("postgresql.conf"))?;
     let arguments = runtime_arguments(&paths, "postgres", POSTGRES_TRACK)?;
-    assert_eq!(
-        state::fs::read_to_string(&data_dir.join("postgresql.conf"))?,
-        runtime_config
-    );
     runtime_settings(tempdir.path(), &[(port, "<postgres_port>")]).bind(|| {
         assert_debug_snapshot!(
             "postgres_reconciliation_creates_database_allocation_and_renders_env",
@@ -919,7 +913,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
     ] {
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let catalog = if name == "mysql" {
-            RuntimeCatalog::without_adapters()?
+            RuntimeCatalog::new(ScriptedClient::default())?
                 .with_adapter(Arc::new(RecordingMysqlAdmin::default()))
         } else {
             RuntimeCatalog::production()?
@@ -1129,7 +1123,7 @@ async fn forced_uninstall_stops_a_used_track_and_prunes_only_when_asked() -> Res
         let logs = paths.logs().join("resources/rustfs");
         for file in [
             &saved,
-            &track_dir.join(".installing-1.0.1-pv1-1-1/partial"),
+            &track_dir.join(".installing-1.0.1-pv1.a1B2c3.tmp/partial"),
             &logs.join("1.0-20260101-000000-000.log"),
             &logs.join(".1.0.log.rotating"),
             // Another track's log starts with the same name.
@@ -1273,7 +1267,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         &paths,
         "postgres",
         POSTGRES_TRACK,
-        &RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres),
+        &RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(SqlEngine::Postgres),
     )
     .await?;
     let stopped_within = real::elapsed(stop_started);
@@ -1286,7 +1280,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         "expected the config change to replace Postgres"
     );
     assert!(
-        replaced_within < RESOURCE_STOP_GRACE_PERIOD,
+        replaced_within < Duration::from_secs(10),
         "replacing Postgres waited {replaced_within:?} for an open client"
     );
     assert_eq!(
@@ -1295,7 +1289,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         "expected the final stop to remove the Postgres runtime records"
     );
     assert!(
-        stopped_within < RESOURCE_STOP_GRACE_PERIOD,
+        stopped_within < Duration::from_secs(10),
         "stopping Postgres waited {stopped_within:?} for an open client"
     );
 
@@ -1309,7 +1303,7 @@ async fn postgres_reconciliation_cleans_up_after_readiness_failure() -> Result<(
     let fake = seed_postgres_fixture_artifact_with(&paths, POSTGRES_TRACK, Persona::LongRunning)?;
     let port = reserve_postgres_port(&paths)?;
 
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres);
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(SqlEngine::Postgres);
     let clock = clock::install_fake_for_test();
     let result = tokio::try_join!(
         reconcile_project_env(&paths, &project.id, &catalog).map_err(anyhow::Error::from),
@@ -1412,7 +1406,8 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
     let pid = |track| runtime_pid(&paths.resource_runtime_metadata("mailpit", track));
     let current_pid = pid(current)?;
     let other_pid = pid(next)?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+    let catalog =
+        RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(MailpitRuntimeAdapter);
     let reconcile = |track| reconcile_track(&paths, "mailpit", track, &catalog);
     reconcile(current).await?;
     assert_eq!(pid(current)?, current_pid);
@@ -1522,7 +1517,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     let port = pv_fake::seed_resource_port(&mut database, "mysql", FAKE_SQL_TRACK, "mysql")?;
     let admin = Arc::new(RecordingMysqlAdmin::default());
     admin.reject_allocation("broken").await;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(admin);
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(admin);
 
     // An established, running track can repair its own pending allocations.
     database.record_runtime_observed_snapshot(
@@ -1574,7 +1569,8 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
     let demand = SystemDemand::discover(&paths)?;
     let mut database = Database::open(&paths)?;
     database.replace_project_managed_resources(&project.id, &[])?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+    let catalog =
+        RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(MailpitRuntimeAdapter);
     let pid_before_apply =
         state::fs::read_to_string(&paths.resource_runtime_metadata("mailpit", FAKE_MAILPIT_TRACK))?;
 
@@ -1607,7 +1603,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         runtime_files_exist(&paths, "mailpit", FAKE_MAILPIT_TRACK)?,
         RuntimeFilePresence {
             metadata: true,
-            config: true,
+            config: false,
         },
         "discovered demand should preserve the running runtime"
     );
@@ -1645,7 +1641,6 @@ async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Resul
         started,
     });
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.manifest_url = Some(MANIFEST_URL.to_owned());
     catalog.http_client = client.clone();
 
     let check_wave = async {
@@ -1884,8 +1879,8 @@ async fn rustfs_repairs_the_bucket_and_refreshes_endpoints_after_port_reassignme
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     let saved = reserve_available_rustfs_ports(&paths)?;
     let [api, console] = pv_fake::ports()?;
-    let catalog =
-        RuntimeCatalog::without_adapters()?.with_adapter(RustfsRuntimeAdapter::new(api, console));
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?
+        .with_adapter(RustfsRuntimeAdapter::new(api, console));
     let database = Database::open(&paths)?;
     let check_ready = async |[api, console]: [u16; 2]| -> Result<_> {
         let allocations = database.resource_allocations(&project.id, "rustfs")?;
@@ -1958,7 +1953,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
         seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
         reserve_available_rustfs_ports(&paths)?;
-        let catalog = RuntimeCatalog::without_adapters()?
+        let catalog = RuntimeCatalog::new(ScriptedClient::default())?
             .with_adapter(RustfsRuntimeAdapter::DEFAULT)
             .with_adapter(MailpitRuntimeAdapter);
         let database = Database::open(&paths)?;
@@ -2207,7 +2202,8 @@ async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
     reconcile_with_mailpit(&paths, &project.id).await?;
 
     // The same process answered the first probe but no longer serves the dashboard.
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+    let catalog =
+        RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(MailpitRuntimeAdapter);
     let clock = clock::install_fake_for_test();
     let (result, advanced) = tokio::join!(
         reconcile_project_env(&paths, &project.id, &catalog),
@@ -2350,7 +2346,8 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
         let mut database = Database::open(&paths)?;
         let before =
             database.record_managed_resource_tracks_removal_intent(&removed, false, true)?;
-        let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+        let catalog =
+            RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(MailpitRuntimeAdapter);
         let demands = BTreeSet::from_iter(demanded);
 
         let result =
@@ -2425,7 +2422,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
         seed_fake_mysql(&paths, track)?;
     }
     let gate = ReadinessWaveGate::new(&["8.0", "8.4"], tracks.len());
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&gate));
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(Arc::clone(&gate));
     let plan = tracks.map(|track| (ResourceTrack::new("mysql", track), BTreeMap::new()));
     let mut database = Database::open(&paths)?;
     let demand = BTreeSet::new();
@@ -2469,7 +2466,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     }
     let cancelled_gate = ReadinessWaveGate::new(&[], 1);
     let cancelled_catalog =
-        RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&cancelled_gate));
+        RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(Arc::clone(&cancelled_gate));
     let plan = [
         ResourceTrack::new("unsupported", "1"),
         ResourceTrack::new("mysql", ready_tracks[0]),
@@ -2515,7 +2512,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     }
 
     let gate = ReadinessWaveGate::new(&[], 0);
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&gate));
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(Arc::clone(&gate));
     let result = {
         let reconciliation =
             reconcile_project_resources(&paths, &mut database, &catalog, &project, &plan, &demand);
@@ -2621,7 +2618,7 @@ async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> R
     assert_eq!(refreshed, context);
 
     let replacement_port = pv_fake::port()?;
-    let catalog = RuntimeCatalog::without_adapters()?
+    let catalog = RuntimeCatalog::new(ScriptedClient::default())?
         .with_adapter(RedisRuntimeAdapter::new(replacement_port));
     stop_recorded_runtime(&paths, "redis", REDIS_TRACK).await?;
     let redis_port_guard = occupy_ports(&[initial_port]).await?;
@@ -2664,13 +2661,15 @@ fn runtime_project(config: &str) -> Result<(Utf8TempDir, PvPaths, RuntimeGuard, 
 }
 
 async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> crate::Result<()> {
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+    let catalog =
+        RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(MailpitRuntimeAdapter);
     reconcile_project_env(paths, project_id, &catalog).await?;
     Ok(())
 }
 
 async fn reconcile_with_rustfs(paths: &PvPaths, project_id: &str) -> Result<()> {
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(RustfsRuntimeAdapter::DEFAULT);
+    let catalog =
+        RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(RustfsRuntimeAdapter::DEFAULT);
     reconcile_project_env(paths, project_id, &catalog).await?;
     Ok(())
 }
@@ -2781,7 +2780,7 @@ async fn stop_recorded_runtime(paths: &PvPaths, resource: &str, track: &str) -> 
     if let Some(process) =
         supervisor::adopt_recorded(paths, &paths.resource_runtime_metadata(resource, track))?
     {
-        process.stop(Duration::from_secs(1)).await?;
+        process.stop().await?;
     }
     Ok(())
 }
@@ -2839,15 +2838,14 @@ fn desired_setup_tracks(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<Data
 
 fn setup_plan(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<(RuntimeCatalog, InstallPlan)> {
     let database = desired_setup_tracks(paths, tracks)?;
-    let mut catalog = RuntimeCatalog::production()?;
-    catalog.manifest_url = Some(MANIFEST_URL.to_owned());
+    let catalog = offline_catalog()?;
     let installs = InstallScope::System.plan(&database, &catalog, BTreeSet::new())?;
     Ok((catalog, installs))
 }
 
 pub(crate) fn offline_catalog() -> Result<RuntimeCatalog> {
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.manifest_url = Some(super::OFFLINE_MANIFEST_URL.to_owned());
+    catalog.http_client = Arc::new(ScriptedClient::default());
     Ok(catalog)
 }
 
@@ -3064,7 +3062,7 @@ impl ManagedResourceRuntimeAdapter for Arc<ReadinessWaveGate> {
         assert_eq!(self.record_phase(&context.track, "built"), None);
         let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
         state::fs::write_sensitive_file(&config_path, "{}")?;
-        context.process_spec(paths, config_path, Vec::new())
+        context.process_spec(paths, Vec::new())
     }
 
     fn readiness(&self, context: &ManagedResourceRuntimeContext) -> crate::Result<ReadinessCheck> {

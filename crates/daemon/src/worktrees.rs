@@ -639,20 +639,16 @@ fn read_entry(
 /// The main checkout holding `path` and `path` relative to it. The nearest `.git` decides: a
 /// directory is a main checkout, and a file is a linked worktree or a submodule.
 pub(crate) fn main_checkout(path: &Utf8Path) -> Result<Option<(&Utf8Path, &Utf8Path)>> {
-    for ancestor in path.ancestors() {
-        let git = ancestor.join(".git");
-        if state::fs::path_is_directory(&git)? {
-            let relative = path
-                .strip_prefix(ancestor)
-                .expect("an ancestor is always a prefix of its path");
-            return Ok(Some((ancestor, relative)));
-        }
-        if state::fs::path_entry_exists(&git)? {
-            return Ok(None);
-        }
+    let Some(root) = state::fs::git_checkout_root(path)? else {
+        return Ok(None);
+    };
+    if !state::fs::path_is_directory(&root.join(".git"))? {
+        return Ok(None);
     }
-
-    Ok(None)
+    let relative = path
+        .strip_prefix(root)
+        .expect("a checkout root is an ancestor");
+    Ok(Some((root, relative)))
 }
 
 fn read_worktree_id(entry_dir: &Utf8Path) -> Result<Option<String>> {
@@ -777,12 +773,12 @@ fn apply_change(
                 .project_by_id(project_id)?
                 .and_then(|project| project.worktree)
             {
-                crate::hooks::delete_log(
+                state::fs::remove_file_if_exists(
                     &paths
                         .worktree_hook_log(&discovered.source_project_id, &discovered.worktree_id),
                 )?;
             }
-            crate::hooks::delete_log(&paths.project_hook_log(project_id))?;
+            state::fs::remove_file_if_exists(&paths.project_hook_log(project_id))?;
             state::fs::remove_dir_all_if_exists(&paths.project_tls_dir(project_id))?;
             database.remove_discovered_project(project_id)?;
         }

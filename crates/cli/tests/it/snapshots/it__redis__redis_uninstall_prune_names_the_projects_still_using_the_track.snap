@@ -21,7 +21,7 @@ expression: "(refused, declining.prompts.transcript(), declined, confirmed)"
                 0,
             ),
         ),
-        stdout: "○  Prune cancelled.\n   ·  nothing changed\n",
+        stdout: "○  Prune cancelled.\n",
         stderr: "",
     },
     RunOutput {
@@ -30,7 +30,7 @@ expression: "(refused, declining.prompts.transcript(), declined, confirmed)"
                 0,
             ),
         ),
-        stdout: "✓  Removal requested for Redis track 7\n   ·  data will be pruned\n",
-        stderr: "⚠  warning: PV is not running. Start it with `pv setup`\n",
+        stdout: "✓  Queued removal for Redis track 7\n   data will be pruned\n",
+        stderr: "⚠  warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
 )

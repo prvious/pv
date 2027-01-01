@@ -2,6 +2,6 @@
 source: crates/cli/tests/it/php.rs
 expression: terminal.stdout
 ---
-✓  Global PHP set to 8.4
-✓  Installed PHP and FrankenPHP track 8.4
-   ·  8.4.8-pv1
+✓  Set global PHP track to 8.4
+✓  Installed PHP track 8.4 (8.4.8-pv1)
+✓  Installed FrankenPHP track 8.4 (8.4.8-pv1)

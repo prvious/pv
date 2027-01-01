@@ -56,15 +56,14 @@ set-proc-title no
         );
         let arguments = vec![config_path.as_str().to_string()];
 
-        pv_fs::create_dir_all(&context.data_dir).map_err(|error| error.source)?;
+        pv_fs::create_dir_all(&context.data_dir)?;
         write_runtime_config(&config_path, &config)?;
 
-        context.process_spec(paths, config_path, arguments)
+        context.process_spec(paths, arguments)
     }
 
     fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
         Ok(ReadinessCheck::RedisPing {
-            host: RESOURCE_HOST.to_string(),
             port: context.required_port("redis")?,
         })
     }

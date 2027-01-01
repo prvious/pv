@@ -1,5 +1,5 @@
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 
@@ -8,7 +8,9 @@ use procfs::process::{FDTarget, Process, Stat, all_processes};
 use procfs::{ProcError, ProcResult};
 use rustix::process::{Pid, PidfdFlags, WaitId, WaitIdOptions, getuid, pidfd_open, waitid};
 
-use super::{BootSessionId, ProcessEvents, ProcessIdentity, ProcessStartIdentity};
+use super::{
+    BootSessionId, ProcessEvents, ProcessIdentity, ProcessStartIdentity, inspection_error,
+};
 use crate::{PlatformError, Result};
 
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
@@ -70,15 +72,9 @@ impl ProcessExitWatch {
     }
 }
 
-impl AsFd for ProcessExitWatch {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.descriptor.as_fd()
-    }
-}
-
 impl AsRawFd for ProcessExitWatch {
     fn as_raw_fd(&self) -> RawFd {
-        self.as_fd().as_raw_fd()
+        self.descriptor.as_raw_fd()
     }
 }
 
@@ -133,7 +129,10 @@ fn inspect_identity(pid: u32) -> ProcResult<Option<ProcessIdentity>> {
         };
         let observation: ProcResult<_> = (|| {
             let executable = process.exe()?;
-            let command_line = process.cmdline();
+            // Process::cmdline drops empty arguments, which can change the runtime identity.
+            let command_line = process
+                .open_relative("cmdline")
+                .and_then(|file| Ok(io::read_to_string(file)?));
             Ok((executable, command_line, process.exe()?))
         })();
         let (executable, command_line, confirmed_executable) = match observation {
@@ -147,8 +146,9 @@ fn inspect_identity(pid: u32) -> ProcResult<Option<ProcessIdentity>> {
         // Equal raw links bracket the argument read; same-path or ABA exec and
         // writable argument memory still prevent an atomic image snapshot.
         if before.starttime == after.starttime && executable == confirmed_executable {
-            let mut arguments = command_line?.into_iter();
-            let argument_zero = arguments
+            let command_line = command_line?;
+            let mut arguments = command_line.split_terminator('\0');
+            arguments
                 .next()
                 .ok_or_else(|| ProcError::Other(format!("process {pid} has no argument zero")))?;
             let executable = executable.into_os_string().into_string().map_err(|path| {
@@ -156,8 +156,7 @@ fn inspect_identity(pid: u32) -> ProcResult<Option<ProcessIdentity>> {
             })?;
             return Ok(Some(ProcessIdentity {
                 executable: Utf8PathBuf::from(executable),
-                argument_zero,
-                arguments: arguments.collect(),
+                arguments: arguments.map(str::to_owned).collect(),
                 start_identity: start_identity(&before),
             }));
         }
@@ -255,11 +254,5 @@ fn start_identity(stat: &Stat) -> ProcessStartIdentity {
     ProcessStartIdentity {
         seconds: stat.starttime / ticks_per_second,
         microseconds: (stat.starttime % ticks_per_second) * 1_000_000 / ticks_per_second,
-    }
-}
-
-fn inspection_error(source: impl std::error::Error + Send + Sync + 'static) -> PlatformError {
-    PlatformError::ProcessIdentityInspection {
-        source: Box::new(source),
     }
 }

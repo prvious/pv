@@ -10,7 +10,7 @@ pub(crate) mod openssl;
 use std::collections::BTreeSet;
 
 use camino::Utf8Path;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::LocalCaMetadata;
 #[cfg(target_os = "macos")]
@@ -21,13 +21,13 @@ use crate::ca::is_pv_ca_metadata;
 #[cfg(target_os = "macos")]
 use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeychainCertificate {
     pub metadata: LocalCaMetadata,
     pub trust: KeychainTrustResult,
 }
 
-#[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum KeychainTrustResult {
     TrustRoot,
     TrustAsRoot,
@@ -35,7 +35,7 @@ pub enum KeychainTrustResult {
     Unspecified,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum TrustDomainState {
     Current {
         fingerprint: String,

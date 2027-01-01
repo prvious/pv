@@ -58,13 +58,7 @@ pub fn migration_backups(paths: &PvPaths) -> Result<Vec<String>> {
 }
 
 pub fn remove_daemon_socket(paths: &PvPaths) -> Result<()> {
-    let path = paths.daemon_socket();
-
-    if !path.exists() {
-        return Ok(());
-    }
-
-    Ok(remove_file(&path)?)
+    Ok(remove_file_if_exists(&paths.daemon_socket())?)
 }
 
 pub fn write_sensitive_file(path: &Utf8Path, content: &str) -> Result<()> {
@@ -229,15 +223,8 @@ pub fn write_new_file(path: &Utf8Path, content: &str) -> Result<()> {
         .map_err(|source| StateError::filesystem(temporary, source))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns path canonicalization"
-)]
 pub fn canonicalize(path: &Utf8Path) -> Result<Utf8PathBuf> {
-    let canonical =
-        std::fs::canonicalize(path).map_err(|source| StateError::filesystem(path, source))?;
-
-    utf8_path(canonical, "path is not valid UTF-8")
+    utf8_path(pv_fs::canonicalize(path)?, "path is not valid UTF-8")
 }
 
 fn utf8_path(path: PathBuf, message: &'static str) -> Result<Utf8PathBuf> {

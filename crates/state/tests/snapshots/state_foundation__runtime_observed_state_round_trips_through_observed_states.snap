@@ -1,6 +1,5 @@
 ---
 source: crates/state/tests/state_foundation.rs
-assertion_line: 1773
 expression: database.runtime_observed_states()?
 ---
 [

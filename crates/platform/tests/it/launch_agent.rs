@@ -23,6 +23,8 @@ fn launch_agent_config_renders_pv_owned_plist() -> Result<()> {
 
     assert_eq!(DaemonRegistrationConfig::parse(&rendered), Some(config));
     assert_debug_snapshot!(rendered);
+    let wrong_command = rendered.replace("daemon:run", "daemon:restart");
+    assert_eq!(DaemonRegistrationConfig::parse(&wrong_command), None);
 
     let config = DaemonRegistrationConfig::new(
         "/Users/alice/R&D &lt; Tools/bin/pv",

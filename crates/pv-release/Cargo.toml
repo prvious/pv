@@ -16,7 +16,6 @@ anyhow = { workspace = true }
 camino = { workspace = true }
 camino-tempfile = { workspace = true }
 clap = { workspace = true }
-data-encoding = { workspace = true }
 flate2 = { workspace = true }
 platform = { path = "../platform" }
 pv-fs = { path = "../pv-fs" }

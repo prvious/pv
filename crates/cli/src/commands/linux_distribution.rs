@@ -1,6 +1,5 @@
 use std::io;
 
-use camino::Utf8Path;
 use serde::Serialize;
 use state::fs;
 
@@ -14,9 +13,8 @@ pub(super) struct LinuxDistribution {
 
 impl LinuxDistribution {
     pub(super) fn read(environment: &dyn Environment) -> Self {
-        let path = environment.os_release_path();
-        let pretty_name = Utf8Path::from_path(&path)
-            .and_then(|path| fs::read_to_string(path).ok())
+        let pretty_name = fs::read_to_string(&environment.os_release_path())
+            .ok()
             .and_then(|content| {
                 let value = content
                     .lines()

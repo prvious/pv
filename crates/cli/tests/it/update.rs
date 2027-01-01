@@ -250,8 +250,8 @@ mod update_tests {
             Ok(resources::TargetPlatform::DarwinArm64)
         }
 
-        fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
-            Some(&self.client)
+        fn resource_http_client(&self) -> &dyn ResourceHttpClient {
+            &self.client
         }
 
         fn enable_daemon_registration(&self, plist_path: &Utf8Path) -> platform::Result<()> {
