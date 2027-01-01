@@ -16,6 +16,11 @@ const LOG_ROLL_SIZE: &str = "10MiB";
 /// Caddy can't renew certificates while PV is off, and its renewal timer stops while the machine
 /// sleeps. Its default 12 hours is too short for either.
 const CERTIFICATE_LIFETIME: &str = "365d";
+/// How long a proxied Project's open WebSockets outlive the config they were opened under. Without a
+/// delay every config load closes them, and an open Vite page reloads and loses what was typed. When
+/// the delay runs out the page reloads after all. An old config leaves memory with its last open
+/// WebSocket, so a long delay costs nothing more.
+const WEBSOCKET_CLOSE_DELAY: &str = "30d";
 
 pub(crate) const GATEWAY_HEALTH_RESPONSE: &str = "pv-gateway-health-v2";
 /// Caddy serves the Gateway from the listeners the daemon passes it at these descriptors.
@@ -150,7 +155,10 @@ pub fn render_gateway_project_config(
     }}"
         ),
         GatewayUpstream::Proxy(port) => format!(
-            r#"    reverse_proxy 127.0.0.1:{port}
+            r#"    reverse_proxy {{
+        to 127.0.0.1:{port}
+        stream_close_delay {WEBSOCKET_CLOSE_DELAY}
+    }}
     handle_errors 502 {{
         respond "PV could not reach http://127.0.0.1:{port}. Start your app and check that it listens on this address." 502
     }}"#
@@ -168,8 +176,20 @@ pub fn render_php_worker_project_config(
 ) -> Result<String> {
     let sites = worker_sites(primary_hostname, port)?;
     let root = quoted_caddyfile_token(root.as_str())?;
+    // The Gateway ends TLS and redirects every http request, so the visitor always came over https.
+    // PHP can't see that by itself, and new apps don't trust the forwarding headers.
     Ok(format!(
-        "{sites} {{\n    bind 127.0.0.1\n    root * {root}\n    php_server\n    file_server\n}}\n"
+        "{sites} {{
+    bind 127.0.0.1
+    root * {root}
+    php_server {{
+        env HTTPS on
+        env SERVER_PORT 443
+        env REQUEST_SCHEME https
+    }}
+    file_server
+}}
+"
     ))
 }
 

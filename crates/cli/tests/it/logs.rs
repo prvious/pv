@@ -158,11 +158,11 @@ fn logs_tail_handles_split_characters_and_stops_at_the_last_needed_archive() -> 
         ("1", "daemon | last\n".to_owned()),
         (
             "3",
-            "daemon | \ndaemon | active\ndaemon | last\n".to_owned(),
+            "daemon | \ndaemon | active\r\ndaemon | last\n".to_owned(),
         ),
         (
             "4",
-            format!("daemon | {long}\ndaemon | \ndaemon | active\ndaemon | last\n"),
+            format!("daemon | {long}\r\ndaemon | \ndaemon | active\r\ndaemon | last\n"),
         ),
     ] {
         let output = run_pv(&["logs", "-n", count], &environment)?;

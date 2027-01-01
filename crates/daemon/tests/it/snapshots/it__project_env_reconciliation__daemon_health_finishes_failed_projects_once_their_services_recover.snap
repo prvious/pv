@@ -1,0 +1,16 @@
+---
+source: crates/daemon/tests/it/project_env_reconciliation.rs
+expression: "outcomes.join(\"\\n\")"
+---
+one: jobs [Succeeded], env Rendered
+# >>> PV MANAGED
+REDIS_HOST=127.0.0.1
+# <<< PV MANAGED
+
+both: jobs [Succeeded], env Rendered
+# >>> PV MANAGED
+MAIL_HOST=127.0.0.1
+REDIS_HOST=127.0.0.1
+# <<< PV MANAGED
+
+invalid: jobs [Failed], env Failed

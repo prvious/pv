@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectConfigFile;
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use state::{Database, ProjectConfigWatch, PvPaths, StateError, fs};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -29,7 +30,8 @@ pub(crate) enum WatchMessage {
 }
 
 struct WatchState {
-    watcher: RecommendedWatcher,
+    /// `None` until the OS provides one. Linux limits how many a user's programs hold together.
+    watcher: Option<RecommendedWatcher>,
     messages: UnboundedSender<WatchMessage>,
     watched: BTreeMap<Utf8PathBuf, RecursiveMode>,
     projects: BTreeMap<String, WatchedProject>,
@@ -37,9 +39,10 @@ struct WatchState {
 
 struct WatchedProject {
     path: Utf8PathBuf,
-    /// The canonical paths whose events change the config: `pv.yml` and `pv.yaml` in the Project
-    /// directory, and the files they link to. Events name canonical paths.
-    config_paths: BTreeSet<Utf8PathBuf>,
+    /// The canonical paths whose events request the Project's job: `pv.yml` and `pv.yaml` in the
+    /// Project directory, the files they link to, and on Linux the repository's `.git`. Events
+    /// name canonical paths.
+    direct_paths: BTreeSet<Utf8PathBuf>,
     config: ConfigModifiedTimes,
     /// For a discovery source, its repository's `.git/worktrees` directory and the entries last
     /// read there.
@@ -64,16 +67,10 @@ impl ProjectConfigWatcher {
         database: &Database,
     ) -> Result<(Arc<Self>, UnboundedReceiver<WatchMessage>)> {
         let (messages, receiver) = unbounded_channel();
-        let events = messages.clone();
-        // notify calls this on its own thread, which a reload stops while it holds the watch
-        // state, so it must never wait for that state.
-        let watcher = notify::recommended_watcher(move |event| {
-            let _result = events.send(WatchMessage::Event(event));
-        })?;
         let watcher = Arc::new(Self {
             paths,
             state: Mutex::new(WatchState {
-                watcher,
+                watcher: None,
                 messages,
                 watched: BTreeMap::new(),
                 projects: BTreeMap::new(),
@@ -146,7 +143,7 @@ impl ProjectConfigWatcher {
                 Some(watched) => (watched.config, watched.worktrees),
                 None => (config_modified_times(&project.project_path), None),
             };
-            let mut config_paths = BTreeSet::new();
+            let mut direct_paths = BTreeSet::new();
             let mut worktrees = None;
             if let Some(directory) = existing_directory(&self.paths, &project.project_path) {
                 watched.insert(directory.clone(), RecursiveMode::NonRecursive);
@@ -157,13 +154,21 @@ impl ProjectConfigWatcher {
                         && let Some(target_directory) = target.parent()
                     {
                         watched.insert(target_directory.to_path_buf(), RecursiveMode::NonRecursive);
-                        config_paths.insert(target);
+                        direct_paths.insert(target);
                     }
-                    config_paths.insert(config_path);
+                    direct_paths.insert(config_path);
                 }
-                if !project.discovered
-                    && let Some(git) = repository_git_dir(&self.paths, &directory)
-                {
+                let git = if project.discovered {
+                    None
+                } else {
+                    repository_git_dir(&self.paths, &directory)
+                };
+                // inotify loses a `.git` that is moved, even away and straight back. The Project
+                // directory shows one that comes back later.
+                if cfg!(target_os = "linux") && !project.discovered {
+                    direct_paths.insert(git.clone().unwrap_or_else(|| directory.join(".git")));
+                }
+                if let Some(git) = git {
                     // `.git` shows `worktrees/` appearing with the first worktree.
                     let worktrees_directory = git.join("worktrees");
                     watched.insert(git, RecursiveMode::NonRecursive);
@@ -182,7 +187,7 @@ impl ProjectConfigWatcher {
                 project.project_id,
                 WatchedProject {
                     path: project.project_path,
-                    config_paths,
+                    direct_paths,
                     config,
                     worktrees,
                 },
@@ -193,9 +198,26 @@ impl ProjectConfigWatcher {
             return;
         }
 
+        if state.watcher.is_none() {
+            let events = state.messages.clone();
+            // notify calls this on its own thread, which a reload stops while it holds the watch
+            // state, so it must never wait for that state.
+            state.watcher = notify::recommended_watcher(move |event| {
+                let _result = events.send(WatchMessage::Event(event));
+            })
+            .inspect_err(|error| {
+                structured_log::file_watch_failed(&self.paths, "file watcher", &error.to_string());
+            })
+            .ok();
+        }
+        // The next reload tries again.
+        let Some(watcher) = &mut state.watcher else {
+            return;
+        };
+
         // FSEvents restarts its stream for each change, so they're applied together.
         let mut failed = Vec::new();
-        let mut changes = state.watcher.paths_mut();
+        let mut changes = watcher.paths_mut();
         for (path, mode) in &state.watched {
             if watched.get(path) != Some(mode) {
                 // A deleted directory may already be unwatched.
@@ -228,18 +250,27 @@ impl ProjectConfigWatcher {
         // Git reports many paths under the same worktree in a single batch. Read each
         // Project's config times and worktree entries at most once for the whole batch.
         let mut paths = HashSet::new();
+        let mut gone = HashSet::new();
         let mut rescan = false;
         for message in messages {
             match message {
                 WatchMessage::Event(Ok(event)) if !event.need_rescan() => {
                     // Reconciliation reads the config, and reading doesn't change it.
                     if !matches!(event.kind, EventKind::Access(_)) {
-                        paths.extend(
-                            event
-                                .paths
-                                .into_iter()
-                                .filter_map(|path| Utf8PathBuf::try_from(path).ok()),
-                        );
+                        let changed = event
+                            .paths
+                            .into_iter()
+                            .filter_map(|path| Utf8PathBuf::try_from(path).ok());
+                        // FSEvents follows paths, so only inotify loses a replaced directory.
+                        if cfg!(target_os = "linux")
+                            && matches!(
+                                event.kind,
+                                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                            )
+                        {
+                            gone.extend(changed.clone());
+                        }
+                        paths.extend(changed);
                     }
                 }
                 message => {
@@ -259,14 +290,34 @@ impl ProjectConfigWatcher {
         if !rescan && paths.is_empty() {
             return scopes;
         }
-        for (project_id, project) in &mut self.lock().projects {
-            // Every direct save counts, even one the timestamp can't distinguish. A directory
-            // event can mean a move to the Trash or just a change to the directory's metadata.
-            let direct = project.config_paths.iter().any(|path| paths.contains(path));
+        let mut state = self.lock();
+        let state = &mut *state;
+        // inotify follows a directory, not its path, where another directory may be by now, so
+        // the next reload must watch the path again. Only the moved directory itself reports a
+        // move, not the watched ones inside it.
+        let is_gone = |path: &Utf8Path| path.ancestors().any(|ancestor| gone.contains(ancestor));
+        for (directory, _mode) in state
+            .watched
+            .extract_if(.., |directory, _mode| is_gone(directory))
+        {
+            if let Some(watcher) = &mut state.watcher {
+                // A deleted directory is already unwatched.
+                let _result = watcher.unwatch(directory.as_std_path());
+            }
+        }
+        for (project_id, project) in &mut state.projects {
+            // Every direct save counts, even one the timestamp can't distinguish. So does a
+            // directory that inotify lost, because the Project's job makes that reload. Any other
+            // directory event can mean a move to the Trash or just a change to the directory's
+            // metadata.
+            let direct = project
+                .direct_paths
+                .iter()
+                .any(|path| paths.contains(path) || is_gone(path));
             if rescan
                 || direct
                 || project
-                    .config_paths
+                    .direct_paths
                     .iter()
                     .filter_map(|file| file.parent())
                     .any(|parent| paths.contains(parent))
@@ -383,6 +434,8 @@ mod tests {
     use notify::event::{AccessKind, EventKind, Flag};
     use platform::clock::real;
     use pv_fake::file_events::wait_for_file_events_before_now;
+    #[cfg(target_os = "linux")]
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     use state::testing::{execute, project_input};
     use state::{Database, PvPaths};
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -442,14 +495,7 @@ mod tests {
         /// only reach the watcher as an event.
         async fn run(&self) -> Result<RunningWatcher> {
             wait_for_file_events_before_now().await?;
-            let (watcher, messages) = self.watch()?;
-            let (debouncer, scopes) = ReconciliationDebouncer::channel();
-            let task = tokio::spawn(watcher.clone().run(messages, debouncer));
-            let mut running = RunningWatcher {
-                watcher,
-                scopes,
-                task,
-            };
+            let mut running = RunningWatcher::new(self.watch()?);
             let startup = running.settle().await;
             if !startup.is_empty() {
                 return Err(anyhow!("startup requested {startup:?}"));
@@ -466,6 +512,19 @@ mod tests {
     }
 
     impl RunningWatcher {
+        fn new(
+            (watcher, messages): (Arc<ProjectConfigWatcher>, UnboundedReceiver<WatchMessage>),
+        ) -> Self {
+            let (debouncer, scopes) = ReconciliationDebouncer::channel();
+            let task = tokio::spawn(watcher.clone().run(messages, debouncer));
+
+            Self {
+                watcher,
+                scopes,
+                task,
+            }
+        }
+
         async fn next_scope(&mut self) -> Result<String> {
             real::timeout(EVENT_TIMEOUT, self.scopes.recv())
                 .await?
@@ -498,6 +557,13 @@ mod tests {
             }
 
             scopes
+        }
+
+        /// Reloads for the jobs requested, as the job queue does, until none is.
+        async fn run_jobs(&mut self) {
+            while !self.settle().await.is_empty() {
+                self.watcher.reload();
+            }
         }
     }
 
@@ -599,6 +665,56 @@ mod tests {
         state::fs::rename(&project_path, &fixture.root.join("moved"))?;
 
         assert_eq!(watcher.requested().await?, vec![scope]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_follows_a_project_directory_that_was_replaced() -> Result<()> {
+        let rows: [(&str, ConfigChange); 2] = [
+            ("another directory moved into place", |project| {
+                let replacement = project.with_file_name("replacement");
+                write(&replacement.join("pv.yml"), "php: '8.4'\n")?;
+                state::fs::ensure_user_dir(&replacement.join(".git"))?;
+                state::fs::rename(project, &project.with_file_name("previous"))?;
+                Ok(state::fs::rename(&replacement, project)?)
+            }),
+            ("deleted and cloned again", |project| {
+                state::fs::delete_dir_all(project)?;
+                state::fs::ensure_user_dir(&project.join(".git"))?;
+                write(&project.join("pv.yml"), "php: '8.4'\n")
+            }),
+        ];
+
+        for (name, replace) in rows {
+            let fixture = Fixture::new()?;
+            let (project_path, scope) = fixture.link("project")?;
+            write(&project_path.join("pv.yml"), "php: '8.3'\n")?;
+            state::fs::ensure_user_dir(&project_path.join(".git"))?;
+            let mut watcher = fixture.run().await?;
+
+            replace(&project_path)?;
+            assert_eq!(watcher.requested().await?, vec![scope.clone()], "{name}");
+            // The reconciliation's jobs re-read the watch list. The check after it changed may
+            // find the new config as well.
+            watcher.watcher.reload();
+            watcher.settle().await;
+            // The directory that was moved away is no longer the Project's.
+            write(&fixture.root.join("previous/pv.yml"), "php: '8.5'\n")?;
+            assert_eq!(watcher.settle().await, Vec::<String>::new(), "{name}");
+            write(&project_path.join("pv.yml"), "php: '8.5'\n")?;
+            assert_eq!(watcher.requested().await?, vec![scope], "{name}");
+            write(
+                &project_path.join(".git/worktrees/feature/gitdir"),
+                "/elsewhere/feature/.git\n",
+            )?;
+
+            assert_eq!(
+                watcher.requested().await?,
+                vec!["system".to_string()],
+                "{name}"
+            );
+        }
 
         Ok(())
     }
@@ -780,6 +896,72 @@ mod tests {
         state::fs::delete_dir_all(&entry)?;
 
         assert_eq!(watcher.requested().await?, system);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_follows_git_directories_that_were_moved_or_recreated() -> Result<()> {
+        // Where the Project is linked, and whether a job runs while its `.git` is away.
+        for (project, away_for_a_job) in [("repo", true), ("repo/apps/api", false)] {
+            let fixture = Fixture::new()?;
+            let (project_path, _scope) = fixture.link(project)?;
+            state::fs::ensure_user_dir(&project_path)?;
+            let git = fixture.root.join("repo/.git");
+            let worktrees = git.join("worktrees");
+            write(&worktrees.join("first/gitdir"), "/elsewhere/a/.git\n")?;
+            let mut watcher = fixture.run().await?;
+            let system = vec!["system".to_string()];
+
+            let away = fixture.root.join("repo/.git.bak");
+            state::fs::rename(&git, &away)?;
+            if away_for_a_job {
+                watcher.run_jobs().await;
+            }
+            state::fs::rename(&away, &git)?;
+            watcher.run_jobs().await;
+            // Git deletes `worktrees/` with the last worktree and creates it with the next one.
+            state::fs::delete_dir_all(&worktrees)?;
+            write(&worktrees.join("second/gitdir"), "/elsewhere/b/.git\n")?;
+            assert_eq!(watcher.requested().await?, system, "{project}");
+            watcher.watcher.reload();
+            watcher.settle().await;
+            write(&worktrees.join("third/gitdir"), "/elsewhere/c/.git\n")?;
+
+            assert_eq!(watcher.requested().await?, system, "{project}");
+        }
+
+        Ok(())
+    }
+
+    /// Without a free file descriptor Linux refuses another watcher with the same error as when
+    /// the user's programs hold too many of them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reload_starts_watching_once_linux_allows_another_watcher() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let (project_path, scope) = fixture.link("project")?;
+        state::fs::ensure_user_dir(&project_path)?;
+        let database = Database::open(&fixture.paths)?;
+        let limit = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(0),
+                ..limit
+            },
+        )?;
+        let started = ProjectConfigWatcher::start(fixture.paths.clone(), &database);
+        setrlimit(Resource::Nofile, limit)?;
+        let mut watcher = RunningWatcher::new(started?);
+
+        write(&project_path.join("pv.yml"), "php: '8.4'\n")?;
+        assert_eq!(watcher.settle().await, Vec::<String>::new());
+        watcher.watcher.reload();
+        assert_eq!(watcher.requested().await?, vec![scope.clone()]);
+        write(&project_path.join("pv.yml"), "php: '8.3'\n")?;
+
+        assert_eq!(watcher.requested().await?, vec![scope]);
 
         Ok(())
     }

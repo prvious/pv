@@ -10,7 +10,7 @@ mod runtime_contracts;
 mod rustfs;
 mod sql;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use mailpit::MailpitRuntimeAdapter;
 pub(crate) use removal::remove_uninstalled_tracks;
@@ -661,6 +661,17 @@ pub(crate) async fn reconcile_system_resources(
     let plan = InstallScope::System.plan(&database, catalog, demand)?;
     plan.apply(paths, catalog, progress).await?;
     Ok(())
+}
+
+/// Whether [`reconcile_system_resources`] would have something to install.
+pub(crate) fn system_installs_are_missing(
+    paths: &PvPaths,
+    catalog: &RuntimeCatalog,
+    demanded_tracks: &BTreeSet<ResourceTrack>,
+) -> Result<bool> {
+    let database = Database::open(paths)?;
+    let plan = InstallScope::System.plan(&database, catalog, track_keys(demanded_tracks))?;
+    Ok(!plan.installs.is_empty())
 }
 
 pub(crate) fn verify_system_resource_installations(

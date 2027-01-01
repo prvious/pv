@@ -15,7 +15,8 @@ use crate::managed_resources::{
     ManagedResourceUpdateReport, RuntimeCatalog, install_missing_resource_tracks,
     reconcile_persisted_resource_track, reconcile_system_resources,
     require_resource_restart_eligible, restart_running_resource,
-    stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
+    stop_undemanded_system_resource_runtimes, system_installs_are_missing,
+    verify_system_resource_installations,
 };
 use crate::project_env::{
     ProjectApplyStage, ProjectEnvReconciliationSummary, SystemDemand, apply_project_env,
@@ -1323,6 +1324,18 @@ impl Reconciliation<'_> {
         finish_demand_discovery_phase(discovery_timer, &discovery_result);
         let mut demand = discovery_result?;
 
+        // Only the startup pass gets `shutdown`. After a restart or a reboot every site is down until
+        // it starts the Gateway. The work below repeats this in full and reports what fails, except
+        // for Projects whose service used up its startup time. Waiting for that service again would
+        // hold up every other Project, and no download can help it.
+        let mut timed_out = Vec::new();
+        if shutdown.is_some() {
+            timed_out = self
+                .serve_installed_projects(gateway_listeners, &demand)
+                .await
+                .unwrap_or_default();
+        }
+
         let install = async |demand: &SystemDemand, progress: &DaemonDownloadProgress| {
             let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
             let result = reconcile_system_resources(
@@ -1353,13 +1366,14 @@ impl Reconciliation<'_> {
         }
         let mut database = Database::open(paths)?;
         let projects = database.projects()?;
-        let project_result = self
-            .apply_projects(
-                &mut database,
-                ProjectPass::Apply(&projects, &demand),
-                &BTreeSet::new(),
-            )
+        timed_out.retain(|(id, _)| projects.iter().any(|project| project.id == *id));
+        let skip = timed_out.iter().map(|(id, _)| id.as_str()).collect();
+        let mut project_result = self
+            .apply_projects(&mut database, ProjectPass::Apply(&projects, &demand), &skip)
             .await;
+        if let Ok(report) = &mut project_result {
+            report.failures.extend(timed_out);
+        }
         drop(database);
         let cleanup_result = stop_undemanded_system_resource_runtimes(paths, self.catalog).await;
         if resources_result.is_err()
@@ -1374,6 +1388,7 @@ impl Reconciliation<'_> {
             paths,
             gateway_listeners,
             phase_log,
+            &BTreeSet::new(),
             &mut failed_php_tracks,
         )
         .await;
@@ -1413,7 +1428,9 @@ impl Reconciliation<'_> {
                 let mut failures = Vec::new();
                 failures.extend(resources.err());
                 match projects {
-                    Ok(report) => failures.extend(report.failures),
+                    Ok(report) => {
+                        failures.extend(report.failures.into_iter().map(|(_, error)| error));
+                    }
                     Err(error) => failures.push(error),
                 }
                 failures.extend(cleanup.err());
@@ -1438,6 +1455,66 @@ impl Reconciliation<'_> {
         let completed = project_report.complete_system(paths, gateway)?;
         fs::remove_file_if_exists(&paths.pending_ca_reconciliation())?;
         Ok(completed)
+    }
+
+    /// Serves what is installed when something else still has to be downloaded, because a download
+    /// can take minutes or get no answer. The Projects that wait for it keep the site they last
+    /// served, and nothing else about them changes. Returns the failures of Projects whose service
+    /// didn't get ready in time.
+    async fn serve_installed_projects(
+        &self,
+        gateway_listeners: &GatewayListenerHolder,
+        demand: &SystemDemand,
+    ) -> Result<Vec<(String, DaemonError)>> {
+        let paths = self.paths;
+        if !system_installs_are_missing(paths, self.catalog, &demand.tracks)? {
+            return Ok(Vec::new());
+        }
+        let mut database = Database::open(paths)?;
+        let projects = database.projects()?;
+        let records = database.managed_resource_tracks()?;
+        let mut waiting = BTreeSet::new();
+        for project in &projects {
+            let (tracks, selections) = discover_project_demand(paths, &database, project)?;
+            let installed = tracks.iter().all(|track| {
+                ManagedResourceTrackRecord::find(&records, &track.resource_name, &track.track)
+                    .is_some_and(ManagedResourceTrackRecord::has_desired_artifact)
+            });
+            // Unresolved demand can still depend on the manifest that the install fetches. A new
+            // worktree's setup hook can need any tool, such as Composer.
+            if installed && selections.is_some() && !project.is_held() {
+                continue;
+            }
+            // A waiting Project may have no site yet. A parent's wildcard would then answer for it.
+            if let Some((_, parent)) = project.hostname_or_default().split_once('.')
+                && projects
+                    .iter()
+                    .any(|project| project.hostname_or_default() == parent)
+            {
+                return Ok(Vec::new());
+            }
+            waiting.insert(project.id.as_str());
+        }
+        let mut report = self
+            .apply_projects(
+                &mut database,
+                ProjectPass::Apply(&projects, demand),
+                &waiting,
+            )
+            .await?;
+        drop(database);
+        let _served = reconcile_all_gateway_runtimes(
+            paths,
+            gateway_listeners,
+            &self.progress.phase_log,
+            &waiting,
+            &mut BTreeSet::new(),
+        )
+        .await;
+        report
+            .failures
+            .retain(|(_, error)| service_never_got_ready(error));
+        Ok(report.failures)
     }
 
     async fn reconcile_resource(&self, resource: &ResourceTrack) -> Result<JobSuccess> {
@@ -1645,6 +1722,19 @@ fn finish_demand_discovery_phase(
     );
 }
 
+/// Whether a Project failed because one of its services used up its startup time.
+fn service_never_got_ready(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::ReadinessTimedOut { .. } => true,
+        DaemonError::ProjectReconciliation { source, .. }
+        | DaemonError::PostgresRuntimeStartFailed { source, .. } => service_never_got_ready(source),
+        DaemonError::ManagedResourceProjectFailures { failures } => failures
+            .iter()
+            .any(|(_, error)| service_never_got_ready(error)),
+        _ => false,
+    }
+}
+
 fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool> {
     let database = Database::open(paths)?;
     Ok(database
@@ -1661,7 +1751,7 @@ fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool> {
 struct ProjectReport {
     total: usize,
     successes: Vec<(String, &'static str)>,
-    failures: Vec<DaemonError>,
+    failures: Vec<(String, DaemonError)>,
 }
 
 impl ProjectReport {
@@ -1674,14 +1764,15 @@ impl ProjectReport {
     }
 
     fn fail(&mut self, project: &ProjectRecord, error: DaemonError) {
-        self.failures.push(DaemonError::ProjectReconciliation {
+        let error = DaemonError::ProjectReconciliation {
             project_label: project
                 .primary_hostname
                 .as_ref()
                 .unwrap_or(&project.slug)
                 .clone(),
             source: Box::new(error),
-        });
+        };
+        self.failures.push((project.id.clone(), error));
     }
 
     fn into_project_coverage(self) -> impl Iterator<Item = JobDiagnosticSubject> {
@@ -1699,7 +1790,7 @@ impl ProjectReport {
             let failures = self
                 .failures
                 .iter()
-                .map(ToString::to_string)
+                .map(|(_, error)| error.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
             return Some(format!(
@@ -1844,11 +1935,12 @@ pub(crate) mod tests {
 
     use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
     use crate::gateway::{ProjectGatewayOutcome, reconcile_project_gateway_runtimes};
+    use crate::managed_resources::tests::offline_catalog;
     use crate::managed_resources::{MailpitRuntimeAdapter, OFFLINE_MANIFEST_URL};
     use crate::test_host::{
-        RuntimeGuard, assert_phase_time_within_execution, daemon_log_events, link_named_project,
-        read_dotenv, reconcile_installed_gateway, reconciliation_phase_events, runtime_pid,
-        test_gateway_listeners, write_project_config,
+        RuntimeGuard, assert_phase_time_within_execution, daemon_log_events,
+        install_postgres_fakes, link_named_project, read_dotenv, reconcile_installed_gateway,
+        reconciliation_phase_events, runtime_pid, test_gateway_listeners, write_project_config,
     };
 
     use super::{
@@ -2197,6 +2289,66 @@ pub(crate) mod tests {
                 &paths.resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK)
             )?);
             runtime_guard.cleanup().await?;
+        }
+        Ok(())
+    }
+
+    /// Startup applies this Project before the download and the full pass follows it. The service
+    /// must not hold up the job for its whole startup limit twice.
+    #[tokio::test]
+    async fn startup_waits_once_for_a_service_that_never_gets_ready() -> anyhow::Result<()> {
+        let listeners = test_gateway_listeners()?;
+        let catalog = offline_catalog()?;
+        for (resource, track, ports) in [
+            ("mailpit", MAILPIT_TEST_TRACK, &["smtp", "dashboard"][..]),
+            // PostgreSQL's failure also names its config and its log.
+            ("postgres", "18", &["postgres"]),
+        ] {
+            let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+            seed_active_release(&paths, resource, track, "1.0.0-pv1", |release| {
+                if resource == "postgres" {
+                    install_postgres_fakes(release, Persona::LongRunning)?;
+                } else {
+                    pv_fake::install(&release.join("bin").join(resource), Persona::LongRunning)?;
+                }
+                Ok(())
+            })?;
+            for port in ports {
+                pv_fake::seed_resource_port(&mut Database::open(&paths)?, resource, track, port)?;
+            }
+            let config = format!("serve: false\n{resource}:\n  version: \"{track}\"\n");
+            let project = link_named_project(&paths, tempdir.path(), "project", &config)?;
+            // Something is missing, and it can't be downloaded.
+            record_composer_demand(&paths)?;
+            let job = reconciliation(&paths, &catalog, "startup", "system");
+            let (_shutdown, receiver) = watch::channel(false);
+            let clock = clock::install_fake_for_test();
+
+            // Time moves once, so a second wait for the service would never end.
+            let (result, advanced) = real::timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    job.reconcile_system(&listeners, Some(&receiver), None),
+                    clock.advance_when_waiting(&crate::managed_resources::RESOURCE_STARTUP_TIMEOUT),
+                )
+            })
+            .await
+            .with_context(|| format!("startup waited for {resource} again"))?;
+            advanced?;
+
+            let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
+                anyhow::bail!("expected the download and the Project to fail");
+            };
+            assert_matches!(
+                failures.as_slice(),
+                [_, DaemonError::ProjectReconciliation { .. }, ..]
+            );
+            assert_eq!(
+                Database::open(&paths)?
+                    .project_env_observed_state(&project.id)?
+                    .map(|observed| observed.status),
+                Some(ProjectEnvObservedStatus::Failed)
+            );
+            runtimes.cleanup().await?;
         }
         Ok(())
     }

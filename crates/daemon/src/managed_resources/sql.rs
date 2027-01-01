@@ -57,8 +57,8 @@ async fn mysql_ddl_connection(port: u16) -> Result<MySqlConnection> {
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MySQL admin connection timed out"))??;
-    // An open transaction can block even CREATE DATABASE IF NOT EXISTS. MySQL's default
-    // metadata lock wait is a year, which would hold up every daemon job.
+    // A client using the database can block DROP DATABASE. MySQL's default metadata lock wait is
+    // a year, which would hold up every daemon job.
     sqlx::query("SET SESSION lock_wait_timeout = 10")
         .execute(&mut connection)
         .await?;
@@ -177,9 +177,21 @@ impl SqlAdmin for SqlEngine {
         }
         match self {
             SqlEngine::Mysql => {
-                sqlx::query(statement)
-                    .execute(&mut mysql_ddl_connection(server.port).await?)
-                    .await?;
+                let mut connection = mysql_ddl_connection(server.port).await?;
+                // An import, a migration or an open transaction can block even CREATE DATABASE IF NOT
+                // EXISTS, and every other Project waits for this one.
+                if matches!(action, DatabaseAction::Create)
+                    && sqlx::query(
+                        "SELECT 1 FROM information_schema.schemata WHERE schema_name = ?",
+                    )
+                    .bind(name)
+                    .fetch_optional(&mut connection)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                sqlx::query(statement).execute(&mut connection).await?;
             }
             SqlEngine::Postgres => {
                 let pool = server.postgres();

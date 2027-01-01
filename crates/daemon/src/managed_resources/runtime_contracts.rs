@@ -513,7 +513,7 @@ async fn real_mysql_deletes_allocations(
             .await
             .context("reconciliation left the MySQL time zone tables empty")?;
 
-        // A text query in an open transaction holds a schema lock that blocks both statements.
+        // A text query in an open transaction holds a schema lock that blocks CREATE and DROP.
         sqlx::query("CREATE TABLE pv_contract.items (id INT)")
             .execute(&pool)
             .await?;
@@ -521,26 +521,24 @@ async fn real_mysql_deletes_allocations(
         sqlx::raw_sql("SELECT * FROM pv_contract.items")
             .execute(&mut *transaction)
             .await?;
-        let (create, drop) = tokio::join!(
-            SqlEngine::Mysql.execute(&server, DatabaseAction::Create, deleted),
-            // The drop holds up other jobs, so it must give up well before the create does.
-            real::timeout(
-                Duration::from_secs(5),
-                adapter.delete_allocation(context, deleted, &[]),
+        SqlEngine::Mysql
+            .execute(&server, DatabaseAction::Create, deleted)
+            .await
+            .context("an app's open transaction blocked a database that already exists")?;
+        // The drop holds up other jobs, so it must give up soon.
+        let drop = adapter.delete_allocation(context, deleted, &[]);
+        let drop = real::timeout(Duration::from_secs(5), drop)
+            .await
+            .context("the drop waited longer than its limit")?;
+        // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
+        ensure!(
+            matches!(
+                &drop,
+                Err(DaemonError::SqlAdmin(sqlx::Error::Database(error)))
+                    if error.downcast_ref::<MySqlDatabaseError>().number() == 1205
             ),
+            "drop didn't give up on a held database: {drop:?}"
         );
-        let drop = drop.context("the drop waited longer than its limit")?;
-        for (operation, held) in [("create", create), ("drop", drop)] {
-            // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
-            ensure!(
-                matches!(
-                    &held,
-                    Err(DaemonError::SqlAdmin(sqlx::Error::Database(error)))
-                        if error.downcast_ref::<MySqlDatabaseError>().number() == 1205
-                ),
-                "{operation} didn't give up on a held database: {held:?}"
-            );
-        }
         transaction.rollback().await?;
         for name in TEST_COPIES.iter().chain(&KEPT_DATABASES) {
             SqlEngine::Mysql
