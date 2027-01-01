@@ -46,6 +46,8 @@ const MAX_LOCKS_PER_TRANSACTION: &str = "max_locks_per_transaction";
 const PG_STAT_STATEMENTS_TRACK: &str = "pg_stat_statements.track";
 const DATABASE_EXISTS: &str = "SELECT 1 FROM pg_database WHERE datname = $1";
 const LIST_DATABASES: &str = "SELECT datname FROM pg_database";
+const SET_STATEMENT_TIMEOUT: &str = "SET statement_timeout = ";
+const RESET_STATEMENT_TIMEOUT: &str = "RESET statement_timeout";
 const SHADOWED_SETTINGS: &str = concat!(
     "WITH settings AS (SELECT lower(name COLLATE \"C\") AS name, sourcefile ",
     "FROM pg_catalog.pg_file_settings) ",
@@ -361,6 +363,8 @@ enum Statement<'a> {
     UnappliedSettings,
     CreateDatabase(&'a str),
     DropDatabase(&'a str),
+    /// `SET` or `RESET` of `statement_timeout`. No statement here runs long enough to reach it.
+    Timeout(&'static str),
 }
 
 impl<'a> Statement<'a> {
@@ -372,6 +376,8 @@ impl<'a> Statement<'a> {
             LIST_DATABASES => Ok(Self::ListDatabases),
             SHADOWED_SETTINGS => Ok(Self::ShadowedSettings),
             USER_SETTING_ERRORS => Ok(Self::UnappliedSettings),
+            RESET_STATEMENT_TIMEOUT => Ok(Self::Timeout("RESET")),
+            _ if sql.starts_with(SET_STATEMENT_TIMEOUT) => Ok(Self::Timeout("SET")),
             _ if let Some(name) = between("CREATE DATABASE \"", "\"") => {
                 Ok(Self::CreateDatabase(name))
             }
@@ -389,7 +395,8 @@ impl<'a> Statement<'a> {
             Self::SelectOne
             | Self::ListDatabases
             | Self::CreateDatabase(_)
-            | Self::DropDatabase(_) => Vec::new(),
+            | Self::DropDatabase(_)
+            | Self::Timeout(_) => Vec::new(),
         }
     }
 
@@ -407,7 +414,7 @@ impl<'a> Statement<'a> {
                 column(2, "sourceline", Type::INT4),
                 column(3, "error", Type::TEXT),
             ],
-            Self::CreateDatabase(_) | Self::DropDatabase(_) => Vec::new(),
+            Self::CreateDatabase(_) | Self::DropDatabase(_) | Self::Timeout(_) => Vec::new(),
         }
     }
 }
@@ -467,6 +474,7 @@ impl ExtendedQueryHandler for Cluster {
         let found = match statement {
             Statement::CreateDatabase(name) => return self.create_database(name),
             Statement::DropDatabase(name) => return self.drop_database(name),
+            Statement::Timeout(tag) => return Ok(Response::Execution(Tag::new(tag))),
             Statement::ListDatabases => return self.list_databases(columns),
             Statement::SelectOne | Statement::DatabaseExists => {
                 encoder.encode_field(&1_i32)?;

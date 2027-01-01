@@ -17,7 +17,7 @@ use crate::ReadinessCheck;
 use crate::Result;
 use crate::gateway::{gateway_readiness_check, worker_readiness_check};
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::{RuntimeCatalog, untried_due_cleanups};
+use crate::managed_resources::{RuntimeCatalog, cleanups_to_request};
 use crate::project_env::{project_tls_artifact_exists, project_tls_files_are_current};
 use crate::reconciliation::ReconciliationScope;
 use crate::supervisor;
@@ -47,7 +47,7 @@ pub(crate) struct RuntimeHealthScan {
     /// Projects whose last reconciliation failed, with the Managed Resources they need.
     failed_projects: Vec<(ReconciliationScope, Vec<RuntimeSubject>)>,
     pub(crate) maintenance_scopes: Vec<ReconciliationScope>,
-    /// Data whose period has passed and that PV hasn't tried to delete since.
+    /// Data whose period has passed, if PV hasn't tried to delete all of it since.
     pub(crate) due_cleanups: Vec<PendingCleanupRecord>,
     pub(crate) errors: Vec<RuntimeHealthScanError>,
 }
@@ -411,7 +411,7 @@ fn collect_runtime_health_probes(
         }
     }
     // A cleanup must not keep the scan from finding crashed runtimes.
-    match untried_due_cleanups(&database) {
+    match cleanups_to_request(&database) {
         Ok(due_cleanups) => scan.due_cleanups = due_cleanups,
         Err(error) => scan.errors.push(RuntimeHealthScanError {
             subject: "cleanups".to_owned(),

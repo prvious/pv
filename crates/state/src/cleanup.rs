@@ -8,6 +8,10 @@ use time::{Duration, OffsetDateTime};
 /// because nobody confirms `pv unlink`, and linking the Project again takes the data back.
 pub const UNLINKED_CLEANUP_DELAY: Duration = Duration::minutes(30);
 
+/// How long PV leaves an object alone after a deletion failed. Whatever blocked it usually still does
+/// a moment later, and every other job waits while PV finds out.
+const FAILED_CLEANUP_PAUSE: Duration = Duration::minutes(5);
+
 /// How long an ordinary Project's folder stays missing before PV unlinks the Project. It is the
 /// longest wait because PV only guesses that the user is done with the Project.
 pub(crate) const MISSING_PROJECT_PERIOD: Duration = Duration::hours(2);
@@ -105,17 +109,24 @@ pub struct PendingCleanupRecord {
     pub worktree: Option<(String, String)>,
     pub reason: CleanupReason,
     pub queued_at: OffsetDateTime,
-    /// `pv cleanup:run` asked for it, so it doesn't wait.
-    pub requested: bool,
+    /// Counts manual requests so an older attempt can't put a newer request on hold.
+    pub(crate) request_version: i64,
     /// Why the last attempt didn't delete it, if one failed.
     pub last_error: Option<String>,
+    /// When PV last tried and failed. `pv cleanup:run` clears it.
+    pub last_failed_at: Option<OffsetDateTime>,
 }
 
 impl PendingCleanupRecord {
+    /// Whether `pv cleanup:run` asked for this object, even with automatic deletion off.
+    pub fn requested(&self) -> bool {
+        self.request_version > 0
+    }
+
     /// When PV deletes the object, or `None` while it waits for `pv cleanup:run`. The period is
     /// applied here, not when the object is queued, so changing it covers objects already waiting.
     pub fn due_at(&self, delay: CleanupDelay) -> Option<OffsetDateTime> {
-        if self.requested {
+        if self.requested() {
             return Some(self.queued_at);
         }
         let CleanupDelay::Minutes(minutes) = delay else {
@@ -131,5 +142,12 @@ impl PendingCleanupRecord {
 
     pub fn is_due(&self, delay: CleanupDelay, now: OffsetDateTime) -> bool {
         self.due_at(delay).is_some_and(|due_at| due_at <= now)
+    }
+
+    /// Whether a deletion failed so recently that trying again would only hold up other jobs. A
+    /// failure in the future doesn't count: the clock went back, and could be hours behind it.
+    pub fn failed_recently(&self, now: OffsetDateTime) -> bool {
+        self.last_failed_at
+            .is_some_and(|at| (Duration::ZERO..FAILED_CLEANUP_PAUSE).contains(&(now - at)))
     }
 }

@@ -172,6 +172,9 @@ impl SqlAdmin for SqlEngine {
         name: &str,
     ) -> Result<()> {
         let statement = sqlx::AssertSqlSafe(action.statement(*self, name)?);
+        if matches!(action, DatabaseAction::Drop) {
+            return self.drop_database(server, statement).await;
+        }
         match self {
             SqlEngine::Mysql => {
                 let mut connection = mysql_ddl_connection(server.port).await?;
@@ -192,12 +195,11 @@ impl SqlAdmin for SqlEngine {
             }
             SqlEngine::Postgres => {
                 let pool = server.postgres();
-                if matches!(action, DatabaseAction::Create)
-                    && sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
-                        .bind(name)
-                        .fetch_optional(&pool)
-                        .await?
-                        .is_some()
+                if sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
+                    .bind(name)
+                    .fetch_optional(&pool)
+                    .await?
+                    .is_some()
                 {
                     return Ok(());
                 }
@@ -224,6 +226,42 @@ impl SqlAdmin for SqlEngine {
 }
 
 impl SqlEngine {
+    /// Runs a `DROP DATABASE` that gives up soon when a client blocks it, because every other job
+    /// waits meanwhile. The server enforces the limit, so the statement doesn't run on without PV.
+    async fn drop_database(
+        self,
+        server: &SqlEndpoint,
+        statement: sqlx::AssertSqlSafe<String>,
+    ) -> Result<()> {
+        match self {
+            Self::Mysql => {
+                let mut connection = mysql_ddl_connection(server.port).await?;
+                // In seconds, for each lock another client's open transaction holds.
+                sqlx::query("SET SESSION lock_wait_timeout = 1")
+                    .execute(&mut connection)
+                    .await?;
+                sqlx::query(statement).execute(&mut connection).await?;
+            }
+            Self::Postgres => {
+                let mut connection = server.postgres().acquire().await?;
+                // Postgres writes out its cache and then waits until every session on the server
+                // has noticed the drop. A session whose client stopped reading a result never does.
+                // Writing a full cache takes up to a second, more on a slow disk. It goes on after
+                // the statement ends, so the next attempt has less to write.
+                sqlx::query("SET statement_timeout = '5s'")
+                    .execute(&mut *connection)
+                    .await?;
+                let dropped = sqlx::query(statement).execute(&mut *connection).await;
+                // The next Project's CREATE DATABASE may use this connection.
+                let reset = sqlx::query("RESET statement_timeout")
+                    .execute(&mut *connection)
+                    .await;
+                dropped.and(reset)?;
+            }
+        }
+        Ok(())
+    }
+
     fn port_spec(self) -> &'static (&'static str, u16) {
         match self {
             Self::Mysql => &("mysql", 3306),
