@@ -9,12 +9,15 @@ use crate::host::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
-use platform::clock::real;
+use platform::clock::{self, real};
 use resources::testing::real_artifact_home;
-use state::{Database, PortOwner, PvPaths};
+use state::{Database, PortAssignment, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+const ODD_FOLDER: &str = "a {env.HOME} {$HOME} 100% \"é\" ";
+/// Prints what PHP sees of the header the Gateway adds for the worker, which should be nothing.
+const LEAKED_HEADER: &str = "$_SERVER['HTTP_X_PV_ROOT'] ?? ''";
 /// Prints how PHP believes the visitor connected, which should be https on the standard port.
 const VISITOR_CONNECTION: &str =
     "implode(' ', [$_SERVER['REQUEST_SCHEME'], $_SERVER['HTTPS'], $_SERVER['SERVER_PORT']])";
@@ -30,20 +33,37 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     let php_install = crate::install_php_pair(&commands)?.php;
     pv_fake::seed_local_ca(&paths)?;
 
-    // The extension gives the admin Project its own worker, so only the Gateway can pick it.
+    // `pv link` saves resolved folders, and OPcache lists files by their resolved path.
+    let projects = state::fs::canonicalize(tempdir.path())?;
+    // Says which Projects' pages are cached in this Project's worker.
+    state::fs::write_sensitive_file(
+        &projects.join("parent/public/cached.php"),
+        &format!(
+            "<?php foreach (['parent', '{ODD_FOLDER}'] as $name) \
+             echo (int) opcache_is_script_cached(dirname(__DIR__, 2).\"/$name/public/index.php\");"
+        ),
+    )?;
+
+    // The extension gives the admin Project its own worker, so only the Gateway can pick it. Caddy
+    // would expand the placeholders in the other folder name.
     for (name, hostname, config) in [
         ("parent", "laravel.test", "root: public\n"),
+        (ODD_FOLDER, "odd.laravel.test", "root: public\n"),
         (
             "admin",
             "admin.laravel.test",
             "root: public\nphp:\n  extensions: [apcu]\n",
         ),
     ] {
-        let root = tempdir.path().join(name);
+        let root = projects.join(name);
+        let page = root.join("public/index.php");
         state::fs::write_sensitive_file(
-            &root.join("public/index.php"),
-            &format!("<?php echo '{name} ', {VISITOR_CONNECTION};"),
+            &page,
+            &format!("<?php echo '{name}', {LEAKED_HEADER}, ' ', {VISITOR_CONNECTION};"),
         )?;
+        // PHP doesn't cache a file that changed in the last seconds.
+        state::fs::open_private_append_file(&page)?
+            .set_modified(clock::system_time() - Duration::from_secs(60))?;
         link_project(&paths, &root, hostname, config)?;
     }
 
@@ -53,7 +73,11 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
         state::php_runtime_key(php_track, &["apcu".to_owned()])?,
     ];
     let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let request = verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await;
+    let request = async {
+        verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await?;
+        verify_worker_forgets_unlinked_project(&paths, &gateway_listeners).await
+    }
+    .await;
     let cleanup = runtimes.cleanup().await;
     pv_fake::propagate_after_cleanup(
         request.with_context(|| real_artifact_diagnostics(&paths, &worker_runtime_keys)),
@@ -249,21 +273,98 @@ async fn verify_worker_routing(
         "admin.laravel.test is not on its own `{admin_runtime_key}` worker"
     );
 
+    let retry = ["--retry", "10", "--retry-delay", "1", "--retry-all-errors"];
+    // A visitor can't choose the document root, even by naming the header as one for the proxy.
+    let forged = [
+        "--header",
+        "X-Pv-Root: /",
+        "--header",
+        "Connection: X-Pv-Root",
+    ];
     for (hostname, project) in [
         ("tenant.laravel.test", "parent"),
         ("admin.laravel.test", "admin"),
+        ("odd.laravel.test", ODD_FOLDER),
     ] {
-        let response = request_gateway_https_with_curl(
-            paths,
-            https_port,
-            hostname,
-            &["--retry", "10", "--retry-delay", "1", "--retry-all-errors"],
-        )?;
+        for arguments in [&retry[..], &forged[..]] {
+            let response = request_gateway_https_with_curl(paths, https_port, hostname, arguments)?;
+            ensure!(
+                response == format!("{project} https on 443"),
+                "{hostname} returned {response:?}"
+            );
+        }
+    }
+
+    // Other programs can reach the worker's port. A website whose domain points at this computer can
+    // send any header but a Project's `Host`.
+    let database = Database::open(paths)?;
+    let port = PortAssignment::worker_port(&database.assigned_ports()?, admin_runtime_key)
+        .context("missing worker port assignment")?;
+    let projects = database.projects()?;
+    let root = |hostname| {
+        projects
+            .iter()
+            .find(|project| project.primary_hostname.as_deref() == Some(hostname))
+            .map(|project| project.path.join("public"))
+            .context("missing linked Project")
+    };
+    let (served, foreign) = (root("admin.laravel.test")?, root("laravel.test")?);
+    for (host, root, expected) in [
+        (
+            "admin.laravel.test",
+            served.as_str(),
+            "admin https on 443200",
+        ),
+        ("evil.example", served.as_str(), "404"),
+        ("127.0.0.1", served.as_str(), "404"),
+        ("admin.laravel.test", foreign.as_str(), "404"),
+        // Without its slash, the worker would look in its own working directory.
+        ("admin.laravel.test", &served.as_str()[1..], "404"),
+        ("admin.laravel.test", "", "404"),
+    ] {
+        let output = Command::new("/usr/bin/curl")
+            .args(["--silent", "--max-time", "30"])
+            .args(["--write-out", "%{http_code}"])
+            .args(["--header", &format!("Host: {host}")])
+            .args(["--header", &format!("X-Pv-Root: {root}")])
+            .arg(format!("http://127.0.0.1:{port}/index.php"))
+            .output()?;
         ensure!(
-            response == format!("{project} https on 443"),
-            "{hostname} returned {response:?}"
+            output.stdout == expected.as_bytes(),
+            "{host} got {output:?} for {root:?}"
         );
     }
+
+    Ok(())
+}
+
+/// PHP can only empty a full OPcache if the files of departed Projects count as outdated.
+async fn verify_worker_forgets_unlinked_project(
+    paths: &PvPaths,
+    gateway_listeners: &daemon::GatewayListenerHolder,
+) -> Result<()> {
+    let (_, https_port) = gateway_listeners.source().ports();
+    let cached = || {
+        let page = ["--request-target", "/cached.php"];
+        request_gateway_https_with_curl(paths, https_port, "laravel.test", &page)
+    };
+    let before = cached()?;
+    ensure!(before == "11", "both Projects should be cached: {before:?}");
+
+    let mut database = Database::open(paths)?;
+    let odd = database
+        .projects()?
+        .into_iter()
+        .find(|project| project.primary_hostname.as_deref() == Some("odd.laravel.test"))
+        .context("missing linked Project")?;
+    database.unlink_project(&odd.id)?;
+    drop(database);
+    reconcile_installed_gateway(paths, gateway_listeners).await?;
+    let after = cached()?;
+    ensure!(
+        after == "10",
+        "only the unlinked Project should be outdated: {after:?}"
+    );
 
     Ok(())
 }

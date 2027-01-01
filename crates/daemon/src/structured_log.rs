@@ -516,6 +516,13 @@ event!(
 );
 
 event!(
+    projects_not_forgotten(worker_port, error),
+    "warn",
+    "runtime",
+    "files of departed Projects stay in the worker's OPcache"
+);
+
+event!(
     gateway_certificate_cleanup_failed(error),
     "warn",
     "runtime",

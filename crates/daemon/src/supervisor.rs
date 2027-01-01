@@ -869,7 +869,7 @@ async fn check_tcp_once(host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn http_status_is_success(response: &[u8], bytes: usize) -> bool {
+pub(crate) fn http_status_is_success(response: &[u8], bytes: usize) -> bool {
     bytes >= 10 && (response.starts_with(b"HTTP/1.1 2") || response.starts_with(b"HTTP/1.0 2"))
 }
 

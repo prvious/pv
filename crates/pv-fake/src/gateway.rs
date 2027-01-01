@@ -20,7 +20,7 @@ use bytes::Bytes;
 use camino::{Utf8Path, Utf8PathBuf};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::CACHE_CONTROL;
+use hyper::header::{CACHE_CONTROL, HeaderMap};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -239,12 +239,13 @@ async fn serve(
         readiness_failure: Utf8PathBuf::from(format!("{config_path}.readiness-fail")),
         serves_tcp: settings.gateway_listeners == GatewayListeners::All,
         health_body: Mutex::new(None),
+        served_dir: Mutex::new(None),
         inherited,
         listeners: Default::default(),
     });
 
     runtime
-        .apply(plan, config.health_body, &source)
+        .apply(plan, config.health_body, config.served_dir, &source)
         .await
         .map_err(|error| anyhow!("loading initial config: {error}"))?;
     // As with Caddy, `admin off` runs without an admin endpoint.
@@ -277,6 +278,8 @@ struct GatewayConfig {
     ca_certificate: Option<Utf8PathBuf>,
     ca_private_key: Option<Utf8PathBuf>,
     health_body: Option<String>,
+    /// Where a worker looks for the markers of the folders it may serve.
+    served_dir: Option<Utf8PathBuf>,
     /// The port of the first `http://host:port` site in the root config, like a worker's health
     /// site.
     site_port: Option<u16>,
@@ -321,6 +324,8 @@ impl GatewayConfig {
                 config.ca_private_key = Some(Utf8PathBuf::from(path));
             } else if let Some(body) = quoted_after(line, "respond /__pv/health \"") {
                 config.health_body = Some(body.to_owned());
+            } else if let Some(directory) = quoted_after(line, "root \"") {
+                config.served_dir = Some(Utf8PathBuf::from(directory));
             } else if let Some(glob) = quoted_after(line, "import \"") {
                 config.import_glob = Some(Utf8PathBuf::from(glob));
             } else if line.starts_with("http://")
@@ -481,6 +486,7 @@ struct Runtime {
     serves_tcp: bool,
     /// Served only when the config has a `respond /__pv/health` line, as with real Caddy.
     health_body: Mutex<Option<String>>,
+    served_dir: Mutex<Option<Utf8PathBuf>>,
     inherited: InheritedListeners,
     /// Held while switching listeners, so loads apply one at a time.
     listeners: tokio::sync::Mutex<[Option<Serving>; 2]>,
@@ -495,6 +501,7 @@ impl Runtime {
         self: &Arc<Self>,
         plan: ListenerPlan,
         health_body: Option<String>,
+        served_dir: Option<Utf8PathBuf>,
         source: &str,
     ) -> Result<(), String> {
         let mut listeners = self.listeners.lock().await;
@@ -529,6 +536,10 @@ impl Runtime {
             .health_body
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = health_body;
+        *self
+            .served_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = served_dir;
         for (current, next) in changes {
             if let Some(serving) = current.take() {
                 serving.task.abort();
@@ -623,11 +634,9 @@ impl Runtime {
         let (parts, body) = request.into_parts();
         let method = parts.method;
         let path = parts.uri.path();
-        let forced = parts
-            .headers
-            .get(CACHE_CONTROL)
-            .is_some_and(|value| value == "must-revalidate");
-        let result = self.route(endpoint, &method, path, body, forced).await;
+        let result = self
+            .route(endpoint, &method, path, body, &parts.headers)
+            .await;
 
         Ok(result.unwrap_or_else(|error| {
             let message = format!("pv-fake: {method} {path}: {error:#}\n");
@@ -649,7 +658,7 @@ impl Runtime {
         method: &Method,
         path: &str,
         body: Incoming,
-        forced: bool,
+        headers: &HeaderMap,
     ) -> Result<Response<Full<Bytes>>> {
         let body = body.collect().await?.to_bytes();
         match (endpoint, method, path) {
@@ -658,7 +667,12 @@ impl Runtime {
                 self.hold_readiness().await;
                 Ok(response(StatusCode::OK, Some("application/json"), "{}\n"))
             }
-            (Endpoint::Admin, &Method::POST, "/load") => self.load(body, forced).await,
+            (Endpoint::Admin, &Method::POST, "/load") => {
+                let forced = headers
+                    .get(CACHE_CONTROL)
+                    .is_some_and(|value| value == "must-revalidate");
+                self.load(body, forced).await
+            }
             (Endpoint::Admin, &Method::POST, "/stop") => {
                 let stub = self.records.read_control()?.stop_status;
                 let status = StatusCode::from_u16(stub.unwrap_or(200))?;
@@ -669,11 +683,46 @@ impl Runtime {
                 Ok(response(status, None, ""))
             }
             (Endpoint::Service, &Method::GET, "/__pv/health") => self.health(),
+            (Endpoint::Service, _, _) if self.has_php_file(path, headers)? => {
+                let control = self.records.read_control()?;
+                let status = StatusCode::from_u16(control.php_status.unwrap_or(200))?;
+                let body = String::from_utf8_lossy(&body);
+                self.records.request(method, path, status.as_u16(), &body)?;
+                if control.php_hangs {
+                    std::future::pending::<()>().await;
+                }
+                Ok(response(status, None, ""))
+            }
             _ => self
                 .records
                 .request(method, path, 404, "")
                 .map(|()| response(StatusCode::NOT_FOUND, Some("text/plain; charset=utf-8"), "")),
         }
+    }
+
+    /// Whether a worker would run a PHP file for this request: it is for a `.test` host, and
+    /// `X-Pv-Root` names a marked folder with the file, by its full path without `.` or `..`.
+    fn has_php_file(&self, path: &str, headers: &HeaderMap) -> Result<bool> {
+        let served_dir = self
+            .served_dir
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
+        let (Some(served_dir), Some(host), Some(root)) =
+            (served_dir, header("Host"), header("X-Pv-Root"))
+        else {
+            return Ok(false);
+        };
+        let marker = served_dir
+            .join(root.trim_start_matches('/'))
+            .join(".pv-served");
+        Ok(host.ends_with(".test")
+            && root.starts_with('/')
+            && !root.split('/').any(|part| matches!(part, "." | ".."))
+            && path.ends_with(".php")
+            && state::fs::path_is_file(&marker)?
+            && state::fs::path_is_file(&Utf8Path::new(root).join(&path[1..]))?)
     }
 
     fn health(&self) -> Result<Response<Full<Bytes>>> {
@@ -711,7 +760,10 @@ impl Runtime {
             Ok((config, plan)) => {
                 let mut body = UNFORMATTED_WARNING.to_owned();
                 // Caddy has already sent its adapter warnings with a 200 when applying fails.
-                let load = async move { self.apply(plan, config.health_body, &source).await };
+                let load = async move {
+                    self.apply(plan, config.health_body, config.served_dir, &source)
+                        .await
+                };
                 if apply && let Err(error) = tokio::spawn(load).await? {
                     body.push_str(&error_body(&error));
                 }

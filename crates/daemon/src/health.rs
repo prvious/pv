@@ -10,7 +10,7 @@ use platform::clock::{self, Limit};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PendingCleanupRecord,
     PortAssignment, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject,
+    RuntimeObservedStatus, RuntimeSubject, fs,
 };
 
 use crate::ReadinessCheck;
@@ -345,7 +345,9 @@ fn collect_runtime_health_probes(
         else {
             continue;
         };
-        let port = PortAssignment::worker_port(&assignments, &runtime_key);
+        // Without its markers a worker answers 404 for every Project. Any pass writes them again.
+        let port = PortAssignment::worker_port(&assignments, &runtime_key)
+            .filter(|port| fs::path_is_directory(&paths.worker_served_dir(*port)).unwrap_or(true));
         probes.push(DesiredRuntimeProbe {
             subject: RuntimeSubject::php_worker(&runtime_key),
             scopes,
@@ -942,6 +944,12 @@ mod tests {
         Restored(Some("sha256:v1:applied")).record(&paths, &spec)?;
         let unapplied_scan = scan_read_only(&paths).await?;
         record_applied_fixture_config(&paths, &spec, "sha256:v1:staged").await?;
+        let served_dirs = state::fs::read_dir_paths(&paths.served())?;
+        state::fs::remove_dir_all_if_exists(&paths.served())?;
+        let unmarked_scan = scan_read_only(&paths).await?;
+        for served_dir in &served_dirs {
+            state::fs::ensure_user_dir(served_dir)?;
+        }
         let mut database = Database::open(&paths)?;
         let new_artifact_root = tempdir.path().join("frankenphp-8.4-new");
         database.record_managed_resource_track_installed(
@@ -958,6 +966,7 @@ mod tests {
             unrecorded_scan,
             replacement_scan,
             unapplied_scan,
+            unmarked_scan,
             stale_scan,
         ] {
             assert_unhealthy(
@@ -1029,10 +1038,15 @@ mod tests {
     }
 
     /// Holds the assigned PHP worker port and answers its health route, as a running worker does.
-    fn assign_php_worker_listener(database: &mut Database, php_track: &str) -> anyhow::Result<()> {
+    fn assign_php_worker_listener(
+        paths: &PvPaths,
+        database: &mut Database,
+        php_track: &str,
+    ) -> anyhow::Result<()> {
         let port = pv_fake::port()?;
         let assignment =
             database.assign_port(PortRequest::php_worker(php_track, port), |_port| true)?;
+        state::fs::ensure_user_dir(&paths.worker_served_dir(assignment.port))?;
         let listener = StdTcpListener::bind(("127.0.0.1", assignment.port))?;
         let body = worker_health_response(listener.local_addr()?.port());
         listener.set_nonblocking(true)?;
@@ -1081,7 +1095,7 @@ mod tests {
             &artifact_root,
         )?;
 
-        assign_php_worker_listener(database, php_track)?;
+        assign_php_worker_listener(paths, database, php_track)?;
         Ok(ProcessSpec {
             name: format!("php-worker-{php_track}"),
             command: runtime,

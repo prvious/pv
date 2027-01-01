@@ -1,6 +1,6 @@
 ---
 source: crates/daemon/tests/it/gateway_config.rs
-expression: render_gateway_project_config(&route)?
+expression: "render(GatewayUpstream::Php(45001))?"
 ---
 acme.test, *.acme.test {
     bind fd/4
@@ -22,6 +22,7 @@ acme.test, *.acme.test {
     reverse_proxy 127.0.0.1:45001 {
         header_up Host {host}
         header_up X-Forwarded-Host {host}
+        header_up X-Pv-Root "/Users/alice/Code/acme/public/"
         transport http {
             keepalive 2m
         }

@@ -4,12 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use camino::{Utf8Path, Utf8PathBuf};
 use state::{PvPaths, fs};
 
+use crate::served::MARKER;
 use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError, Result, structured_log};
 
 static CANDIDATE_CONFIG_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const GATEWAY_HEALTH_HOSTNAME: &str = "pv.test";
 pub(crate) const WORKER_HEALTH_HOSTNAME: &str = "pv-worker.localhost";
 pub(crate) const HEALTH_PATH: &str = "/__pv/health";
+/// Carries the Project's document root from the Gateway to its worker.
+pub(crate) const DOCUMENT_ROOT_HEADER: &str = "X-Pv-Root";
 const LOG_ROLL_KEEP: u8 = 5;
 const LOG_ROLL_KEEP_FOR: &str = "720h";
 const LOG_ROLL_SIZE: &str = "10MiB";
@@ -104,15 +107,20 @@ http:// {{
     ))
 }
 
-pub fn render_php_worker_config(
-    admin_socket: &Utf8Path,
-    port: u16,
-    projects_dir: Option<&Utf8Path>,
-) -> Result<String> {
+/// One site serves every Project, so linking or changing one never touches the worker. The document
+/// root comes with each request, and other programs can reach the port too, so the worker only serves
+/// folders that PV marked for it. Asking for a Project hostname keeps out a website whose own domain
+/// points at this computer (DNS rebinding): its pages could send any other header.
+pub fn render_php_worker_config(paths: &PvPaths, runtime_key: &str, port: u16) -> Result<String> {
+    let admin_socket = &paths.worker_admin_socket(runtime_key);
     let admin = admin_endpoint(admin_socket)?;
     let response = worker_health_response(port);
-    let import = project_import(projects_dir)?;
-    // Caddy answers this route itself, so readiness proves the worker serves this config's port.
+    let served = quoted_caddyfile_token(paths.worker_served_dir(port).as_str())?;
+    // Caddy answers the health route itself, so readiness proves the worker serves this config's port.
+    // A document root without its leading slash would still find its marker, but name a folder inside the
+    // worker's working directory.
+    // The Gateway ends TLS and redirects every http request, so the visitor always came over https.
+    // PHP can't see that by itself, and new apps don't trust the forwarding headers.
     Ok(format!(
         r#"{{
     admin {admin}
@@ -123,7 +131,31 @@ http://{WORKER_HEALTH_HOSTNAME}:{port} {{
     bind 127.0.0.1
     respond {HEALTH_PATH} "{response}" 200
 }}
-{import}"#
+
+http://:{port} {{
+    bind 127.0.0.1
+    @served {{
+        header_regexp Host (?i)\.test$
+        header {DOCUMENT_ROOT_HEADER} /*
+        not header_regexp {DOCUMENT_ROOT_HEADER} (^|/)\.\.?(/|$)
+        file {{
+            root {served}
+            try_files {{header.{DOCUMENT_ROOT_HEADER}}}/{MARKER}
+        }}
+    }}
+    handle @served {{
+        root * {{header.{DOCUMENT_ROOT_HEADER}}}
+        request_header -{DOCUMENT_ROOT_HEADER}
+        php_server {{
+            env HTTPS on
+            env SERVER_PORT 443
+            env REQUEST_SCHEME https
+        }}
+        file_server
+    }}
+    respond 404
+}}
+"#
     ))
 }
 
@@ -138,6 +170,7 @@ fn project_import(projects_dir: Option<&Utf8Path>) -> Result<String> {
 pub fn render_gateway_project_config(
     paths: &PvPaths,
     primary_hostname: &str,
+    root: &Utf8Path,
     upstream: GatewayUpstream,
 ) -> Result<String> {
     let sites = gateway_sites(primary_hostname, upstream)?;
@@ -149,10 +182,12 @@ pub fn render_gateway_project_config(
             "    reverse_proxy 127.0.0.1:{port} {{
         header_up Host {{host}}
         header_up X-Forwarded-Host {{host}}
+        header_up {DOCUMENT_ROOT_HEADER} {}
         transport http {{
             keepalive 2m
         }}
-    }}"
+    }}",
+            document_root_token(root)?
         ),
         GatewayUpstream::Proxy(port) => format!(
             r#"    reverse_proxy {{
@@ -166,30 +201,6 @@ pub fn render_gateway_project_config(
     };
     Ok(format!(
         "{sites} {{\n    bind {GATEWAY_HTTPS_LISTENER}\n{log}\n{tls}\n{handler}\n}}\n"
-    ))
-}
-
-pub fn render_php_worker_project_config(
-    primary_hostname: &str,
-    root: &Utf8Path,
-    port: u16,
-) -> Result<String> {
-    let sites = worker_sites(primary_hostname, port)?;
-    let root = quoted_caddyfile_token(root.as_str())?;
-    // The Gateway ends TLS and redirects every http request, so the visitor always came over https.
-    // PHP can't see that by itself, and new apps don't trust the forwarding headers.
-    Ok(format!(
-        "{sites} {{
-    bind 127.0.0.1
-    root * {root}
-    php_server {{
-        env HTTPS on
-        env SERVER_PORT 443
-        env REQUEST_SCHEME https
-    }}
-    file_server
-}}
-"
     ))
 }
 
@@ -402,15 +413,6 @@ pub(crate) fn gateway_project_sites_match(
     Ok(project_sites_match(fragment, &sites))
 }
 
-pub(crate) fn worker_project_sites_match(
-    fragment: &str,
-    primary_hostname: &str,
-    port: u16,
-) -> Result<bool> {
-    let sites = worker_sites(primary_hostname, port)?;
-    Ok(project_sites_match(fragment, &sites))
-}
-
 fn project_sites_match(fragment: &str, sites: &str) -> bool {
     // Recognise one PV-formatted site block, with four spaces per level of nesting.
     // Comments and bind values do not affect its addresses.
@@ -486,11 +488,6 @@ fn gateway_sites(primary: &str, upstream: GatewayUpstream) -> Result<String> {
     })
 }
 
-fn worker_sites(primary: &str, port: u16) -> Result<String> {
-    let (primary, wildcard) = project_site_hostnames(primary)?;
-    Ok(format!("http://{primary}:{port}, http://{wildcard}:{port}"))
-}
-
 fn project_site_hostnames(primary_hostname: &str) -> Result<(&str, String)> {
     if primary_hostname.is_empty() {
         return Err(DaemonError::unexpected(
@@ -513,6 +510,35 @@ fn quoted_caddyfile_token(value: &str) -> Result<String> {
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
 
     Ok(format!("\"{escaped}\""))
+}
+
+/// Keeps Caddy from expanding `{...}` in a folder name. A brace needs two backslashes, because Caddy
+/// drops one when it imports the Project's file and one on every request, and
+/// [`quoted_caddyfile_token`] doubles the one written here. Caddy expands `{$` before it parses the
+/// file, so an empty placeholder splits that pair. The slash protects a space at the end of the path,
+/// which HTTP would trim.
+fn document_root_token(root: &Utf8Path) -> Result<String> {
+    let root = root
+        .as_str()
+        .replace('{', r"\{")
+        .replace('}', r"\}")
+        .replace("{$", "{{env.}$");
+    quoted_caddyfile_token(&format!("{root}/"))
+}
+
+/// The document root a saved PHP site names, by undoing [`document_root_token`].
+pub(crate) fn saved_document_root(fragment: &str) -> Option<Utf8PathBuf> {
+    let start = format!("        header_up {DOCUMENT_ROOT_HEADER} \"");
+    let token = fragment
+        .lines()
+        .find_map(|line| line.strip_prefix(&start)?.strip_suffix("/\""))?;
+    let root = token
+        .replace(r#"\""#, "\"")
+        .replace(r"\\", r"\")
+        .replace("{{env.}$", "{$")
+        .replace(r"\{", "{")
+        .replace(r"\}", "}");
+    Some(root.into())
 }
 
 fn local_tls() -> String {

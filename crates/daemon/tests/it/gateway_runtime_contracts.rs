@@ -15,8 +15,7 @@ use daemon::gateway::{
     validate_config, worker_process_spec,
 };
 use daemon::gateway_config::{
-    GatewayUpstream, render_gateway_config, render_gateway_project_config,
-    render_php_worker_config, render_php_worker_project_config,
+    GatewayUpstream, render_gateway_config, render_gateway_project_config, render_php_worker_config,
 };
 use daemon::{CaddyLoad, ReadinessCheck, load_caddyfile, supervisor, wait_until_ready};
 use platform::GatewayListenerSource;
@@ -131,6 +130,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
             &render_gateway_project_config(
                 paths,
                 "contract.test",
+                paths.home(),
                 GatewayUpstream::Php(worker_port),
             )?,
         )?;
@@ -149,24 +149,10 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     pv_fake::install_monitor(paths)?;
     let [port, moved_port] = pv_fake::ports()?;
     let runtime_key = php_track.to_owned();
-    let project_root = paths.home().join("contract-project");
-    state::fs::ensure_user_dir(&project_root)?;
-    let projects_dir = paths.worker_projects_config_dir(&runtime_key);
-    let worker_config = |port| {
-        render_php_worker_config(
-            &paths.worker_admin_socket(&runtime_key),
-            port,
-            Some(&projects_dir),
-        )
-    };
+    let worker_config = |port| render_php_worker_config(paths, &runtime_key, port);
     let config = worker_config(port)?;
     let config_path = paths.worker_root_config(&runtime_key);
-    let fragment_path = projects_dir.join("contract.Caddyfile");
     state::fs::write_sensitive_file(&config_path, &config)?;
-    state::fs::write_sensitive_file(
-        &fragment_path,
-        &render_php_worker_project_config("contract.test", &project_root, port)?,
-    )?;
     resources::ensure_php_track_defaults(paths, php_track)?;
     let worker = PhpWorkerRuntimePlan {
         php_track: php_track.to_owned(),
@@ -176,7 +162,7 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
             id: "contract".to_owned(),
             render_config: true,
             primary_hostname: "contract.test".to_owned(),
-            root: project_root.clone(),
+            root: paths.home().join("contract-project"),
         }],
     };
     let endpoint = paths.worker_admin_socket(&runtime_key);
@@ -188,10 +174,6 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
         wait_until_ready(&endpoint, &READINESS).await?;
         worker_identity(port).wait(&READINESS).await?;
 
-        state::fs::write_sensitive_file(
-            &fragment_path,
-            &render_php_worker_project_config("contract.test", &project_root, moved_port)?,
-        )?;
         load_caddyfile(
             &endpoint,
             worker_config(moved_port)?.as_bytes(),
