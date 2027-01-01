@@ -23,6 +23,5 @@ expression: "(output, parsed_launch_agent, fixture.operations(),)"
         "apply resolver",
         "trust <fingerprint>",
         "bootstrap <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist",
-        "kickstart com.prvious.pv.daemon",
     ],
 )

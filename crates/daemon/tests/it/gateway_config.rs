@@ -1,5 +1,3 @@
-use std::thread::available_parallelism;
-
 use anyhow::Result;
 use camino::Utf8Path;
 use daemon::DaemonError;
@@ -31,7 +29,7 @@ fn config_renderers_quote_path_tokens_with_spaces() -> Result<()> {
     let paths = PvPaths::for_home("/Users/Alice Smith");
     let gateway = gateway(&paths)?;
     let worker = worker(&paths)?;
-    let threads = (available_parallelism()?.get() * 2).min(128);
+    let threads = (std::thread::available_parallelism()?.get() * 2).min(128);
     let worker = worker.replace(
         &format!("num_threads {threads}\n"),
         "num_threads <two per core>\n",

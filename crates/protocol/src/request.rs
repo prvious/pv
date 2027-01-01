@@ -17,6 +17,8 @@ pub enum DaemonCommand {
         scope: String,
     },
     ManagedResourceUpdateCheck,
+    /// A monitor tells the daemon that its runtime crashed.
+    RuntimeCrashed,
     #[serde(other, skip_serializing)]
     Unknown,
 }

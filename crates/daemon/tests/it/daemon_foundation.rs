@@ -7,7 +7,8 @@ use crate::daemon_fixture::{
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project, link_project,
-    poll_until, reconciliation_phase_events, timestamp_settings, write_postgres_support_files,
+    poll_until, reconciliation_phase_events, timestamp_settings, wait_until,
+    write_postgres_support_files,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -165,6 +166,7 @@ async fn rejected_requests_leave_the_daemon_healthy_and_the_queue_empty() -> Res
     for request in [
         json!({"protocol_version": version, "command": "unknown"}),
         json!({"protocol_version": version - 1, "command": "health"}),
+        json!({"protocol_version": version - 1, "command": "runtime_crashed"}),
         old_job,
         job_request("unsupported", "system"),
         job_request("reconcile", "project:"),
@@ -531,6 +533,42 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
     .await
 }
 
+#[tokio::test]
+async fn a_crashed_worker_is_replaced_without_waiting_for_the_periodic_health_scan() -> Result<()> {
+    let host = crate::host::test_host()?;
+    let clock = platform::clock::install_fake_for_test();
+    let (tempdir, paths) = test_home()?;
+    let project =
+        seed_foundation_php_project(&paths, &tempdir.path().join("project"), "php: \"8.4\"\n")?;
+    with_gateway(&paths, async |gateway| {
+        gateway.start(host).await?;
+        wait_for_scope(&paths, 1, "system", JobStatus::Succeeded).await?;
+        let crashed_pid = wait_for_seeded_worker(&paths, "8.4", project.worker_port).await?;
+        wait_for_health_scan(clock).await?;
+        let crashed_at = clock::now();
+        kill_process_group(crate::host::pid_of(crashed_pid)?, Signal::KILL)?;
+
+        // The crash alone makes the daemon scan. After that it waits only for its first retry.
+        let first_retry = Duration::from_secs(1);
+        wait_until(JOB_STATUS_WAIT_TIMEOUT, async || {
+            Ok(clock.remaining(&daemon::RUNTIME_HEALTH_SCAN) == Some(first_retry))
+        })
+        .await
+        .context("the daemon didn't notice the crash before its periodic health scan")?;
+        clock
+            .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+            .await?;
+        let scope = format!("project:{}", project.id);
+        wait_for_scope(&paths, 1, &scope, JobStatus::Succeeded).await?;
+        let replacement_pid = wait_for_seeded_worker(&paths, "8.4", project.worker_port).await?;
+
+        assert_ne!(replacement_pid, crashed_pid);
+        assert_eq!(clock::elapsed(crashed_at), first_retry);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> {
     let host = crate::host::test_host()?;
@@ -586,6 +624,104 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
         Ok(())
     })
     .await
+}
+
+/// A download can take minutes or get no answer, so startup first serves what is installed.
+#[tokio::test]
+async fn startup_serves_installed_projects_before_it_downloads() -> Result<()> {
+    let host = crate::host::test_host()?;
+    let (tempdir, paths) = test_home()?;
+    let root = state::fs::canonicalize(tempdir.path())?;
+    seed_foundation_caddy(&paths)?;
+    seed_php_pair(&paths, "8.3", &[])?;
+    let config = |track: &str| format!("php: '{track}'\nenv:\n  PHP: '{track}'\n");
+    let ready = link_named_project(&paths, &root, "ready", &config("8.3"))?;
+    let changed = link_named_project(&paths, &root, "changed", &config("8.3"))?;
+
+    // What a user would find: the Projects the Gateway routes, and how far each one was applied.
+    let observe = |paths: &PvPaths| -> Result<Vec<String>> {
+        let database = Database::open(paths)?;
+        let gateway_runs = paths.gateway_runtime_metadata().exists();
+        let describe = |project: ProjectRecord| {
+            let route = paths
+                .gateway_projects_config_dir()
+                .join(format!("{}.Caddyfile", project.id));
+            Ok(format!(
+                "{}: served {}, held {}, setup {:?}, env {:?}, {:?}",
+                project.path.file_name().unwrap(),
+                gateway_runs && route.exists(),
+                project.is_held(),
+                state::fs::read_optional_to_string(&project.path.join("setup-ran"))?,
+                state::fs::read_optional_to_string(&project.path.join(".env"))?
+                    .as_deref()
+                    .and_then(|env| env.lines().find(|line| line.starts_with("PHP="))),
+                database
+                    .project_env_observed_state(&project.id)?
+                    .map(|observed| observed.status),
+            ))
+        };
+        database.projects()?.into_iter().map(describe).collect()
+    };
+
+    let observed = with_gateway(&paths, async |gateway| {
+        gateway.start(host.clone()).await?;
+        let complete = wait_for_scope(&paths, 1, "system", JobStatus::Succeeded).await?;
+        let applies = reconciliation_phase_events(&paths, &complete.id)?
+            .into_iter()
+            .filter(|event| event["phase"] == "project_apply")
+            .count();
+        assert_eq!(applies, 1, "nothing was missing, so one pass is enough");
+
+        write_fixture(&changed.config_path, &config("8.4"))?;
+        link_named_project(&paths, &root, "new", &config("8.4"))?;
+        let worktree = root.join("worktree");
+        pv_fake::register_worktree(&ready.path, "worktree", &worktree)?;
+        let setup = "echo once >> setup-ran";
+        write_fixture(
+            &worktree.join("pv.yml"),
+            &format!("{}hooks:\n  setup:\n    - {setup}\n", config("8.3")),
+        )?;
+        Database::open(&paths)?
+            .approve_hook_commands(&state::hook_approval_folder(&worktree), &[setup.to_owned()])?;
+
+        let mut observed = Vec::new();
+        for count in 1..=2 {
+            gateway.shutdown_daemon().await?;
+            // As `pv daemon:restart` does.
+            daemon::stop_recorded_gateway(&paths).await?;
+            let (requested, mut requests) = unbounded_channel();
+            let (observed_paths, client) = (paths.clone(), ScriptedClient::default());
+            let client = ObservedClient {
+                client,
+                before: move |_: Request<'_>| {
+                    let _closed = requested.send(observe(&observed_paths));
+                },
+            };
+            gateway.daemon = Some(start_with_manifest(&paths, host.clone(), client).await?);
+            let failed = wait_for_scope(&paths, count, "system", JobStatus::Failed).await?;
+            wait_for_jobs(&paths, 1, |job| {
+                job.kind == "hooks" && job.status == JobStatus::Succeeded
+            })
+            .await?;
+            observed.push((
+                requests.recv().await.context("nothing was downloaded")??,
+                failed.error,
+                observe(&paths)?,
+            ));
+            // The wildcard of `ready.test` would answer for this Project until it is installed.
+            link_project(&paths, &root.join("api"), "api.ready.test", &config("8.4"))?;
+        }
+        Ok(observed)
+    })
+    .await?;
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(paths.home().as_str(), "<home>");
+    let _settings = settings.bind_to_scope();
+    assert_debug_snapshot!(
+        "startup_serves_installed_projects_before_it_downloads",
+        observed
+    );
+    Ok(())
 }
 
 #[tokio::test]

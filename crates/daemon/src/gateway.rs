@@ -192,6 +192,7 @@ pub async fn reconcile_project_gateway_runtimes(
     let Some(mut targeted) = plan_gateway_projects(
         paths,
         GatewayScope::Project(project_id),
+        &BTreeSet::new(),
         &mut BTreeSet::new(),
     )
     .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?
@@ -305,13 +306,23 @@ pub async fn reconcile_gateway_runtimes(
     listeners: &GatewayListenerHolder,
     phase_log: &ReconciliationPhaseLog,
 ) -> Result<JobSuccess> {
-    reconcile_all_gateway_runtimes(paths, listeners, phase_log, &mut BTreeSet::new()).await
+    reconcile_all_gateway_runtimes(
+        paths,
+        listeners,
+        phase_log,
+        &BTreeSet::new(),
+        &mut BTreeSet::new(),
+    )
+    .await
 }
 
+/// The `waiting` Projects keep the site they last served, because something they need isn't
+/// installed yet.
 pub(crate) async fn reconcile_all_gateway_runtimes(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
     phase_log: &ReconciliationPhaseLog,
+    waiting: &BTreeSet<&str>,
     failed_php_tracks: &mut BTreeSet<String>,
 ) -> Result<JobSuccess> {
     let failed = |start| {
@@ -374,7 +385,7 @@ pub(crate) async fn reconcile_all_gateway_runtimes(
             return Err(combined_runtime_reconciliation_error(failures));
         }
     };
-    let plan = match system_runtime_plan(paths, failed_php_tracks) {
+    let plan = match system_runtime_plan(paths, waiting, failed_php_tracks) {
         Ok(plan) => plan,
         Err(error) => {
             let recording = record_runtime_error(paths, RuntimeSubject::Gateway, &error).err();
@@ -1250,15 +1261,16 @@ pub fn worker_process_spec(
 }
 
 pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan> {
-    system_runtime_plan(paths, &mut BTreeSet::new())
+    system_runtime_plan(paths, &BTreeSet::new(), &mut BTreeSet::new())
 }
 
 fn system_runtime_plan(
     paths: &PvPaths,
+    waiting: &BTreeSet<&str>,
     failed_php_tracks: &mut BTreeSet<String>,
 ) -> Result<RuntimePlan> {
     Ok(
-        plan_gateway_projects(paths, GatewayScope::System, failed_php_tracks)?
+        plan_gateway_projects(paths, GatewayScope::System, waiting, failed_php_tracks)?
             .expect("only a Project scope can request promotion to System"),
     )
 }
@@ -1274,6 +1286,7 @@ enum GatewayScope<'a> {
 fn plan_gateway_projects(
     paths: &PvPaths,
     scope: GatewayScope<'_>,
+    waiting: &BTreeSet<&str>,
     failed_php_tracks: &mut BTreeSet<String>,
 ) -> Result<Option<RuntimePlan>> {
     let mut database = Database::open(paths)?;
@@ -1286,6 +1299,17 @@ fn plan_gateway_projects(
     let targeted = matches!(scope, GatewayScope::Project(_));
     for project in projects {
         if project.mode == ProjectMode::ResourceOnly || project.is_held() {
+            continue;
+        }
+        if waiting.contains(project.id.as_str()) {
+            append_persisted_runtime_project(
+                paths,
+                &mut database,
+                &mut workers,
+                &mut proxy_routes,
+                project,
+                false,
+            )?;
             continue;
         }
         let config = match project_config_for_gateway(paths, &database, &project, scope) {
@@ -1823,19 +1847,13 @@ fn saved_worker_matches(
 }
 
 fn generated_gateway_upstream(gateway_fragment: &str) -> Option<GatewayUpstream> {
+    let port = |target: &str| target.parse().ok().filter(|port| *port != 0);
     gateway_fragment.lines().find_map(|line| {
+        if let Some(target) = line.strip_prefix("        to 127.0.0.1:") {
+            return port(target).map(GatewayUpstream::Proxy);
+        }
         let target = line.strip_prefix("    reverse_proxy 127.0.0.1:")?;
-        let worker_target = target.strip_suffix(" {");
-        let port = worker_target
-            .unwrap_or(target)
-            .parse()
-            .ok()
-            .filter(|port| *port != 0)?;
-        Some(if worker_target.is_some() {
-            GatewayUpstream::Php(port)
-        } else {
-            GatewayUpstream::Proxy(port)
-        })
+        port(target.strip_suffix(" {")?).map(GatewayUpstream::Php)
     })
 }
 
@@ -3073,6 +3091,7 @@ mod tests {
             plan_gateway_projects(
                 &paths,
                 GatewayScope::Project(&project.id),
+                &BTreeSet::new(),
                 &mut BTreeSet::new()
             ),
             Err(crate::DaemonError::Config(_))

@@ -9,7 +9,8 @@ use platform::LocalCa;
 use platform::clock::{self, Limit};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PendingCleanupRecord,
-    PortAssignment, ProjectMode, ProjectRecord, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+    PortAssignment, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
+    RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::ReadinessCheck;
@@ -43,6 +44,8 @@ const RUNTIME_RETRY_DELAYS: [Duration; 3] = [
 pub(crate) struct RuntimeHealthScan {
     /// Sorted by subject so recovery can drop obsolete entries without building a second index.
     observations: Vec<RuntimeHealthObservation>,
+    /// Projects whose last reconciliation failed, with the Managed Resources they need.
+    failed_projects: Vec<(ReconciliationScope, Vec<RuntimeSubject>)>,
     pub(crate) maintenance_scopes: Vec<ReconciliationScope>,
     /// Data whose period has passed and that PV hasn't tried to delete since.
     pub(crate) due_cleanups: Vec<PendingCleanupRecord>,
@@ -52,6 +55,22 @@ pub(crate) struct RuntimeHealthScan {
 impl RuntimeHealthScan {
     fn unhealthy(&self) -> impl Iterator<Item = &RuntimeHealthObservation> {
         self.observations.iter().filter(|entry| !entry.healthy)
+    }
+
+    /// Failed Projects whose Managed Resources all answer, so that a resource that recovered no
+    /// longer stands in their way.
+    pub(crate) fn retryable_projects(&self) -> BTreeSet<ReconciliationScope> {
+        self.failed_projects
+            .iter()
+            .filter(|(_, resources)| {
+                resources.iter().all(|resource| {
+                    self.observations
+                        .iter()
+                        .any(|entry| entry.healthy && entry.subject == *resource)
+                })
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect()
     }
 }
 
@@ -372,6 +391,25 @@ fn collect_runtime_health_probes(
             }],
             ..Default::default()
         });
+    for observed in database
+        .project_env_issues()?
+        .into_iter()
+        .filter_map(|issue| issue.observed)
+        .filter(|observed| observed.status == ProjectEnvObservedStatus::Failed)
+    {
+        let resources = database.project_managed_resources(&observed.project_id)?;
+        if !resources.is_empty() {
+            scan.failed_projects.push((
+                ReconciliationScope::project(observed.project_id)?,
+                resources
+                    .into_iter()
+                    .map(|resource| {
+                        RuntimeSubject::resource(resource.resource_name, resource.track)
+                    })
+                    .collect(),
+            ));
+        }
+    }
     // A cleanup must not keep the scan from finding crashed runtimes.
     match untried_due_cleanups(&database) {
         Ok(due_cleanups) => scan.due_cleanups = due_cleanups,

@@ -210,7 +210,6 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
         vec![
             format!("bootout {DAEMON_REGISTRATION_LABEL}"),
             format!("bootstrap {}", environment.plist),
-            format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
         ]
     );
 
@@ -374,9 +373,9 @@ fn daemon_disable_removes_records_from_an_earlier_boot_and_spares_a_reused_pid()
     let mut record: serde_json::Value =
         serde_json::from_str(&state::fs::read_to_string(&record_path)?)?;
 
-    // Simulate a reboot by releasing the fixture's monitor and restoring its record
-    // with an earlier boot ID and a PID that now belongs to another process.
-    block_on(daemon::release_monitor(&paths, subject))?;
+    // Simulate a reboot by ending the fixture's monitor, once it has cleaned up, and restoring its
+    // record with an earlier boot ID and a PID that now belongs to another process.
+    assert!(block_on(supervisor::stop_subject(&paths, &metadata_path))?);
     let reused = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let previous_boot =
         platform::BootSessionId::try_from("00000000-0000-0000-0000-000000000001".to_owned())?;
@@ -400,6 +399,7 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
         environment.install(&paths, tempdir.path().join("old-pv"))?;
         let previous = start_daemon_fixture(&paths)?;
         let pid = previous.pid;
+        let previous_paths = paths.clone();
         let record = serde_json::to_string(&json!({
             "pid": pid, "start_identity": platform::inspect_process_start_identity(pid)?,
         }))?;
@@ -423,6 +423,13 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
                         );
                         clock::poll_blocking(Duration::from_millis(5));
                     }
+                    // launchd stops the daemon, so its stand-in must not crash: the stand-in's
+                    // monitor would report that to the fake daemon.
+                    let metadata = previous_paths.run().join("fixture-daemon.json");
+                    block_on(async {
+                        let stop = supervisor::stop_subject(&previous_paths, &metadata);
+                        anyhow::Ok(real::timeout(Duration::from_secs(5), stop).await??)
+                    })?;
                     previous.cleanup()
                 })();
                 if result.is_err() {
@@ -449,7 +456,6 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
             [
                 format!("bootout {DAEMON_REGISTRATION_LABEL}"),
                 format!("bootstrap {}", environment.plist),
-                format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
             ]
         );
     }

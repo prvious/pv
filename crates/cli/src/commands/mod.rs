@@ -553,7 +553,8 @@ fn resource_commands(
     )?)
 }
 
-/// Keep the mutation lock through installation and release it before asking the daemon to reconcile.
+/// Refuses to start while a job runs. The operation takes the jobs lock again once its downloads
+/// are done, and releases it before the caller asks the daemon to reconcile.
 fn download_resource<T>(
     paths: &PvPaths,
     environment: &dyn Environment,
@@ -565,7 +566,7 @@ fn download_resource<T>(
     ) -> ExecuteResult<T>,
 ) -> ExecuteResult<T> {
     let commands = resource_commands(paths, environment)?;
-    let _lock = acquire_jobs_lock(paths)?;
+    drop(acquire_jobs_lock(paths)?);
     let progress = DownloadProgressRenderer::with_output(stderr);
     with_resource_http_client(environment, |client| {
         operation(&commands, client, &progress)

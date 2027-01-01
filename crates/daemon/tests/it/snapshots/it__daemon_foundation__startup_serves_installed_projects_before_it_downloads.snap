@@ -1,0 +1,42 @@
+---
+source: crates/daemon/tests/it/daemon_foundation.rs
+expression: observed
+---
+[
+    (
+        [
+            "changed: served true, held false, setup None, env Some(\"PHP=8.3\"), Some(Rendered)",
+            "new: served false, held false, setup None, env None, None",
+            "ready: served true, held false, setup None, env Some(\"PHP=8.3\"), Some(Rendered)",
+            "worktree: served false, held true, setup None, env None, None",
+        ],
+        Some(
+            "System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.4: Managed Resource command failed: artifact manifest is unavailable from `https://artifacts.example.test/manifest.json` and cache `<home>/.pv/downloads/manifest.json`: HTTP request failed for `https://artifacts.example.test/manifest.json`: no scripted text response; cache fallback failed: filesystem error at \"<home>/.pv/downloads/manifest.json\": No such file or directory (os error 2); changed.test: Project application stopped after resource installation failed; new.test: Project application stopped after resource installation failed; daemon protocol error: FrankenPHP is not installed for PHP track `8.4`",
+        ),
+        [
+            "changed: served true, held false, setup None, env Some(\"PHP=8.3\"), Some(Failed)",
+            "new: served false, held false, setup None, env None, Some(Failed)",
+            "ready: served true, held false, setup None, env Some(\"PHP=8.3\"), Some(Rendered)",
+            "worktree: served false, held false, setup Some(\"once\\n\"), env Some(\"PHP=8.3\"), Some(Rendered)",
+        ],
+    ),
+    (
+        [
+            "api: served false, held false, setup None, env None, None",
+            "changed: served false, held false, setup None, env Some(\"PHP=8.3\"), Some(Failed)",
+            "new: served false, held false, setup None, env None, Some(Failed)",
+            "ready: served false, held false, setup None, env Some(\"PHP=8.3\"), Some(Rendered)",
+            "worktree: served false, held false, setup Some(\"once\\n\"), env Some(\"PHP=8.3\"), Some(Rendered)",
+        ],
+        Some(
+            "System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.4: Managed Resource command failed: artifact manifest is unavailable from `https://artifacts.example.test/manifest.json` and cache `<home>/.pv/downloads/manifest.json`: HTTP request failed for `https://artifacts.example.test/manifest.json`: no scripted text response; cache fallback failed: filesystem error at \"<home>/.pv/downloads/manifest.json\": No such file or directory (os error 2); api.ready.test: Project application stopped after resource installation failed; changed.test: Project application stopped after resource installation failed; new.test: Project application stopped after resource installation failed; daemon protocol error: FrankenPHP is not installed for PHP track `8.4`",
+        ),
+        [
+            "api: served false, held false, setup None, env None, Some(Failed)",
+            "changed: served false, held false, setup None, env Some(\"PHP=8.3\"), Some(Failed)",
+            "new: served false, held false, setup None, env None, Some(Failed)",
+            "ready: served false, held false, setup None, env Some(\"PHP=8.3\"), Some(Rendered)",
+            "worktree: served false, held false, setup Some(\"once\\n\"), env Some(\"PHP=8.3\"), Some(Rendered)",
+        ],
+    ),
+]

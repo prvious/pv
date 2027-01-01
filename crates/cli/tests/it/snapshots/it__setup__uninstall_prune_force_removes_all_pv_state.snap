@@ -16,7 +16,6 @@ expression: "(uninstall, fixture.operations())"
         "apply resolver",
         "trust <fingerprint>",
         "bootstrap <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist",
-        "kickstart com.prvious.pv.daemon",
         "bootout com.prvious.pv.daemon",
         "remove resolver",
         "untrust <fingerprint>",
