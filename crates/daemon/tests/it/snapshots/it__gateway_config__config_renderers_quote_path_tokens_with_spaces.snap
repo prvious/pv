@@ -112,7 +112,11 @@ http://:45001 {
     handle @served {
         root * {header.X-Pv-Root}
         request_header -X-Pv-Root
-        php_server
+        php_server {
+            env HTTPS on
+            env SERVER_PORT 443
+            env REQUEST_SCHEME https
+        }
         file_server
     }
     respond 404

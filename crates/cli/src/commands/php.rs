@@ -25,11 +25,11 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
     let requested_track = args.track;
     let selector = TrackSelector::parse(requested_track.as_str())?;
     let commands = resource_commands(&paths, environment)?;
-    let jobs_lock = super::acquire_jobs_lock(&paths)?;
+    drop(super::acquire_jobs_lock(&paths)?);
     let progress = DownloadProgressRenderer::with_output(&mut context.err);
 
     if args.global {
-        let installed = with_resource_http_client(environment, |client| {
+        let (installed, jobs_lock) = with_resource_http_client(environment, |client| {
             commands.use_php_pair(selector, client, &progress)
         })?;
         drop(progress);
@@ -58,7 +58,7 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
         return Err(config::ConfigError::ConflictingProxySetting { field: "php" }.into());
     }
     let previous_tracks = database.managed_resource_tracks()?;
-    let installed = with_resource_http_client(environment, |client| {
+    let (installed, jobs_lock) = with_resource_http_client(environment, |client| {
         commands.use_php_pair(selector, client, &progress)
     })?;
     let artifacts_changed = [&installed.php, &installed.frankenphp]

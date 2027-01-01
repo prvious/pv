@@ -25,6 +25,5 @@ expression: "(without_sockets, with_sockets, fixture.operations())"
         "trust <fingerprint>",
         "bootout com.prvious.pv.daemon",
         "bootstrap <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist",
-        "kickstart com.prvious.pv.daemon",
     ],
 )

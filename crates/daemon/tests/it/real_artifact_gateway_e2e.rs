@@ -13,11 +13,14 @@ use platform::clock::{self, real};
 use resources::testing::real_artifact_home;
 use state::{Database, PortAssignment, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 const ODD_FOLDER: &str = "a {env.HOME} {$HOME} 100% \"é\" ";
 /// Prints what PHP sees of the header the Gateway adds for the worker, which should be nothing.
 const LEAKED_HEADER: &str = "$_SERVER['HTTP_X_PV_ROOT'] ?? ''";
+/// Prints how PHP believes the visitor connected, which should be https on the standard port.
+const VISITOR_CONNECTION: &str =
+    "implode(' ', [$_SERVER['REQUEST_SCHEME'], $_SERVER['HTTPS'], $_SERVER['SERVER_PORT']])";
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
@@ -54,7 +57,10 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     ] {
         let root = projects.join(name);
         let page = root.join("public/index.php");
-        state::fs::write_sensitive_file(&page, &format!("<?php echo '{name}', {LEAKED_HEADER};"))?;
+        state::fs::write_sensitive_file(
+            &page,
+            &format!("<?php echo '{name}', {LEAKED_HEADER}, ' ', {VISITOR_CONNECTION};"),
+        )?;
         // PHP doesn't cache a file that changed in the last seconds.
         state::fs::open_private_append_file(&page)?
             .set_modified(clock::system_time() - Duration::from_secs(60))?;
@@ -118,13 +124,48 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
             "an offline upstream returned {unavailable:?}"
         );
 
+        // A config load for another Project leaves an open WebSocket alone.
+        let upstream = TcpListener::bind(("127.0.0.1", upstream_port)).await?;
+        let request_paths = paths.clone();
+        let websocket = tokio::task::spawn_blocking(move || {
+            let upgrade = [
+                "--http1.1",
+                "--header",
+                "Connection: Upgrade",
+                "--header",
+                "Upgrade: websocket",
+            ];
+            request_gateway_https_with_curl(&request_paths, https_port, hostname, &upgrade)
+        });
+        let (stream, _) = real::timeout(Duration::from_secs(30), upstream.accept())
+            .await
+            .context("the Gateway did not forward the WebSocket to the upstream")??;
+        let mut stream = BufReader::new(stream);
+        read_request_headers(&mut stream).await?;
+        stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            .await?;
+        link_project(
+            &paths,
+            &tempdir.path().join("other"),
+            "other.test",
+            &format!("proxy: {}\n", pv_fake::port()?),
+        )?;
+        reconcile(&paths, "system").await?;
+        stream.write_all(b"still open").await?;
+        drop(stream);
+        let received = websocket.await??;
+        ensure!(
+            received == "still open",
+            "the WebSocket received {received:?} after another Project was linked"
+        );
+
         state::fs::write_sensitive_file(&project.config_path, "proxy: 0\n")?;
         ensure!(
             reconcile(&paths, &scope).await.is_err(),
             "an invalid proxy port was applied"
         );
 
-        let upstream = TcpListener::bind(("127.0.0.1", upstream_port)).await?;
         let request_paths = paths.clone();
         let request = tokio::task::spawn_blocking(move || {
             request_gateway_https_with_curl(&request_paths, https_port, hostname, &[])
@@ -185,19 +226,25 @@ async fn reconcile(paths: &PvPaths, scope: &str) -> Result<daemon::CompletedJob>
     Ok(daemon::run_job(paths, "reconcile", scope, &mut ()).await?)
 }
 
-async fn echo_proxy_request(upstream: TcpListener) -> Result<()> {
-    let (stream, _) = upstream.accept().await?;
-    let mut stream = BufReader::new(stream);
+async fn read_request_headers(
+    stream: &mut BufReader<TcpStream>,
+) -> Result<BTreeMap<String, String>> {
     let mut headers = BTreeMap::new();
     loop {
         let mut line = String::new();
         if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
-            break;
+            return Ok(headers);
         }
         if let Some((name, value)) = line.trim_end().split_once(':') {
             headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
         }
     }
+}
+
+async fn echo_proxy_request(upstream: TcpListener) -> Result<()> {
+    let (stream, _) = upstream.accept().await?;
+    let mut stream = BufReader::new(stream);
+    let headers = read_request_headers(&mut stream).await?;
     let body = [
         "host",
         "x-forwarded-host",
@@ -241,7 +288,10 @@ async fn verify_worker_routing(
     ] {
         for arguments in [&retry[..], &forged[..]] {
             let response = request_gateway_https_with_curl(paths, https_port, hostname, arguments)?;
-            ensure!(response == project, "{hostname} returned {response:?}");
+            ensure!(
+                response == format!("{project} https on 443"),
+                "{hostname} returned {response:?}"
+            );
         }
     }
 
@@ -260,7 +310,11 @@ async fn verify_worker_routing(
     };
     let (served, foreign) = (root("admin.laravel.test")?, root("laravel.test")?);
     for (host, root, expected) in [
-        ("admin.laravel.test", served.as_str(), "admin200"),
+        (
+            "admin.laravel.test",
+            served.as_str(),
+            "admin https on 443200",
+        ),
         ("evil.example", served.as_str(), "404"),
         ("127.0.0.1", served.as_str(), "404"),
         ("admin.laravel.test", foreign.as_str(), "404"),

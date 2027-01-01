@@ -19,6 +19,11 @@ const LOG_ROLL_SIZE: &str = "10MiB";
 /// Caddy can't renew certificates while PV is off, and its renewal timer stops while the machine
 /// sleeps. Its default 12 hours is too short for either.
 const CERTIFICATE_LIFETIME: &str = "365d";
+/// How long a proxied Project's open WebSockets outlive the config they were opened under. Without a
+/// delay every config load closes them, and an open Vite page reloads and loses what was typed. When
+/// the delay runs out the page reloads after all. An old config leaves memory with its last open
+/// WebSocket, so a long delay costs nothing more.
+const WEBSOCKET_CLOSE_DELAY: &str = "30d";
 
 pub(crate) const GATEWAY_HEALTH_RESPONSE: &str = "pv-gateway-health-v2";
 /// Caddy serves the Gateway from the listeners the daemon passes it at these descriptors.
@@ -107,12 +112,15 @@ http:// {{
 /// folders that PV marked for it. Asking for a Project hostname keeps out a website whose own domain
 /// points at this computer (DNS rebinding): its pages could send any other header.
 pub fn render_php_worker_config(paths: &PvPaths, runtime_key: &str, port: u16) -> Result<String> {
-    let admin = admin_endpoint(&paths.worker_admin_socket(runtime_key))?;
+    let admin_socket = &paths.worker_admin_socket(runtime_key);
+    let admin = admin_endpoint(admin_socket)?;
     let response = worker_health_response(port);
     let served = quoted_caddyfile_token(paths.worker_served_dir(port).as_str())?;
     // Caddy answers the health route itself, so readiness proves the worker serves this config's port.
     // A document root without its leading slash would still find its marker, but name a folder inside the
     // worker's working directory.
+    // The Gateway ends TLS and redirects every http request, so the visitor always came over https.
+    // PHP can't see that by itself, and new apps don't trust the forwarding headers.
     Ok(format!(
         r#"{{
     admin {admin}
@@ -138,7 +146,11 @@ http://:{port} {{
     handle @served {{
         root * {{header.{DOCUMENT_ROOT_HEADER}}}
         request_header -{DOCUMENT_ROOT_HEADER}
-        php_server
+        php_server {{
+            env HTTPS on
+            env SERVER_PORT 443
+            env REQUEST_SCHEME https
+        }}
         file_server
     }}
     respond 404
@@ -178,7 +190,10 @@ pub fn render_gateway_project_config(
             document_root_token(root)?
         ),
         GatewayUpstream::Proxy(port) => format!(
-            r#"    reverse_proxy 127.0.0.1:{port}
+            r#"    reverse_proxy {{
+        to 127.0.0.1:{port}
+        stream_close_delay {WEBSOCKET_CLOSE_DELAY}
+    }}
     handle_errors 502 {{
         respond "PV could not reach http://127.0.0.1:{port}. Start your app and check that it listens on this address." 502
     }}"#

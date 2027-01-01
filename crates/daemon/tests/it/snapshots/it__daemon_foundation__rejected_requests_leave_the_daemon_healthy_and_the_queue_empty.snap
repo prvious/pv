@@ -45,6 +45,14 @@ expression: replies
     ],
     [
         Object {
+            "message": String("runtime crash noted"),
+            "protocol_version": Number(4),
+            "status": String("ok"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
             "message": String("daemon protocol mismatch; run `pv daemon:restart`"),
             "protocol_version": Number(4),
             "status": String("error"),
