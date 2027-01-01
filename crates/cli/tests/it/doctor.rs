@@ -85,7 +85,20 @@ fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> 
 #[test]
 fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
     type BreakCheck = fn(&DiagnosticEnvironment, &PvPaths) -> anyhow::Result<()>;
-    let cases: [(&'static str, BreakCheck); 10] = [
+    let cases: [(&'static str, BreakCheck); 12] = [
+        (
+            "doctor_fails_when_a_state_directory_is_shared",
+            |_, paths| {
+                pv_fs::set_mode(paths.config(), 0o755)?;
+                Ok(())
+            },
+        ),
+        ("doctor_reports_a_file_blocking_setup", |_, paths| {
+            fs_err::remove_dir(paths.composer())?;
+            // A system file also has the wrong owner, but changing ownership cannot fix its type.
+            state::fs::symlink_file(Utf8Path::new("/bin/sh"), paths.composer())?;
+            Ok(())
+        }),
         (
             "doctor_fails_when_system_resolver_is_missing",
             |environment, _paths| {
@@ -178,8 +191,10 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
         let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
         let healthy = with_healthy_daemon(&paths, &environment, &["doctor"])?;
         break_check(&environment, &paths)?;
+        let config_mode = pv_fs::file_mode(paths.config())?;
         let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
 
+        assert_eq!(pv_fs::file_mode(paths.config())?, config_mode, "{name}");
         assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
         assert!(output.stderr.is_empty(), "{name}");
         // Only the broken check's row is replaced.

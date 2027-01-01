@@ -28,8 +28,8 @@ macro_rules! pv_layout {
                 }
             }
 
-            pub(crate) fn layout_directories(&self) -> impl Iterator<Item = (&'static str, &Utf8Path)> {
-                [("root", self.root()), $(($name, self.$directory()),)+].into_iter()
+            pub(crate) fn layout_directories(&self) -> impl ExactSizeIterator<Item = &Utf8Path> {
+                [self.root(), $(self.$directory(),)+].into_iter()
             }
 
             $(

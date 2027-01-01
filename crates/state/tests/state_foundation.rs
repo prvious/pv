@@ -379,28 +379,24 @@ fn layout_creates_expected_directories_with_user_only_modes() -> Result<()> {
 
     state::fs::ensure_layout(&paths)?;
 
-    let layout = state::fs::inspect_layout(&paths)?;
-    assert!(
-        layout
-            .iter()
-            .all(|entry| entry.mode == "700" && entry.owned_by_current_user),
-        "{layout:?}"
-    );
-    let directories = layout.iter().map(|entry| entry.path.as_str());
-    assert_eq!(
-        directories.collect::<Vec<_>>(),
-        [
-            "~/.pv",
-            "bin",
-            "run",
-            "logs",
-            "downloads",
-            "config",
-            "certificates",
-            "composer",
-            "resources"
-        ]
-    );
+    let directories = [
+        ".pv",
+        ".pv/bin",
+        ".pv/run",
+        ".pv/logs",
+        ".pv/downloads",
+        ".pv/config",
+        ".pv/certificates",
+        ".pv/composer",
+        ".pv/resources",
+    ];
+    assert_eq!(state::fs::inspect_layout(&paths)?, directories.len());
+    for name in directories {
+        let metadata = fs_err::metadata(paths.home().join(name))?;
+        assert!(metadata.is_dir(), "{name}");
+        assert_eq!(metadata.mode() & 0o777, 0o700, "{name}");
+        assert_eq!(metadata.uid(), rustix::process::getuid().as_raw(), "{name}");
+    }
 
     Ok(())
 }
