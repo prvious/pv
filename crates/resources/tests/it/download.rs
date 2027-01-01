@@ -68,6 +68,17 @@ impl DownloadProgress for RecordingDownloadProgress {
     }
 }
 
+/// Runs when PV reports that it waits for other PV work.
+pub(crate) struct OnWaiting<F>(pub(crate) F);
+
+impl<F: Fn()> DownloadProgress for OnWaiting<F> {
+    fn report(&self, _artifact: &ManifestArtifact, _event: DownloadProgressEvent) {}
+
+    fn waiting(&self, _reason: &str) {
+        (self.0)();
+    }
+}
+
 fn resource_operation_name(operation: ResourceOperation<'_>) -> String {
     let (action, artifact) = match operation {
         ResourceOperation::Manifest => return "manifest".to_owned(),

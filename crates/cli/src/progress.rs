@@ -147,6 +147,14 @@ impl DownloadProgress for DownloadProgressRenderer<'_> {
         }
     }
 
+    fn waiting(&self, reason: &str) {
+        if let Some(output) = self.output.borrow_mut().as_mut() {
+            self.progress.suspend(|| {
+                let _note_result = output.note(reason);
+            });
+        }
+    }
+
     fn operation_finished(&self, event: ResourceOperationEvent<'_>) {
         if let ResourceOperation::Manifest = event.operation
             && let ResourceOperationOutcome::Fallback { reason } = event.outcome
