@@ -15,6 +15,10 @@ use state::{Database, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+/// Prints how PHP believes the visitor connected, which should be https on the standard port.
+const VISITOR_CONNECTION: &str =
+    "implode(' ', [$_SERVER['REQUEST_SCHEME'], $_SERVER['HTTPS'], $_SERVER['SERVER_PORT']])";
+
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
@@ -38,7 +42,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
         let root = tempdir.path().join(name);
         state::fs::write_sensitive_file(
             &root.join("public/index.php"),
-            &format!("<?php echo '{name}';"),
+            &format!("<?php echo '{name} ', {VISITOR_CONNECTION};"),
         )?;
         link_project(&paths, &root, hostname, config)?;
     }
@@ -255,7 +259,10 @@ async fn verify_worker_routing(
             hostname,
             &["--retry", "10", "--retry-delay", "1", "--retry-all-errors"],
         )?;
-        ensure!(response == project, "{hostname} returned {response:?}");
+        ensure!(
+            response == format!("{project} https on 443"),
+            "{hostname} returned {response:?}"
+        );
     }
 
     Ok(())
