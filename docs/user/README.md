@@ -407,8 +407,9 @@ An app update replaces the registered helper only when it needs to change.
 After the app starts successfully, PV updates installed resource tracks. Changing
 a default in a release does not install an additional track on an existing machine.
 
-If the app rolls back, the new helper stays installed. Retry the update or run
-`pv setup` to restore the helper bundled with the active app.
+After an app rollback, the new helper stays installed. If your channel still
+offers the upgrade, run `pv update` again to finish it. To restore the helper
+bundled with the active app, run `pv setup`.
 
 ## Diagnostics
 
