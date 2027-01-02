@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/update.rs
+expression: snapshot
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "PV update\nPV application: current <version>\nPrivileged helper: filesystem error at \"<pv-home>/bin/releases/<version>/pv-helper.json\": No such file or directory (os error 2). Reinstall PV to repair the release.\nManaged Resources: current\n",
+    stderr: "Waiting for the reconciliation slot\n",
+}

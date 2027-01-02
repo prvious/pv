@@ -327,29 +327,32 @@ fn run_app_update_phase(
     let installed = installed_helper(environment)?;
     let latest = manifest.version();
     let helper = asset.helper();
-    let plan = helper_update_plan(paths, &current_version, latest, installed.as_ref(), helper)?;
+    let plan = helper_update_plan(paths, &current_version, latest, installed.as_ref(), helper);
     if latest <= &current_version {
         env::install_files(paths)?;
         output.flow_step(
             Mark::Done,
             format!("PV application: current {current_version}"),
         )?;
-        if let Some(status) = installed
-            && matches!(plan, UpdateStatus::Current)
-        {
-            output.flow_step(
+        let (mark, detail) = match (installed, plan) {
+            (Some(status), Ok(UpdateStatus::Current)) => (
                 Mark::Done,
                 format!(
-                    "Privileged helper: current {} (protocol {})",
+                    "current {} (protocol {})",
                     status.version, status.protocol_version
                 ),
-            )?;
-        } else {
-            output.flow_step(Mark::Warning, format!("Privileged helper: {HELPER_REPAIR}"))?;
-        }
+            ),
+            (_, Err(error)) => (
+                Mark::Warning,
+                format!("{error}. Reinstall PV to repair the release."),
+            ),
+            _ => (Mark::Warning, HELPER_REPAIR.to_owned()),
+        };
+        output.flow_step(mark, format!("Privileged helper: {detail}"))?;
         return Ok(UpdateContinuation::InProcess);
     }
 
+    let changed = matches!(plan?, UpdateStatus::UpdateAvailable);
     let release = latest.as_str();
     let progress = DownloadProgressRenderer::new(stderr);
     let download = download_verified_asset(
@@ -375,7 +378,6 @@ fn run_app_update_phase(
     });
     drop(progress);
 
-    let changed = matches!(plan, UpdateStatus::UpdateAvailable);
     let prepared = staged.and_then(|metadata| {
         if changed {
             super::write_administrator_step(

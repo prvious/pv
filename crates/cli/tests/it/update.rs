@@ -692,21 +692,33 @@ mod update_tests {
             PRIVILEGED_HELPER_VERSION,
             HELPER_PROTOCOL_VERSION,
         );
-        for (name, summary, terminal, stale_registration) in [
+        for (name, summary, terminal, stale_registration, prepare) in [
             (
                 "update_reports_current_app_without_restarting_daemon",
                 "current",
                 false,
                 false,
+                None,
             ),
             (
                 "update_on_a_terminal_renders_a_flow",
                 "updated 2 artifact(s); reconciled: system ok",
                 true,
                 true,
+                None,
+            ),
+            (
+                "update_without_active_helper_metadata",
+                "current",
+                false,
+                false,
+                Some(remove_helper_metadata as StartAction),
             ),
         ] {
             let (_tempdir, paths) = installed_app()?;
+            if let Some(prepare) = prepare {
+                prepare(&paths)?;
+            }
             let environment =
                 TestEnvironment::new(&paths, ScriptedClient::default().with_text(&manifest));
             let output = environment.run_successful_update(
@@ -715,6 +727,7 @@ mod update_tests {
                 stale_registration,
             )?;
             assert_active_version(&paths, CURRENT_APP_VERSION)?;
+            assert_eq!(environment.client.byte_request_count(), 0, "{name}");
             assert!(environment.operations().is_empty(), "{name}");
             assert!(environment.execs().is_empty(), "{name}");
             assert_update_snapshot(name, output);
@@ -1091,11 +1104,6 @@ mod update_tests {
             )?;
             Ok(())
         };
-        let remove_metadata: StartAction = |paths| {
-            let helper = paths.app_release_helper(CURRENT_APP_VERSION);
-            state::fs::remove_file(&helper.with_file_name("pv-helper.json"))?;
-            Ok(())
-        };
         for (version, stale, action, name) in [
             (current, false, None, generic),
             (current + 1, false, None, generic),
@@ -1105,7 +1113,7 @@ mod update_tests {
             (
                 current,
                 false,
-                Some(remove_metadata),
+                Some(remove_helper_metadata),
                 "rollback_reports_missing_helper_metadata",
             ),
         ] {
@@ -1398,6 +1406,12 @@ mod update_tests {
         install_current_release(&paths)?;
         write_launch_agent(&paths, &paths.active_pv_binary())?;
         Ok((directory, paths))
+    }
+
+    fn remove_helper_metadata(paths: &PvPaths) -> anyhow::Result<()> {
+        let helper = paths.app_release_helper(CURRENT_APP_VERSION);
+        state::fs::remove_file(&helper.with_file_name("pv-helper.json"))?;
+        Ok(())
     }
 
     fn install_current_release(paths: &PvPaths) -> anyhow::Result<()> {
