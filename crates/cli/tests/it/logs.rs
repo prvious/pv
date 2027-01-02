@@ -1,3 +1,4 @@
+use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
 
 use crate::support::resource_cli::seed_installed_tracks;
@@ -155,6 +156,19 @@ fn logs_gateway_shows_access_error_then_supervisor() -> anyhow::Result<()> {
 }
 
 #[test]
+fn logs_zero_lines_does_not_open_the_active_log() -> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = cli_home()?;
+    state::fs::ensure_user_dir(paths.logs())?;
+    // A socket makes an unwanted open fail immediately instead of blocking on a pipe.
+    let _listener = UnixListener::bind(paths.daemon_log())?;
+
+    let output = run_pv(&["logs", "-n", "0"], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert!(output.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
 fn logs_tail_handles_split_characters_and_stops_at_the_last_needed_archive() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = cli_home()?;
     let logs = paths.logs();
@@ -167,7 +181,6 @@ fn logs_tail_handles_split_characters_and_stops_at_the_last_needed_archive() -> 
     )?;
     write_fixture(&logs.join("daemon.log"), "active\r\nlast")?;
     for (count, expected) in [
-        ("0", String::new()),
         ("1", "daemon | last\n".to_owned()),
         (
             "3",

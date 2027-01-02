@@ -204,6 +204,12 @@ fn write_initial_tail(
     let mut logs = Vec::new();
     for source in &selection.sources {
         let archives = rotated_log_paths(&source.active_path)?;
+        if line_count == 0 && !follow {
+            if !archives.is_empty() || source.active_path.exists() {
+                return Ok(logs);
+            }
+            continue;
+        }
         let prefix = log_prefix(
             &source.label,
             selection.sources.len() > 1,
