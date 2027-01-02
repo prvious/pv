@@ -8,6 +8,7 @@ PV manages local development environments for PHP projects.
 
 - [CONTEXT.md](CONTEXT.md) — project terminology and overview
 - [DESIGN.md](DESIGN.md) — design notes
+- [Native Windows support](docs/windows-support.md) — design decisions, experiments and open questions
 - [docs/user/README.md](docs/user/README.md) — user install, setup, Project, Managed Resource, update, diagnostics, and uninstall guide
 - [release/artifacts/README.md](release/artifacts/README.md) — Managed Resource release artifact docs
 - [RELEASING.md](RELEASING.md) — app and resource releases, beta testing, stable promotion and recovery
