@@ -8,7 +8,7 @@ expression: failures
         "Error: failed to stage app publication\n\nCaused by:\n    artifact file `<tempdir>/source-binaries/pv/0.2.0/pv-darwin-amd64` checksum mismatch: expected 74d2dd713a41a55013390be7118c03f6db008ed6778344a3b5a7f351fc2758df, got 3c2c76483bba69d61b676164db7831efe5cec4a276bc2794b010c9c94bef21cb\n",
     ),
     (
-        "pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
-        "Error: failed to stage app publication\n\nCaused by:\n    artifact file `<tempdir>/source-binaries/pv/0.2.0/pv-helper-1.0.0-darwin-amd64` size mismatch: expected 9, got 7\n",
+        "pv/0.2.0/pv-helper-darwin-amd64",
+        "Error: failed to stage app publication\n\nCaused by:\n    artifact file `<tempdir>/source-binaries/pv/0.2.0/pv-helper-darwin-amd64` size mismatch: expected 9, got 7\n",
     ),
 ]

@@ -4,13 +4,14 @@ use std::process::ExitCode;
 
 use crate::support::daemon_fixture::{self, health_response};
 use crate::support::diagnostics::{DiagnosticEnvironment, diagnostic_home};
-use crate::support::{RunOutput, diagnostic_settings, seed_openssl_ca, seed_worktree_discovery};
+use crate::support::{
+    RunOutput, diagnostic_settings, seed_openssl_ca, seed_worktree_discovery, write_helper_metadata,
+};
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::{
-    HELPER_PROTOCOL_VERSION, KeychainTrustResult, PRIVILEGED_HELPER_VERSION, ResolverFileState,
-    SYSTEM_RESOLVER_TEST_PATH,
+    KeychainTrustResult, PRIVILEGED_HELPER_VERSION, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
 };
 use state::testing::project_input;
 use state::{
@@ -20,8 +21,8 @@ use state::{
 
 #[test]
 fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
-    // A helper-only update can be newer than the version bundled with the CLI.
-    let (tempdir, paths, environment) = configured_home("5.1.0")?;
+    // The release can reuse a helper built for an earlier app.
+    let (tempdir, paths, environment) = configured_home("0.1.0")?;
     let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
     let json = with_healthy_daemon(&paths, &environment, &["doctor", "--json"])?;
 
@@ -320,15 +321,7 @@ fn configured_home(
     environment.helper_version.set(Some(helper_version));
     let release_helper = paths.app_release_helper(env!("CARGO_PKG_VERSION"));
     state::fs::write_sensitive_file(&release_helper, "pv helper\n")?;
-    state::fs::write_sensitive_file(
-        &release_helper.with_file_name("pv-helper.json"),
-        &serde_json::json!({
-            "version": helper_version,
-            "protocol_version": HELPER_PROTOCOL_VERSION,
-            "sha256": "a".repeat(64),
-        })
-        .to_string(),
-    )?;
+    write_helper_metadata(&release_helper, helper_version, &"a".repeat(64))?;
     state::fs::write_sensitive_file(&paths.downloads().join("manifest.json"), "{}")?;
     Ok((directory, paths, environment))
 }

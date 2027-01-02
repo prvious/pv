@@ -92,7 +92,7 @@ Managed Resources remain external binaries/artifacts managed by PV rather than R
 
 Initial PV distribution is a standalone install script/direct binary download. Homebrew support can be added after the release flow stabilizes. A signed `.pkg` is deferred unless macOS trust/onboarding requires it.
 
-The install script downloads the PV application and its separate privileged helper artifact, verifies each against its published SHA-256 checksum, and installs both plus the required adjacent `pv-helper.json` release metadata into the user-owned release directory. Setup and update require that metadata rather than relying on a checksum compiled into the application. If either verification fails, installation deletes the bad download and stops before editing shell profiles or running setup. Dogfood helper artifacts use ad-hoc code signing; Developer ID signing, notarization, and a signed package are deferred until public release. No correctness path may depend on the signing identity of PV or of any ancestor process.
+The install script downloads the application and privileged helper from one PV release, verifies each against its published SHA-256 checksum, and installs both plus the required adjacent `pv-helper.json` release metadata into the user-owned release directory. Setup and update require that metadata rather than relying on a checksum compiled into the application. If either verification fails, installation deletes the bad download and stops before editing shell profiles or running setup. Dogfood helper artifacts use ad-hoc code signing; Developer ID signing, notarization, and a signed package are deferred until public release. No correctness path may depend on the signing identity of PV or of any ancestor process.
 
 Linux app and helper binaries are built on native runners inside the same digest-pinned Ubuntu 22.04 builder used for resource recipes and are not signed. Helper reuse is scoped to the selected platform and helper version, so a first Linux release builds its own helper even when macOS already publishes that version. Every PV app release builds the same version for all targets in `release/targets.json`. A full resource build uses the same native runners, builds each recipe track on its supported targets, and packages portable Composer once.
 
@@ -102,7 +102,7 @@ Pushing a plain `v<workspace-version>` tag builds one release for every configur
 
 PV defaults to `stable`. `pv setup --channel beta` and `pv update --channel beta` opt the machine into beta. `pv update --channel stable` switches it back. The CLI and daemon read the same saved setting, even when changing channels leaves the running app in place. `pv update --check` never changes channels.
 
-PV app workspace packages share the root `[workspace.package].version`; the privileged helper keeps its independent identity. App release preparation changes that shared version and the corresponding lockfile entries. On every target, the release job runs the built app and checks its helper before publishing to beta. The publisher verifies the public manifest and installer byte for byte. One acceptance run tests those downloads on all supported platforms before stable promotion.
+All PV workspace packages, including the privileged helper, share the root `[workspace.package].version`. An app release contains a verified app and helper for each supported platform. A helper change ships only with a new app version. If the helper is unchanged, the release reuses the verified binary from the previous release on that platform. Its recorded version identifies the app release that built it. On every target the release job runs the built app and checks its helper before publishing to beta. The publisher verifies the public manifest and installer byte for byte. One acceptance run tests those downloads on all supported platforms before stable promotion.
 
 The owner approves stable promotion of a specific saved beta candidate. Promotion verifies the SHA-256 of the saved manifest against the digest from the beta test. App and resource candidates advance independently. Promotion changes only the channel in the tested metadata. It never rebuilds or copies binaries. To recover from a bad release, promote an earlier valid candidate. Installed copies keep newer versions.
 
@@ -124,7 +124,7 @@ The `PV ENV` delimiters identify the managed block in the profile. App updates r
 
 `pv setup` manages only the `PV ENV` block and asks before adding or replacing it. It backs up an existing profile before editing, replaces the entire block on repair and leaves a current profile alone. `--yes` accepts PV's confirmations but cannot bypass administrator authentication. `--non-interactive` fails if a profile edit or helper authentication is required, even with `--yes`. `--no-path` skips profile edits and prints manual instructions.
 
-Setup does not try to source the updated shell profile into the current parent shell. After editing, it tells the user to open a new terminal or run the shown `pv env` command for the current session.
+Setup leaves the current shell unchanged. After editing the profile, it shows how to activate PV in that shell, even before PV is on PATH. PV does not auto-install shell completions.
 
 If binary installation succeeds but automatic setup fails, the install script keeps the binary installed, reports the setup failure clearly, and tells the user to rerun `pv setup` after fixing the issue.
 
@@ -507,11 +507,11 @@ Managed Resource install commands, `pv composer:update` and backing service upda
 
 Each backing service's restart command submits a serialized daemon job for one installed, running track. PV warns that every Project and worktree using that track will be disconnected, stops it using its usual stop policy, and waits for the replacement to become ready. A stopped or uninstalled track or a duplicate request for a queued or running restart is refused before another job is recorded. If PV intentionally stops or removes the track while the job waits, the restart completes as skipped with no diagnostic coverage. The backing resource and PHP worker restart commands require a running daemon and suggest `pv daemon:restart` or `pv setup` when it is unavailable.
 
-`pv update` updates the PV application, its independently versioned privileged helper, and all installed Managed Resource tracks. Resource-specific update commands, such as `pv mysql:update`, update only installed tracks of that Managed Resource.
+`pv update` updates the PV application, its bundled privileged helper, and all installed Managed Resource tracks. Resource-specific update commands, such as `pv mysql:update`, update only installed tracks of that Managed Resource.
 
-`pv update` updates the application and helper before Managed Resources so the latest daemon owns resource update logic and manifest interpretation. It downloads only changed app/helper components, verifies each SHA-256 checksum and byte count, updates the registered helper before activating an app that requires it, installs changed release files under `~/.pv/bin/releases/<version>/`, atomically updates `~/.pv/bin/pv` when the app changed, coordinates daemon restart only for an app update, releases its update and daemon-job locks, and then runs a daemon-owned Managed Resource update job. If verification, helper lifecycle, binary replacement, daemon restart, daemon health, or startup migration health fails, `pv update` stops and reports the failure instead of continuing to Managed Resource updates.
+`pv update` updates the application first so the latest daemon owns Managed Resource updates. It verifies each download against the manifest's SHA-256 checksum and byte count. It stages both binaries under `~/.pv/bin/releases/<version>/` and updates the registered helper if needed before atomically activating the app. If verification, helper installation, activation, daemon restart, health checks or startup migrations fail, PV reports the failure and stops before updating Managed Resources.
 
-If the PV application is already current, `pv update` still continues to the daemon-owned Managed Resource update phase in the same foreground process after releasing the update and daemon-job locks. If a newer PV application release is activated successfully, `pv update` re-execs the active `~/.pv/bin/pv` through an internal hidden continuation path before submitting the Managed Resource update job. The continuation path skips the app-update phase, does not reprint the `PV update` header or app-phase lines, validates that it is running from the installed active release layout, and submits only the daemon-owned Managed Resource update phase.
+When the application is current, PV releases the update and daemon-job locks and continues in the same foreground process. After an app upgrade it releases both locks and re-execs the active `~/.pv/bin/pv` without repeating the update header or application phase. The new CLI validates the active release, refreshes the shell files and normalizes the daemon registration. If the registration changed, it restarts the daemon to apply it before submitting the Managed Resource update job.
 
 `pv update` does not prompt for confirmation before applying available PV application or Managed Resource updates. Running the command is the explicit user intent to update. Safety comes from checksum verification, atomic release installation, rollback, and non-destructive data handling.
 
@@ -525,133 +525,21 @@ If the PV application is already current, `pv update` still continues to the dae
 
 `pv update --check --json` is supported in v1 and reports machine-readable PV application update availability plus installed Managed Resource track update availability. Non-check update progress does not need JSON output in v1.
 
-`pv update --check` reports both PV application update availability and Managed Resource update availability when possible. If Managed Resource update metadata requires a newer PV application version, the check reports the available PV application update and clearly marks Managed Resource update availability as blocked until PV is updated.
+`pv update --check` reports both app and Managed Resource updates when possible. When all active builds of a track for this platform require a newer PV, the check reports the available PV application update and the version that track needs. Other tracks are assessed independently.
 
-The plain `pv update` output is quiet and phase-based. Successful examples are:
-
-```text
-PV update
-Privileged helper: current 1.0.0 (protocol 1)
-PV application: updated 0.1.0 -> 0.2.0
-Daemon restarted and healthy
-Managed Resources: updated 3 artifact(s)
-Managed Resources reconciled: <daemon summary>
-```
-
-```text
-PV update
-PV application: current 0.2.0
-Privileged helper: current 1.0.0 (protocol 1)
-Managed Resources: current
-```
-
-```text
-PV update
-PV application: current 0.2.0
-Privileged helper: current 1.0.0 (protocol 1)
-Managed Resources: none installed
-```
+`pv update` reports progress by phase. It identifies the application, helper and Managed Resource changes and reports daemon health after app activation.
 
 Pre-activation failures print `PV update` to stdout when the command has started, one specific `error: ...` line to stderr, and no rollback message. `--json` remains valid only with `--check`; bare `pv update --json` remains invalid.
 
-The plain `pv update --check` output is:
-
-```text
-PV application: current 0.1.0
-Privileged helper: current 1.0.0 (protocol 1)
-Managed Resources:
-  none installed
-```
-
 When an application update is available, the first line is `PV application: update available <current-version> -> <latest-version> (<platform>)`. When the app update check cannot select an asset for the current platform, the first line is `PV application: unavailable <current-version> (<reason>)`. App manifest parse, compatibility, fetch, and cache errors are check failures, not availability statuses, so the command exits non-zero and reports the error on stderr.
 
-The helper line follows the app line as `Privileged helper: current <version> (protocol <protocol>)`, `Privileged helper: update required <current-version> -> <latest-version> (protocol <protocol>)`, or `Privileged helper: unavailable (<reason>)`. An older app manifest cannot repair a missing or protocol-mismatched helper and reports that no applicable helper repair exists.
+The helper line follows the app line as `Privileged helper: current <version> (protocol <protocol>)`, `Privileged helper: update required <current-version> -> <latest-version> (protocol <protocol>)`, or `Privileged helper: unavailable (<reason>)`. The summary counts the app and helper as one update. Without a newer app, PV compares the registered helper to the active release. It recommends `pv setup` when the helper is missing or differs.
 
-Installed Managed Resource tracks are listed one per line as `  <resource> <track>: <status> <details>`. Status values are `current`, `update available`, `blocked`, `failed`, `revoked`, and `unavailable`. `current` includes the installed artifact version. `update available` includes `<current-artifact-version> -> <latest-artifact-version>`. `blocked` includes the same reason as the update when a resource or track is missing, no artifact is installable on the current platform, or the manifest requires a newer PV. `failed` includes the installed artifact version and validation error when the recorded release or its current pointer is missing or invalid. `revoked` is used when the currently installed artifact is explicitly revoked in the refreshed artifact manifest; it includes the installed artifact version, revocation reason, and the replacement artifact version when one is available. When a blocker prevents selecting a replacement, the check keeps the revoked status and explains the blocker. `unavailable` is used for per-track metadata problems such as ambiguous artifact selection; it includes the installed artifact version and the reason. If the newest candidate in the refreshed artifact manifest is revoked but a non-revoked fallback exists, output keeps the normal `current`, `update available`, or `revoked` status and appends `; newest <revoked-artifact-version> revoked: <reason>`.
+Installed Managed Resource tracks are listed one per line as `  <resource> <track>: <status> <details>`. Status values are `current`, `update available`, `blocked`, `failed`, `revoked`, and `unavailable`. `current` includes the installed artifact version. `update available` includes `<current-artifact-version> -> <latest-artifact-version>`. `blocked` includes the same reason as the update when a resource or track is missing, no artifact is installable on the current platform, or all active artifacts for the platform require a newer PV. `failed` includes the installed artifact version and validation error when the recorded release or its current pointer is missing or invalid. `revoked` is used when the currently installed artifact is explicitly revoked in the refreshed artifact manifest; it includes the installed artifact version, revocation reason, and the replacement artifact version when one is available. When a blocker prevents selecting a replacement, the check keeps the revoked status and explains the blocker. `unavailable` is used for per-track metadata problems such as ambiguous artifact selection; it includes the installed artifact version and the reason. If the newest candidate in the refreshed artifact manifest is revoked but a non-revoked fallback exists, output keeps the normal `current`, `update available`, or `revoked` status and appends `; newest <revoked-artifact-version> revoked: <reason>`.
 
-`pv update --check --json` writes this command-specific object to stdout on successful checks:
+The JSON `app.status` values are `current`, `update_available`, and `unavailable`. `latest_version` and `asset` are `null` only for `unavailable`. `app.helper` is present when a platform asset was selected and contains its own `status`, current/latest version, current/latest protocol, URL, checksum, size, and nullable reason. Helper status values are `current`, `update_available`, and `unavailable`; current identity fields are null when the helper cannot report them, and `reason` explains `unavailable`. The JSON Managed Resource `status` values are `current`, `update_available`, `blocked`, `failed`, `revoked`, and `unavailable`. `current_artifact_version`, `current_artifact_path`, `resource`, and `track` always identify the installed track. `latest_artifact_version` is `null` when PV cannot select an installable latest artifact or installed-release validation fails. `current_revocation`, `latest_revocation`, and `blocked_by` are nullable objects. Revocation objects contain `artifact_version` and `reason`. `blocked_by` contains `minimum_pv_version` and `current_pv_version`. `reason` explains a failed track, an unavailable track, a blocker without a `blocked_by` version requirement, or a blocker for a revoked track.
 
-```json
-{
-  "app": {
-    "status": "current",
-    "current_version": "0.1.0",
-    "latest_version": "0.1.0",
-    "platform": "darwin-arm64",
-    "asset": {
-      "url": "https://downloads.prvious.test/pv/0.1.0/pv-darwin-arm64",
-      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "size": 12345678
-    },
-    "helper": {
-      "status": "current",
-      "current_version": "1.0.0",
-      "latest_version": "1.0.0",
-      "current_protocol_version": 1,
-      "latest_protocol_version": 1,
-      "url": "https://downloads.prvious.test/pv/0.1.0/pv-helper-1.0.0-darwin-arm64",
-      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "size": 2345678,
-      "reason": null
-    },
-    "reason": null
-  },
-  "managed_resources": [
-    {
-      "status": "update_available",
-      "resource": "mysql",
-      "track": "8.4",
-      "current_artifact_version": "8.4.0-pv1",
-      "current_artifact_path": "/Users/me/.pv/resources/mysql/8.4/releases/8.4.0-pv1",
-      "latest_artifact_version": "8.4.1-pv1",
-      "current_revocation": null,
-      "latest_revocation": null,
-      "blocked_by": null,
-      "reason": null
-    }
-  ]
-}
-```
-
-The JSON `app.status` values are `current`, `update_available`, and `unavailable`. `latest_version` and `asset` are `null` only for `unavailable`. `app.helper` is present when a platform asset was selected and contains its own `status`, current/latest version, current/latest protocol, URL, checksum, size, and nullable reason. Helper status values are `current`, `update_available`, and `unavailable`; current identity fields are null when the helper cannot report them, and `reason` explains `unavailable`. The JSON Managed Resource `status` values are `current`, `update_available`, `blocked`, `failed`, `revoked`, and `unavailable`. `current_artifact_version`, `current_artifact_path`, `resource`, and `track` always identify the installed track. `latest_artifact_version` is `null` when PV cannot select an installable latest artifact, the manifest requires a newer PV, or installed-release validation fails. `current_revocation`, `latest_revocation`, and `blocked_by` are nullable objects. Revocation objects contain `artifact_version` and `reason`. `blocked_by` contains `minimum_pv_version` and `current_pv_version`. `reason` explains a failed track, an unavailable track, a blocker without a `blocked_by` version requirement, or a blocker for a revoked track.
-
-The daemon protocol adds a read-only `managed_resource_update_check` request:
-
-```json
-{
-  "protocol_version": 4,
-  "command": "managed_resource_update_check"
-}
-```
-
-The daemon response is a normal response line with `status: "ok"` and an `update_check` object:
-
-```json
-{
-  "type": "response",
-  "protocol_version": 4,
-  "status": "ok",
-  "message": "Managed Resource update check completed",
-  "update_check": {
-    "managed_resources": [
-      {
-        "status": "current",
-        "resource": "redis",
-        "track": "8.8",
-        "current_artifact_version": "8.8.0-pv1",
-        "current_artifact_path": "/Users/me/.pv/resources/redis/8.8/releases/8.8.0-pv1",
-        "latest_artifact_version": "8.8.0-pv1",
-        "current_revocation": null,
-        "latest_revocation": null,
-        "blocked_by": null,
-        "reason": null
-      }
-    ]
-  }
-}
-```
-
-The daemon returns all installed Managed Resource tracks, including current tracks, not only tracks with available updates. If the artifact manifest requires a newer PV version, the daemon still returns all installed tracks from local state and marks each one `blocked` with `blocked_by`. For a compatible manifest, PV checks that each installed track has its recorded release and points to it before assessing the track’s update. A track with only artifacts requiring a newer PV reports the minimum version. A PHP or FrankenPHP update is available only when its installed members pass validation and the pair has a selectable common PHP patch. The check names any member that fails validation or has no candidate. Per-track failures and blockers still let the check report all other tracks. Global refresh failures other than manifest incompatibility, such as network failure with no usable metadata, return a normal daemon error response and make the command fail.
+The daemon handles the read-only `managed_resource_update_check` request. The daemon returns all installed Managed Resource tracks, including current tracks, not only tracks with available updates. PV checks that each installed track has its recorded release and points to it before assessing the track’s update. When all active artifacts for the current platform require a newer PV, the track reports the lowest required version in `blocked_by`. A PHP or FrankenPHP update is available only when its installed members pass validation and the pair has a selectable common PHP patch. The check names any member that fails validation or has no candidate. Per-track failures and blockers still let the check report all other tracks. Global refresh failures, such as network failure with no usable metadata, return a normal daemon error response and make the command fail.
 
 PV does not auto-check for updates in the background. Update-related network checks happen only when users run `pv update`, `pv update --check`, setup/install commands that need manifests, or explicit install/update commands for Managed Resources.
 
@@ -661,47 +549,9 @@ PV application self-update metadata comes from a PV app update manifest that is 
 
 Each channel names a single PV app release, including the matching privileged helper for every platform. Beta and stable use the same numeric versions. A rejected version is never reused.
 
-```json
-{
-  "schema_version": 2,
-  "channel": "stable",
-  "version": "0.2.0",
-  "minimum_pv_version": "0.1.0",
-  "published_at": "2026-06-11T12:00:00Z",
-  "assets": [
-    {
-      "platform": "darwin-arm64",
-      "url": "https://downloads.prvious.test/pv/0.2.0/pv-darwin-arm64",
-      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "size": 12345678,
-      "helper": {
-        "version": "1.0.0",
-        "protocol_version": 1,
-        "url": "https://downloads.prvious.test/pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
-        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "size": 2345678
-      }
-    },
-    {
-      "platform": "darwin-amd64",
-      "url": "https://downloads.prvious.test/pv/0.2.0/pv-darwin-amd64",
-      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "size": 12345678,
-      "helper": {
-        "version": "1.0.0",
-        "protocol_version": 1,
-        "url": "https://downloads.prvious.test/pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
-        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "size": 2345678
-      }
-    }
-  ]
-}
-```
-
 `schema_version` must be `2`; other schema versions fail as unsupported rather than being partially interpreted. `channel` must match the selected channel, `stable` or `beta`. `version`, `minimum_pv_version`, and helper `version` use PV's simple version identity, `major.minor.patch` with no leading zero components. `minimum_pv_version` is the minimum currently installed PV application version that may apply this release; if the running PV binary is older than that value, self-update manifest parsing fails clearly and tells the user that a newer PV parser is required.
 
-`published_at` must be an RFC 3339 timestamp for the PV application release. Each entry in `assets` describes a native PV application binary and separate native helper binary for one exact target platform. App update metadata recognizes `darwin-arm64`, `darwin-amd64`, `linux-amd64`, and `linux-arm64`; `any` is not valid. Helper `protocol_version` is a positive integer versioned independently from the app and helper release versions. Each `url` must be HTTPS, include a host, and include a non-empty final path segment that is not `.` or `..` and does not contain backslashes. Each `sha256` must be a 64-character hexadecimal digest, normalized case-insensitively by the parser. Each `size` must be a positive byte count.
+`published_at` must be an RFC 3339 timestamp for the PV application release. Each entry in `assets` describes a native PV application binary and separate native helper binary for one exact target platform. App update metadata recognizes `darwin-arm64`, `darwin-amd64`, `linux-amd64`, and `linux-arm64`; `any` is not valid. Helper `protocol_version` is a positive integer identifying the wire protocol. Helper `version` identifies the app build that produced the binary. Each `url` must be HTTPS, include a host, and include a non-empty final path segment that is not `.` or `..` and does not contain backslashes. Each `sha256` must be a 64-character hexadecimal digest, normalized case-insensitively by the parser. Each `size` must be a positive byte count.
 
 The manifest must contain at least one asset and must not contain duplicate assets for the same platform. Selecting the current platform returns the matching asset for the current target platform. If the current target platform is missing, selection fails clearly instead of falling back to another platform.
 
@@ -720,16 +570,14 @@ The PV application update phase runs in this order:
 3. Validate the installed active release symlink and running version.
 4. Validate or normalize the PV-owned LaunchAgent to `~/.pv/bin/pv daemon:run`.
 5. Fetch and parse the PV app update manifest.
-6. Compare the app version plus installed helper version/protocol with the selected platform asset. If both are current, report current, release both locks, and continue to the Managed Resource phase in the same process.
-7. Download and verify only the changed components. For a combined app/helper update, store the checksummed helper and its user-owned version, protocol, and checksum metadata beside the target app release, then install or replace the root helper before app activation. For a helper-only update, install and lifecycle-probe the root helper from the command-scoped download first, then promote the helper plus metadata into the current release; promotion failure restores both the previous registered helper and release files. `pv setup` uses the active release metadata for later helper repair. A helper lifecycle failure stops before app activation.
-8. Install and activate the newer app release when its version changed.
+6. If the manifest has no newer app, report the current app and check the helper against the active release. Continue to Managed Resources in the same process without replacing either binary.
+7. Stage the new app with its helper and metadata. Reuse the active release's helper file only if its size and SHA-256 match the target. Otherwise download and verify the helper. If the registered helper already matches the selected build and protocol, leave it running without requesting administrator authentication. Otherwise install and probe it once. A helper lifecycle failure stops the update before app activation.
+8. Activate the newer app release.
 9. Capture the verified daemon identity, tolerantly boot out the validated PV-owned LaunchAgent, and wait up to 10 seconds for that exact daemon to exit before bootstrap, without submitting `reconcile system`. If the initial capture found no daemon, repeat the capture after bootout to find a daemon that published its identity during unload. Stale LaunchAgent replacement during enable or restart uses the same wait. A timeout prevents replacement startup. On macOS, PV then stops the Gateway, so launchd can open fresh sockets on ports 80 and 443 (see Low Ports); these transitions preserve every other managed runtime.
 10. Wait for daemon health.
 11. Release both locks and re-exec the active `~/.pv/bin/pv` into the internal Managed Resource continuation.
 
 The two locks cover the network fetch, binary swap, and daemon transition. `pv update` does not enqueue `reconcile system` or `update system` while it holds them. The Managed Resource update job is submitted only after the foreground app phase releases both locks or after the re-execed continuation starts.
-
-If the PV application and helper are already current, top-level `pv update` reports both current and continues to the daemon-owned Managed Resource update phase without download, reinstall, reactivation, or daemon restart. A helper change ships with an app release. If the installed helper is already current, the update leaves it running without requesting administrator authentication.
 
 Top-level `pv update` covers all installed Managed Resource tracks, including tracks that no linked Project uses. When an intact installed track has no installable artifact, PV reports it as blocked with the reason, keeps its installed version, and continues updating other tracks. A blocked track alone does not cause the update to fail.
 
@@ -741,13 +589,15 @@ For `pv update --check`, the CLI fetches the PV app update manifest and computes
 
 User-facing `pv update` only performs PV application self-update when PV is running from the installed active release layout. Before mutation, `~/.pv/bin/pv` must be a symlink to `releases/<version>/pv`, that symlink target must exist and be a file, and the symlink version must match the running PV application version. If any precondition fails, `pv update` fails before download or activation and does not repair the layout by copying `current_exe()`.
 
-PV application update is version-driven. If the manifest app version equals or is lower than the running version, it does not download, reinstall, or reactivate that app version. For an older app manifest, PV accepts only a strictly newer helper on the already-running protocol; it never downgrades a helper or uses the older manifest to repair a missing/protocol-mismatched helper. Downgrades are out of v1 scope.
+An older or equal app manifest cannot update the helper. `pv update` never downgrades the app or a known newer helper. `pv setup` uses the active release's bundled helper and metadata to repair a missing or mismatched installation.
 
 Installed and self-updating PV uses the stable active symlink as the LaunchAgent program path: `~/.pv/bin/pv daemon:run`. During update preflight, a PV-owned stale LaunchAgent plist is normalized to that stable path. After every actual app release activation, PV reloads the validated PV-owned launchd job with a tolerant bootout and a bootstrap, so launchd resolves the active symlink again and uses the current `ProgramArguments`. The bootstrap also starts the daemon. PV doesn't kickstart it afterwards: `kickstart -k` would kill the daemon that just started, and launchd starts a job only once in 10 seconds, so every site would stay down that long. This reload is required whether the plist was already current or was normalized during preflight. If post-activation health fails, rollback restores the previous active symlink and repeats the same bootout/bootstrap sequence before checking daemon health. A missing LaunchAgent fails before activation with guidance to run `pv setup` or `pv daemon:enable`. A non-PV-owned LaunchAgent fails before activation and is left unchanged. If LaunchAgent normalization succeeds but the manifest says the PV application is current, `pv update` exits zero without restarting or reloading the daemon.
 
 PV app and helper downloads use freshly created command-scoped temporary files under `~/.pv/downloads/`; an existing path is never reused or truncated. While streaming each response, PV computes SHA-256 and counts bytes. After the stream completes, PV verifies byte count and digest against the selected manifest component. Verification failure deletes the temporary file, fails before activation, and leaves the active release unchanged. Successful installation stores the binaries in the selected release directory, then removes the temporary downloads; v1 does not introduce a persistent app-component download cache.
 
-PV self-update keeps the previous PV application binary and helper candidate for rollback. If the updated binary cannot restart the daemon and report healthy, `pv update` restores the previous app and helper identities, restarts the daemon again, and reports that the app update was rolled back. If no helper was registered before the update, helper rollback removes the newly registered helper. A daemon protocol mismatch during the post-activation health check means the newly activated daemon is running with a newer protocol and is not by itself a rollback reason; subsequent user commands run through the newly active `~/.pv/bin/pv` binary.
+PV keeps the previous application release for rollback. If the updated app cannot restart the daemon and report healthy, PV restores the previous app and restarts its daemon. The installed helper stays in place. When it differs from the restored release, PV reports the mismatch and suggests `pv setup`. Retrying the upgrade with the right helper already installed requires no further administrator prompt. A daemon protocol mismatch during the post-activation health check means the newly activated daemon is running with a newer protocol and does not by itself trigger rollback.
+
+A newer helper must continue serving every app that may roll back to it. Add requests before relying on them. Remove an old request only in a later release, and raise the app manifest's minimum version to prevent skipping the intervening release.
 
 PV application rollback applies only to PV app update failures or post-update daemon health failure. If the PV app self-update succeeds but later Managed Resource updates fail, PV keeps the newer app binary installed and reports the Managed Resource update failure.
 
@@ -759,13 +609,13 @@ The daemon writes a minimal startup failure marker at `~/.pv/run/daemon-startup-
 
 `pv update` does not create an extra `pv.db` backup before every PV application self-update. The embedded migration system creates a timestamped backup only when migrations are about to run.
 
-PV application self-update restarts the daemon/control plane but does not stop currently running Gateway, Project-serving workers, or backing Managed Resource processes before swapping the PV binary. The updated daemon automatically schedules startup System reconciliation to apply current desired state, adopting running runtimes through their monitors. A monitor never re-executes its binary after startup, so pruning an older release does not affect it. PV 0.2.6 is the only release that moves runtimes PV started before monitors, which it tracked by pid files, onto monitors. Later releases set `minimum_pv_version` to at least 0.2.6, so `pv update` cannot skip that step. The release workflow defaults to 0.2.6 and rejects any lower value.
+Project workers and backing services keep running across an app update. On macOS the Gateway briefly stops during daemon re-registration so launchd can reopen the low ports. The updated daemon automatically schedules startup System reconciliation to apply current desired state, adopting running runtimes through their monitors. A monitor never re-executes its binary after startup, so pruning an older release does not affect it. PV 0.2.6 is the only release that moves runtimes PV started before monitors, which it tracked by pid files, onto monitors. Later releases set `minimum_pv_version` to at least 0.2.6, so `pv update` cannot skip that step. The release workflow defaults to 0.2.6 and rejects any lower value.
 
-App rollback is attempted after activation was attempted. Helper rollback is also attempted when helper replacement itself fails, before any incompatible app can be activated. If daemon startup, daemon health, or migration health fails after activation and rollback succeeds, stdout reports `PV application: update failed; rolled back to <previous-version>` and stderr reports the original failure. A generic daemon health failure is reported as `daemon did not become healthy after update`; migration failure is reported as `database migration failed after update: <message>`.
+If daemon startup, daemon health, or migration health fails after activation and rollback succeeds, stdout reports `PV application: update failed; rolled back to <previous-version>` and stderr reports the original failure. A generic daemon health failure is reported as `daemon did not become healthy after update`; migration failure is reported as `database migration failed after update: <message>`.
 
-If restoring the previous active symlink fails, stdout reports that rollback failed and stderr includes both the original failure and the symlink restore failure. When the update replaced the helper, PV attempts to restore the previous helper state—reinstalling the previous helper or removing the newly registered helper—only when the previous app release is active after the rollback attempt. If the previous app release is not active, PV keeps the updated helper and retains its rollback candidate for repair. If the previous symlink is restored but daemon restart or health after rollback fails, stdout reports that the previous app release was restored, stderr includes the original failure, says daemon restart after rollback failed, and suggests `pv daemon:restart` or `pv setup`. After the previous symlink is restored, PV attempts to remove the failed new release directory even if daemon restart after rollback fails; cleanup failure is a warning, not the primary result.
+If restoring the previous active symlink fails, stdout reports that rollback failed and stderr includes both the original failure and the symlink restore failure. If the previous symlink is restored but daemon restart or health after rollback fails, stdout reports that the previous app release was restored, stderr includes the original failure, says daemon restart after rollback failed, and suggests `pv daemon:restart` or `pv setup`. After the previous symlink is restored, PV attempts to remove the failed new release directory even if daemon restart after rollback fails; cleanup failure is a warning, not the primary result.
 
-If reactivating the previous release reports an error but the active symlink already names that release, PV restores the previous helper and attempts to restart the daemon. Because the symlink update was not confirmed durable, rollback still reports failure and retains both the failed application release and helper rollback candidate for repair.
+If reactivating the previous release reports an error but the active symlink already names that release, PV attempts to restart the daemon. Because the symlink update was not confirmed durable, rollback still reports failure and retains the failed application release for repair.
 
 PV uses OS-level advisory filesystem locks. `~/.pv/run/update.lock` protects foreground self-update and the daemon transition. `~/.pv/run/jobs.lock` protects the daemon mutation queue. `pv update` acquires `update.lock` and then `jobs.lock` before changing the application or daemon; the daemon queue acquires only `jobs.lock` and never waits while holding `update.lock`. Ordinary mutating CLI preflight checks only `update.lock`, so an active daemon reconciliation does not reject unrelated intent recording. Direct foreground Managed Resource install, update, and PHP selection commands refuse to start while `jobs.lock` is held, then download without it, so the daemon keeps working. Once the download is done they wait for a running job, hold `jobs.lock` through artifact and related selection mutations, and release it before submitting daemon reconciliation. Once startup reconciliation begins running, daemon shutdown waits for it to finish so blocking installation work retains the jobs lock through completion. Startup waiting for the jobs lock remains cancellable.
 
@@ -850,7 +700,7 @@ PV changes the mode of a PV-owned file or directory only when it differs from th
 
 Generated config files are disposable outputs regenerated from `pv.db`, Project config, and the artifact manifest. They are not source of truth and may be overwritten during reconciliation.
 
-PV removes what it leaves behind when it is interrupted. Every System reconciliation, including the one at daemon startup, deletes unfinished downloads, unpacked artifacts, partly deleted directories, and temporary files older than one day. It deletes only names that PV gives to unfinished work, only inside PV's own directories, and never through a symlink inside them. Data directories, editable settings, and a helper rollback candidate kept for repair are left alone. A failed cleanup is logged and retried by the next System reconciliation. It never fails a job or daemon startup.
+PV removes what it leaves behind when it is interrupted. Every System reconciliation, including the one at daemon startup, deletes unfinished downloads, unpacked artifacts, partly deleted directories, and temporary files older than one day. It deletes only names that PV gives to unfinished work, only inside PV's own directories, and never through a symlink inside them. Data directories and editable settings are left alone. A failed cleanup is logged and retried by the next System reconciliation. It never fails a job or daemon startup.
 
 PV v1 does not support user-editable Caddy snippets or custom Gateway/worker config. Generated Gateway and worker config is fully PV-owned.
 
@@ -937,7 +787,7 @@ Database-style Managed Resource initialization happens only when a resource trac
 
 PV application releases are separate from Managed Resource artifact releases. The PV app update manifest is separate from the Managed Resource artifact manifest. Managed Resource artifacts are PV-owned rolling releases that can be rebuilt on their own cadence, such as weekly or when upstream dependencies change.
 
-PV discovers available Managed Resource artifacts through a PV-owned remote artifact manifest. The manifest lists artifact metadata: resources, tracks, versions, platforms, download URLs, checksums, sizes, publication timestamps, default versions, manifest schema version, and minimum supported PV version. The manifest and artifact archives are published to PV-owned object storage/CDN endpoints, such as Cloudflare R2 behind a PV-owned HTTPS domain. PV does not scrape GitHub release asset names at runtime and does not hardcode artifact versions in the app binary.
+PV discovers available Managed Resource artifacts through a PV-owned remote artifact manifest. The manifest lists artifact metadata: resources, tracks, versions, platforms, download URLs, checksums, sizes, publication timestamps, default versions, manifest schema version, and the minimum PV version for each artifact. The manifest and artifact archives are published to PV-owned object storage/CDN endpoints, such as Cloudflare R2 behind a PV-owned HTTPS domain. PV does not scrape GitHub release asset names at runtime and does not hardcode artifact versions in the app binary.
 
 The Managed Resource artifact manifest points only to PV-owned packaged artifacts, not raw upstream archives or local build recipes. PV never builds Managed Resource binaries on the user's machine during setup, install, update, or reconciliation.
 
@@ -953,7 +803,7 @@ Artifact recipes may apply small versioned build or packaging patches when requi
 
 PV v1 keeps Managed Resource artifact build/release automation in the same repository and CI system as the PV application. A separate artifact-build repository is deferred until coordination or security needs justify the split.
 
-Managed Resource artifact build and publication workflows are separate from PV application binary build and release workflows. Normal PV application CI/release does not rebuild Managed Resource artifacts. Artifact publication is an explicit release workflow with resource, track, upstream version, PV build revision, and target platform inputs.
+Managed Resource artifact build and publication workflows are separate from PV application binary build and release workflows. Normal PV application CI/release does not rebuild Managed Resource artifacts. The release workflow selects the operation, resource, track and target platform. The recipe supplies the upstream version and PV build revision.
 
 Shared artifact release metadata validation and manifest generation are implemented in Rust as internal repository tooling, such as an `xtask` or `pv-release` crate. Resource-specific build recipes remain shell scripts because they mostly orchestrate upstream tools such as `configure`, `make`, `cmake`, `spc`, `go build`, `cargo build`, `codesign`, `otool`, and `tar`.
 
@@ -993,9 +843,9 @@ The artifact manifest does not define Managed Resource lifecycle behavior or res
 
 PV resource adapters are compiled into the Rust binary. PV will not support plugin resource adapters; all control-plane and adapter behavior lives in the single `pv` binary. Managed Resources remain external binaries/artifacts managed by PV.
 
-Each Managed Resource artifact declares its own minimum PV version. If a track only has active artifacts for newer PV releases on the current platform, the command reports `needs PV <version>; run pv update` with the lowest PV version that can install one of them. Other compatible artifacts in the same manifest remain installable. The resource manifest protects older readers by setting its version floor to the highest artifact minimum, capped at the first PV release that supports per-artifact minimums. The app update manifest keeps its manifest-wide minimum so an update can require an intermediate release.
+Each Managed Resource artifact declares its own minimum PV version. If a track only has active artifacts for newer PV releases on the current platform, PV reports the lowest version that can install one of them. Other compatible artifacts in the same manifest remain installable. The app update manifest keeps its manifest-wide minimum so an update can require an intermediate release.
 
-A manifest version floor that the installed PV cannot meet is reported as an upgrade requirement. If a manifest format needs a breaking change, it gets a new address and the previous address remains available to installed clients.
+PV reports an unmet app manifest minimum as an upgrade requirement. If a manifest format needs a breaking change, it gets a new address and the previous address remains available to installed clients.
 
 Manifest incompatibility does not stop already-installed local runtime from working. Existing linked Projects, Gateway, DNS, installed Managed Resources, and desired state continue using local `pv.db` and installed artifacts. Only commands that need artifact metadata fail.
 

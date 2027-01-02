@@ -9,5 +9,5 @@ RunOutput {
         ),
     ),
     stdout: "PV update\n",
-    stderr: "error: privileged-helper rollback preflight failed: the registered helper protocol cannot be restored exactly; run `pv setup` before updating\n",
+    stderr: "error: PV app download checksum mismatch for `https://downloads.example.test/pv/99.0.0/pv-helper-darwin-arm64`: expected <sha256>, got <sha256>\n",
 }

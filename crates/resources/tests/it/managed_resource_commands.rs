@@ -758,18 +758,10 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
     let installed = fixture_artifact("7.2.5-pv1", "installed")?;
     let install_client = redis_client(&installed);
     commands.install(&adapter, TrackSelector::Latest, &install_client)?;
-    let mut incompatible_manifest: serde_json::Value = serde_json::from_str(
-        &manifest_with_artifacts(&[&fixture_artifact("7.2.6-pv1", "new")?]),
-    )?;
-    incompatible_manifest["minimum_pv_version"] = "999.0.0".into();
-    let revoked = fixture_artifact("7.2.5-pv1", "installed")?.revoked("bad package");
+    let revoked = installed.revoked("bad package");
     let mut older = fixture_artifact("7.2.4-pv1", "older")?;
     older.entry["published_at"] = json!("2026-05-22T14:30:00Z");
     for (case, manifest) in [
-        (
-            "managed_resource_commands_check_updates_marks_installed_tracks_blocked_by_newer_pv",
-            incompatible_manifest.to_string(),
-        ),
         (
             "managed_resource_commands_check_updates_reports_revoked_redis_without_replacement",
             manifest_with_artifacts(&[&revoked]),
@@ -814,6 +806,7 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
         Err(ResourcesError::InvalidManifest { .. })
     );
     let client = ScriptedClient::default()
+        .with_text(&fallback_manifest)
         .with_text(&blocked_manifest)
         .with_text(&blocked_manifest)
         .with_bytes(&mailpit_artifact.bytes)
@@ -821,6 +814,8 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
         .with_bytes(&redis_old.bytes)
         .with_text(&blocked_manifest);
 
+    // A fresh catalog with no compatible Redis must supersede the cached one.
+    commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
     let blocked = commands.install(&redis, TrackSelector::Latest, &client);
     let Err(ManagedResourceCommandError::Resources(error)) = blocked else {
         bail!("expected a resource version error, got {blocked:?}");

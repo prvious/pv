@@ -4,9 +4,12 @@ expression: plain.stdout
 ---
 PV setup
 Ensured PV state layout: <tempdir>/home/.pv
-Privileged helper: current 5.0.1 (protocol 5)
+Privileged helper: current <version> (protocol 5)
 Shell profile integration skipped by --no-path.
-Run `pv env --shell zsh`, `pv env --shell bash`, or `pv env --shell fish` for manual shell integration.
+Activate PV manually in this terminal:
+  zsh: eval "$("$HOME/.pv/bin/pv" env --shell zsh)"
+  bash: eval "$("$HOME/.pv/bin/pv" env --shell bash)"
+  fish: "$HOME/.pv/bin/pv" env --shell fish | source
 System resolver config is not PV-owned: <tempdir>/etc/resolver/test
   Leaving it in place.
 PV stopped during DNS resolver setup.

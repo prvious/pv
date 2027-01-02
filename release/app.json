@@ -1,5 +1,6 @@
 {
   "minimum_pv_version": "0.2.6",
+  "helper_changed_in": "0.3.1",
   "macos_deployment_target": "13.0",
   "drop_platforms": []
 }

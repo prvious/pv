@@ -176,7 +176,13 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
         doc["schema_version"] = json!(2)
     });
     check("non_canonical_minimum", valid_manifest(), |doc| {
-        doc["minimum_pv_version"] = json!("0.01.0")
+        artifacts(doc)[0]["minimum_pv_version"] = json!("0.01.0")
+    });
+    check("missing_minimum", valid_manifest(), |doc| {
+        artifacts(doc)[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("minimum_pv_version");
     });
     check("default_track_latest", valid_manifest(), |doc| {
         doc["resources"][0]["default_track"] = json!("latest")

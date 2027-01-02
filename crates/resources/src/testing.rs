@@ -329,6 +329,7 @@ impl FixtureArtifact {
             bytes: Vec::new(),
             entry: json!({
                 "artifact_version": version,
+                "minimum_pv_version": "0.1.0",
                 "upstream_version": version.trim_end_matches("-pv1"),
                 "pv_build_revision": "1",
                 "platform": platform,
@@ -362,7 +363,6 @@ pub fn manifest_document(resources: &[Value]) -> Value {
     json!({
         "schema_version": 1,
         "channel": "stable",
-        "minimum_pv_version": "0.1.0",
         "resources": resources,
     })
 }

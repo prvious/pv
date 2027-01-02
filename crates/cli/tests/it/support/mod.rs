@@ -15,7 +15,10 @@ use cli::{Environment, run_with_environment};
 use config::ProjectConfigFile;
 pub(crate) use environment::{ExecCall, TestEnvironment, cli_home};
 use insta::Settings;
-use platform::{KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError};
+use platform::{
+    HELPER_PROTOCOL_VERSION, KeychainCertificate, KeychainTrustResult, LocalCaMetadata,
+    PRIVILEGED_HELPER_VERSION, PlatformError, PrivilegedHelperStatus,
+};
 use resources::testing::ScriptedClient;
 #[cfg(target_os = "macos")]
 use state::WorktreeDiscoveryIssueKind::{
@@ -25,6 +28,31 @@ use state::WorktreeDiscoveryIssueKind::{
 use state::{Database, LinkProjectInput, ProjectRecord, PvPaths};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryStatus};
+
+pub(crate) fn current_helper() -> PrivilegedHelperStatus {
+    PrivilegedHelperStatus {
+        version: PRIVILEGED_HELPER_VERSION.to_string(),
+        protocol_version: HELPER_PROTOCOL_VERSION,
+        owner_uid: 501,
+    }
+}
+
+pub(crate) fn write_helper_metadata(
+    helper: &Utf8Path,
+    version: &str,
+    sha256: &str,
+) -> anyhow::Result<()> {
+    let metadata = serde_json::json!({
+        "version": version,
+        "protocol_version": HELPER_PROTOCOL_VERSION,
+        "sha256": sha256,
+    });
+    state::fs::write_sensitive_file(
+        &helper.with_file_name("pv-helper.json"),
+        &metadata.to_string(),
+    )?;
+    Ok(())
+}
 
 pub(crate) fn register_project(
     home: &Utf8Path,

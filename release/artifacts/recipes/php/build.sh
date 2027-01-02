@@ -43,52 +43,31 @@ if [ -z "$PV_COMMIT" ]; then
   PV_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 fi
 
-download_checked() {
-  curl -L --fail --show-error --silent \
-    --retry 3 --retry-delay 2 --retry-all-errors \
-    --connect-timeout 20 --max-time 600 \
-    "$1" -o "$3"
-  require_sha256 "$3" "$2"
+download_php_input() {
+  download_checked "$1" "$2" "$3" 600
   printf '%s  %s\n' "$2" "$1" >>"$inputs"
 }
 
-download_source() {
+download_php_source() {
   source_name=$1
   source_version=$2
   source_url=$3
   source_sha256=$4
   source_archive="$OUT_DIR/sources/$source_name-$source_version-source.tar.gz"
-  download_checked "$source_url" "$source_sha256" "$source_archive"
+  download_php_input "$source_url" "$source_sha256" "$source_archive"
 
-  source_extract_dir="$OUT_DIR/sources/$source_name-$source_version-source"
-  rm -rf "$source_extract_dir"
-  mkdir -p "$source_extract_dir"
-  tar -xzf "$source_archive" -C "$source_extract_dir"
-
-  source_entry_count=0
-  source_dir=
-  for source_entry in "$source_extract_dir"/* "$source_extract_dir"/.[!.]* "$source_extract_dir"/..?*; do
-    [ -d "$source_entry" ] || [ -f "$source_entry" ] || [ -L "$source_entry" ] || continue
-    source_entry_count=$((source_entry_count + 1))
-    source_dir=$source_entry
-  done
-  [ "$source_entry_count" -eq 1 ] || die "$source_name source archive must contain exactly one top-level source directory"
-  [ -d "$source_dir" ] || die "$source_name source archive top-level entry is not a directory"
-  printf '%s\n' "$source_dir"
+  extract_source "$source_name" "$source_archive" "$OUT_DIR/sources/$source_name-$source_version-source"
 }
 
 prepare_staticphp_rar_source() {
   rar_source_dir=$1
   rar_config="$rar_source_dir/config.m4"
   original_cxxflags="extra_cxxflags=\"-Wall \$cxxflags_null\""
-  patched_cxxflags="extra_cxxflags=\"-std=c++11 -Wall \$cxxflags_null\""
 
-  [ -f "$rar_config" ] || die "php-rar source is missing $rar_config"
   [ "$(grep -F -x -c "$original_cxxflags" "$rar_config")" -eq 1 ] || die "php-rar config does not contain the expected C++ flags"
 
   sed "s/^extra_cxxflags=\"-Wall \\\$cxxflags_null\"\$/extra_cxxflags=\"-std=c++11 -Wall \\\$cxxflags_null\"/" "$rar_config" >"$rar_config.pv"
   mv "$rar_config.pv" "$rar_config"
-  grep -F -x "$patched_cxxflags" "$rar_config" >/dev/null || die "failed to select C++11 for php-rar"
 }
 
 prepare_staticphp_local_source() {
@@ -127,103 +106,6 @@ ensure_pkg_config() {
   export PKG_CONFIG PKG_CONFIG_LIBDIR
 }
 
-macho_minimum_os() {
-  otool -l "$1" | awk '
-    $1 == "cmd" && $2 == "LC_BUILD_VERSION" {
-      in_build_version = 1
-      in_version_min = 0
-      next
-    }
-    $1 == "cmd" && $2 == "LC_VERSION_MIN_MACOSX" {
-      in_build_version = 0
-      in_version_min = 1
-      next
-    }
-    $1 == "cmd" {
-      in_build_version = 0
-      in_version_min = 0
-      next
-    }
-    in_build_version && $1 == "minos" {
-      print $2
-      exit
-    }
-    in_version_min && $1 == "version" {
-      print $2
-      exit
-    }
-  '
-}
-
-version_lte() {
-  actual_version=$1
-  maximum_version=$2
-  awk -v actual="$actual_version" -v maximum="$maximum_version" '
-    BEGIN {
-      split(actual, actual_parts, ".")
-      split(maximum, maximum_parts, ".")
-      for (part_index = 1; part_index <= 3; part_index++) {
-        actual_part = actual_parts[part_index] == "" ? 0 : actual_parts[part_index] + 0
-        maximum_part = maximum_parts[part_index] == "" ? 0 : maximum_parts[part_index] + 0
-        if (actual_part < maximum_part) {
-          exit 0
-        }
-        if (actual_part > maximum_part) {
-          exit 1
-        }
-      }
-      exit 0
-    }
-  '
-}
-
-reject_unmanaged_macho_runtime_path() {
-  binary=$1
-  metadata_kind=$2
-  runtime_path=$3
-
-  case "$runtime_path" in
-    /usr/lib/* | /System/Library/* | @rpath/* | @loader_path/* | @executable_path/*)
-      ;;
-    @loader_path | @executable_path)
-      [ "$metadata_kind" = "rpath" ] || die "$binary Mach-O $metadata_kind references unmanaged runtime path $runtime_path"
-      ;;
-    *)
-      die "$binary Mach-O $metadata_kind references unmanaged runtime path $runtime_path"
-      ;;
-  esac
-}
-
-macho_rpaths() {
-  otool -l "$1" | awk '
-    $1 == "cmd" && $2 == "LC_RPATH" {
-      in_rpath = 1
-      next
-    }
-    $1 == "cmd" {
-      in_rpath = 0
-      next
-    }
-    in_rpath && $1 == "path" {
-      print $2
-      in_rpath = 0
-      next
-    }
-  '
-}
-
-validate_macho_runtime_paths() {
-  binary=$1
-  linked_libraries=$(otool -L "$binary")
-  printf '%s\n' "$linked_libraries" | awk 'NR > 1 && NF > 0 { print $1 }' | while IFS= read -r linked_library; do
-    reject_unmanaged_macho_runtime_path "$binary" "linked library" "$linked_library"
-  done
-
-  macho_rpaths "$binary" | while IFS= read -r macho_rpath; do
-    reject_unmanaged_macho_runtime_path "$binary" "rpath" "$macho_rpath"
-  done
-}
-
 delete_known_stale_macho_rpaths() {
   binary=$1
 
@@ -235,19 +117,6 @@ delete_known_stale_macho_rpaths() {
         ;;
     esac
   done
-}
-
-validate_macho_binary() {
-  binary=$1
-  expected_arch=$(expected_arch_for_platform "$PV_PLATFORM")
-  binary_archs=$(lipo -archs "$binary")
-  [ "$binary_archs" = "$expected_arch" ] || die "$binary Mach-O architecture $binary_archs does not match expected $expected_arch for $PV_PLATFORM"
-
-  binary_minos=$(macho_minimum_os "$binary")
-  [ -n "$binary_minos" ] || die "$binary Mach-O minimum macOS version not found"
-  version_lte "$binary_minos" "$PHP_DEPLOYMENT_TARGET" || die "$binary Mach-O minimum macOS $binary_minos is newer than deployment target $PHP_DEPLOYMENT_TARGET"
-
-  validate_macho_runtime_paths "$binary"
 }
 
 print_php_env() {
@@ -279,7 +148,7 @@ case "$PLATFORM" in
 esac
 spc_asset="spc-$spc_platform.tar.gz"
 spc_archive="$work_dir/$spc_asset"
-download_checked \
+download_php_input \
   "https://github.com/crazywhalecc/static-php-cli/releases/download/$PV_STATICPHP_VERSION/$spc_asset" \
   "$spc_sha256" "$spc_archive"
 tar -xzf "$spc_archive" -C "$work_dir" spc
@@ -295,17 +164,6 @@ print_php_env php "$php_env_file"
   PHP_ARTIFACT_VERSION=$PV_ARTIFACT_VERSION
   PHP_SOURCE_URL=$PV_SOURCE_URL
   PHP_SOURCE_SHA256=$PV_SOURCE_SHA256
-  PHP_PHP_VERSION=$PV_PHP_VERSION
-  PHP_DEFAULT_EXTENSIONS=$PV_DEFAULT_EXTENSIONS
-  PHP_OPTIONAL_EXTENSIONS=$PV_OPTIONAL_EXTENSIONS
-  PHP_BUILD_EXTENSIONS=$PV_BUILD_EXTENSIONS
-  PHP_EXPECTED_EXTENSIONS=$PV_EXPECTED_EXTENSIONS
-  PHP_RAR_SOURCE_REVISION=$PV_RAR_SOURCE_REVISION
-  PHP_RAR_SOURCE_URL=$PV_RAR_SOURCE_URL
-  PHP_RAR_SOURCE_SHA256=$PV_RAR_SOURCE_SHA256
-  PHP_DEPLOYMENT_TARGET=$PV_DEPLOYMENT_TARGET
-  PHP_MINIMUM_PV_VERSION=$PV_MINIMUM_PV_VERSION
-  PHP_PV_BUILD_REVISION=$PV_PV_BUILD_REVISION
 }
 
 print_php_env frankenphp "$frankenphp_env_file"
@@ -318,29 +176,11 @@ print_php_env frankenphp "$frankenphp_env_file"
   FRANKENPHP_ARTIFACT_VERSION=$PV_ARTIFACT_VERSION
   FRANKENPHP_SOURCE_URL=$PV_SOURCE_URL
   FRANKENPHP_SOURCE_SHA256=$PV_SOURCE_SHA256
-  FRANKENPHP_RAR_SOURCE_REVISION=$PV_RAR_SOURCE_REVISION
-  FRANKENPHP_RAR_SOURCE_URL=$PV_RAR_SOURCE_URL
-  FRANKENPHP_RAR_SOURCE_SHA256=$PV_RAR_SOURCE_SHA256
-  FRANKENPHP_MINIMUM_PV_VERSION=$PV_MINIMUM_PV_VERSION
-  FRANKENPHP_PV_BUILD_REVISION=$PV_PV_BUILD_REVISION
-}
-
-# shellcheck disable=SC2153
-{
-  [ "$PV_PHP_VERSION" = "$PHP_PHP_VERSION" ] || die "PHP pair metadata mismatch: php env has $PHP_PHP_VERSION but frankenphp env has $PV_PHP_VERSION"
-  [ "$PV_DEFAULT_EXTENSIONS" = "$PHP_DEFAULT_EXTENSIONS" ] || die "PHP pair metadata mismatch: default extension sets differ"
-  [ "$PV_OPTIONAL_EXTENSIONS" = "$PHP_OPTIONAL_EXTENSIONS" ] || die "PHP pair metadata mismatch: optional extension sets differ"
-  [ "$PV_BUILD_EXTENSIONS" = "$PHP_BUILD_EXTENSIONS" ] || die "PHP pair metadata mismatch: extension build sets differ"
-  [ "$PV_EXPECTED_EXTENSIONS" = "$PHP_EXPECTED_EXTENSIONS" ] || die "PHP pair metadata mismatch: expected extension sets differ"
-  [ "$FRANKENPHP_RAR_SOURCE_REVISION" = "$PHP_RAR_SOURCE_REVISION" ] || die "PHP pair metadata mismatch: RAR source revisions differ"
-  [ "$FRANKENPHP_RAR_SOURCE_URL" = "$PHP_RAR_SOURCE_URL" ] || die "PHP pair metadata mismatch: RAR source URLs differ"
-  [ "$FRANKENPHP_RAR_SOURCE_SHA256" = "$PHP_RAR_SOURCE_SHA256" ] || die "PHP pair metadata mismatch: RAR source checksums differ"
-  [ "$PV_DEPLOYMENT_TARGET" = "$PHP_DEPLOYMENT_TARGET" ] || die "PHP pair metadata mismatch: deployment targets differ"
 }
 
 case "$PLATFORM" in
   darwin-arm64 | darwin-amd64)
-    export MACOSX_DEPLOYMENT_TARGET="$PHP_DEPLOYMENT_TARGET"
+    export MACOSX_DEPLOYMENT_TARGET="$PV_DEPLOYMENT_TARGET"
     ;;
   linux-amd64 | linux-arm64)
     # SPC_TARGET takes precedence over SPC_LIBC; use the native glibc toolchain.
@@ -356,11 +196,11 @@ case "$PLATFORM" in
     ;;
 esac
 
-php_source_dir=$(download_source php "$PHP_PHP_VERSION" "$PHP_SOURCE_URL" "$PHP_SOURCE_SHA256")
-frankenphp_source_dir=$(download_source frankenphp "$FRANKENPHP_ARTIFACT_VERSION" "$FRANKENPHP_SOURCE_URL" "$FRANKENPHP_SOURCE_SHA256")
+php_source_dir=$(download_php_source php "$PV_PHP_VERSION" "$PHP_SOURCE_URL" "$PHP_SOURCE_SHA256")
+frankenphp_source_dir=$(download_php_source frankenphp "$FRANKENPHP_ARTIFACT_VERSION" "$FRANKENPHP_SOURCE_URL" "$FRANKENPHP_SOURCE_SHA256")
 rar_source_dir=
-if csv_contains "$PHP_OPTIONAL_EXTENSIONS" rar; then
-  rar_source_dir=$(download_source php-rar "$PHP_RAR_SOURCE_REVISION" "$PHP_RAR_SOURCE_URL" "$PHP_RAR_SOURCE_SHA256")
+if csv_contains "$PV_OPTIONAL_EXTENSIONS" rar; then
+  rar_source_dir=$(download_php_source php-rar "$PV_RAR_SOURCE_REVISION" "$PV_RAR_SOURCE_URL" "$PV_RAR_SOURCE_SHA256")
   prepare_staticphp_rar_source "$rar_source_dir"
 fi
 prepare_staticphp_local_source php-src "$php_source_dir"
@@ -378,7 +218,7 @@ fi
     linux-amd64) xcaddy_platform=linux_amd64; xcaddy_sha256=$PV_XCADDY_LINUX_AMD64_SHA256 ;;
   esac
   xcaddy_asset="xcaddy_${PV_XCADDY_VERSION}_$xcaddy_platform.tar.gz"
-  download_checked "https://github.com/caddyserver/xcaddy/releases/download/v$PV_XCADDY_VERSION/$xcaddy_asset" \
+  download_php_input "https://github.com/caddyserver/xcaddy/releases/download/v$PV_XCADDY_VERSION/$xcaddy_asset" \
     "$xcaddy_sha256" "$work_dir/$xcaddy_asset"
 
   # StaticPHP installs xcaddy@master after extracting Go. Populate its extraction
@@ -395,7 +235,7 @@ fi
   set --
   while read -r name url checksum; do
     archive="$work_dir/${url##*/}"
-    download_checked "$url" "$checksum" "$archive"
+    download_php_input "$url" "$checksum" "$archive"
     set -- "$@" --dl-custom-url "$name:file://$archive"
   done <<EOF
 $PV_STATICPHP_SOURCES
@@ -403,7 +243,7 @@ EOF
 
   while read -r directory url checksum; do
     archive="$work_dir/${url##*/}"
-    download_checked "$url" "$checksum" "$archive"
+    download_php_input "$url" "$checksum" "$archive"
     mkdir -p "$work_dir/libjxl/$directory"
     tar -xzf "$archive" -C "$work_dir/libjxl/$directory" --strip-components 1
   done <<EOF
@@ -416,10 +256,10 @@ EOF
   fi
   # StaticPHP dependency downloads default to no retries; GNU mirrors can return transient 5xxs.
   optional_shared_args=
-  if [ -n "$PHP_OPTIONAL_EXTENSIONS" ]; then
-    optional_shared_args="--build-shared=$PHP_OPTIONAL_EXTENSIONS"
+  if [ -n "$PV_OPTIONAL_EXTENSIONS" ]; then
+    optional_shared_args="--build-shared=$PV_OPTIONAL_EXTENSIONS"
   fi
-  if csv_contains "$PHP_OPTIONAL_EXTENSIONS" imagick; then
+  if csv_contains "$PV_OPTIONAL_EXTENSIONS" imagick; then
     ensure_pkg_config
     # StaticPHP v3 finds this header but omits its parent include dir for shared imagick builds.
     imagick_include="-I$spc_work_dir/buildroot/include/ImageMagick-7"
@@ -438,7 +278,7 @@ EOF
       frankenphp_LDFLAGS="-Wl,-export_dynamic"
       # The SQL Server modules need GNU iconv from StaticPHP's linked libiconv.
       # Add its symbols to the exports StaticPHP derives from libphp.a.
-      if csv_contains "$PHP_OPTIONAL_EXTENSIONS" sqlsrv || csv_contains "$PHP_OPTIONAL_EXTENSIONS" pdo_sqlsrv; then
+      if csv_contains "$PV_OPTIONAL_EXTENSIONS" sqlsrv || csv_contains "$PV_OPTIONAL_EXTENSIONS" pdo_sqlsrv; then
         frankenphp_LDFLAGS="$frankenphp_LDFLAGS -Wl,-exported_symbol,_libiconv,-exported_symbol,_libiconv_open,-exported_symbol,_libiconv_close"
       fi
       ;;
@@ -451,7 +291,7 @@ EOF
   build_status=0
   # StaticPHP v3 selects mbregex separately from mbstring; Laravel uses mb_split().
   # shellcheck disable=SC2086
-  "$spc" build:php "$PHP_BUILD_EXTENSIONS,mbregex" \
+  "$spc" build:php "$PV_BUILD_EXTENSIONS,mbregex" \
     $optional_shared_args \
     --with-packages=freetype,libjpeg,libavif,libwebp \
     --build-cli \
@@ -459,7 +299,7 @@ EOF
     --enable-zts \
     --with-config-file-path=/var/empty/com.prvious.pv/php \
     --with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d \
-    --dl-with-php="$PHP_PHP_VERSION" \
+    --dl-with-php="$PV_PHP_VERSION" \
     --dl-retry=3 \
     "$@" \
     --dl-custom-local "php-src:$php_source_dir" \
@@ -484,19 +324,15 @@ EOF
   fi
 )
 
-[ -f "$spc_work_dir/buildroot/bin/php" ] || die "StaticPHP pair build did not produce buildroot/bin/php"
-[ -f "$spc_work_dir/buildroot/bin/frankenphp" ] || die "StaticPHP pair build did not produce buildroot/bin/frankenphp"
-
 stage_optional_php_extensions() {
   root_dir=$1
-  optional_extensions=$2
   mkdir -p "$root_dir/lib/php/extensions" "$root_dir/share/pv"
   metadata="$root_dir/share/pv/php-extensions.json"
   printf '[' >"$metadata"
   first=1
   old_ifs=$IFS
   IFS=,
-  for extension in $optional_extensions; do
+  for extension in $PV_OPTIONAL_EXTENSIONS; do
     [ -n "$extension" ] || continue
     module=$(find "$spc_work_dir/buildroot" -type f -name "$extension.so" | head -n 1)
     [ -n "$module" ] || die "optional PHP extension $extension did not produce a shared module"
@@ -505,7 +341,7 @@ stage_optional_php_extensions() {
     case "$PLATFORM:$TRACK:$extension" in
       darwin-arm64:* | darwin-amd64:*)
         delete_known_stale_macho_rpaths "$staged_module"
-        validate_macho_binary "$staged_module"
+        validate_macho_binary "$staged_module" "$PLATFORM" "$PV_DEPLOYMENT_TARGET"
         ;;
       linux-*:8.3:mongodb | linux-*:8.4:mongodb)
         readelf -dW "$staged_module" | grep -E '\(FLAGS_1\).*\<NODELETE\>' ||
@@ -528,21 +364,18 @@ stage_artifact() {
   artifact_version=$3
   source_url=$4
   source_sha256=$5
-  binary_name=$6
-  optional_extensions=$7
 
   artifact_basename="$resource-$artifact_version-$PLATFORM"
   root_dir="$work_dir/$artifact_basename"
 
   mkdir -p "$root_dir/bin"
-  cp "$spc_work_dir/buildroot/bin/$binary_name" "$root_dir/bin/$binary_name"
-  [ -f "$root_dir/bin/$binary_name" ] || die "$resource artifact did not produce bin/$binary_name"
-  stage_optional_php_extensions "$root_dir" "$optional_extensions"
+  cp "$spc_work_dir/buildroot/bin/$resource" "$root_dir/bin/$resource"
+  stage_optional_php_extensions "$root_dir"
   cp "$inputs" "$root_dir/share/pv/build-inputs.txt"
   case "$PLATFORM" in
     darwin-arm64 | darwin-amd64)
-      delete_known_stale_macho_rpaths "$root_dir/bin/$binary_name"
-      validate_macho_binary "$root_dir/bin/$binary_name"
+      delete_known_stale_macho_rpaths "$root_dir/bin/$resource"
+      validate_macho_binary "$root_dir/bin/$resource" "$PLATFORM" "$PV_DEPLOYMENT_TARGET"
       ;;
     linux-amd64 | linux-arm64)
       pv_recipe_normalize_elf_tree "$root_dir"
@@ -573,11 +406,7 @@ write_staged_artifact() {
   artifact_version=$3
   source_url=$4
   source_sha256=$5
-  minimum_pv_version=$6
-  pv_build_revision=$7
-  expected_extensions=$8
-  optional_extensions=$9
-  shift 9
+  shift 5
 
   artifact_basename="$resource-$artifact_version-$PLATFORM"
   archive="$work_dir/staged-archives/$artifact_basename.tar.gz"
@@ -589,7 +418,7 @@ write_staged_artifact() {
 
   old_ifs=$IFS
   IFS=,
-  for extension in $optional_extensions; do
+  for extension in $PV_OPTIONAL_EXTENSIONS; do
     [ -n "$extension" ] || continue
     load_kind=extension
     [ "$extension" = "xdebug" ] && load_kind=zend_extension
@@ -597,16 +426,14 @@ write_staged_artifact() {
   done
   IFS=$old_ifs
 
-  if csv_contains "$optional_extensions" rar; then
-    set -- "$@" --source-input rar "$PHP_RAR_SOURCE_URL" "$PHP_RAR_SOURCE_SHA256"
+  if csv_contains "$PV_OPTIONAL_EXTENSIONS" rar; then
+    set -- "$@" --source-input rar "$PV_RAR_SOURCE_URL" "$PV_RAR_SOURCE_SHA256"
   fi
 
-  write_record "$record" "$resource" "$TRACK" "$upstream_version" "$pv_build_revision" "$PLATFORM" "$object_key" "$archive" "$source_url" "$source_sha256" release/artifacts/recipes/php/build.sh "$PV_COMMIT" "$BUILD_RUN_ID" "$minimum_pv_version" "$@"
+  write_record "$record" "$resource" "$TRACK" "$upstream_version" "$PV_PV_BUILD_REVISION" "$PLATFORM" "$object_key" "$archive" "$source_url" "$source_sha256" release/artifacts/recipes/php/build.sh "$PV_COMMIT" "$BUILD_RUN_ID" "$PV_MINIMUM_PV_VERSION" "$@"
 
-  PV_EXPECTED_EXTENSIONS="$expected_extensions" \
-    PV_PHP_VERSION="$PHP_PHP_VERSION" \
-    PV_UPSTREAM_VERSION="$upstream_version" \
-    PV_DEPLOYMENT_TARGET="$PHP_DEPLOYMENT_TARGET" \
+  export PV_EXPECTED_EXTENSIONS PV_PHP_VERSION PV_DEPLOYMENT_TARGET
+  PV_UPSTREAM_VERSION="$upstream_version" \
     cargo run -p pv-release -- validate-archive --archive "$archive" --record "$record" --smoke-hook "$ROOT/release/artifacts/recipes/php/smoke.sh"
 }
 
@@ -625,41 +452,11 @@ publish_artifact() {
   mv "$staged_record" "$final_record"
 }
 
-stage_artifact php \
-  "$PHP_UPSTREAM_VERSION" \
-  "$PHP_ARTIFACT_VERSION" \
-  "$PHP_SOURCE_URL" \
-  "$PHP_SOURCE_SHA256" \
-  php \
-  "$PHP_OPTIONAL_EXTENSIONS"
+stage_artifact php "$PHP_UPSTREAM_VERSION" "$PHP_ARTIFACT_VERSION" "$PHP_SOURCE_URL" "$PHP_SOURCE_SHA256"
+stage_artifact frankenphp "$FRANKENPHP_UPSTREAM_VERSION" "$FRANKENPHP_ARTIFACT_VERSION" "$FRANKENPHP_SOURCE_URL" "$FRANKENPHP_SOURCE_SHA256"
 
-stage_artifact frankenphp \
-  "$FRANKENPHP_UPSTREAM_VERSION" \
-  "$FRANKENPHP_ARTIFACT_VERSION" \
-  "$FRANKENPHP_SOURCE_URL" \
-  "$FRANKENPHP_SOURCE_SHA256" \
-  frankenphp \
-  "$PHP_OPTIONAL_EXTENSIONS"
-
-write_staged_artifact php \
-  "$PHP_UPSTREAM_VERSION" \
-  "$PHP_ARTIFACT_VERSION" \
-  "$PHP_SOURCE_URL" \
-  "$PHP_SOURCE_SHA256" \
-  "$PHP_MINIMUM_PV_VERSION" \
-  "$PHP_PV_BUILD_REVISION" \
-  "$PHP_EXPECTED_EXTENSIONS" \
-  "$PHP_OPTIONAL_EXTENSIONS"
-
-write_staged_artifact frankenphp \
-  "$FRANKENPHP_UPSTREAM_VERSION" \
-  "$FRANKENPHP_ARTIFACT_VERSION" \
-  "$FRANKENPHP_SOURCE_URL" \
-  "$FRANKENPHP_SOURCE_SHA256" \
-  "$FRANKENPHP_MINIMUM_PV_VERSION" \
-  "$FRANKENPHP_PV_BUILD_REVISION" \
-  "$PHP_EXPECTED_EXTENSIONS" \
-  "$PHP_OPTIONAL_EXTENSIONS" \
+write_staged_artifact php "$PHP_UPSTREAM_VERSION" "$PHP_ARTIFACT_VERSION" "$PHP_SOURCE_URL" "$PHP_SOURCE_SHA256"
+write_staged_artifact frankenphp "$FRANKENPHP_UPSTREAM_VERSION" "$FRANKENPHP_ARTIFACT_VERSION" "$FRANKENPHP_SOURCE_URL" "$FRANKENPHP_SOURCE_SHA256" \
   --source-input frankenphp "$FRANKENPHP_SOURCE_URL" "$FRANKENPHP_SOURCE_SHA256" \
   --source-input php "$PHP_SOURCE_URL" "$PHP_SOURCE_SHA256"
 

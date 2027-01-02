@@ -42,24 +42,14 @@ pub(super) fn generate_manifest(
 #[test]
 fn manifest_generator_includes_withdrawal_reason() -> Result<()> {
     let directory = tempdir()?;
-    let generate = |minimum: &str, floor: &str| -> Result<String> {
-        let mut replacement: Value = serde_json::from_str(&redis_7_2_6())?;
-        replacement["minimum_pv_version"] = json!(minimum);
-        let output = generate_manifest(
-            directory.path(),
-            &[REDIS_RECORD, &replacement.to_string()],
-            WITHDRAW_REDIS,
-            None,
-        )?;
-        let manifest: Value = serde_json::from_str(&output)?;
-        let active = &manifest["resources"][0]["tracks"][0]["artifacts"][1];
-        assert_eq!(manifest["minimum_pv_version"], floor);
-        assert_eq!(active["artifact_version"], "7.2.6-pv1");
-        assert_eq!(active["minimum_pv_version"], minimum);
-        Ok(output)
-    };
-    generate("0.3.1", "0.3.1")?;
-    let manifest_json = generate("999.0.0", "0.3.2")?;
+    let mut replacement: Value = serde_json::from_str(&redis_7_2_6())?;
+    replacement["minimum_pv_version"] = json!("999.0.0");
+    let manifest_json = generate_manifest(
+        directory.path(),
+        &[REDIS_RECORD, &replacement.to_string()],
+        WITHDRAW_REDIS,
+        None,
+    )?;
     assert_snapshot!(manifest_json);
     Ok(())
 }

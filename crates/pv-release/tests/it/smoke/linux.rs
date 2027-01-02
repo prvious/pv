@@ -2,13 +2,12 @@ use std::process::Command;
 
 use anyhow::Result;
 use camino_tempfile::{Utf8TempDir, tempdir};
-use insta::{assert_debug_snapshot, assert_snapshot};
+use insta::assert_debug_snapshot;
 use resources::TargetPlatform;
 
 use super::{
-    BACKING_RESOURCES, Payload, PostgresBuild, RecipeFixture, build_backing_resource,
-    recipe_helper, run_php_build_recipe_smoke, run_postgres_build_recipe_smoke,
-    run_postgres_smoke_fixture,
+    BACKING_RESOURCES, Payload, PostgresBuild, build_backing_resource, recipe_helper,
+    run_php_build_recipe_smoke, run_postgres_build_recipe_smoke, run_postgres_smoke_fixture,
 };
 use crate::assert_command_success;
 
@@ -141,40 +140,6 @@ cc -static static.c -o static/bin/tool
         results.push((scenario, expected_success, error));
     }
     assert_debug_snapshot!(results);
-    Ok(())
-}
-
-#[test]
-fn postgres_linux_dependency_contract_uses_native_toolchain() -> Result<()> {
-    let fixture = RecipeFixture::for_build(&[])?;
-    let [(platform, architecture), (other_platform, _)] = platforms();
-    let contract = fixture.postgres_dependency_contract(platform)?;
-    let wrong_cpu =
-        fixture.describe_postgres_dependencies(other_platform, "17", "", "wrong-cpu")?;
-    assert!(!wrong_cpu.status.success());
-    assert!(
-        !fixture
-            .tempdir
-            .path()
-            .join("wrong-cpu/openssl-contract.txt")
-            .exists()
-    );
-
-    let mut normalized = Vec::new();
-    for line in contract.lines() {
-        if let Some((key, value)) = line.split_once('=')
-            && matches!(key, "compiler_path" | "compiler_version" | "libc_version")
-        {
-            assert!(!value.is_empty(), "missing native toolchain value: {key}");
-            normalized.push(format!("{key}=<{key}>"));
-        } else {
-            normalized.push(
-                line.replace(platform, "<native-platform>")
-                    .replace(architecture, "<native-arch>"),
-            );
-        }
-    }
-    assert_snapshot!(normalized.join("\n"));
     Ok(())
 }
 

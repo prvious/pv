@@ -4,6 +4,7 @@ use crate::validation::{
     artifact_url, validate_https_url, validate_object_key, validate_provenance,
 };
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::HELPER_PROTOCOL_VERSION;
 use resources::app_update::{
     self, AppUpdateManifest, AppUpdateManifestError, RawAsset, RawManifest,
     RawPrivilegedHelperAsset,
@@ -312,20 +313,20 @@ pub struct WriteAppReleaseRecordRequest {
     pub binary: Utf8PathBuf,
     #[arg(long)]
     pub helper_binary: Utf8PathBuf,
-    #[arg(long)]
-    pub version: String,
+    #[arg(long, value_parser = app_update::parse_version)]
+    pub version: PvVersion,
     #[arg(long)]
     pub minimum_pv_version: String,
     #[arg(long)]
     pub published_at: String,
-    #[arg(long)]
-    pub platform: String,
+    #[arg(long, value_parser = app_update::parse_platform)]
+    pub platform: TargetPlatform,
     #[arg(long)]
     pub object_key: String,
+    #[arg(long, value_parser = app_update::parse_version)]
+    pub helper_changed_in: PvVersion,
     #[arg(long)]
-    pub helper_version: String,
-    #[arg(long)]
-    pub helper_protocol_version: u32,
+    pub current_app_manifest: Option<Utf8PathBuf>,
     #[arg(long)]
     pub helper_object_key: String,
     #[command(flatten)]
@@ -418,11 +419,14 @@ impl AppReleaseRecord {
         validate_object_key(
             "object_key",
             &raw.object_key,
-            format!("pv/{}/pv-{}", raw.version, platform.as_str()),
+            format!("pv/{version}/pv-{platform}"),
         )
         .map_err(|reason| invalid_app(path, reason))?;
         let helper_version = app_update::parse_version(&raw.helper.version)
             .map_err(|error| invalid_app(path, format!("invalid helper version: {error}")))?;
+        if helper_version > version {
+            return Err(invalid_app(path, "helper version is newer than the app"));
+        }
         if raw.helper.protocol_version == 0 {
             return Err(invalid_app(
                 path,
@@ -437,12 +441,7 @@ impl AppReleaseRecord {
         validate_object_key(
             "helper.object_key",
             &raw.helper.object_key,
-            format!(
-                "pv/{}/pv-helper-{}-{}",
-                raw.version,
-                helper_version.as_str(),
-                platform.as_str()
-            ),
+            format!("pv/{version}/pv-helper-{platform}"),
         )
         .map_err(|reason| invalid_app(path, reason))?;
         raw.provenance.validate_app(path)?;
@@ -483,20 +482,53 @@ impl BuildProvenance {
 }
 
 pub fn write_app_release_record(request: WriteAppReleaseRecordRequest) -> crate::Result<()> {
+    if request.helper_changed_in > request.version {
+        return Err(invalid_app(
+            &request.record,
+            "helper_changed_in is newer than the app",
+        ));
+    }
+    let current = request
+        .current_app_manifest
+        .as_deref()
+        .map(|path| read_app_manifest(path, ReleaseChannel::Beta))
+        .transpose()?;
+    let previous = current
+        .as_ref()
+        .and_then(|manifest| manifest.asset(request.platform))
+        .map(|asset| asset.helper());
+    // Pin reused bytes to the published digest and size. Staging verifies the download.
+    let (helper_version, helper_sha256, helper_size) = if let Some(helper) = previous
+        && helper.version() >= &request.helper_changed_in
+    {
+        if helper.protocol_version() != HELPER_PROTOCOL_VERSION {
+            return Err(invalid_app(
+                &request.record,
+                "cannot reuse a helper with a different protocol",
+            ));
+        }
+        (
+            helper.version().to_string(),
+            helper.download.sha256.as_str().to_owned(),
+            helper.download.size,
+        )
+    } else {
+        let (sha256, size) = digest_and_size(&request.helper_binary)?;
+        (request.version.to_string(), sha256, size)
+    };
     let (sha256, size) = digest_and_size(&request.binary)?;
-    let (helper_sha256, helper_size) = digest_and_size(&request.helper_binary)?;
     let record = AppReleaseRecordJson {
         schema_version: SUPPORTED_SCHEMA_VERSION,
-        version: request.version,
+        version: request.version.to_string(),
         minimum_pv_version: request.minimum_pv_version,
         published_at: request.published_at,
-        platform: request.platform,
+        platform: request.platform.to_string(),
         object_key: request.object_key,
         sha256,
         size,
         helper: AppReleaseHelper {
-            version: request.helper_version,
-            protocol_version: request.helper_protocol_version,
+            version: helper_version,
+            protocol_version: HELPER_PROTOCOL_VERSION,
             object_key: request.helper_object_key,
             sha256: helper_sha256,
             size: helper_size,
@@ -644,11 +676,6 @@ fn validate_app_record_group(
                 record.minimum_pv_version.as_str(),
             ),
             ("published_at", &first.published_at, &record.published_at),
-            (
-                "helper.version",
-                first.helper_version.as_str(),
-                record.helper_version.as_str(),
-            ),
             (
                 "helper.protocol_version",
                 &first.helper_protocol_version.to_string(),

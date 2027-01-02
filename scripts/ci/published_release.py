@@ -66,7 +66,7 @@ def smoke_resources(inputs, beta):
                 asset["artifact_version"]: asset["upstream_version"]
                 for asset in track["artifacts"]
                 if asset["platform"] in (TARGET, "any") and not asset.get("revoked")
-                and version(asset.get("minimum_pv_version", "0.0.0")) <= app_version
+                and version(asset["minimum_pv_version"]) <= app_version
             }
             if not versions:
                 continue

@@ -4,18 +4,18 @@ expression: "reports.join(\"\\n\\n\")"
 ---
 machine=arm64 translated=0
 url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
-url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-arm64
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-darwin-arm64
 tool=shasum
 tool=shasum
 
 machine=x86_64 translated=0
 url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-amd64
-url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-amd64
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-darwin-amd64
 tool=shasum
 tool=shasum
 
 machine=x86_64 translated=1
 url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
-url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-arm64
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-darwin-arm64
 tool=shasum
 tool=shasum

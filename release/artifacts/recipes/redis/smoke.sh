@@ -1,28 +1,14 @@
 #!/bin/sh
 set -eu
 
+# shellcheck source=/dev/null
+. "$(dirname "$0")/../common.sh"
+
 artifact_root=$1
 redis_server="$artifact_root/bin/redis-server"
 redis_cli="$artifact_root/bin/redis-cli"
 pid=
 log_file=
-
-need() {
-  command -v "$1" >/dev/null 2>&1 || {
-    printf '%s\n' "missing required command: $1" >&2
-    exit 42
-  }
-}
-
-available_port() {
-  python3 - <<'PY'
-import socket
-
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
-}
 
 print_server_log() {
   if [ -n "$log_file" ] && [ -s "$log_file" ]; then

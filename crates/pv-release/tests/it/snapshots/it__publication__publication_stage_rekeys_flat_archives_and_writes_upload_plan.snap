@@ -9,5 +9,5 @@ expression: "fs_err::read_to_string(stage.join(\"publication-plan.json\"))?"
     "resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.tar.gz",
     "records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json"
   ],
-  "versioned_manifest": "candidates/resources/daf801ed334810ecc43af9278c67825d82f8eb52dd7de4a86d2222952183a4b2.json"
+  "versioned_manifest": "candidates/resources/666ff71c4f0581e28d8ee5a804d48354b8cb7be301fd70ec13a6dc8ca9dd2b24.json"
 }

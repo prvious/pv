@@ -16,6 +16,6 @@ stdout=
 stderr=pv installer: download checksum mismatch: expected <helper-sha256>, got 0000000000000000000000000000000000000000000000000000000000000000
 
 url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
-url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-arm64
+url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-darwin-arm64
 tool=shasum
 tool=shasum

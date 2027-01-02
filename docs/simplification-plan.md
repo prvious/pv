@@ -43,7 +43,7 @@ Five moves fix most of it:
 4. **Remove the rules that have demonstrably caused trouble and keep the ones that caught real bugs.** I have a ledger of which is which.
 5. **Restructure the code so it reads the way a Rust developer expects**, mostly by moving and renaming, not rewriting.
 
-Section 3 goes through the DESIGN.md decisions one by one. Section 4 is the ordered plan. Section 6 records the eighteen decisions you made.
+Section 3 goes through the DESIGN.md decisions one by one. Section 4 is the ordered plan. Section 6 records the decisions, including later additions.
 
 ---
 
@@ -488,13 +488,13 @@ You are the only user today, so none of this is urgent in calendar terms. It is 
 | 2.13 | Signing with one key, a trusted first install, and protection against replayed channel files (section 3.13) | Only when the first other person is about to install | A tampered or replayed channel file is rejected; a beta-signed file is rejected by a stable install; the published install command, run on a clean machine, verifies `pv` and `pv-helper` before running either | M |
 | 2.14 | Finish Intel Mac support: build PHP and FrankenPHP for Intel, and include Intel in a full build of every resource | An Intel Mac cannot run a project today. Depends on the trial in step 1.3 | A full build produces every artifact for Intel; a project serves on an Intel Mac | M, if the trial passes |
 
-Steps 2.4 to 2.6 need you to do something outside the repository: bucket locks and cache rules in Cloudflare, and the approval rule on GitHub.
+For steps 2.4 to 2.6, verify Cloudflare bucket locks and cache rules and the GitHub approval rule separately. See [Releasing PV](../RELEASING.md#before-the-first-beta).
 
 ### Phase 3: releasing, finished
 
-**Where it ends up.** Today a resource release takes about eleven manual steps across two workflows, with a run number copied by hand.
+The estimates below describe the old process. [Releasing PV](../RELEASING.md) gives the current commands.
 
-| Operation | Today | After |
+| Operation | Before channels | Target |
 |---|---|---|
 | Release the app | 7 steps; no path to real users exists | Push a version tag; test on the beta channel; click Approve to point stable at it |
 | Rebuild one resource | 11 steps, two workflows | Bump the revision; start one workflow; test; promote |
@@ -627,7 +627,7 @@ One existing rule gets an exception. "Do not preserve backward compatibility" st
 
 ## 6. Decisions
 
-All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Three went against my recommendation (8, 9 and 10, which was reversed on 2026-12-16), and on one you replaced a detail of mine with a better idea (14). They are marked in bold, and the plan follows your choice.
+The first eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Three went against my recommendation (8, 9 and 10, which was reversed on 2026-12-16), and on one you replaced a detail of mine with a better idea (14). They are marked in bold, and the plan follows your choice.
 
 | # | Question | Decision |
 |---|---|---|
@@ -660,7 +660,7 @@ All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Three went
 
 Signing (section 3.13) is not on this list because it is not a decision to make now: it is added once, right before anyone other than you installs PV.
 
-**What the Intel decision depends on.** There is no Intel PHP build today because the pre-release StaticPHP failed to link FrankenPHP on Intel, and the build was parked until upstream fixed it (Checked, from the comment in the build workflow). Version 3.0.0 is now stable. One trial Intel build with it pinned shows whether that is resolved. If it still fails upstream, Intel PHP stays blocked for a reason outside PV.
+**Intel PHP.** The StaticPHP export-list workaround shipped in #581. Decision 21 records how to handle future upstream issues.
 
 ---
 
@@ -728,11 +728,13 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 | 2.1 | #546 | merged 2026-12-12 |
 | 2.2 | #548 | merged 2026-12-12; manifest floor capped at 0.3.2, the first PV with per-artifact minimums |
 | 2.3 | #550 | merged 2026-12-12 |
-| 2.4–2.6 | — | designed; owner answers in (decisions 23 to 26); prerequisites merged; not started |
-| 2.10 | #650, #651 | built, waiting for review, in three pull requests: the period and its commands, the data of unlinked projects, then missing folders |
+| 2.4–2.6 | #602, #604, #605, #606, #607 | Channel support merged 2026-12-21. Verify the external settings before the first beta. |
+| 2.8 | `76412873d` | Windows stubs removed 2026-12-15 |
+| 2.10 | #650, #651, #653 | Cleanup delay, unlink handling and missing folders merged 2026-12-25 |
 | 2.11 | #547, #569 | merged; pgvector shipped through #569 (#544 closed as its duplicate); preload table kept until no rollback target reads it |
 | 2.14 (PHP part) | #581, #582 | merged 2026-12-12 with the PHP stack; Intel PHP 8.3, 8.4 and 8.5 build and pass their smoke tests; non-release build inputs pinned. A full Intel build of every resource is still to do |
 | 2.12 | #545, #549, #551 | merged 2026-12-12 |
+| 3.1–3.3 | #604, #605, #606 | Resource, app and promotion workflows merged 2026-12-21 |
 
 Corrections found while carrying out the plan:
 
@@ -740,44 +742,18 @@ Corrections found while carrying out the plan:
 
 Deferred findings, recorded so the later step picks them up:
 
-- Step 3.2: the app workflow's checked-in settings must include platforms to drop on purpose (`--drop-platform`, added in #534, has no workflow input yet).
-- Step 3.8: the release instructions should say that a new default track must be published before it becomes the default, and that re-running a past publication differs from a fresh dispatch.
 - Step 4.5: the shared file helpers should also sync the containing folder when a write creates a new folder.
 - Step 4.15: Gateway repair deletes the old fragment folder before writing the new one; stage the new fragments and swap them in.
 - Step 4.19: typed requests should reject a numeric `command` tag and an unregistered resource name in a reconcile scope.
-- Steps 2.1 to 2.3: a Project without a pinned PHP track resolves its default from the cached manifest on every reconcile; when the manifest cannot provide a default, it should keep using the installed pair. (#545 now records the machine's PHP default at setup, which covers the shims.)
-- After #538 and #548 both merge: `blocked_update_reason` must treat `ArtifactRequiresNewerPv` as a blocked track.
-- Channels: with bucket locks, a duplicate upload returns 409 `ObjectLockedByBucketPolicy` before `If-None-Match` is evaluated, so the retry logic from #535 must read back and compare on 409 as it does on 412.
 - Daemon: Mailpit, RustFS and Redis create or chmod data folders, and Redis rewrites its config, before the takeover check; move into deferred runtime preparation. If PV's `run/` records vanish while Redis runs, its port can be reassigned and a second Redis started.
 - Follow-up to step 2.12 (owns the "never a duplicate" promise): when a stateful resource's saved port is occupied and PV has no record of the process using it, refuse to start that resource and report the conflict with the command that fixes it, instead of moving it to a new port.
 - Step 5.5: CONTRIBUTING.md should say that integration-test crate roots carry `#![cfg(test)]` so the test exceptions in `clippy.toml` apply (#539).
 
-Decisions made while carrying out the plan (also recorded as rows 19 to 25 in section 6, where AGENTS.md gives them precedence over DESIGN.md):
+Release decisions are recorded in section 6. One operational constraint remains relevant.
 
-- A machine's default PHP track is recorded at setup and changes only with `pv php:use --global`; a newer manifest default applies to fresh machines (#545).
-- `pv setup` adds a default service only if PV has never recorded that resource in any track (#545).
 - Release channels use one long-lived release-bucket token; the controls are approval on stable promotion and bucket locks, as section 3.12 accepted. Per-publish temporary credentials were considered and rejected as a manual step on every release.
 
-Findings from the StaticPHP trials (step 1.3):
+Findings from the original StaticPHP trials (step 1.3) follow.
 
-- Intel macOS FrankenPHP still fails to link. Cause: StaticPHP 3.0.0 builds the export list from `nm` output with stderr mixed into stdout, splitting symbol names (upstream issue #1294; the open fix #1296 drops valid symbols). Step 2.14 waits on the owner's choice between a local `nm --quiet` wrapper and an upstream fix.
+- Intel macOS FrankenPHP failed to link because StaticPHP 3.0.0 mixed stderr into the `nm` output used for its export list, splitting symbol names (upstream #1294). The proposed fix #1296 dropped valid symbols. PV uses a local workaround (#581).
 - Linux PHP 8.3/8.4 crashed at exit in the MongoDB extension because its static OpenSSL leaves a pthread destructor in a module PHP unloads (fixed in #553 with `-z nodelete`; PHP 8.5 is unaffected).
-- 42 PHP build inputs still float (36 StaticPHP sources and a fallback, PECL extensions, two `main` branches, Go, xcaddy, Caddy and its plugins). Pinning them needs one PV-owned list of URLs and checksums plus a Go module for Caddy; owner decision pending.
-
-Merge order, as GitHub stacks (2026-12-11, after about twenty PRs merged into main):
-
-| Stack | Order | Why stacked |
-|---|---|---|
-| #576 | #543 → #552 → #553 → #581 → #582 | Each PHP build change builds on the one before; #581 adds Intel macOS PHP (StaticPHP export-list workaround, issue #579), #582 pins the inputs that are not releases and ships a build-inputs list in each archive. Merge all five before the next PHP publish |
-| #577 | #542 → #549 | Both change the runtime stop path; #549 also reconciles with #555's Postgres shutdown sequence |
-| #578 | #538 → #546 → #548 → #550 | All change the `pv update` planner; #538 moves the daemon protocol to v4 and answers Health across versions so 0.3.1 can self-update |
-
-Every other open PR in this plan merges independently. Three pairs touch the same lines, and whichever merges second needs a small rebase: #538 and #541 (daemon request handling), #542 and stack #578 (one line in the resource installer), #537 and #545 (new tests at the end of the setup test file).
-
-Decisions on 2026-12-11:
-
-- Intel macOS: add a local workaround for StaticPHP's export-list bug now. Upstream reports are not posted; each StaticPHP problem is recorded as an issue in this repository, to decide later whether it is worth reporting upstream.
-- PHP build inputs: pin only what is not a release or what PV's own fixes depend on (inputs built from a moving branch, such as libaom, libjxl, ext-yaml and xcaddy; and ext-mongodb, whose build variable the Linux crash fix uses). Everything else, including Go, Caddy and its plugins, PECL extensions and system libraries, follows upstream's latest release. Each build records the versions it resolved so a breakage can be traced and pinned in one line.
-- Release address: `blob.pv.prvious.dev` replaces `artifacts.pv.prvious.dev` as the permanent download address. It is a custom domain attached to the release bucket, not a rename. Done: it is attached to the empty `pv-main` bucket (which also still has `artifacts.pv.prvious.dev`), with a valid certificate. No bucket has locks or cache rules yet; those come with the channel work.
-- Stable promotion: the owner approves their own promotion runs.
-- Moving installs to the new address: the owner reinstalls both laptops with the install script once channels land. There is no bridge from the staging feed, so the staging-compatibility work in the channel design (step 6 of the channel PR sequence) is dropped.

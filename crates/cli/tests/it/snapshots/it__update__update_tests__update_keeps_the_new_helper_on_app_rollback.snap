@@ -9,5 +9,5 @@ RunOutput {
         ),
     ),
     stdout: "PV update\nPV application: update failed; rolled back to <version>\n",
-    stderr: "warning: installed privileged helper but could not remove lifecycle transaction files: retained rollback metadata\nerror: daemon did not become healthy after update\n",
+    stderr: "warning: could not remove lifecycle transaction files\nerror: daemon did not become healthy after update. Privileged helper 99.0.0 remains installed and differs from PV <version>. Run `pv setup` to restore the matching helper.\n",
 }

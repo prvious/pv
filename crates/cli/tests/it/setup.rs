@@ -12,8 +12,8 @@ use crate::support::daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
 use crate::support::resource_cli::resource_records;
 use crate::support::{
-    RunOutput, check_rotated_ca_cleanup, launch_agent_without_process_type, run_pv,
-    tempdir_settings, trust_certificate,
+    RunOutput, check_rotated_ca_cleanup, current_helper, launch_agent_without_process_type, run_pv,
+    tempdir_settings, trust_certificate, write_helper_metadata,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -169,11 +169,7 @@ impl Fixture {
             certificates: RefCell::new(Vec::new()),
             operations: RefCell::new(Vec::new()),
             client: ScriptedClient::default(),
-            helper_status: RefCell::new(Some(PrivilegedHelperStatus {
-                version: PRIVILEGED_HELPER_VERSION.to_string(),
-                protocol_version: HELPER_PROTOCOL_VERSION,
-                owner_uid: 501,
-            })),
+            helper_status: RefCell::new(Some(current_helper())),
             low_ports_available: true,
             terminals: (false, false),
             prompts: None,
@@ -746,10 +742,9 @@ fn setup_installs_missing_helper_before_system_integrations() -> anyhow::Result<
     let operations = fixture.operations();
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("Installed privileged helper 5.0.1"));
     assert!(operations.first().is_some_and(|operation| {
         operation == &format!(
-            "install helper {}/bin/pv-helper prepared {}/home/.pv/config/helper version 5.0.1 protocol 5 sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "install helper {}/bin/pv-helper prepared {}/home/.pv/config/helper version {PRIVILEGED_HELPER_VERSION} protocol {HELPER_PROTOCOL_VERSION} sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             fixture.tempdir.path(),
             fixture.tempdir.path()
         )
@@ -779,7 +774,7 @@ fn setup_requires_bundled_helper_release_metadata() -> anyhow::Result<()> {
 fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     let fixture = Fixture::online()?;
     fixture.helper_status.take();
-    let helper_bytes = b"pv helper 5.1.0\n";
+    let helper_bytes = b"pv helper 0.1.0\n";
     let helper_sha256 = format!("{:x}", Sha256::digest(helper_bytes));
     let release_version = env!("CARGO_PKG_VERSION");
     let app_source = fixture.tempdir.path().join("release-pv");
@@ -787,12 +782,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     app_release::install_binary(&fixture.paths, release_version, &app_source)?;
     let release_helper = fixture.paths.app_release_helper(release_version);
     state::fs::write_sensitive_file(&release_helper, std::str::from_utf8(helper_bytes)?)?;
-    state::fs::write_sensitive_file(
-        &release_helper.with_file_name("pv-helper.json"),
-        &format!(
-            "{{\n  \"version\": \"5.1.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"{helper_sha256}\"\n}}\n"
-        ),
-    )?;
+    write_helper_metadata(&release_helper, "0.1.0", &helper_sha256)?;
     app_release::activate(&fixture.paths, release_version)?;
 
     let output = fixture.setup(&["setup", "--no-path", "--yes"])?;
@@ -801,7 +791,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     assert_eq!(
         fixture.operations().first(),
         Some(&format!(
-            "install helper {release_helper} prepared {}/config/helper version 5.1.0 protocol 5 sha256 {helper_sha256}",
+            "install helper {release_helper} prepared {}/config/helper version 0.1.0 protocol {HELPER_PROTOCOL_VERSION} sha256 {helper_sha256}",
             fixture.paths.root()
         ))
     );
@@ -978,9 +968,8 @@ fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Res
 fn uninstall_removes_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     *fixture.helper_status.borrow_mut() = Some(PrivilegedHelperStatus {
-        version: PRIVILEGED_HELPER_VERSION.to_string(),
         protocol_version: HELPER_PROTOCOL_VERSION - 1,
-        owner_uid: 501,
+        ..current_helper()
     });
 
     let output = run_pv(&["uninstall"], &fixture)?;
@@ -1358,10 +1347,10 @@ fn seed_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
 }
 
 fn seed_bundled_helper_metadata(fixture: &Fixture) -> anyhow::Result<()> {
-    let path = fixture.current_exe.with_file_name("pv-helper.json");
-    write_fixture(
-        &path,
-        "{\n  \"version\": \"5.0.1\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
+    write_helper_metadata(
+        &fixture.current_exe,
+        PRIVILEGED_HELPER_VERSION,
+        &"a".repeat(64),
     )
 }
 

@@ -1,10 +1,8 @@
 #[cfg(target_os = "linux")]
 use clap::{Parser, Subcommand};
-#[cfg(target_os = "linux")]
-use platform::run_privileged_helper_lifecycle;
 use platform::serve_privileged_helper;
 #[cfg(target_os = "linux")]
-use platform::{start_resolver_link, stop_resolver_link};
+use platform::{run_privileged_helper_lifecycle, start_resolver_link, stop_resolver_link};
 #[cfg(target_os = "linux")]
 use std::io;
 
@@ -27,6 +25,10 @@ enum Command {
     HelperLifecycle {
         #[arg(long)]
         owner_uid: u32,
+        #[arg(long)]
+        helper_version: String,
+        #[arg(long)]
+        protocol_version: u32,
     },
 }
 
@@ -54,19 +56,16 @@ fn main() -> anyhow::Result<()> {
             DnsLinkCommand::Up { port } => start_resolver_link(port)?,
             DnsLinkCommand::Down => stop_resolver_link()?,
         },
-        Some(Command::HelperLifecycle { owner_uid }) => {
-            let outcome = run_privileged_helper_lifecycle(owner_uid)?;
+        Some(Command::HelperLifecycle {
+            owner_uid,
+            helper_version,
+            protocol_version,
+        }) => {
+            let outcome =
+                run_privileged_helper_lifecycle(owner_uid, helper_version, protocol_version)?;
             serde_json::to_writer(io::stdout().lock(), &outcome)?;
         }
         None => serve_privileged_helper()?,
     }
     Ok(())
-}
-
-#[test]
-fn helper_version_matches_the_package() {
-    assert_eq!(
-        platform::PRIVILEGED_HELPER_VERSION,
-        env!("CARGO_PKG_VERSION")
-    );
 }

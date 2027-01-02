@@ -32,16 +32,16 @@ expression: errors
         reason: "expected_extensions contains unexpected extensions: xdebug",
     },
     InvalidRecipeMetadata {
-        path: "duplicate-default-extension.toml",
-        reason: "php.default_extensions contains duplicate extension `bcmath`",
+        path: "duplicate-expected-extension.toml",
+        reason: "php.expected_extensions contains duplicate extension `bcmath`",
     },
     InvalidRecipeMetadata {
-        path: "invalid-default-extension.toml",
-        reason: "php.default_extensions contains invalid extension `bad-extension`",
+        path: "invalid-expected-extension.toml",
+        reason: "php.expected_extensions contains invalid extension `bad-extension`",
     },
     InvalidRecipeMetadata {
         path: "overlapping-optional-extension.toml",
-        reason: "php.default_extensions and php.optional_extensions both contain extension `bcmath`",
+        reason: "php.expected_extensions and php.optional_extensions both contain extension `bcmath`",
     },
     InvalidRecipeMetadata {
         path: "unsafe-license-file.toml",

@@ -7,30 +7,7 @@ use pv_release::recipe::{
     BackingRecipe, BackingRecipeKind, ComposerRecipe, PhpRecipe, backing_recipe_env,
     composer_recipe_env, php_recipe_env,
 };
-use resources::BUILT_IN_PHP_EXTENSIONS;
 use toml::Table;
-
-#[test]
-fn built_in_php_extensions_match_the_committed_recipe() -> Result<()> {
-    let workspace_root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let php = PhpRecipe::load(&workspace_root.join("release/artifacts/recipes/php/tracks.toml"))?;
-
-    // PV accepts these in Project config without a diagnostic, so each build must load them.
-    assert_eq!(php.expected_extensions(), BUILT_IN_PHP_EXTENSIONS);
-    // PHP builds these three in unconditionally. StaticPHP needs the rest as inputs.
-    for &extension in BUILT_IN_PHP_EXTENSIONS {
-        if !matches!(extension, "hash" | "json" | "pcre") {
-            assert!(
-                php.default_extensions()
-                    .iter()
-                    .any(|input| input == extension),
-                "missing StaticPHP build input {extension}"
-            );
-        }
-    }
-
-    Ok(())
-}
 
 #[test]
 fn backing_recipe_metadata_rejects_invalid_shapes() {
@@ -105,11 +82,11 @@ fn recipe_metadata_rejects_invalid_shapes() {
             "\"zlib\", \"xdebug\"",
         ),
         php(
-            "duplicate-default-extension.toml",
+            "duplicate-expected-extension.toml",
             "\"bcmath\"",
             "\"bcmath\", \"bcmath\"",
         ),
-        php("invalid-default-extension.toml", "bcmath", "bad-extension"),
+        php("invalid-expected-extension.toml", "bcmath", "bad-extension"),
         php("overlapping-optional-extension.toml", "redis", "bcmath"),
         php("unsafe-license-file.toml", "LICENSE", "../LICENSE"),
         php("unsafe-notice-file.toml", "NOTICE", "../NOTICE"),
@@ -228,7 +205,6 @@ deployment_target = "13.0"
 rar_source_revision = "9c8fcd9ebc9feaf36f945d6d7407fdcd57b7136f"
 rar_source_url = "https://github.com/static-php/php-rar/archive/9c8fcd9ebc9feaf36f945d6d7407fdcd57b7136f.tar.gz"
 rar_source_sha256 = "5198de458e029950fb3462d83262345f0a3862c4e39125b3abca5d5c9b0b166b"
-default_extensions = ["bcmath", "curl", "exif", "ftp", "gd", "intl", "mbstring", "mysqli", "opcache", "openssl", "pcntl", "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "sockets", "sodium", "zip"]
 optional_extensions = ["redis", "sqlsrv", "pdo_sqlsrv", "xdebug", "apcu", "pcov", "imagick", "mongodb", "yaml", "rar"]
 expected_extensions = ["bcmath", "ctype", "curl", "dom", "exif", "fileinfo", "filter", "ftp", "gd", "hash", "iconv", "intl", "json", "libxml", "mbstring", "mysqli", "opcache", "openssl", "pcntl", "pcre", "pdo", "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "phar", "posix", "session", "simplexml", "sockets", "sodium", "sqlite3", "tokenizer", "xml", "xmlreader", "xmlwriter", "zip", "zlib"]
 

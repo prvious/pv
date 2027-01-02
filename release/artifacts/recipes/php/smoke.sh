@@ -1,63 +1,33 @@
 #!/bin/sh
 set -eu
 
+# shellcheck source=/dev/null
+. "$(dirname "$0")/../common.sh"
+
 artifact_root=$1
 expected_extensions=${PV_EXPECTED_EXTENSIONS:-}
 upstream_version=${PV_UPSTREAM_VERSION:-}
-
-need() {
-  command -v "$1" >/dev/null 2>&1 || {
-    printf '%s\n' "missing required command: $1" >&2
-    exit 42
-  }
-}
 
 check_extensions() {
   required_extensions=$1
   shift
 
-  expected_extensions_sorted=$(printf '%s' "$required_extensions" | tr ',' '\n' | awk '
+  loaded=$("$@")
+  printf '%s\n' "$loaded" | awk -v required="$required_extensions" '
     {
-      sub(/^[[:space:]]+/, "")
-      sub(/[[:space:]]+$/, "")
-      if ($0 != "") {
-        print tolower($0)
+      name = tolower($0)
+      loaded[name == "zend opcache" ? "opcache" : name] = 1
+    }
+    END {
+      count = split(required, names, ",")
+      for (i = 1; i <= count; i++) {
+        if (!(names[i] in loaded)) {
+          print "missing PHP extension: " names[i]
+          exit 43
+        }
       }
     }
-  ' | sort -u | tr '\n' ',')
-  actual_extensions=$("$@" | awk '
-    BEGIN {
-      ignored_runtime_modules = "^(core|date|random|reflection|spl|standard|mysqlnd)$"
-    }
-    {
-      sub(/^[[:space:]]+/, "")
-      sub(/[[:space:]]+$/, "")
-      extension = tolower($0)
-      if (extension == "zend opcache") {
-        extension = "opcache"
-      }
-      if (extension == "" || extension ~ /^\[[^]]+\]$/) {
-        next
-      }
-      if (extension ~ ignored_runtime_modules) {
-        next
-      }
-      print extension
-    }
-  ' | sort -u | tr '\n' ',')
-  old_ifs=$IFS
-  IFS=,
-  for extension in $expected_extensions_sorted; do
-    [ -n "$extension" ] || continue
-    case ",$actual_extensions" in
-      *,"$extension",*) ;;
-      *)
-        printf '%s\n' "missing PHP extension: $extension" >&2
-        exit 43
-        ;;
-    esac
-  done
-  IFS=$old_ifs
+  ' >&2
 }
 
 check_mbregex() {
@@ -121,16 +91,6 @@ PY
   esac
 }
 
-available_port() {
-  python3 - <<'PY'
-import socket
-
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
-PY
-}
-
 [ -n "$expected_extensions" ] || {
   printf '%s\n' "PV_EXPECTED_EXTENSIONS is required for PHP smoke" >&2
   exit 42
@@ -144,8 +104,6 @@ need awk
 need curl
 need grep
 need mktemp
-need sort
-need tr
 
 expected_version=${upstream_version%%-frankenphp*}
 smoke_dir=$(mktemp -d)
@@ -183,7 +141,7 @@ PHP
         printf '%s\n' "FrankenPHP artifact reports unsafe /usr/local/etc/php ini fallback" >&2
         exit 46
       fi
-      check_extensions "$expected_extensions,$optional_extensions" printf '%s\n' "$response"
+      check_extensions "$expected_extensions${optional_extensions:+,$optional_extensions}" printf '%s\n' "$response"
       exit 0
     fi
     sleep 1

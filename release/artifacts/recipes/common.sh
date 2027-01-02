@@ -10,6 +10,16 @@ need() {
   command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
+available_port() {
+  python3 - <<'PY'
+import socket
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+}
+
 sha256_file() (
   checksum_output=$(
     if command -v sha256sum >/dev/null 2>&1; then
@@ -36,6 +46,53 @@ require_sha256() {
   expected=$2
   actual=$(sha256_file "$file")
   [ "$actual" = "$expected" ] || die "$file checksum mismatch: expected $expected, got $actual"
+}
+
+download_checked() {
+  curl -L --fail --show-error --silent \
+    --retry 3 --retry-delay 2 --retry-all-errors \
+    --connect-timeout 20 --max-time "$4" \
+    "$1" -o "$3"
+  require_sha256 "$3" "$2"
+}
+
+download_source() (
+  source_archive=$1
+  source_url=$2
+  source_sha256=$3
+
+  if [ -f "$source_archive" ]; then
+    require_sha256 "$source_archive" "$source_sha256"
+    return
+  fi
+
+  mkdir -p "$(dirname "$source_archive")"
+  download_tmp="$source_archive.tmp.$$"
+  rm -f "$download_tmp"
+  trap 'rm -f "$download_tmp"' 0
+  download_checked "$source_url" "$source_sha256" "$download_tmp" 1200
+  mv "$download_tmp" "$source_archive"
+)
+
+extract_source() {
+  source_name=$1
+  source_archive=$2
+  source_extract_dir=$3
+
+  rm -rf "$source_extract_dir"
+  mkdir -p "$source_extract_dir"
+  tar -xf "$source_archive" -C "$source_extract_dir"
+
+  source_entry_count=0
+  source_dir=
+  for source_entry in "$source_extract_dir"/* "$source_extract_dir"/.[!.]* "$source_extract_dir"/..?*; do
+    [ -d "$source_entry" ] || [ -f "$source_entry" ] || [ -L "$source_entry" ] || continue
+    source_entry_count=$((source_entry_count + 1))
+    source_dir=$source_entry
+  done
+  [ "$source_entry_count" -eq 1 ] || die "$source_name source archive must contain exactly one top-level source directory"
+  [ -d "$source_dir" ] || die "$source_name source archive top-level entry is not a directory"
+  printf '%s\n' "$source_dir"
 }
 
 pv_recipe_openssl_configure_target_for_platform() {
@@ -88,7 +145,7 @@ EOF
         case "$linked_library" in
           /usr/lib/* | /System/Library/* | @rpath/* | @loader_path/* | @executable_path/* | "$openssl_prefix"/lib/*)
             ;;
-          *) die "$library references dependency outside its reusable OpenSSL prefix: $linked_library" ;;
+          *) die "$library references dependency outside its OpenSSL prefix: $linked_library" ;;
         esac
       done <<EOF
 $linked_library_paths
@@ -463,16 +520,6 @@ pv_recipe_validate_macho_architecture_and_target() {
   binary_minos=$(macho_minimum_os "$binary")
   [ -n "$binary_minos" ] || die "$binary Mach-O minimum macOS version not found"
   version_lte "$binary_minos" "$deployment_target" || die "$binary Mach-O minimum macOS $binary_minos is newer than deployment target $deployment_target"
-}
-
-sign_macho_binary() {
-  binary=$1
-  codesign --force --sign - "$binary"
-  codesign --verify "$binary"
-}
-
-pv_recipe_validate_macho_binary() {
-  validate_macho_binary "$@"
 }
 
 pv_recipe_validate_elf_tree() (

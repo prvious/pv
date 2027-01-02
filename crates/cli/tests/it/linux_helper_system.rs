@@ -157,6 +157,23 @@ impl HelperFixture {
         self.require_other_owner_refused(&original)?;
         assert_eq!(self.capture_process()?, first);
 
+        let installed = installed_checksums()?;
+        for (version, protocol) in [
+            ("0.0.0", HELPER_PROTOCOL_VERSION),
+            (PRIVILEGED_HELPER_VERSION, HELPER_PROTOCOL_VERSION + 1),
+        ] {
+            platform::install_privileged_helper(
+                &replacement,
+                self.scratch.path(),
+                &replacement_sha256,
+                version,
+                protocol,
+            )
+            .expect_err("the candidate does not match the release metadata");
+            assert_eq!(installed_checksums()?, installed);
+            assert_eq!(self.capture_process()?, first);
+        }
+
         self.install(&replacement, &replacement_sha256)?;
         let replaced = self.capture_process()?;
         assert_ne!(replaced, first);
@@ -266,6 +283,10 @@ impl HelperFixture {
                 "helper-lifecycle",
                 "--owner-uid",
                 &other_uid.to_string(),
+                "--helper-version",
+                PRIVILEGED_HELPER_VERSION,
+                "--protocol-version",
+                &HELPER_PROTOCOL_VERSION.to_string(),
             ])
             .output()?;
         ensure!(

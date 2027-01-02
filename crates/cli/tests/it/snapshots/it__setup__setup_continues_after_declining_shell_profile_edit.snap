@@ -8,8 +8,7 @@ expression: setup.stdout
 │
 ◇  Ensured PV state layout: <tempdir>/home/.pv
 │
-✓  Administrator helper installed
-│  5.0.1 (protocol 5)
+✓  Installed privileged helper <version> (protocol 5)
 │
 ○  Shell profile edit declined.
 │  ↳ Add this block at the end of <tempdir>/home/.config/fish/config.fish after a blank line if there is other content.
@@ -37,9 +36,6 @@ expression: setup.stdout
 │  ✓ LaunchAgent installed: <tempdir>/home/Library/LaunchAgents/com.prvious.pv.daemon.plist
 │  ✓ Daemon started
 │  ✓ Daemon healthy
-│
-✓  Local HTTPS, .test domains and startup configured
-│  DNS resolver · ports 80 and 443 · CA trust · daemon registration
 │
 ◇  System reconciliation completed: stub job completed
 │

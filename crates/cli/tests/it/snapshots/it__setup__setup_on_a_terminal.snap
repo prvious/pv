@@ -8,13 +8,12 @@ expression: setup.stdout
 │
 ◇  Ensured PV state layout: <tempdir>/home/.pv
 │
-✓  Administrator helper installed
-│  5.0.1 (protocol 5)
+✓  Privileged helper: current <version> (protocol 5)
 │
 ◇  Backed up shell profile: <tempdir>/home/.zprofile.<timestamp>.pv.bak
 │
 ✓  Shell profile updated: <tempdir>/home/.zprofile
-│  ↳ Activate now  eval "$(pv env --shell zsh)"
+│  ↳ Activate now  eval "$("$HOME/.pv/bin/pv" env --shell zsh)"
 │
 ✓  .test domains configured
 │  ✓ .test domain routing configured
@@ -38,9 +37,6 @@ expression: setup.stdout
 │  ✓ LaunchAgent installed: <tempdir>/home/Library/LaunchAgents/com.prvious.pv.daemon.plist
 │  ✓ Daemon started
 │  ✓ Daemon healthy
-│
-✓  Local HTTPS, .test domains and startup configured
-│  DNS resolver · ports 80 and 443 · CA trust · daemon registration
 │
 ◇  System reconciliation completed: stub job completed
 │

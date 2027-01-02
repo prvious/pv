@@ -68,7 +68,7 @@ fn app_update_manifest_rejects_invalid_helper_fields() {
         (
             "invalid_helper_url",
             "/assets/0/helper/url",
-            json!("http://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-arm64"),
+            json!("http://downloads.example.test/pv/0.2.0/pv-helper-darwin-arm64"),
         ),
         (
             "invalid_helper_checksum",
@@ -131,9 +131,9 @@ fn valid_manifest(os: &str) -> Value {
             "sha256": checksum.repeat(64),
             "size": 12345678,
             "helper": {
-                "version": "1.0.0",
+                "version": "0.1.0",
                 "protocol_version": 1,
-                "url": format!("{base}/pv-helper-1.0.0-{platform}"),
+                "url": format!("{base}/pv-helper-{platform}"),
                 "sha256": helper_checksum.repeat(64),
                 "size": 2345678
             }

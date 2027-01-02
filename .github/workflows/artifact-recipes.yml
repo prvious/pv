@@ -101,32 +101,13 @@ jobs:
             sudo -n mv /usr/local/include/openssl "$RUNNER_TEMP/pv-host-openssl-headers"
           fi
 
-      - name: Identify PostgreSQL's shared OpenSSL build
-        if: runner.os == 'macOS' && matrix.resource == 'postgres'
-        id: openssl
-        run: release/artifacts/recipes/postgres/dependencies.sh describe >> "$GITHUB_OUTPUT"
-
-      - name: Restore OpenSSL for both PostgreSQL tracks
-        if: steps.openssl.outputs.cache_key != ''
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/openssl.tar.gz
-          key: ${{ steps.openssl.outputs.cache_key }}
-
       - name: Build and smoke native macOS or portable archive
         if: runner.os == 'macOS'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PV_ARTIFACT_OUT_DIR: ${{ runner.temp }}/pv-artifacts
           PV_ARTIFACT_RECORD_DIR: ${{ runner.temp }}/pv-records
-        run: |
-          if [ "$PV_RECIPE_RESOURCE" = postgres ]; then
-            export PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE="$RUNNER_TEMP/openssl.tar.gz"
-            if [ ! -f "$PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE" ]; then
-              release/artifacts/recipes/postgres/dependencies.sh build "$PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE" "$RUNNER_TEMP/openssl"
-            fi
-          fi
-          sh scripts/release/build-artifact.sh
+        run: sh scripts/release/build-artifact.sh
 
       - name: Build Ubuntu 22.04 builder locally
         if: runner.os == 'Linux'

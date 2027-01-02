@@ -8,15 +8,35 @@ expression: failures
         "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: candidate app 0.2.0 is older than beta 0.3.0\n",
     ),
     (
+        "incompatible helper protocol",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: changing the helper protocol on darwin-amd64 would break app rollback\n",
+    ),
+    (
+        "minimum PV version lowered",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: the minimum PV version cannot decrease and bypass an intermediate release\n",
+    ),
+    (
         "helper bytes changed",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: an existing helper version must keep its published protocol, checksum, and size\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: an existing helper version must keep its published checksum and size\n",
+    ),
+    (
+        "helper size changed",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: an existing helper version must keep its published checksum and size\n",
     ),
     (
         "helper downgrade",
         "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: helper downgrade on darwin-amd64\n",
     ),
     (
+        "unpublished helper version",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-amd64.json`: a helper must come from this app build or the previous beta for this target\n",
+    ),
+    (
         "minimum PV version changed",
-        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: app or helper changes require a new app version\n",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: the minimum PV version cannot decrease and bypass an intermediate release\n",
+    ),
+    (
+        "first release with an older helper",
+        "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-amd64.json`: a helper must come from this app build or the previous beta for this target\n",
     ),
 ]

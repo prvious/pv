@@ -1027,33 +1027,14 @@ impl ManagedResourceCommands {
         client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdateCheck> {
         let installed_tracks = self.list(None)?;
+        let manifest = self
+            .cache
+            .refresh(ManifestPolicy::LatestOnly, &self.manifest_url, client)?
+            .manifest;
         let mut tracks: Vec<_> = installed_tracks
             .iter()
             .map(ManagedResourceUpdateCheckTrack::new)
             .collect();
-        let refresh = self
-            .cache
-            .refresh(ManifestPolicy::LatestOnly, &self.manifest_url, client);
-        let manifest = match refresh {
-            Ok(refresh) => refresh.manifest,
-            Err(ResourcesError::RequiresNewerPv {
-                minimum_pv_version,
-                current_pv_version,
-            }) => {
-                let blocker = ManagedResourceUpdateBlocker {
-                    minimum_pv_version,
-                    current_pv_version,
-                };
-                for check in &mut tracks {
-                    check.blocked_by = Some(blocker.clone());
-                }
-                return Ok(ManagedResourceUpdateCheck {
-                    tracks,
-                    manifest_warnings: Vec::new(),
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
 
         let mut pairs = BTreeMap::new();
         for (track, check) in installed_tracks.iter().zip(&mut tracks) {
