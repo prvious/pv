@@ -36,6 +36,8 @@ static INTERRUPTED_WORK: LazyLock<Regex> = LazyLock::new(|| {
             # A staged artifact or atomic file write, then an atomic symlink.
             | .+\.[0-9A-Za-z]{6}\.tmp
             | \.tmp[0-9A-Za-z]{6}\.tmp
+            # An earlier install may have left a directory named by version, PID and counter.
+            | \.installing-.+-\d+-\d+
         )$",
     )
     .expect("the pattern is constant and tested")
