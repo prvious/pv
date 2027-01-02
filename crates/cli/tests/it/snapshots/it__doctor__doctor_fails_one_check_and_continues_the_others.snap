@@ -3,6 +3,24 @@ source: crates/cli/tests/it/doctor.rs
 expression: "reports.join(\"\\n\")"
 ---
 
+doctor_fails_when_a_state_directory_is_shared
+[fail] State layout: state layout could not be inspected safely
+  unsafe permissions for "<tempdir>/home/.pv/config": expected 700, found 755
+  repair: pv setup
+Summary: 10 passed, 0 warning(s), 1 failed
+
+doctor_reports_a_file_blocking_setup
+[fail] State layout: state layout could not be inspected safely
+  filesystem error at "<tempdir>/home/.pv/composer": not a directory
+  repair: Move the conflicting file aside, then run `pv setup`
+Summary: 10 passed, 0 warning(s), 1 failed
+
+doctor_reports_a_broken_state_symlink
+[fail] State layout: state layout could not be inspected safely
+  filesystem error at "<tempdir>/home/.pv/composer": No such file or directory (os error 2)
+  repair: Restore the symlink target or move the link aside, then run `pv setup`
+Summary: 10 passed, 0 warning(s), 1 failed
+
 doctor_fails_when_system_resolver_is_missing
 [fail] DNS config: system resolver config is missing
   path: /etc/resolver/test

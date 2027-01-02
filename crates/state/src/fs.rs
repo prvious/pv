@@ -21,36 +21,29 @@ const USER_ONLY_DIR_MODE: u32 = 0o700;
 const SENSITIVE_FILE_MODE: u32 = 0o600;
 const EXECUTABLE_FILE_MODE: u32 = 0o700;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LayoutInspection {
-    pub name: &'static str,
-    pub path: String,
-    pub mode: String,
-    pub owned_by_current_user: bool,
-}
-
 pub fn ensure_layout(paths: &PvPaths) -> Result<()> {
-    for (_, directory) in paths.layout_directories() {
+    for directory in paths.layout_directories() {
         ensure_user_dir(directory)?;
     }
 
     Ok(())
 }
 
-pub fn inspect_layout(paths: &PvPaths) -> Result<Vec<LayoutInspection>> {
-    let mut entries = Vec::new();
-
-    for (name, directory) in paths.layout_directories() {
+pub fn inspect_layout(paths: &PvPaths) -> Result<usize> {
+    let directories = paths.layout_directories();
+    let count = directories.len();
+    for directory in directories {
         let entry = metadata(directory)?;
-        entries.push(LayoutInspection {
-            name,
-            path: display_path(paths, directory),
-            mode: format!("{:o}", entry.mode() & 0o777),
-            owned_by_current_user: entry.uid() == current_uid(),
-        });
+        if !entry.is_dir() {
+            return Err(StateError::filesystem(
+                directory,
+                io::ErrorKind::NotADirectory.into(),
+            ));
+        }
+        validate_owner(directory, entry.uid())?;
+        validate_mode(directory, USER_ONLY_DIR_MODE, entry.mode() & 0o777)?;
     }
-
-    Ok(entries)
+    Ok(count)
 }
 
 pub fn migration_backups(paths: &PvPaths) -> Result<Vec<String>> {
@@ -279,20 +272,20 @@ pub(crate) fn secure_database_files(paths: &PvPaths) -> Result<()> {
 }
 
 pub fn secure_sensitive_file(path: &Utf8Path) -> Result<()> {
-    validate_owner(path)?;
+    validate_owner(path, metadata(path)?.uid())?;
     ensure_mode(path, SENSITIVE_FILE_MODE)
 }
 
 pub(crate) fn secure_executable_file(path: &Utf8Path) -> Result<()> {
     ensure_mode(path, EXECUTABLE_FILE_MODE)?;
-    validate_owner(path)
+    validate_owner(path, metadata(path)?.uid())
 }
 
 /// Creates `path` if needed and makes it private to the current user. A directory that already
 /// has the right mode is left untouched, so a command over existing state writes nothing.
 pub fn ensure_user_dir(path: &Utf8Path) -> Result<()> {
     create_dir_all(path)?;
-    validate_owner(path)?;
+    validate_owner(path, metadata(path)?.uid())?;
     ensure_mode(path, USER_ONLY_DIR_MODE)
 }
 
@@ -308,8 +301,10 @@ fn ensure_mode(path: &Utf8Path, expected: u32) -> Result<()> {
     if file_mode(path)? != expected {
         set_mode(path, expected)?;
     }
-    let actual = file_mode(path)?;
+    validate_mode(path, expected, file_mode(path)?)
+}
 
+fn validate_mode(path: &Utf8Path, expected: u32, actual: u32) -> Result<()> {
     if actual == expected {
         return Ok(());
     }
@@ -321,10 +316,8 @@ fn ensure_mode(path: &Utf8Path, expected: u32) -> Result<()> {
     })
 }
 
-fn validate_owner(path: &Utf8Path) -> Result<()> {
+fn validate_owner(path: &Utf8Path, actual: u32) -> Result<()> {
     let expected = current_uid();
-    let actual = metadata(path)?.uid();
-
     if actual == expected {
         return Ok(());
     }
@@ -403,17 +396,6 @@ pub fn read_dir_paths(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     entries
         .map(|entry| utf8_path(entry?.path(), "path is not valid UTF-8"))
         .collect()
-}
-
-fn display_path(paths: &PvPaths, path: &Utf8Path) -> String {
-    if path == paths.root() {
-        return "~/.pv".to_string();
-    }
-
-    match path.strip_prefix(paths.root()) {
-        Ok(relative) => relative.to_string(),
-        Err(_) => path.to_string(),
-    }
 }
 
 fn current_uid() -> u32 {

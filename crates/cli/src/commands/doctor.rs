@@ -1,3 +1,5 @@
+use std::io::ErrorKind;
+
 use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
     ResolverFileState, TrustDomainState,
@@ -6,7 +8,7 @@ use resources::{ArtifactManifestCache, app_update};
 use serde::Serialize;
 use state::{
     Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStateRecord, RuntimeSubject,
-    WorktreeDiscoveryStatus,
+    StateError, WorktreeDiscoveryStatus,
 };
 
 use super::daemon::{SocketHealth, inspect_daemon};
@@ -352,25 +354,45 @@ impl DoctorCheck {
 }
 
 fn layout_check(paths: &PvPaths) -> DoctorCheck {
-    if !paths.root().exists() {
-        return DoctorCheck::fail("State layout", "missing ~/.pv state directory", "pv setup")
-            .with_detail(format!("path: {}", paths.root()));
-    }
-
     match state::fs::inspect_layout(paths) {
-        Ok(entries) => DoctorCheck::pass(
+        Ok(count) => DoctorCheck::pass(
             "State layout",
-            format!(
-                "{} PV-owned directories have user-only permissions",
-                entries.len()
-            ),
+            format!("{count} PV-owned directories have user-only permissions"),
         ),
-        Err(error) => DoctorCheck::fail(
-            "State layout",
-            "state layout could not be inspected safely",
-            "pv setup",
-        )
-        .with_detail(error.to_string()),
+        Err(error) => {
+            let repair = match &error {
+                StateError::UnexpectedOwner { .. } => {
+                    "Restore ownership to your account, then run `pv setup`"
+                }
+                StateError::Filesystem { source, .. }
+                    if source.kind() == ErrorKind::NotADirectory =>
+                {
+                    "Move the conflicting file aside, then run `pv setup`"
+                }
+                StateError::Filesystem { path, source }
+                    if source.kind() == ErrorKind::NotFound && path.is_symlink() =>
+                {
+                    "Restore the symlink target or move the link aside, then run `pv setup`"
+                }
+                StateError::Filesystem { path, source }
+                    if source.kind() == ErrorKind::NotFound && path == paths.root() =>
+                {
+                    return DoctorCheck::fail(
+                        "State layout",
+                        "missing ~/.pv state directory",
+                        "pv setup",
+                    )
+                    .with_detail(format!("path: {path}"));
+                }
+                _ => "pv setup",
+            };
+            DoctorCheck::fail(
+                "State layout",
+                "state layout could not be inspected safely",
+                repair,
+            )
+            .with_detail(error.to_string())
+        }
     }
 }
 

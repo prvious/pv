@@ -1,11 +1,12 @@
 use crate::{
-    PHP_8_4_RECORD, REDIS_RECORD, digest_and_size, snapshot_settings, write_archive,
+    PHP_8_4_RECORD, REDIS_RECORD, digest_and_size, sha256, snapshot_settings, write_archive,
     write_archive_with_directories, write_executable, write_tar,
 };
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
+use pv_release::ReleaseError;
 use pv_release::archive::{validate_archive, validate_archive_for_record_file};
 use resources::testing::TarEntry;
 use serde_json::{Value, json};
@@ -45,6 +46,19 @@ fn archive_validation_accepts_single_root_archive_and_computes_digest() -> Resul
     assert_debug_snapshot!(
         "archive_validation_runs_smoke_hook_against_extracted_archive_root",
         validate_archive_for_record_file(&archive, &record, Some(&hook)).unwrap_err()
+    );
+
+    let mut mismatched: Value = serde_json::from_slice(&fs_err::read(&record)?)?;
+    let expected = "0".repeat(64);
+    mismatched["sha256"] = json!(expected);
+    fs_err::write(&record, serde_json::to_vec(&mismatched)?)?;
+    assert_eq!(
+        validate_archive_for_record_file(&archive, &record, None),
+        Err(ReleaseError::ChecksumMismatch {
+            path: archive.to_string(),
+            expected,
+            actual: sha256(&fs_err::read(&archive)?),
+        })
     );
 
     Ok(())
