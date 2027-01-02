@@ -142,23 +142,8 @@ pub(crate) struct ReconciliationDebouncer {
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
-pub enum ReconciliationScopeParseError {
-    #[error("unknown reconciliation scope `{scope:.256}`")]
-    UnknownScope { scope: String },
-
-    #[error("reconciliation scope `{scope:.256}` has {actual} components; expected {expected}")]
-    InvalidComponentCount {
-        scope: String,
-        expected: usize,
-        actual: usize,
-    },
-
-    #[error("reconciliation scope `{scope:.256}` has an empty {component} component")]
-    EmptyComponent {
-        scope: String,
-        component: &'static str,
-    },
-}
+#[error("invalid reconciliation scope `{0:.256}`")]
+pub struct ReconciliationScopeParseError(String);
 
 /// One queue per PV home. A reservation always records and releases its job in that home.
 pub(crate) struct ReconciliationQueue {
@@ -388,7 +373,9 @@ impl ReconciliationJob {
 impl ReconciliationScope {
     pub fn project(id: impl Into<String>) -> Result<Self, ReconciliationScopeParseError> {
         let id = id.into();
-        ReconciliationScopeParseError::check(&id, "id", 2, || format!("project:{id}"))?;
+        if id.is_empty() || id.contains(':') {
+            return Err(ReconciliationScopeParseError(format!("project:{id}")));
+        }
         Ok(Self::Project(ScopeValue(id)))
     }
 
@@ -398,9 +385,14 @@ impl ReconciliationScope {
     ) -> Result<Self, ReconciliationScopeParseError> {
         let resource = ResourceTrack::new(name, track);
         let (name, track) = resource.key();
-        let scope = || format!("resource:{name}:{track}");
-        ReconciliationScopeParseError::check(name, "name", 3, scope)?;
-        ReconciliationScopeParseError::check(track, "track", 3, scope)?;
+        if [name, track]
+            .iter()
+            .any(|part| part.is_empty() || part.contains(':'))
+        {
+            return Err(ReconciliationScopeParseError(format!(
+                "resource:{name}:{track}"
+            )));
+        }
         Ok(Self::Resource(ScopeValue(resource)))
     }
 
@@ -412,34 +404,6 @@ impl ReconciliationScope {
                 &Self::System
             }
             scope => scope,
-        }
-    }
-}
-
-impl ReconciliationScopeParseError {
-    fn check(
-        value: &str,
-        component: &'static str,
-        expected: usize,
-        scope: impl FnOnce() -> String,
-    ) -> Result<(), Self> {
-        if value.is_empty() {
-            return Err(Self::EmptyComponent {
-                scope: scope(),
-                component,
-            });
-        }
-        if value.contains(':') {
-            return Err(Self::wrong_count(scope(), expected));
-        }
-        Ok(())
-    }
-
-    fn wrong_count(scope: String, expected: usize) -> Self {
-        Self::InvalidComponentCount {
-            actual: scope.split(':').count(),
-            scope,
-            expected,
         }
     }
 }
@@ -461,18 +425,12 @@ impl FromStr for ReconciliationScope {
     type Err = ReconciliationScopeParseError;
 
     fn from_str(scope: &str) -> Result<Self, Self::Err> {
-        let mut parts = scope.split(':');
+        let mut parts = scope.splitn(3, ':');
         match (parts.next(), parts.next(), parts.next()) {
             (Some("system"), None, _) => Ok(Self::System),
             (Some("project"), Some(id), None) => Self::project(id),
-            (Some("project"), ..) => Err(Self::Err::wrong_count(scope.into(), 2)),
-            (Some("resource"), Some(name), Some(track)) if parts.next().is_none() => {
-                Self::resource(name, track)
-            }
-            (Some("resource"), ..) => Err(Self::Err::wrong_count(scope.into(), 3)),
-            _ => Err(Self::Err::UnknownScope {
-                scope: scope.into(),
-            }),
+            (Some("resource"), Some(name), Some(track)) => Self::resource(name, track),
+            _ => Err(ReconciliationScopeParseError(scope.into())),
         }
     }
 }
@@ -487,7 +445,6 @@ fn release_jobs_lock_if_idle(state: &mut QueueState) {
 pub(crate) mod tests {
     use std::time::Duration;
 
-    use insta::assert_debug_snapshot;
     use platform::clock::{self, Limit, real};
     use state::{Database, JobStatus, JobsLock, testing::test_home};
 
@@ -627,16 +584,19 @@ pub(crate) mod tests {
     #[test]
     fn scope_parser_and_constructors_reject_ambiguous_components() {
         let parse = str::parse::<ReconciliationScope>;
-        assert_debug_snapshot!([
-            parse("resource:mysql:8.4"),
-            parse("project:"),
-            parse("project:one:extra"),
-            parse("resource:mysql"),
-            parse("resource:mysql:"),
-            parse("resource::8.4"),
-            parse("resource:mysql:8.4:extra"),
-            parse("unknown:scope"),
-        ]);
+        let resource = ReconciliationScope::resource("mysql", "8.4").unwrap();
+        assert_eq!(parse("resource:mysql:8.4"), Ok(resource));
+        for scope in [
+            "project:",
+            "project:one:extra",
+            "resource:mysql",
+            "resource:mysql:",
+            "resource::8.4",
+            "resource:mysql:8.4:extra",
+            "unknown:scope",
+        ] {
+            assert!(parse(scope).is_err(), "{scope}");
+        }
         assert_eq!(ReconciliationScope::project(""), parse("project:"));
         assert_eq!(
             ReconciliationScope::project("one:extra"),

@@ -127,35 +127,15 @@ pub(crate) fn link(
         LinkProjectStatus::Updated => (Mark::Success, "Updated"),
         LinkProjectStatus::Unchanged => (Mark::Idle, "Already linked"),
     };
-    if output.surface.decorated {
-        if let Some(hostname) = result.project.primary_hostname.as_deref() {
-            let verb = if result.status == LinkProjectStatus::Updated {
-                "Link updated"
-            } else {
-                verb
-            };
-            output.status(
-                mark,
-                Line::field(&format!("{verb} "), format!("https://{hostname}")),
-            )?;
-        } else {
-            output.status(
-                mark,
-                format!("{verb} {} · resources only", result.project.slug),
-            )?;
-        }
-        output.detail(Line::default().value(result.project.path.as_str()))?;
-    } else {
-        let project_name = match (result.project.mode, &result.project.primary_hostname) {
-            (ProjectMode::ResourceOnly, _) => format!("{} (resource-only)", result.project.slug),
-            (_, Some(hostname)) => format!("https://{hostname}"),
-            (_, None) => result.project.slug.clone(),
-        };
-        output.status(
-            mark,
-            Line::field(&format!("{verb} {project_name} -> "), &result.project.path),
-        )?;
-    }
+    let project_name = match (result.project.mode, &result.project.primary_hostname) {
+        (ProjectMode::ResourceOnly, _) => format!("{} (resource-only)", result.project.slug),
+        (_, Some(hostname)) => format!("https://{hostname}"),
+        (_, None) => result.project.slug.clone(),
+    };
+    output.status(
+        mark,
+        Line::field(&format!("{verb} {project_name} -> "), &result.project.path),
+    )?;
     if let Some(moved_from) = &result.moved_from {
         output.detail(Line::field(
             "Kept its data and settings from the Project linked at ",
@@ -316,12 +296,7 @@ pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> Exec
     let output = &mut context.out;
     for (UnlinkedProject { project, objects }, _) in &unlinked {
         let name = project_display_name(project);
-        if output.surface.decorated {
-            output.success(Line::field("Unlinked ", name))?;
-            output.detail(Line::default().value(project.path.as_str()))?;
-        } else {
-            output.success(Line::field(&format!("Unlinked {name} -> "), &project.path))?;
-        }
+        output.success(Line::field(&format!("Unlinked {name} -> "), &project.path))?;
         if *objects > 0 {
             output.detail(format!(
                 "Its data ({}) {deletion}",
@@ -417,13 +392,11 @@ pub(crate) fn env(args: ProjectEnvArgs, context: &mut CommandContext<'_>) -> Exe
         return Ok(());
     }
 
-    let content = config::format_project_env(&rendered);
-    if content.is_empty() {
-        return Ok(());
-    }
-
-    write!(context.out.writer(), "{content}")?;
-
+    write!(
+        context.out.writer(),
+        "{}",
+        config::format_project_env(&rendered)
+    )?;
     Ok(())
 }
 
@@ -445,9 +418,7 @@ pub(crate) fn list(args: ListArgs, context: &mut CommandContext<'_>) -> ExecuteR
 
     if projects.is_empty() {
         output.note("No linked Projects")?;
-        if output.surface.decorated {
-            output.hint("In your Project directory, run", "pv link")?;
-        }
+        output.hint("link this directory", "pv link")?;
         return Ok(());
     }
 
@@ -586,7 +557,7 @@ fn select_project(
     Ok(projects.swap_remove(index))
 }
 
-fn resolve_project(
+pub(super) fn resolve_project(
     database: &Database,
     selector: Option<&str>,
     context: &mut CommandContext<'_>,

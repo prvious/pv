@@ -31,12 +31,8 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
         let smtp = format!("{RESOURCE_HOST}:{}", context.required_port("smtp")?);
         let listen = format!("{RESOURCE_HOST}:{}", context.required_port("dashboard")?);
         state::fs::ensure_user_dir(&context.data_dir)?;
-        context.json_process_spec(
+        context.process_spec(
             paths,
-            [
-                ("smtp", smtp.as_str().into()),
-                ("listen", listen.as_str().into()),
-            ],
             vec![
                 "--smtp".to_string(),
                 smtp,
@@ -55,7 +51,6 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
 
     fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
         Ok(ReadinessCheck::Http {
-            host: RESOURCE_HOST.to_string(),
             port: context.required_port("dashboard")?,
             path: "/".to_string(),
         })

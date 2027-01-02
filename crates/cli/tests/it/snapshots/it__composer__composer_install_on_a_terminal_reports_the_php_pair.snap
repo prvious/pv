@@ -2,6 +2,6 @@
 source: crates/cli/tests/it/composer.rs
 expression: output.stdout
 ---
-✓  PHP 8.4 installed · includes FrankenPHP
-✓  Installed Composer track 2
-   ·  2.8.1-pv1
+✓  Installed PHP track 8.4 (8.4.8-pv1)
+✓  Installed FrankenPHP track 8.4 (8.4.8-pv1)
+✓  Installed Composer track 2 (2.8.1-pv1)

@@ -7,8 +7,8 @@ use anyhow::{Error, Result, bail};
 use camino::Utf8PathBuf;
 use camino_tempfile::tempdir;
 use daemon::{
-    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, CaddyLoad,
-    MAX_RESPONSE_DETAIL_BYTES, load_caddyfile, wait_until_ready,
+    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyLoad, MAX_RESPONSE_DETAIL_BYTES,
+    load_caddyfile, wait_until_ready,
 };
 use hyper::Request;
 use platform::clock::Limit;
@@ -31,13 +31,10 @@ async fn load_response(response: Vec<u8>) -> Result<(), CaddyAdminError> {
     assert_eq!(request.headers()["content-type"], "text/caddyfile");
     assert_eq!(request.body(), body);
     if let Err(CaddyAdminError::RequestOutcomeUnknown {
-        endpoint: actual,
-        operation,
-        ..
+        endpoint: actual, ..
     }) = &result
     {
         assert_eq!(actual, &endpoint);
-        assert_eq!(*operation, CaddyAdminOperation::Load);
     }
     result
 }
@@ -87,7 +84,8 @@ async fn load_caddyfile_preserves_rejections_and_bounds_the_detail() {
         Err(CaddyAdminError::LoadRejected { status: 422, .. })
     );
 
-    let body = vec![b'x'; MAX_RESPONSE_DETAIL_BYTES + 128];
+    let mut body = vec![b'x'; MAX_RESPONSE_DETAIL_BYTES - 1];
+    body.extend_from_slice("é and more".as_bytes());
     let result = load_response(http_response(422, &body)).await;
     let Err(CaddyAdminError::LoadRejected { status, detail, .. }) = result else {
         panic!("expected a typed load rejection, got {result:?}");
@@ -95,7 +93,7 @@ async fn load_caddyfile_preserves_rejections_and_bounds_the_detail() {
     assert_eq!(status, 422);
     assert_eq!(
         detail,
-        format!("{}...", "x".repeat(MAX_RESPONSE_DETAIL_BYTES))
+        format!("{}�...", "x".repeat(MAX_RESPONSE_DETAIL_BYTES - 1))
     );
 }
 
@@ -106,19 +104,7 @@ async fn load_caddyfile_distinguishes_connection_failure() -> Result<()> {
 
     let result = load_caddyfile(&endpoint, b"candidate\n", CaddyLoad::IfChanged).await;
 
-    let Err(CaddyAdminError::RequestNotSent {
-        endpoint: actual,
-        operation: CaddyAdminOperation::Load,
-        reason,
-    }) = result
-    else {
-        bail!("expected a not-sent endpoint error, got {result:?}");
-    };
-    assert_eq!(actual, endpoint);
-    assert_matches!(
-        reason.as_ref(),
-        CaddyAdminError::EndpointUnavailable { endpoint: actual, .. } if *actual == endpoint
-    );
+    assert_matches!(result, Err(CaddyAdminError::EndpointUnavailable { endpoint: actual, .. }) if actual == endpoint);
 
     Ok(())
 }

@@ -19,6 +19,12 @@ RuntimePlan {
                 RuntimeProject {
                     id: "<project_id>",
                     render_config: true,
+                    primary_hostname: "static.test",
+                    root: "<tempdir>/configless-static-project",
+                },
+                RuntimeProject {
+                    id: "<project_id>",
+                    render_config: true,
                     primary_hostname: "latest.test",
                     root: "<tempdir>/latest-project/public",
                 },
@@ -27,12 +33,6 @@ RuntimePlan {
                     render_config: true,
                     primary_hostname: "linked.test",
                     root: "<tempdir>/linked-project/app/web",
-                },
-                RuntimeProject {
-                    id: "<project_id>",
-                    render_config: true,
-                    primary_hostname: "static.test",
-                    root: "<tempdir>/configless-static-project",
                 },
             ],
         },

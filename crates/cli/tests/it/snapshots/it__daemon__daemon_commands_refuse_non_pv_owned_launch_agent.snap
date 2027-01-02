@@ -10,7 +10,7 @@ expression: "(output, environment.operations())"
             ),
         ),
         stdout: "",
-        stderr: "error: LaunchAgent file is not PV-owned; leaving it unchanged\n  path: <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist\n",
+        stderr: "error: LaunchAgent file is not PV-owned; leaving it unchanged\n  path: <tempdir>/home/Library/LaunchAgents/com.prvious.pv.daemon.plist\n",
     },
     [],
 )

@@ -35,13 +35,8 @@ pub(super) fn build_process_spec(
         ),
     )?;
 
-    context.json_process_spec(
+    context.process_spec(
         paths,
-        [
-            ("mysql_port", mysql_port.into()),
-            ("socket", socket_path.as_str().into()),
-            ("init_file", init_file_path.as_str().into()),
-        ],
         vec![
             "--no-defaults".to_string(),
             "--datadir".to_string(),
@@ -116,11 +111,11 @@ impl TimeZoneTables for MySqlConnection {
 pub(super) async fn prepare_runtime(context: &ManagedResourceRuntimeContext) -> Result<()> {
     let executable = context.executable()?;
     let data_dir = &context.data_dir;
-    if pv_fs::path_entry_exists(&data_dir.join("mysql")).map_err(|error| error.source)? {
+    if pv_fs::path_entry_exists(&data_dir.join("mysql"))? {
         return Ok(());
     }
 
-    pv_fs::create_dir_all(data_dir).map_err(|error| error.source)?;
+    pv_fs::create_dir_all(data_dir)?;
     run_initialize_insecure(&executable, data_dir, &context.artifact_path).await
 }
 

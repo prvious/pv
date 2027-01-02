@@ -1,39 +1,3 @@
-doc-valid-idents = [
-  "PV",
-  "SQLite",
-  "MySQL",
-  "Postgres",
-  "PostgreSQL",
-  "Redis",
-  "Mailpit",
-  "RustFS",
-  "FrankenPHP",
-  "Caddy",
-  "Laravel",
-  "macOS",
-  "LaunchAgent",
-  "LaunchAgents",
-  "Tokio",
-  "Clippy",
-  "Nextest",
-  "NDJSON",
-  "JSONL",
-  "SNI",
-  "TLS",
-  "HTTP",
-  "HTTPS",
-  "DNS",
-  "TCP",
-  "UDP",
-  "IPv4",
-  "IPv6",
-  "AArch64",
-  "GitHub",
-  "Homebrew",
-  "Keychain",
-  "..", # Include Clippy's defaults.
-]
-
 disallowed-types = [
   { path = "std::fs::DirEntry", reason = "use PV filesystem helpers so permissions, test home injection, atomic writes, and ownership checks are applied" },
   { path = "std::fs::File", reason = "use PV filesystem helpers so permissions, test home injection, atomic writes, and ownership checks are applied" },
@@ -108,10 +72,7 @@ disallowed-methods = [
   { path = "tokio::time::interval_at", reason = "use platform::clock, so a test can move PV's time and every real wait is named" },
 ]
 
-accept-comment-above-attributes = true
 allow-dbg-in-tests = true
-allow-expect-in-tests = true
-allow-panic-in-tests = true
 allow-print-in-tests = true
 allow-unwrap-in-tests = true
 avoid-breaking-exported-api = false

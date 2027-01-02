@@ -1514,10 +1514,10 @@ env:
         RuntimeObservedStatus::Failed,
         Some("stale worker cleanup failed"),
     )?;
-    gateway.reconcile_promoted_project(&acme.id).await?;
+    gateway.reconcile_project(&acme.id).await?;
     assert_eq!(
         projects.status(RuntimeSubject::php_worker("8.3"))?,
-        Some(RuntimeObservedStatus::Running)
+        Some(RuntimeObservedStatus::Failed)
     );
 
     gateway.guard.cleanup().await
@@ -1747,6 +1747,36 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
         assert_unchanged()?;
     }
 
+    gateway.guard.cleanup().await
+}
+
+#[tokio::test]
+async fn gateway_keeps_pending_config_when_its_monitor_record_disappears_during_start() -> Result<()>
+{
+    let (_projects, paths, mut gateway) = TestGateway::home()?;
+    let root = paths.gateway_root_config();
+    let gate = Utf8PathBuf::from(format!("{root}.readiness-gate"));
+    let probed = Utf8PathBuf::from(format!("{root}.readiness-probed"));
+    let record = paths.monitor_dir("gateway").join("monitor.json");
+    let saved = record.with_extension("saved");
+    write_fixture(&gate, "")?;
+    let (result, pid) =
+        tokio::try_join!(async { Ok::<_, Error>(gateway.reconcile().await) }, async {
+            wait_until(Duration::from_secs(5), async || Ok(probed.exists())).await?;
+            let pid = gateway.pid()?;
+            fs::rename(&record, &saved)?;
+            fs::remove_file(&gate)?;
+            Ok(pid)
+        })?;
+    // Return the record to the guard so it can verify the stop.
+    fs::rename(&saved, &record)?;
+    assert!(result.is_err());
+    assert!(process_is_alive(pid)?);
+    assert!(root.exists());
+    assert_eq!(
+        runtime_metadata(&paths.gateway_runtime_metadata())?["replacement_required"],
+        true
+    );
     gateway.guard.cleanup().await
 }
 
@@ -3010,7 +3040,7 @@ async fn stop_recorded_runtime_preserving_files(
 ) -> Result<()> {
     let runtime = supervisor::adopt_recorded(paths, metadata_path)?
         .ok_or_else(|| anyhow::anyhow!("runtime at {metadata_path} was not adoptable"))?;
-    runtime.stop(Duration::from_secs(1)).await?;
+    runtime.stop().await?;
 
     Ok(())
 }

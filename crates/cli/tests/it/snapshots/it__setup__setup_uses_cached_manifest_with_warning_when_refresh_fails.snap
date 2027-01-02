@@ -3,5 +3,5 @@ source: crates/cli/tests/it/setup.rs
 expression: "output.stderr.replace(url, \"<artifact-manifest>\")"
 ---
 warning: artifact manifest refresh failed (HTTP request failed for `<artifact-manifest>`: offline); using cached manifest at "<tempdir>/home/.pv/downloads/manifest.json"
-Waiting for the reconciliation slot (elapsed: 0s)
+Waiting for the reconciliation slot
 Reconciliation slot acquired after <1s

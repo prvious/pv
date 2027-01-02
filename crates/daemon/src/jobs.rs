@@ -32,9 +32,7 @@ use crate::structured_log::{
 use crate::{DaemonError, GatewayListenerHolder, Result, sweep};
 use platform::clock::{self, Limit};
 use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, JobDownloadProgress, write_line};
-use resources::{
-    ManagedResourceCommandError, ManagedResourceUpdate, ResourceOperation, ResourceOperationOutcome,
-};
+use resources::{ManagedResourceUpdate, ResourceOperation, ResourceOperationOutcome};
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
     ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationStatus, ResourceTrack,
@@ -272,22 +270,19 @@ pub(crate) async fn run_job(
             return Ok(write_line(&mut transport, &DaemonResponse::error(message)).await?);
         }
     };
-    let mut restart_database = None;
     let admission = match &request {
         QueueRequest::Reconcile(scope) => enqueue_foreground_reconciliation_job(&queue, scope),
         QueueRequest::RestartResource(ReconciliationScope::Resource(resource)) => {
             let resource = resource.get();
-            let mut database = Database::open(paths)?;
-            let result = queue.enqueue_with(request.clone(), |kind, scope| {
+            queue.enqueue_with(request.clone(), |kind, scope| {
+                let mut database = Database::open(paths)?;
                 if resource.resource_name == "php" {
                     require_php_restart_eligible(paths, &database, &resource.track)?;
                 } else {
                     require_resource_restart_eligible(paths, &database, resource)?;
                 }
                 Ok(database.start_job(kind, scope)?)
-            });
-            restart_database = Some(database);
-            result
+            })
         }
         _ => queue.enqueue(request),
     };
@@ -302,46 +297,24 @@ pub(crate) async fn run_job(
             return Ok(write_line(&mut transport, &response).await?);
         }
         Err(error) => {
-            let message = match &error {
-                DaemonError::State(error @ StateError::CoordinationLockHeld { .. }) => {
-                    error.to_string()
-                }
-                DaemonError::State(error @ StateError::ProjectNotFound { .. })
-                    if kind == "reconcile" =>
-                {
-                    error.to_string()
-                }
-                DaemonError::ManagedResourceCommand(
-                    error @ ManagedResourceCommandError::TrackNotInstalled { .. },
-                ) => error.to_string(),
-                DaemonError::ManagedResourceNotRunning { .. }
-                | DaemonError::NoRunningPhpWorkers { .. }
-                | DaemonError::PhpWorkerConfigNotApplied { .. } => error.to_string(),
-                _ => return Err(error),
+            let message = match error {
+                DaemonError::State(error) => error.to_string(),
+                DaemonError::ManagedResourceCommand(error) => error.to_string(),
+                error => error.to_string(),
             };
             return Ok(write_line(&mut transport, &DaemonResponse::error(message)).await?);
         }
     };
 
-    stream_foreground_job(
-        &mut transport,
-        queued,
-        runtime_catalog,
-        gateway_listeners,
-        restart_database,
-    )
-    .await
+    stream_foreground_job(&mut transport, queued, runtime_catalog, gateway_listeners).await
 }
 
 pub(crate) type JobResult<T> = std::result::Result<T, JobError>;
 
 pub(crate) enum JobError {
     Admission(Box<DaemonError>),
-    Execution {
-        job_id: String,
-        error: Box<DaemonError>,
-        recording_error: Option<Box<DaemonError>>,
-    },
+    Execution(Box<DaemonError>),
+    Recording(Box<DaemonError>),
 }
 
 impl JobError {
@@ -351,12 +324,7 @@ impl JobError {
 
     pub(crate) fn into_error(self) -> DaemonError {
         match self {
-            Self::Admission(error) => *error,
-            Self::Execution {
-                error,
-                recording_error,
-                ..
-            } => *recording_error.unwrap_or(error),
+            Self::Admission(error) | Self::Execution(error) | Self::Recording(error) => *error,
         }
     }
 }
@@ -414,9 +382,6 @@ impl ScheduledReconciliation {
                 Err(DaemonError::State(StateError::CoordinationLockHeld { path }))
                     if path == paths.jobs_lock() =>
                 {
-                    if matches!(self, Self::Startup) && *shutdown.borrow() {
-                        return Ok(());
-                    }
                     if !waiting_for_jobs_lock {
                         waiting_for_jobs_lock = true;
                         let scope = match &self {
@@ -547,17 +512,10 @@ async fn stream_foreground_job(
     queued: QueuedReconciliation,
     runtime_catalog: &RuntimeCatalog,
     gateway_listeners: &GatewayListenerHolder,
-    mut restart_database: Option<Database>,
 ) -> Result<()> {
     let response = DaemonResponse::accepted("job accepted", queued.job_id());
-    let accepted = if restart_database.is_some() {
-        write_foreground_event(transport, &response).await
-    } else {
-        write_line(transport, &response)
-            .await
-            .map_err(DaemonError::from)
-    };
-    let (running, open) = wait_for_foreground_turn(queued, transport, accepted.is_ok()).await;
+    let accepted = write_foreground_event(transport, &response).await.is_ok();
+    let (running, open) = wait_for_foreground_turn(queued, transport, accepted).await;
     let job_id = running.job_id();
     let request = running.request();
     let scope = request.scope_text();
@@ -578,21 +536,13 @@ async fn stream_foreground_job(
         kind,
         scope: &scope,
     };
-    let started = if !open {
-        Ok(())
-    } else if let Some(message) = message {
-        async {
-            write_line(transport, &start).await?;
-            write_line(transport, &DaemonEvent::Log { job_id, message }).await
-        }
-        .await
-        .map_err(DaemonError::from)
-    } else {
-        write_foreground_event(transport, &start).await
-    };
-
     // Admission commits the daemon to finishing the job even if the client has left.
-    let streaming = open && started.is_ok();
+    let mut streaming = open && write_foreground_event(transport, &start).await.is_ok();
+    if streaming && let Some(message) = message {
+        streaming = write_foreground_event(transport, &DaemonEvent::Log { job_id, message })
+            .await
+            .is_ok();
+    }
     let (sender, events) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
     let (phase_sender, phases) = watch::channel(Vec::new());
     let execute = async {
@@ -600,11 +550,12 @@ async fn stream_foreground_job(
             let resource = resource.get();
             let progress = ForegroundJobProgress(sender);
             let paths = running.paths();
-            return if resource.resource_name == "php" {
+            let result = if resource.resource_name == "php" {
                 restart_running_php_workers(paths, &resource.track, progress).await
             } else {
                 restart_running_resource(paths, resource, runtime_catalog, progress).await
             };
+            return record_job_result(&running, &scope, result, None);
         }
         // On the heap, because the futures around it would each take its size on the stack.
         Box::pin(complete_job(
@@ -614,7 +565,6 @@ async fn stream_foreground_job(
             JobSource::Foreground(streaming.then_some((sender, phase_sender))),
         ))
         .await
-        .map_err(JobError::into_error)
     };
     let (result, subscriber) = stream_progress(
         streaming.then_some(transport),
@@ -626,37 +576,24 @@ async fn stream_foreground_job(
     )
     .await;
 
-    // A restart retains the connection used to check eligibility and create its job.
-    // A failed write leaves the reservation responsible for marking it abandoned.
-    if let Some(database) = &mut restart_database {
-        let paths = running.paths();
-        match &result {
-            Ok(JobSuccess { summary, coverage }) => {
-                database.finish_job(job_id, Ok(summary), coverage)?;
-                structured_log::job_completed(paths, job_id, kind, &scope, summary);
-            }
-            Err(error) => {
-                let message = error.to_string();
-                database.fail_job(job_id, &message)?;
-                structured_log::job_failed(paths, job_id, kind, &scope, &message);
-            }
-        }
-    }
+    // If recording a restart failed, keep the reservation's abandonment fallback armed.
+    let abandon = matches!(request, QueueRequest::RestartResource(_))
+        && matches!(result, Err(JobError::Recording(_)));
     let streamed = if let Some(transport) = subscriber {
         write_job_result(
             transport,
             job_id,
             result
                 .map(|job| job.summary)
-                .map_err(|error| error.to_string()),
+                .map_err(|error| error.into_error().to_string()),
         )
         .await
-    } else if restart_database.is_some() {
-        Ok(())
     } else {
-        started.and(result.map(drop)).and(accepted)
+        Ok(())
     };
-    running.finish();
+    if !abandon {
+        running.finish();
+    }
     streamed
 }
 
@@ -986,22 +923,8 @@ fn record_job_result(
         let recorded = Database::open(paths)
             .and_then(|mut database| database.finish_job(job_id, outcome, subjects))
             .map_err(DaemonError::from);
-        if recorded.is_ok() || update {
-            structured_log::job_finished(
-                paths,
-                job_id,
-                kind,
-                scope,
-                outcome,
-                recorded.as_ref().err(),
-            );
-        }
+        structured_log::job_finished(paths, job_id, kind, scope, outcome, recorded.as_ref().err());
         recorded
-    };
-    let failed = |error, recording_error| JobError::Execution {
-        job_id: job_id.to_owned(),
-        error: Box::new(error),
-        recording_error,
     };
     let error = match result {
         Ok(mut completed) => {
@@ -1016,16 +939,15 @@ fn record_job_result(
             // A write failure cannot turn already applied updates into a failed update.
             // Reconciliation still records the failure as a failed job.
             if update {
-                return Err(failed(error, None));
+                return Err(JobError::Recording(Box::new(error)));
             }
             error
         }
         Err(error) => error,
     };
-    let recording_error = record(Err(&error.to_string()), failure_subject.as_slice())
-        .err()
-        .map(Box::new);
-    Err(failed(error, recording_error))
+    record(Err(&error.to_string()), failure_subject.as_slice())
+        .map_err(|error| JobError::Recording(Box::new(error)))?;
+    Err(JobError::Execution(Box::new(error)))
 }
 
 /// An update or a promoted project continues the same job, sharing its manifest and phases.
@@ -1909,7 +1831,7 @@ pub(crate) mod tests {
     use protocol::DaemonTransport;
     use pv_fake::{Persona, write_fixture};
     use resources::testing::{
-        FixtureArtifact, ObservedClient, Request, ScriptedClient,
+        FixtureArtifact, ObservedClient, Request, ScriptedClient, fixture_executable,
         manifest_with_resources as manifest, single_track, write_php_extensions,
     };
     use resources::{ManagedResourceCommandError, ResourcesError};
@@ -1934,8 +1856,8 @@ pub(crate) mod tests {
 
     use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
     use crate::gateway::{ProjectGatewayOutcome, reconcile_project_gateway_runtimes};
+    use crate::managed_resources::MailpitRuntimeAdapter;
     use crate::managed_resources::tests::offline_catalog;
-    use crate::managed_resources::{MailpitRuntimeAdapter, OFFLINE_MANIFEST_URL};
     use crate::test_host::{
         RuntimeGuard, assert_phase_time_within_execution, daemon_log_events,
         install_postgres_fakes, link_named_project, read_dotenv, reconcile_installed_gateway,
@@ -2158,7 +2080,7 @@ pub(crate) mod tests {
             ],
         )?;
         write_fixture(&beta.config_path, &MAILPIT_CONFIG.replace("1.0", "1.1"))?;
-        let catalog = RuntimeCatalog::without_adapters()?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::default())?;
 
         let capture = |job: JobSuccess| -> anyhow::Result<_> {
             let mut lines = vec![job.summary, format!("Coverage: {:?}", job.coverage)];
@@ -2233,7 +2155,8 @@ pub(crate) mod tests {
                      BEGIN SELECT RAISE(FAIL, 'fixture rejected Project failure observation'); END;"
                 )?;
             }
-            let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+            let catalog =
+                RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(MailpitRuntimeAdapter);
             clock::install_fake_for_test().advance_when_waiting_in_background(
                 &crate::managed_resources::RESOURCE_STARTUP_TIMEOUT,
             );
@@ -2357,7 +2280,7 @@ pub(crate) mod tests {
         let (tempdir, paths, mut database) = test_database()?;
         let [acme, beta, unrelated] = mailpit_projects(tempdir.path(), &mut database)?;
         ready_mailpit(&mut database)?;
-        let catalog = RuntimeCatalog::without_adapters()?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::default())?;
         let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
         let run = || background_job(&paths, &gateway_listeners, scope.clone(), &catalog);
         let (_, result) = run().await?;
@@ -2799,9 +2722,8 @@ pub(crate) mod tests {
         let mut database = Database::open(&paths)?;
         database.request_managed_resource_install("mailpit", MAILPIT_TEST_TRACK)?;
         drop(database);
-        let catalog =
-            RuntimeCatalog::new(OFFLINE_MANIFEST_URL, ScriptedClient::serving(manifest, []))?
-                .with_adapter(MailpitRuntimeAdapter);
+        let catalog = RuntimeCatalog::new(ScriptedClient::serving(manifest, []))?
+            .with_adapter(MailpitRuntimeAdapter);
         let result = reconcile_system(
             &paths,
             &gateway_listeners,
@@ -2845,9 +2767,8 @@ pub(crate) mod tests {
         let artifact = TestArtifact::stub("mailpit", "1.1", "1.1.0-pv1")?;
         let manifest = manifest(&[artifact.resource]);
         write_fixture(&paths.downloads().join("manifest.json"), &manifest)?;
-        let catalog =
-            RuntimeCatalog::new(OFFLINE_MANIFEST_URL, ScriptedClient::serving(manifest, []))?
-                .with_adapter(MailpitRuntimeAdapter);
+        let catalog = RuntimeCatalog::new(ScriptedClient::serving(manifest, []))?
+            .with_adapter(MailpitRuntimeAdapter);
         let config =
             "serve: false\nmailpit:\n  version: \"1.0\"\n  env:\n    MAIL_PORT: \"${smtp_port}\"\n";
         let project = link_named_project(&paths, tempdir.path(), "project", config)?;
@@ -3019,7 +2940,7 @@ pub(crate) mod tests {
                 client
             }
             .with_bytes(&archive);
-            let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client.clone())?;
+            let catalog = RuntimeCatalog::new(client.clone())?;
             let job_id = "system-recovered-download-test";
             let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id).await;
             assert_eq!(client.byte_request_count(), 2);
@@ -3105,7 +3026,7 @@ pub(crate) mod tests {
         let (_tempdir, paths) = test_home()?;
         seed_installed_caddy(&paths)?;
         state::fs::remove_file(&paths.resources().join("caddy/2/current"))?;
-        let catalog = RuntimeCatalog::without_adapters()?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::default())?;
 
         assert_matches!(
             reconciliation(&paths, &catalog, "test_job", "system").verify_resources(None),
@@ -3238,7 +3159,7 @@ pub(crate) mod tests {
         }
         let projects = database.projects()?;
         let observer = Database::open(&paths)?;
-        let catalog = RuntimeCatalog::without_adapters()?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::default())?;
         let demand = SystemDemand::discover(&paths)?;
         let job = reconciliation(&paths, &catalog, "test_job", "system");
         let skip = BTreeSet::new();
@@ -3327,7 +3248,8 @@ pub(crate) mod tests {
                 let manifest = state::fs::read_to_string(&manifest_path)?;
                 write_fixture(&manifest_path, &manifest.replace("\"8.5\"", "\"8.4\""))?;
             }
-            let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
+            let catalog =
+                RuntimeCatalog::new(ScriptedClient::default())?.with_adapter(MailpitRuntimeAdapter);
             let projects = database.projects()?;
             let report = reconciliation(&paths, &catalog, "test_job", "system")
                 .apply_projects(
@@ -3362,7 +3284,7 @@ pub(crate) mod tests {
             "php:\n  version: \"8.5\"\n  extensions: [redis]\n",
         )?;
         seed_cached_php_pair(&paths)?;
-        let catalog = RuntimeCatalog::without_adapters()?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::default())?;
 
         reconcile_project_env(&paths, &linked.id, &catalog).await?;
 
@@ -3494,7 +3416,7 @@ pub(crate) mod tests {
         };
         let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
         let client = ScriptedClient::serving(manifest, []);
-        let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client.clone())?;
+        let catalog = RuntimeCatalog::new(client.clone())?;
 
         // A desired track without an installed release is not an update target.
         let (job, _) = foreground_events(
@@ -3562,7 +3484,7 @@ pub(crate) mod tests {
             TestArtifact::from_directory("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", &release)?;
         let client =
             ScriptedClient::serving(manifest(&[caddy.resource]), [(caddy.url, caddy.archive)]);
-        let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client)?;
+        let catalog = RuntimeCatalog::new(client)?;
 
         let old = platform::LocalCa::read(&paths)?.metadata.fingerprint;
         let issuer = paths
@@ -3680,7 +3602,7 @@ pub(crate) mod tests {
                 ]
             };
             let client = ScriptedClient::serving(manifest(&resources), downloads);
-            let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client.clone())?;
+            let catalog = RuntimeCatalog::new(client.clone())?;
             let check = crate::managed_resources::update_check(paths.clone(), &catalog)?;
             let mut database = Database::open(&paths)?;
             let prior = database.start_job("update", "php")?;
@@ -3756,10 +3678,10 @@ pub(crate) mod tests {
             CADDY_TEST_ARTIFACT_VERSION,
         )?;
 
-        let catalog = RuntimeCatalog::new(
-            OFFLINE_MANIFEST_URL,
-            ScriptedClient::serving(manifest, [(composer.url, composer.archive)]),
-        )?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::serving(
+            manifest,
+            [(composer.url, composer.archive)],
+        ))?;
         Database::open(&paths)?.request_managed_resource_install("composer", "3")?;
         let (job, _) = foreground_events(
             &paths,
@@ -3807,7 +3729,7 @@ pub(crate) mod tests {
         let caddy = TestArtifact::stub("caddy", CADDY_TEST_TRACK, "2.11.5-pv1")?;
         let client =
             ScriptedClient::serving(manifest(&[caddy.resource]), [(caddy.url, caddy.archive)]);
-        let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client)?;
+        let catalog = RuntimeCatalog::new(client)?;
         let (job, _) = foreground_events(
             &paths,
             QueueRequest::Update(UpdateScope::System),
@@ -3885,10 +3807,10 @@ pub(crate) mod tests {
     {
         let (tempdir, paths) = test_home()?;
         record_composer_demand(&paths)?;
-        let catalog = RuntimeCatalog::new(
-            OFFLINE_MANIFEST_URL,
-            ScriptedClient::serving("not valid manifest JSON".to_owned(), []),
-        )?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::serving(
+            "not valid manifest JSON".to_owned(),
+            [],
+        ))?;
         let (job, events) = foreground_events(
             &paths,
             QueueRequest::Reconcile(ReconciliationScope::System),
@@ -3903,7 +3825,7 @@ pub(crate) mod tests {
         assert_failed_system_install(&paths, &job)?;
         let persisted_error = job.error.unwrap();
         let normalized_error = persisted_error.replace(tempdir.path().as_str(), "<tempdir>");
-        assert_snapshot!(normalized_error, @r#"Managed Resource default installs failed: caddy 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2); composer 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2)"#);
+        assert_snapshot!(normalized_error, @r#"Managed Resource default installs failed: caddy 2: Managed Resource command failed: artifact manifest is unavailable from `https://blob.pv.prvious.dev/channels/stable/resources.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2); composer 2: Managed Resource command failed: artifact manifest is unavailable from `https://blob.pv.prvious.dev/channels/stable/resources.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2)"#);
         Ok(())
     }
 
@@ -4457,10 +4379,7 @@ pub(crate) mod tests {
     async fn queued_foreground_jobs_stream_only_after_their_turn() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
         let listeners = test_gateway_listeners()?;
-        let catalog = RuntimeCatalog::new(
-            OFFLINE_MANIFEST_URL,
-            ScriptedClient::serving(manifest(&[]), []),
-        )?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::serving(manifest(&[]), []))?;
         for (kind, scope, phases) in [
             (
                 "reconcile",
@@ -4515,7 +4434,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_write_failure_only_wins_if_reconciliation_succeeds() -> anyhow::Result<()> {
+    async fn disconnected_job_records_its_actual_outcome() -> anyhow::Result<()> {
         let listeners = test_gateway_listeners()?;
         let (tempdir, paths) = test_home()?;
         let catalog = RuntimeCatalog::production()?;
@@ -4532,11 +4451,19 @@ pub(crate) mod tests {
             )
             .await
         };
-        let result = disconnected(ReconciliationScope::resource("caddy", "2")?).await;
-        assert_matches!(result, Err(DaemonError::Protocol(_)));
+        disconnected(ReconciliationScope::resource("caddy", "2")?).await?;
+        let database = Database::open(&paths)?;
+        assert_eq!(database.recent_jobs()?[0].status, JobStatus::Succeeded);
+
         let project = link_named_project(&paths, tempdir.path(), "project", "php: [\n")?;
-        let result = disconnected(ReconciliationScope::project(project.id)?).await;
-        assert_matches!(result, Err(DaemonError::Config(ConfigError::Parse { .. })));
+        disconnected(ReconciliationScope::project(project.id.clone())?).await?;
+        let job = &database.recent_jobs()?[0];
+        assert_eq!(job.status, JobStatus::Failed);
+        let observed = database.project_env_observed_state(&project.id)?.unwrap();
+        assert_eq!(
+            job.error.as_deref(),
+            Some(observed.message.unwrap().as_str())
+        );
         Ok(())
     }
 
@@ -4624,7 +4551,7 @@ pub(crate) mod tests {
         expected_env: &str,
         case: &str,
     ) -> anyhow::Result<String> {
-        let catalog = RuntimeCatalog::without_adapters()?;
+        let catalog = RuntimeCatalog::new(ScriptedClient::default())?;
         let completion = reconcile_mailpit(paths, &catalog, "dependency-readiness").await?;
         let mut coverage = vec![JobDiagnosticSubject::Resource(ResourceTrack::new(
             "mailpit",
@@ -4924,7 +4851,7 @@ pub(crate) mod tests {
         let (job, _) = foreground_events(
             paths,
             QueueRequest::Reconcile(scope),
-            &RuntimeCatalog::without_adapters()?,
+            &RuntimeCatalog::new(ScriptedClient::default())?,
             None,
         )
         .await?;
@@ -5046,12 +4973,7 @@ pub(crate) mod tests {
         version: &str,
     ) -> anyhow::Result<()> {
         seed_active_release(paths, resource, track, version, |release| {
-            let executable = if resource == "composer" {
-                release.join("composer.phar")
-            } else {
-                release.join("bin").join(resource)
-            };
-            write_stub(&executable)
+            write_stub(&release.join(fixture_executable(resource)))
         })
     }
 
@@ -5120,7 +5042,7 @@ pub(crate) mod tests {
                     .expect("live progress did not release the held request");
             },
         };
-        let mut catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, transfer)?;
+        let mut catalog = RuntimeCatalog::new(transfer)?;
         if resources
             .iter()
             .any(|resource| resource["name"] == "mailpit")
@@ -5138,16 +5060,13 @@ pub(crate) mod tests {
         manifest: String,
         on_refresh: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
     ) -> crate::Result<RuntimeCatalog> {
-        RuntimeCatalog::new(
-            OFFLINE_MANIFEST_URL,
-            ObservedClient {
-                client: ScriptedClient::serving(manifest, []),
-                before: move |request: Request<'_>| {
-                    if let Request::Text = request {
-                        on_refresh().expect("change Project during manifest refresh");
-                    }
-                },
+        RuntimeCatalog::new(ObservedClient {
+            client: ScriptedClient::serving(manifest, []),
+            before: move |request: Request<'_>| {
+                if let Request::Text = request {
+                    on_refresh().expect("change Project during manifest refresh");
+                }
             },
-        )
+        })
     }
 }

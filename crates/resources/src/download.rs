@@ -154,18 +154,18 @@ impl ArtifactDownloader {
         // A command and a daemon job can need the same archive at once. The second one waits here
         // and then finds it in the cache. Every download has its own temporary file, so without
         // this lock the archive is only transferred twice.
-        let lock = self.cache_path(artifact).ok().and_then(|path| {
-            let path = Utf8PathBuf::from(format!("{path}.lock"));
-            let file = state::fs::open_private_append_file(&path).ok()?;
-            if let Err(TryLockError::WouldBlock) = file.try_lock() {
-                progress.waiting("Waiting for another download of the same file.");
-                file.lock().ok()?;
-            }
-            Some((file, path))
-        });
+        let path = self.cache_path(artifact);
+        let lock_path = Utf8PathBuf::from(format!("{path}.lock"));
+        let lock = state::fs::open_private_append_file(&lock_path)
+            .ok()
+            .and_then(|file| {
+                if let Err(TryLockError::WouldBlock) = file.try_lock() {
+                    progress.waiting("Waiting for another download of the same file.");
+                    file.lock().ok()?;
+                }
+                Some(file)
+            });
         let result = (|| {
-            let path = self.cache_path(artifact)?;
-
             if let Some(cached) = self.cached_download(artifact, &path)? {
                 return Ok(cached);
             }
@@ -179,8 +179,8 @@ impl ArtifactDownloader {
                 verified_file,
             })
         })();
-        if let Some((_locked, path)) = lock {
-            let _cleanup = pv_fs::remove_file_if_exists(&path);
+        if let Some(_locked) = lock {
+            let _cleanup = pv_fs::remove_file_if_exists(&lock_path);
         }
         finish(ResourceOperationOutcome::from_succeeded(result.is_ok()));
         result
@@ -262,11 +262,13 @@ impl ArtifactDownloader {
         Ok(None)
     }
 
-    fn cache_path(&self, artifact: &ManifestArtifact) -> Result<Utf8PathBuf> {
-        let file_name = artifact_file_name(artifact.url())?;
-        let cached_file_name = format!("{}-{file_name}", artifact.sha256().as_str());
-
-        Ok(self.downloads_dir.join(cached_file_name))
+    fn cache_path(&self, artifact: &ManifestArtifact) -> Utf8PathBuf {
+        // The manifest already validated the URL. Keep the original spelling of its file name.
+        let url = artifact.url();
+        let path = url.split_once(['?', '#']).map_or(url, |(path, _)| path);
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        self.downloads_dir
+            .join(format!("{}-{name}", artifact.sha256().as_str()))
     }
 }
 
@@ -276,7 +278,8 @@ fn is_cached_download(name: &str) -> bool {
             && checksum
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            && artifact_file_name(file_name).is_ok_and(|name| name == file_name)
+            && !matches!(file_name, "" | "." | "..")
+            && !file_name.contains(['/', '\\', '?', '#'])
     })
 }
 
@@ -366,28 +369,6 @@ fn copy_file_atomically(source_path: &Utf8Path, destination_path: &Utf8Path) -> 
             .map_err(|source| pv_fs::Error::new(destination_path, source))?;
         Ok(())
     })
-}
-
-fn artifact_file_name(url: &str) -> Result<&str> {
-    let without_fragment = url.split('#').next().unwrap_or(url);
-    let without_query = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment);
-    let file_name = without_query.rsplit('/').next().unwrap_or("");
-
-    if file_name.is_empty()
-        || file_name == "."
-        || file_name == ".."
-        || file_name.contains('/')
-        || file_name.contains('\\')
-    {
-        return Err(ResourcesError::InvalidArtifactUrl {
-            url: url.to_string(),
-        });
-    }
-
-    Ok(file_name)
 }
 
 fn write_download(
@@ -500,11 +481,9 @@ impl<'a, F: Fn(u64)> HashingWriter<'a, F> {
 impl<F: Fn(u64)> Write for HashingWriter<'_, F> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buffer)?;
-        let count =
-            u64::try_from(written).map_err(|_| std::io::Error::other("download size overflow"))?;
         self.size = self
             .size
-            .checked_add(count)
+            .checked_add(written as u64)
             .ok_or_else(|| std::io::Error::other("download size overflow"))?;
         self.hasher.update(&buffer[..written]);
         (self.report)(self.size);

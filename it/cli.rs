@@ -23,6 +23,7 @@ use protocol::{DaemonCommand, DaemonRequest, DaemonResponse, PROTOCOL_VERSION};
 use pv_fake::{
     ChildGuard, Signal, acme_project, laravel_project, register_worktree, write_fixture,
 };
+use resources::testing::ScriptedClient;
 #[cfg(target_os = "macos")]
 use resources::testing::write_php_extensions;
 use serde_json::Value;
@@ -32,7 +33,7 @@ use state::testing::{
 };
 use state::{
     Database, JobRecord, JobStatus, LinkDiscoveredProjectInput, MonitorReservation,
-    ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock, UpdateLock,
+    ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock, StateError, UpdateLock,
 };
 #[cfg(target_os = "macos")]
 use state::{
@@ -552,8 +553,12 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
         let mut child = start_link(&project, &home)?;
         let _pending_retry = if let Some(listener) = retry_server {
             let (mut socket, scope) = link_request(&listener)?;
-            let rejected =
-                DaemonResponse::error(format!("coordination lock held: {}", paths.jobs_lock()));
+            let rejected = DaemonResponse::error(
+                StateError::CoordinationLockHeld {
+                    path: paths.jobs_lock(),
+                }
+                .to_string(),
+            );
             writeln!(socket, "{}", serde_json::to_string(&rejected)?)?;
             drop(socket);
             // The CLI has consumed the rejection and printed the warning. Leave its
@@ -624,6 +629,28 @@ fn project_link_setup_follows_the_accepted_job_even_if_the_env_disagrees() -> Re
         outputs.push((output, job_errors(&database)?));
     }
     with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
+    Ok(())
+}
+
+#[test]
+fn project_link_does_not_retry_a_jobs_lock_filesystem_error() -> Result<()> {
+    let (directory, paths) = initialized_home()?;
+    let project = directory.path().join("acme");
+    write_fixture(&project.join("pv.yml"), "serve: false\n")?;
+    let listener = UnixListener::bind(paths.daemon_socket())?;
+    let child = start_link(&project, paths.home())?;
+    let (mut socket, _) = link_request(&listener)?;
+    let error = StateError::Filesystem {
+        path: paths.jobs_lock(),
+        source: io::ErrorKind::PermissionDenied.into(),
+    };
+    let rejected = DaemonResponse::error(error.to_string());
+    writeln!(socket, "{}", serde_json::to_string(&rejected)?)?;
+    drop(socket);
+    drop(listener);
+    let output = finish_link(child)?;
+    assert_eq!(output.code, Some(1));
+    assert!(output.stderr.contains(&error.to_string()), "{output:?}");
     Ok(())
 }
 
@@ -844,7 +871,7 @@ async fn with_daemon<T>(paths: &PvPaths, run: impl Future<Output = Result<T>>) -
     let daemon = daemon::RunningDaemon::start_with_catalog(
         paths.clone(),
         daemon::HostIntegration::isolated(pv_fake::ports()?),
-        daemon::RuntimeCatalog::without_adapters()?,
+        daemon::RuntimeCatalog::new(ScriptedClient::default())?,
     )
     .await?;
     let outcome = async {
@@ -1086,7 +1113,10 @@ fn project_link_accepts_relative_path_arguments() -> Result<()> {
     fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
 
     let empty = run_with_home(&["list"], &work, paths.home())?;
-    assert_eq!(empty.stdout, "No linked Projects\n");
+    assert_eq!(
+        empty.stdout,
+        "No linked Projects\n  link this directory: pv link\n"
+    );
     let link = run_with_home(&["link", "../Acme Store"], &work, paths.home())?;
     let list = run_with_home(&["list"], &work, paths.home())?;
 

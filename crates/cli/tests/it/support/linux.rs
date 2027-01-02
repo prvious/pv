@@ -85,8 +85,8 @@ impl Environment for LinuxEnvironment {
         ))
     }
 
-    fn os_release_path(&self) -> PathBuf {
-        self.home.join("etc/os-release").into_std_path_buf()
+    fn os_release_path(&self) -> Utf8PathBuf {
+        self.home.join("etc/os-release")
     }
 
     fn inspect_system_resolver(&self, _expected: Option<&ResolverConfig>) -> ResolverFileState {

@@ -20,7 +20,7 @@ const MAX_LINE_COUNT: usize = 5000;
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) fn run(args: LogsArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
-    let line_count = line_count(args.lines)?;
+    let line_count = args.lines.min(MAX_LINE_COUNT);
     let paths = pv_paths(context.environment)?;
     let selection = select_sources(&args, &paths)?;
     let mut logs = write_initial_tail(&selection, line_count, args.follow, &mut context.out)?;
@@ -37,19 +37,10 @@ pub(crate) fn run(args: LogsArgs, context: &mut CommandContext<'_>) -> ExecuteRe
     Ok(())
 }
 
-fn line_count(lines: i64) -> ExecuteResult<usize> {
-    if lines < 0 {
-        return Err(CliError::InvalidLogLineCount.into());
-    }
-
-    Ok(usize::try_from(lines)
-        .unwrap_or(MAX_LINE_COUNT)
-        .min(MAX_LINE_COUNT))
-}
-
 struct LogSelection {
     sources: Vec<LogSource>,
     empty_message: String,
+    suggest_setup: bool,
 }
 
 struct LogSource {
@@ -100,6 +91,7 @@ fn select_sources(args: &LogsArgs, paths: &PvPaths) -> ExecuteResult<LogSelectio
         return Ok(LogSelection {
             sources,
             empty_message: "No PV log files found".to_string(),
+            suggest_setup: true,
         });
     }
 
@@ -107,6 +99,7 @@ fn select_sources(args: &LogsArgs, paths: &PvPaths) -> ExecuteResult<LogSelectio
         return Ok(LogSelection {
             sources: gateway_sources(paths),
             empty_message: "No log files found for gateway".to_string(),
+            suggest_setup: false,
         });
     }
 
@@ -116,6 +109,7 @@ fn select_sources(args: &LogsArgs, paths: &PvPaths) -> ExecuteResult<LogSelectio
         return Ok(LogSelection {
             sources: vec![LogSource::worker(paths, &worker)],
             empty_message: format!("No logs exist for PHP worker track {worker}"),
+            suggest_setup: false,
         });
     }
 
@@ -126,12 +120,14 @@ fn select_sources(args: &LogsArgs, paths: &PvPaths) -> ExecuteResult<LogSelectio
         return Ok(LogSelection {
             sources: vec![LogSource::resource(paths, resource_name, &track)],
             empty_message: format!("No logs exist for {resource_name} track {track}"),
+            suggest_setup: false,
         });
     }
 
     Ok(LogSelection {
         sources: default_sources(paths),
         empty_message: "No PV daemon logs found".to_string(),
+        suggest_setup: true,
     })
 }
 
@@ -155,17 +151,11 @@ fn default_sources(paths: &PvPaths) -> Vec<LogSource> {
 }
 
 fn gateway_sources(paths: &PvPaths) -> Vec<LogSource> {
-    let split = vec![
+    vec![
         LogSource::new("gateway:access", paths.gateway_access_log()),
         LogSource::new("gateway:error", paths.gateway_error_log()),
         LogSource::new("gateway:supervisor", paths.gateway_supervisor_log()),
-    ];
-    // PV no longer writes the combined log. With no logs yet, only the split ones can appear.
-    if !paths.gateway_log().exists() || split.iter().any(|source| source.active_path.exists()) {
-        split
-    } else {
-        vec![LogSource::new("gateway", paths.gateway_log())]
-    }
+    ]
 }
 
 fn resolve_resource_track(
@@ -214,17 +204,17 @@ fn write_initial_tail(
     let mut logs = Vec::new();
     for source in &selection.sources {
         let archives = rotated_log_paths(&source.active_path)?;
+        if line_count == 0 && !follow {
+            if !archives.is_empty() || source.active_path.exists() {
+                return Ok(logs);
+            }
+            continue;
+        }
         let prefix = log_prefix(
             &source.label,
             selection.sources.len() > 1,
             output.surface.color,
         );
-        if !follow && line_count == 0 {
-            if source.active_path.exists() || !archives.is_empty() {
-                tails.push((prefix, Vec::new()));
-            }
-            continue;
-        }
         let mut log = FollowedLog::new(source, prefix)?;
         if log.file.is_some() || !archives.is_empty() {
             tails.push((log.prefix.clone(), log.tail_lines(archives, line_count)?));
@@ -235,14 +225,8 @@ fn write_initial_tail(
         }
     }
     if tails.is_empty() {
-        let empty_message = selection.empty_message.as_str();
-        output.note(empty_message)?;
-        if output.surface.decorated
-            && matches!(
-                empty_message,
-                "No PV log files found" | "No PV daemon logs found"
-            )
-        {
+        output.note(&selection.empty_message)?;
+        if selection.suggest_setup {
             output.hint("start", "pv setup")?;
         }
         return Ok(logs);
@@ -300,22 +284,15 @@ fn last_lines(text: &[u8], count: usize) -> impl Iterator<Item = Vec<u8>> {
 }
 
 fn rotated_log_paths(active_path: &Utf8Path) -> ExecuteResult<Vec<Utf8PathBuf>> {
-    let (Some(parent), Some(file_name)) = (active_path.parent(), active_path.file_name()) else {
+    let (Some(parent), Some(stem)) = (active_path.parent(), active_path.file_stem()) else {
         return Ok(Vec::new());
     };
-    let rotated_prefix = format!("{file_name}.");
-    let plain_rotated_prefix = file_name
-        .strip_suffix(".log")
-        .map(|stem| format!("{stem}-"));
+    let prefix = format!("{stem}-");
     let mut paths = state::fs::read_dir_paths(parent)?
         .into_iter()
         .filter(|path| {
-            path.file_name().is_some_and(|candidate| {
-                candidate.starts_with(&rotated_prefix)
-                    || plain_rotated_prefix.as_deref().is_some_and(|prefix| {
-                        candidate.starts_with(prefix) && candidate.ends_with(".log")
-                    })
-            })
+            path.file_name()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".log"))
         })
         .collect::<Vec<_>>();
 
@@ -508,7 +485,7 @@ mod tests {
         fs_err::write(&daemon_log, "before follow\n")?;
         let source = LogSource::new("daemon", daemon_log.clone());
         let mut log = FollowedLog::new(&source, String::new())?;
-        let archive = tempdir.path().join("daemon.log.1");
+        let archive = tempdir.path().join("daemon-20261207-120000-000.log");
         fs_err::write(&archive, "previous file\n")?;
         append_test_file(&daemon_log, "during tail\n")?;
         assert_eq!(

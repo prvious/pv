@@ -95,13 +95,13 @@ fn redis_repairs_reuses_and_updates_the_installed_release() -> Result<()> {
         symlink_target(&current)?.as_deref(),
         Some("releases/7.2.6-pv1")
     );
-    let listed_after_update = commands.list(Some(adapter.resource_name()))?;
+    let listed_after_update = commands.list(Some(&adapter))?;
     commands.uninstall(
         adapter.resource_name(),
         updated.installs[0].track(),
         ManagedResourceUninstallOptions::default(),
     )?;
-    let listed_after_uninstall = commands.list(Some(adapter.resource_name()))?;
+    let listed_after_uninstall = commands.list(Some(&adapter))?;
     let state_after_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
 
     assert_eq!(client.byte_request_count(), 2);
@@ -470,7 +470,7 @@ fn redis_update_failures_keep_the_installed_track() -> Result<()> {
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let client = redis_client(&first_artifact);
     let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    let listed = commands.list(Some(adapter.resource_name()))?;
+    let listed = commands.list(Some(&adapter))?;
     let current = current_path(&paths, "redis", "7.2");
     let target = symlink_target(&current)?;
 
@@ -481,7 +481,7 @@ fn redis_update_failures_keep_the_installed_track() -> Result<()> {
     let invalid = commands.update(&adapter, &client, &NoDownloadProgress);
     assert!(!release_exists(&paths, "7.2", &broken)?);
     assert_eq!(symlink_target(&current)?, target);
-    assert_eq!(commands.list(Some(adapter.resource_name()))?, listed);
+    assert_eq!(commands.list(Some(&adapter))?, listed);
     assert_eq!(client.byte_request_count(), 2);
 
     let second_artifact = fixture_artifact("8.0.1-pv1", "8.0")?;
@@ -503,7 +503,7 @@ fn redis_update_failures_keep_the_installed_track() -> Result<()> {
         &download_client,
         &NoDownloadProgress,
     );
-    assert_eq!(commands.list(Some(adapter.resource_name()))?, listed);
+    assert_eq!(commands.list(Some(&adapter))?, listed);
     assert!(fs::path_entry_exists(installed.current_artifact_path())?);
     assert_eq!(client.byte_request_count(), 2);
     assert_eq!(download_client.byte_request_count(), 0);
@@ -570,7 +570,7 @@ fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refre
         &client,
     )?;
     let updated = commands.update(&adapter, &client, &NoDownloadProgress)?;
-    let listed_after_update = commands.list(Some(adapter.resource_name()))?;
+    let listed_after_update = commands.list(Some(&adapter))?;
     let manifest_request_count = client.text_request_count();
 
     assert_debug_snapshot!((updated, listed_after_update, manifest_request_count,));
@@ -810,7 +810,7 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
     let blocked_manifest = manifest(vec![&redis_new, &redis_latest]);
     let fallback_manifest = manifest(vec![&redis_old, &redis_new, &redis_latest]);
     assert_matches!(
-        ArtifactManifest::parse_strict(&blocked_manifest),
+        ArtifactManifest::parse_strict_for_channel(&blocked_manifest, ReleaseChannel::Stable),
         Err(ResourcesError::InvalidManifest { .. })
     );
     let client = ScriptedClient::default()
@@ -1334,7 +1334,7 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
     install(COMPOSER_TRACK)?;
     let byte_downloads_before_update = client.byte_request_count();
     let updated = commands.update(&composer, &client, &NoDownloadProgress)?;
-    let listed_after_update = commands.list(Some(composer.resource_name()))?;
+    let listed_after_update = commands.list(Some(&composer))?;
     let byte_downloads_during_update = client.byte_request_count() - byte_downloads_before_update;
 
     commands.uninstall(

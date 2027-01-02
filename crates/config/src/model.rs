@@ -77,13 +77,6 @@ pub struct PhpConfig {
 }
 
 impl PhpConfig {
-    pub fn version(version: impl Into<String>) -> Self {
-        Self {
-            version: Some(version.into()),
-            extensions: Vec::new(),
-        }
-    }
-
     pub fn version_selector(&self) -> Option<&str> {
         self.version.as_deref()
     }

@@ -1,6 +1,5 @@
 ---
 source: crates/resources/tests/it/manifest_foundation.rs
-assertion_line: 253
 expression: "select_latest_error(&manifest, &resource, &track)?"
 ---
 NoInstallableArtifact {

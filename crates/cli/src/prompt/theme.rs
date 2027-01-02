@@ -112,20 +112,13 @@ impl Theme for PvTheme {
     /// the rows above with exactly one `│` spacer.
     fn format_header(&self, state: &ThemeState, prompt: &str) -> String {
         let bar = self.bar_color(state).apply_to("│");
-        let mut header = if self.joined {
+        let spacer = if self.joined {
             format!("{bar}\n")
         } else {
             String::new()
         };
-        for (index, line) in prompt.lines().enumerate() {
-            if index == 0 {
-                header.push_str(&format!("{}  {line}\n", self.state_symbol(state)));
-            } else {
-                header.push_str(&format!("{bar}  {line}\n"));
-            }
-        }
-
-        header
+        let prompt = prompt.replace('\n', &format!("\n{bar}  "));
+        format!("{spacer}{}  {prompt}\n", self.state_symbol(state))
     }
 
     fn format_footer_with_message(&self, state: &ThemeState, message: &str) -> String {

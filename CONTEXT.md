@@ -43,7 +43,7 @@ _Avoid_: Logical resource, project resource
 ## Relationships
 
 - A **Project** is the unit a developer links into PV.
-- A **Project** has one **Project hostname**.
+- A served **Project** has one primary **Project hostname**.
 - A **Project hostname** belongs to exactly one **Project**.
 - A **Project** may have one **Project config**.
 - A **Project** may have many **Resource allocations**.
@@ -52,30 +52,3 @@ _Avoid_: Logical resource, project resource
 - **PHP track defaults** belong to a PHP version track and apply consistently to PHP execution for that track.
 - An **Artifact manifest** lists **Managed Resource artifacts**.
 - The **Gateway** routes **Project hostnames** to **Projects**.
-
-## Example dialogue
-
-> **Dev:** "When I run `pv link`, am I adding this directory as a **Project**?"
-> **Domain expert:** "Yes — PV manages that local directory as a **Project**."
-> **Dev:** "And the browser address is the **Project hostname**?"
-> **Domain expert:** "Yes — PV derives that hostname from the **Project** directory unless told otherwise."
-> **Dev:** "Does the **Gateway** decide which **Project** receives that request?"
-> **Domain expert:** "Yes — the **Gateway** routes the **Project hostname** to the linked **Project**."
-> **Dev:** "If PV creates a database for my **Project**, is that a **Resource allocation**?"
-> **Domain expert:** "Yes — it is the **Project's** allocation inside the database **Managed Resource**."
-> **Dev:** "If Redis has no upstream macOS binary, is the source tarball the **Managed Resource artifact**?"
-> **Domain expert:** "No — the **Managed Resource artifact** is the PV-owned package users install."
-> **Dev:** "Does each **Managed Resource artifact** contain its own manifest?"
-> **Domain expert:** "No — the **Artifact manifest** is the PV-owned catalog outside the archive."
-> **Dev:** "If PHP needs default ini settings, are those **PHP track defaults**?"
-> **Domain expert:** "Yes — they belong to the PHP version track, not to an individual **Project config**."
-
-## Flagged ambiguities
-
-- "site" and "app" were considered for the managed directory concept — resolved: use **Project**.
-- "domain" was considered for the `.test` address — resolved: use **Project hostname**.
-- "main FrankenPHP" was considered for the front routing role — resolved: use **Gateway**.
-- "logical resource" and "project resource" were considered for per-Project objects inside shared resources — resolved: use **Resource allocation**.
-- "artifact" could mean an upstream binary, source archive, or local build recipe — resolved: use **Managed Resource artifact** for the PV-owned packaged installable.
-- "manifest" could mean Project config, a per-archive metadata file, or the artifact catalog — resolved: use **Artifact manifest** only for the PV-owned catalog of available Managed Resource artifacts.
-- "php.ini support" could mean Project-specific overrides, user-editable ini files, or PV-owned defaults — resolved: use **PHP track defaults** for PV-owned PHP configuration associated with a PHP version track.

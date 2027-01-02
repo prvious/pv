@@ -400,8 +400,17 @@ async fn failed_prepare_waits_for_restart_and_a_success_clears_its_failure() -> 
         Some("printf 'attempt\\n' >> attempts; test -f \"$PV_SOURCE_PATH/fixed\""),
         Some("touch setup-done"),
     )?;
+    // Discovery restores the shared id from the already linked api subfolder.
+    link_project(
+        &fixture.paths,
+        &fixture.source.path.join("api"),
+        "api.test",
+        "serve: false\n",
+    )?;
+    pv_fake::write_fixture(&path.join("api/pv.yml"), "serve: false\n")?;
     with_daemon(&fixture.paths, async {
         fixture.wait_for_hooks(1, JobStatus::Failed).await?;
+        state::fs::remove_file(&fixture.source.path.join(".git/worktrees/failed/pv-id"))?;
         reconcile(&fixture.paths, "system").await?;
         assert_eq!(fixture.hook_jobs()?.len(), 1);
         assert!(fixture.discovered()?.is_empty());

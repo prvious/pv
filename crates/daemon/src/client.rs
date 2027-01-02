@@ -2,14 +2,13 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use platform::clock::{self, Deadline, Limit};
-use serde_json::Value;
 use state::PvPaths;
 use tokio::io::AsyncRead;
 
 use crate::{DaemonError, Result, ipc};
 use protocol::{
     DaemonCommand, DaemonRequest, DaemonResponse, ManagedResourceUpdateCheck, PROTOCOL_VERSION,
-    ResponseStatus, write_line,
+    ReceivedEvent, ResponseStatus, write_line,
 };
 
 const DAEMON_CONNECT_TIMEOUT: Limit = Limit::new("daemon connect", Duration::from_secs(3));
@@ -169,17 +168,8 @@ async fn request(
     };
 
     let response: DaemonResponse = serde_json::from_str(&line?)?;
-    if response.line_type != "response" {
-        return Err(DaemonError::unexpected(format!(
-            "daemon sent unexpected `{}` line",
-            response.line_type
-        )));
-    }
     if matches!(protocol, ProtocolCheck::Current) && response.protocol_version != PROTOCOL_VERSION {
-        return Err(DaemonError::ProtocolMismatch {
-            expected: PROTOCOL_VERSION,
-            actual: response.protocol_version,
-        });
+        return Err(DaemonError::ProtocolMismatch);
     }
     if response.status != expected {
         return Err(DaemonError::DaemonRejected {
@@ -238,65 +228,21 @@ fn parse_job_event(
     expected_job_id: &str,
     events: &mut impl JobEventHandler,
 ) -> Result<Option<String>> {
-    let value: Value = serde_json::from_str(line)?;
-    let line_type = value["type"]
-        .as_str()
-        .ok_or_else(|| DaemonError::unexpected("daemon sent event without a type"))?;
-    let validate_job = || {
-        let id = value["job_id"]
-            .as_str()
-            .ok_or_else(|| DaemonError::unexpected("daemon sent job event without a job_id"))?;
-        if id != expected_job_id {
-            return Err(DaemonError::unexpected(format!(
-                "daemon sent event for job `{id}` while waiting for `{expected_job_id}`"
-            )));
-        }
-        Ok(())
-    };
-    let missing = |field: &str| {
-        let article = if field == "error" { "an" } else { "a" };
-        DaemonError::unexpected(format!("daemon sent {line_type} without {article} {field}"))
-    };
-    let text = |field: &str| value[field].as_str().ok_or_else(|| missing(field));
-    let count = |field: &str| value[field].as_u64().ok_or_else(|| missing(field));
-
-    match line_type {
-        "job_started" => {
-            validate_job()?;
-            events.job_started(text("kind")?, text("scope")?);
-        }
-        "progress" => {
-            validate_job()?;
-            events.progress(text("message")?);
-        }
-        "log" => {
-            validate_job()?;
-            events.log(text("message")?);
-        }
-        "download_progress" => {
-            validate_job()?;
-            events.download_progress(JobDownloadProgress {
-                resource: text("resource")?.to_owned(),
-                track: text("track")?.to_owned(),
-                artifact_version: text("artifact_version")?.to_owned(),
-                downloaded_bytes: count("downloaded_bytes")?,
-                total_bytes: count("total_bytes")?,
-            });
-        }
-        "job_completed" => {
-            validate_job()?;
-            return Ok(Some(text("summary")?.to_owned()));
-        }
-        "job_failed" => {
-            validate_job()?;
-            return Err(DaemonError::DaemonRejected {
-                message: text("error")?.to_owned(),
-            });
-        }
-        _ => {
-            return Err(DaemonError::unexpected(format!(
-                "daemon sent unexpected `{line_type}` line"
-            )));
+    let event: ReceivedEvent = serde_json::from_str(line)?;
+    let id = event.job_id();
+    if id != expected_job_id {
+        return Err(DaemonError::unexpected(format!(
+            "daemon sent event for job `{id}` while waiting for `{expected_job_id}`"
+        )));
+    }
+    match event {
+        ReceivedEvent::JobStarted { kind, scope, .. } => events.job_started(&kind, &scope),
+        ReceivedEvent::Progress { message, .. } => events.progress(&message),
+        ReceivedEvent::Log { message, .. } => events.log(&message),
+        ReceivedEvent::DownloadProgress { progress, .. } => events.download_progress(progress),
+        ReceivedEvent::JobCompleted { summary, .. } => return Ok(Some(summary)),
+        ReceivedEvent::JobFailed { error, .. } => {
+            return Err(DaemonError::DaemonRejected { message: error });
         }
     }
     Ok(None)
@@ -307,7 +253,6 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::poll;
-    use insta::assert_snapshot;
     use platform::clock::{self, Deadline, Limit};
     use protocol::{DaemonEvent, write_line};
     use tokio::io::duplex;
@@ -355,23 +300,20 @@ mod tests {
     #[test]
     fn parse_job_event_rejects_invalid_callback_events() {
         let mut events = RecordingEvents::default();
-        let errors = [
+        for line in [
             r#"{"type":"job_started","job_id":"job-1","scope":"system"}"#,
             r#"{"type":"job_started","job_id":"job-1","kind":"reconcile","scope":1}"#,
             r#"{"type":"progress","job_id":"job-1"}"#,
             r#"{"type":"log","job_id":"job-1","message":false}"#,
             r#"{"type":"download_progress","job_id":"job-1","resource":"redis","track":"8.8","artifact_version":"8.8.1-pv1","downloaded_bytes":42}"#,
             r#"{"type":"progress","job_id":"job-2","message":"resources"}"#,
-        ].map(|line| parse_job_event(line, "job-1", &mut events).unwrap_err().to_string());
+        ] {
+            assert!(
+                parse_job_event(line, "job-1", &mut events).is_err(),
+                "{line}"
+            );
+        }
         assert_eq!(events, RecordingEvents::default());
-        assert_snapshot!(errors.join("\n"), @r"
-        daemon protocol error: daemon sent job_started without a kind
-        daemon protocol error: daemon sent job_started without a scope
-        daemon protocol error: daemon sent progress without a message
-        daemon protocol error: daemon sent log without a message
-        daemon protocol error: daemon sent download_progress without a total_bytes
-        daemon protocol error: daemon sent event for job `job-2` while waiting for `job-1`
-        ");
     }
 
     #[tokio::test]

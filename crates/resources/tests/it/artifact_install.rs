@@ -30,12 +30,7 @@ fn install_archive(
         &[&artifact],
     )]))?;
     let selected = manifest.select_latest(adapter.resource_name(), &track, target)?;
-    ArtifactInstaller::new(root.join("resources")).install(
-        &adapter,
-        &track,
-        selected.artifact,
-        archive,
-    )
+    ArtifactInstaller::new(root.join("resources")).install(&adapter, selected.artifact, archive)
 }
 
 fn install_redis(root: &Utf8Path, version: &str) -> Result<ArtifactInstall> {
@@ -103,8 +98,10 @@ fn artifact_installer_rejects_unsafe_entries_and_invalid_roots() -> Result<()> {
             "{case}: {result:?}"
         );
         assert!(!outside.join("redis-server").exists(), "{case}");
-        assert!(
-            !root.join("resources/redis/7.2/current").is_symlink(),
+        // Neither an active pointer nor a partly extracted staging directory should survive.
+        assert_eq!(
+            sorted_file_names(&root.join("resources/redis/7.2"))?,
+            ["releases"],
             "{case}"
         );
         Ok(())

@@ -69,14 +69,17 @@ pub(crate) fn parse_for_root(project_root: &Utf8Path, content: &str) -> Result<P
     let absolute_root = project_root.join(root);
     let canonical_root = match canonicalize_utf8(&absolute_root) {
         Ok(path) => path,
-        Err(ConfigError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+        Err(ConfigError::Filesystem(error)) if error.source.kind() == io::ErrorKind::NotFound => {
             return Err(ConfigError::RootNotDirectory { root: root.clone() });
         }
         Err(error) => return Err(error),
     };
 
     if !canonical_root.starts_with(project_root) {
-        return Err(ConfigError::RootEscapesProject { root: root.clone() });
+        return Err(ConfigError::EscapesProject {
+            field: "root",
+            path: root.clone(),
+        });
     }
 
     if !metadata(&canonical_root)?.is_dir() {
@@ -103,8 +106,9 @@ fn env_file_in_canonical_root(
     if path_entry_exists(&target)? {
         let canonical_target = canonicalize_utf8(&target)?;
         if !canonical_target.starts_with(canonical_root) {
-            return Err(ConfigError::EnvFileEscapesProject {
-                env_file: env_file.clone(),
+            return Err(ConfigError::EscapesProject {
+                field: "env_file",
+                path: env_file.clone(),
             });
         }
         if metadata(&canonical_target)?.is_dir() {
@@ -130,9 +134,9 @@ fn env_file_in_canonical_root(
     }
     let canonical_parent = match canonicalize_utf8(parent) {
         Ok(path) => path,
-        Err(ConfigError::Filesystem { source, .. })
+        Err(ConfigError::Filesystem(error))
             if matches!(
-                source.kind(),
+                error.source.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
@@ -143,8 +147,9 @@ fn env_file_in_canonical_root(
         Err(error) => return Err(error),
     };
     if !canonical_parent.starts_with(canonical_root) {
-        return Err(ConfigError::EnvFileEscapesProject {
-            env_file: env_file.clone(),
+        return Err(ConfigError::EscapesProject {
+            field: "env_file",
+            path: env_file.clone(),
         });
     }
     if !metadata(&canonical_parent)?.is_dir() {
@@ -162,15 +167,7 @@ fn env_file_in_canonical_root(
     Ok(canonical_parent.join(file_name))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Project config parser owns canonical path validation"
-)]
 pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf> {
-    let path = std::fs::canonicalize(path).map_err(|source| ConfigError::Filesystem {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    Utf8PathBuf::from_path_buf(path).map_err(|path| ConfigError::NonUtf8Path { path })
+    Utf8PathBuf::from_path_buf(pv_fs::canonicalize(path)?)
+        .map_err(|path| ConfigError::NonUtf8Path { path })
 }

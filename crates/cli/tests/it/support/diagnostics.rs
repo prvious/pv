@@ -87,7 +87,7 @@ impl DiagnosticEnvironment {
             paths.daemon_registration_stdout_log(),
             paths.daemon_registration_stderr_log(),
         );
-        let path = Utf8PathBuf::try_from(self.daemon_registration_path())?;
+        let path = platform::daemon_registration_path(paths.home());
         platform::write_daemon_registration_file(&path, &launch_agent)?;
         Ok(())
     }

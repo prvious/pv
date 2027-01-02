@@ -4,7 +4,18 @@ expression: head
 ---
 [pv] status v<version>
 ────────────────────────────────────────────────────────────────────────────────────────────────────
+✗  Overall: failed, system needs attention, 1 Project needs attention
+●  Daemon: running
+   LaunchAgent: current
+   Socket: healthy
 
-✗  PV is running · system needs attention · 1 Project needs attention
-✗  Daemon running · Gateway failed
+INTEGRATIONS
+✓  DNS: active
+✓  CA: trusted
+
+MANAGED RESOURCES
+○  none
+
+RUNTIMES
+✗  gateway failed
    Port 443 is in use by another program; free it, then run `pv daemon:restart`.

@@ -65,23 +65,8 @@ pub enum StateError {
         actual: String,
     },
 
-    #[error("unknown daemon job status `{status}`")]
-    UnknownJobStatus { status: String },
-
-    #[error("unknown managed resource desired state `{desired_state}`")]
-    UnknownManagedResourceDesiredState { desired_state: String },
-
-    #[error("unknown resource allocation status `{status}`")]
-    UnknownResourceAllocationStatus { status: String },
-
-    #[error("unknown Project env observed status `{status}`")]
-    UnknownProjectEnvObservedStatus { status: String },
-
-    #[error("unknown Project serving mode value `{value}`")]
-    UnknownProjectMode { value: i64 },
-
-    #[error("unknown runtime observed status `{status}`")]
-    UnknownRuntimeObservedStatus { status: String },
+    #[error("unknown {kind} `{value}`")]
+    UnknownStoredValue { kind: &'static str, value: String },
 
     #[error("invalid runtime subject {kind} `{value}`")]
     InvalidRuntimeSubject { kind: &'static str, value: String },
@@ -193,9 +178,6 @@ pub enum StateError {
     #[error("invalid port owner `{owner}`: {reason}")]
     InvalidPortOwner { owner: String, reason: &'static str },
 
-    #[error("unknown port owner kind `{owner_kind}`")]
-    UnknownPortOwnerKind { owner_kind: String },
-
     #[error(
         "no available port for {name}; tried preferred {preferred_port} and up to {attempts} candidates in {fallback_start}-{fallback_end}"
     )]
@@ -250,10 +232,7 @@ impl StateError {
 
 impl From<pv_fs::Error> for StateError {
     fn from(error: pv_fs::Error) -> Self {
-        Self::Filesystem {
-            path: error.path,
-            source: error.source,
-        }
+        Self::filesystem(error.path, error.source)
     }
 }
 

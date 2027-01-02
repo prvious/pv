@@ -7,7 +7,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use state::{PvPaths, fs};
 
 use crate::served::MARKER;
-use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError, Result, structured_log};
+use crate::{DaemonError, Result, structured_log};
 
 static CANDIDATE_CONFIG_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) const GATEWAY_HEALTH_HOSTNAME: &str = "pv.test";
@@ -186,7 +186,7 @@ pub fn render_gateway_project_config(
     root: &Utf8Path,
     upstream: GatewayUpstream,
 ) -> Result<String> {
-    let sites = gateway_sites(primary_hostname, upstream)?;
+    let sites = gateway_sites(primary_hostname, upstream);
     let log = file_log(&paths.gateway_access_log())?;
     let tls = local_tls();
     let handler = match upstream {
@@ -217,8 +217,7 @@ pub fn render_gateway_project_config(
     ))
 }
 
-// Corrupt text cannot be used for rollback. Missing fragments after a directory
-// listing still signal an I/O error, while an absent root is normal on first use.
+// Corrupt text cannot prove the active config. An absent root is normal on first use.
 pub(super) fn read_active_root(path: &Utf8Path) -> pv_fs::Result<Option<String>> {
     Ok(pv_fs::optional(read_active_fragment(path))?.flatten())
 }
@@ -262,8 +261,8 @@ pub(super) async fn promote_validated_config_tree(
         Ok(fragments) => fragments,
         Err(error) => {
             if let Err(restore_error) = root.rollback() {
-                return Err(CaddyAdminError::rollback_failed(
-                    CaddyAdminOperation::Load,
+                return Err(DaemonError::runtime_cleanup_failed(
+                    path.as_str(),
                     error,
                     restore_error,
                 ));
@@ -289,11 +288,7 @@ pub(crate) struct PromotedConfigTree {
 
 impl PromotedConfigTree {
     pub(crate) fn previous_root_content(&self) -> Option<&str> {
-        if self.fragments.previous_contents_readable {
-            self.previous_root_content.as_deref()
-        } else {
-            None
-        }
+        self.previous_root_content.as_deref()
     }
 
     pub(crate) fn cleanup(self) -> std::result::Result<(), String> {
@@ -312,8 +307,8 @@ impl PromotedConfigTree {
         match (self.fragments.rollback(), self.root.rollback()) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(error), Err(restore_error)) => Err(CaddyAdminError::rollback_failed(
-                CaddyAdminOperation::Load,
+            (Err(error), Err(restore_error)) => Err(DaemonError::runtime_cleanup_failed(
+                self.root.active_path.as_str(),
                 error,
                 restore_error,
             )),
@@ -356,7 +351,6 @@ struct PromotedConfig {
     active_path: Utf8PathBuf,
     backup_path: Utf8PathBuf,
     active_existed: bool,
-    previous_contents_readable: bool,
 }
 
 impl PromotedConfig {
@@ -367,23 +361,14 @@ impl PromotedConfig {
     ) -> Result<Self> {
         let backup_path = temporary_config_path(active_path, "previous");
         let active_existed = active_path.exists();
-        let mut previous_contents_readable = true;
-        if active_existed && matches!(kind, ConfigEntry::Fragments) {
-            for path in fs::read_dir_paths(active_path)? {
-                if !path.as_str().ends_with(".Caddyfile") {
-                    continue;
-                }
-                previous_contents_readable &= read_active_fragment(&path)?.is_some();
-            }
-        }
         kind.remove(&backup_path)?;
         if active_existed {
             rename_config(active_path, &backup_path)?;
         }
         if let Err(error) = rename_config(candidate_path, active_path) {
             if active_existed && let Err(restore_error) = rename_config(&backup_path, active_path) {
-                return Err(CaddyAdminError::rollback_failed(
-                    CaddyAdminOperation::Load,
+                return Err(DaemonError::runtime_cleanup_failed(
+                    active_path.as_str(),
                     error,
                     restore_error,
                 ));
@@ -395,7 +380,6 @@ impl PromotedConfig {
             active_path: active_path.to_owned(),
             backup_path,
             active_existed,
-            previous_contents_readable,
         })
     }
 
@@ -408,7 +392,7 @@ impl PromotedConfig {
         Ok(())
     }
 
-    fn rollback(self) -> Result<()> {
+    fn rollback(&self) -> Result<()> {
         self.kind.remove(&self.active_path)?;
         if self.active_existed {
             rename_config(&self.backup_path, &self.active_path)?;
@@ -421,9 +405,8 @@ pub(crate) fn gateway_project_sites_match(
     fragment: &str,
     primary_hostname: &str,
     upstream: GatewayUpstream,
-) -> Result<bool> {
-    let sites = gateway_sites(primary_hostname, upstream)?;
-    Ok(project_sites_match(fragment, &sites))
+) -> bool {
+    project_sites_match(fragment, &gateway_sites(primary_hostname, upstream))
 }
 
 fn project_sites_match(fragment: &str, sites: &str) -> bool {
@@ -493,24 +476,12 @@ fn project_directive_has_rendered_shape(directive: &str) -> bool {
     !quoted
 }
 
-fn gateway_sites(primary: &str, upstream: GatewayUpstream) -> Result<String> {
-    let (primary, wildcard) = project_site_hostnames(primary)?;
-    Ok(match upstream {
-        GatewayUpstream::Php(_) => format!("{primary}, {wildcard}"),
+fn gateway_sites(primary: &str, upstream: GatewayUpstream) -> String {
+    // Caddy matches an exact child hostname before its parent's wildcard.
+    match upstream {
+        GatewayUpstream::Php(_) => format!("{primary}, *.{primary}"),
         GatewayUpstream::Proxy(_) => primary.to_owned(),
-    })
-}
-
-fn project_site_hostnames(primary_hostname: &str) -> Result<(&str, String)> {
-    if primary_hostname.is_empty() {
-        return Err(DaemonError::unexpected(
-            "gateway config requires a primary hostname per route",
-        ));
     }
-
-    // Caddy orders site blocks with a `*` after exact ones and longest host first, so a
-    // Project linked as `<label>.<primary>` always wins over this one-label wildcard.
-    Ok((primary_hostname, format!("*.{primary_hostname}")))
 }
 
 fn quoted_caddyfile_token(value: &str) -> Result<String> {
@@ -584,7 +555,7 @@ fn admin_endpoint(path: &Utf8Path) -> Result<String> {
     quoted_caddyfile_token(&format!("unix/{path}|0600"))
 }
 
-fn temporary_config_path(path: &Utf8Path, kind: &str) -> Utf8PathBuf {
+pub(super) fn temporary_config_path(path: &Utf8Path, kind: &str) -> Utf8PathBuf {
     let file_name = path.file_name().unwrap_or("config");
     let process_id = std::process::id();
     let counter = CANDIDATE_CONFIG_COUNTER.fetch_add(1, Ordering::Relaxed);

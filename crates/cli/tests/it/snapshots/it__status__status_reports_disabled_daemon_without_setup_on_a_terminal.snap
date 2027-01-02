@@ -4,14 +4,14 @@ expression: terminal_output.stdout
 ---
 [pv] status v<version>
 ────────────────────────────────────────────────────────────────────────────────────────────────────
-
-○  PV is disabled
-○  Daemon disabled
-   LaunchAgent missing  ·  Socket missing
+○  Overall: ok
+○  Daemon: disabled
+   LaunchAgent: missing
+   Socket: missing
 
 INTEGRATIONS
-○  DNS    missing
-○  CA     missing
+○  DNS: missing
+○  CA: missing
 
 MANAGED RESOURCES
 ○  none
@@ -22,5 +22,4 @@ PROJECTS
 RECENT ERRORS
 ○  none
 
-○  PV is disabled
-   Logs: <tempdir>/home/.pv/logs
+Logs: <tempdir>/home/.pv/logs

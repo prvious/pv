@@ -1,7 +1,6 @@
-use std::fmt;
 use std::time::Duration;
 
-use crate::{DaemonError, supervisor::poll_readiness};
+use crate::supervisor::poll_readiness;
 use bytes::Bytes;
 use camino::{Utf8Path, Utf8PathBuf};
 use http_body_util::BodyExt as _;
@@ -25,23 +24,6 @@ pub const CADDY_ADMIN_REQUEST_TIMEOUT: Limit =
     Limit::new("caddy admin request", Duration::from_secs(15));
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CaddyAdminOperation {
-    Load,
-    Readiness,
-    Rollback,
-}
-
-impl fmt::Display for CaddyAdminOperation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Load => formatter.write_str("load"),
-            Self::Readiness => formatter.write_str("readiness"),
-            Self::Rollback => formatter.write_str("rollback"),
-        }
-    }
-}
-
 #[derive(Debug, Error)]
 pub enum CaddyAdminError {
     #[error("Caddy admin endpoint {endpoint} is unavailable: {reason}")]
@@ -50,27 +32,12 @@ pub enum CaddyAdminError {
         reason: String,
     },
 
-    #[error("Caddy admin {operation} request to {endpoint} timed out after {timeout_ms}ms")]
-    RequestTimedOut {
-        endpoint: Utf8PathBuf,
-        operation: CaddyAdminOperation,
-        timeout_ms: u128,
-    },
-
     #[error(
-        "Caddy admin {operation} request to {endpoint} may still be executing or may have been accepted: {reason}"
+        "Caddy admin load request to {endpoint} may still be executing or may have been accepted: {reason}"
     )]
     RequestOutcomeUnknown {
         endpoint: Utf8PathBuf,
-        operation: CaddyAdminOperation,
         reason: String,
-    },
-
-    #[error("Caddy admin {operation} request to {endpoint} was not sent: {reason}")]
-    RequestNotSent {
-        endpoint: Utf8PathBuf,
-        operation: CaddyAdminOperation,
-        reason: Box<Self>,
     },
 
     #[error("Caddy admin load at {endpoint} was rejected with HTTP {status}: {detail}")]
@@ -98,18 +65,6 @@ pub enum CaddyAdminError {
 
     #[error("runtime `{runtime}` ownership changed before Caddy admin load")]
     RuntimeOwnershipChanged { runtime: String },
-
-    #[error("{original_error}; rolling back the runtime config also failed: {rollback_error}")]
-    RollbackFailed {
-        original_error: Box<Self>,
-        rollback_error: Box<Self>,
-    },
-
-    #[error("Caddy admin {operation} task failed: {reason}")]
-    TaskFailed {
-        operation: CaddyAdminOperation,
-        reason: String,
-    },
 }
 
 impl CaddyAdminError {
@@ -117,27 +72,6 @@ impl CaddyAdminError {
         Self::RuntimeOwnershipChanged {
             runtime: runtime.into(),
         }
-    }
-
-    pub(crate) fn rollback_failed(
-        operation: CaddyAdminOperation,
-        original: DaemonError,
-        rollback: DaemonError,
-    ) -> DaemonError {
-        let admin_error = |error, operation| {
-            Box::new(match error {
-                DaemonError::CaddyAdmin(error) => error,
-                error => Self::TaskFailed {
-                    operation,
-                    reason: error.to_string(),
-                },
-            })
-        };
-        Self::RollbackFailed {
-            original_error: admin_error(original, operation),
-            rollback_error: admin_error(rollback, CaddyAdminOperation::Rollback),
-        }
-        .into()
     }
 }
 
@@ -171,7 +105,6 @@ pub async fn load_caddyfile(
         }),
         Err(reason) => Err(CaddyAdminError::RequestOutcomeUnknown {
             endpoint: endpoint.to_owned(),
-            operation: CaddyAdminOperation::Load,
             reason,
         }),
     }
@@ -233,7 +166,7 @@ async fn send(
     caddyfile: Option<(&[u8], CaddyLoad)>,
 ) -> Result<AdminResponse, CaddyAdminError> {
     let request = Request::builder().header(HOST, "localhost");
-    let (operation, request) = match caddyfile {
+    let request = match caddyfile {
         Some((bytes, mode)) => {
             let mut request = request
                 .method(Method::POST)
@@ -242,72 +175,43 @@ async fn send(
             if mode == CaddyLoad::Force {
                 request = request.header(CACHE_CONTROL, "must-revalidate");
             }
-            (
-                CaddyAdminOperation::Load,
-                request.body(Full::new(Bytes::copy_from_slice(bytes))),
-            )
+            request.body(Full::new(Bytes::copy_from_slice(bytes)))
         }
-        None => (
-            CaddyAdminOperation::Readiness,
-            request
-                .method(Method::GET)
-                .uri("/config/")
-                .body(Full::new(Bytes::new())),
-        ),
-    };
-    let request = request.map_err(|error| CaddyAdminError::TaskFailed {
-        operation,
-        reason: error.to_string(),
-    })?;
-    let deadline = Deadline::after(&CADDY_ADMIN_REQUEST_TIMEOUT);
-    let stream = match deadline
-        .timeout(
-            &CADDY_ADMIN_CONNECT_TIMEOUT,
-            UnixStream::connect(endpoint.as_std_path()),
-        )
-        .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            return Err(request_not_sent(
-                endpoint,
-                operation,
-                CaddyAdminError::EndpointUnavailable {
-                    endpoint: endpoint.to_owned(),
-                    reason: error.to_string(),
-                },
-            ));
-        }
-        Err(_) => {
-            return Err(request_not_sent(
-                endpoint,
-                operation,
-                CaddyAdminError::RequestTimedOut {
-                    endpoint: endpoint.to_owned(),
-                    operation,
-                    timeout_ms: CADDY_ADMIN_CONNECT_TIMEOUT.duration().as_millis(),
-                },
-            ));
-        }
-    };
-
-    let timeout_ms = CADDY_ADMIN_REQUEST_TIMEOUT.duration().as_millis();
-    match exchange_request(request, stream, caddyfile.is_some(), &deadline).await {
-        Ok(response) => Ok(response),
-        Err(ExchangeError::Transport(error)) => Err(map_exchange_error(endpoint, operation, error)),
-        Err(ExchangeError::TimedOut) if operation == CaddyAdminOperation::Load => {
-            Err(CaddyAdminError::RequestOutcomeUnknown {
-                endpoint: endpoint.to_owned(),
-                operation,
-                reason: format!("request timed out after {timeout_ms}ms"),
-            })
-        }
-        Err(ExchangeError::TimedOut) => Err(CaddyAdminError::RequestTimedOut {
-            endpoint: endpoint.to_owned(),
-            operation,
-            timeout_ms,
-        }),
+        None => request
+            .method(Method::GET)
+            .uri("/config/")
+            .body(Full::new(Bytes::new())),
     }
+    .expect("the admin URIs and headers are fixed and valid");
+    let deadline = Deadline::after(&CADDY_ADMIN_REQUEST_TIMEOUT);
+    let unavailable = |reason| CaddyAdminError::EndpointUnavailable {
+        endpoint: endpoint.to_owned(),
+        reason,
+    };
+    let stream = deadline
+        .timeout(&CADDY_ADMIN_CONNECT_TIMEOUT, UnixStream::connect(endpoint))
+        .await
+        .map_err(|_| {
+            unavailable(format!(
+                "connect timed out after {}ms",
+                CADDY_ADMIN_CONNECT_TIMEOUT.duration().as_millis()
+            ))
+        })?
+        .map_err(|error| unavailable(error.to_string()))?;
+
+    // After connecting, a failed exchange can leave a load running in Caddy.
+    exchange_request(request, stream, caddyfile.is_some(), &deadline)
+        .await
+        .map_err(|reason| {
+            if caddyfile.is_some() {
+                CaddyAdminError::RequestOutcomeUnknown {
+                    endpoint: endpoint.to_owned(),
+                    reason,
+                }
+            } else {
+                unavailable(reason)
+            }
+        })
 }
 
 #[derive(Debug, Default)]
@@ -323,15 +227,21 @@ async fn exchange_request(
     stream: UnixStream,
     include_response_detail: bool,
     deadline: &Deadline,
-) -> Result<AdminResponse, ExchangeError> {
+) -> Result<AdminResponse, String> {
+    let timed_out = || {
+        format!(
+            "request timed out after {}ms",
+            CADDY_ADMIN_REQUEST_TIMEOUT.duration().as_millis()
+        )
+    };
     let (mut sender, connection) = deadline
         .timeout(
             &CADDY_ADMIN_REQUEST_TIMEOUT,
             http1::handshake(TokioIo::new(stream)),
         )
         .await
-        .map_err(|_error| ExchangeError::TimedOut)?
-        .map_err(ExchangeError::Transport)?;
+        .map_err(|_error| timed_out())?
+        .map_err(|error| error.to_string())?;
     let connection_task = tokio::spawn(connection);
     let response = match deadline
         .timeout(&CADDY_ADMIN_REQUEST_TIMEOUT, sender.send_request(request))
@@ -340,11 +250,11 @@ async fn exchange_request(
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             connection_task.abort();
-            return Err(ExchangeError::Transport(error));
+            return Err(error.to_string());
         }
         Err(_error) => {
             connection_task.abort();
-            return Err(ExchangeError::TimedOut);
+            return Err(timed_out());
         }
     };
     let mut result = AdminResponse {
@@ -374,11 +284,6 @@ async fn exchange_request(
     Ok(result)
 }
 
-enum ExchangeError {
-    Transport(hyper::Error),
-    TimedOut,
-}
-
 async fn bounded_response_body(
     mut body: hyper::body::Incoming,
     response: &mut AdminResponse,
@@ -400,10 +305,7 @@ async fn bounded_response_body(
 
 fn response_detail(response: &AdminResponse) -> String {
     let detail_length = response.body.len().min(MAX_RESPONSE_DETAIL_BYTES);
-    let mut detail = match String::from_utf8(response.body[..detail_length].to_vec()) {
-        Ok(detail) => detail,
-        Err(_) => "<non-UTF-8 response detail>".to_owned(),
-    };
+    let mut detail = String::from_utf8_lossy(&response.body[..detail_length]).into_owned();
 
     if response.body_truncated || response.body.len() > MAX_RESPONSE_DETAIL_BYTES {
         detail.push_str("...");
@@ -439,22 +341,14 @@ fn successful_load_response_error(response: &AdminResponse) -> Result<Option<Str
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("successful response body was not valid JSON: {error}"))?;
 
-    match values.as_slice() {
-        [warnings] if is_adapter_warnings(warnings) => Ok(None),
-        [error] => caddy_api_error(error)
-            .map(str::to_owned)
-            .map(Some)
-            .ok_or_else(|| {
-                "successful response body was neither adapter warnings nor an API error".to_owned()
-            }),
-        // Keep this HTTP 200 case until every Caddy or FrankenPHP build PV can run or adopt
-        // includes the Caddy 2.11.6 fix.
-        [warnings, error] if is_adapter_warnings(warnings) => caddy_api_error(error)
-            .map(str::to_owned)
-            .map(Some)
-            .ok_or_else(|| {
-                "successful response contained unexpected data after adapter warnings".to_owned()
-            }),
+    // Caddy before 2.11.6 can return an API error after adapter warnings with HTTP 200.
+    let remaining = match values.as_slice() {
+        [warnings, rest @ ..] if is_adapter_warnings(warnings) => rest,
+        values => values,
+    };
+    match remaining {
+        [] => Ok(None),
+        [value] if let Some(Value::String(error)) = value.get("error") => Ok(Some(error.clone())),
         _ => Err("successful response contained unexpected data".to_owned()),
     }
 }
@@ -464,41 +358,6 @@ fn is_adapter_warnings(value: &Value) -> bool {
         || value.as_object().is_some_and(|object| {
             object.len() == 1 && object.get("warnings").is_some_and(Value::is_array)
         })
-}
-
-fn caddy_api_error(value: &Value) -> Option<&str> {
-    value.get("error").and_then(Value::as_str)
-}
-
-fn map_exchange_error(
-    endpoint: &Utf8Path,
-    operation: CaddyAdminOperation,
-    error: hyper::Error,
-) -> CaddyAdminError {
-    if operation == CaddyAdminOperation::Load {
-        CaddyAdminError::RequestOutcomeUnknown {
-            endpoint: endpoint.to_owned(),
-            operation,
-            reason: error.to_string(),
-        }
-    } else {
-        CaddyAdminError::EndpointUnavailable {
-            endpoint: endpoint.to_owned(),
-            reason: error.to_string(),
-        }
-    }
-}
-
-fn request_not_sent(
-    endpoint: &Utf8Path,
-    operation: CaddyAdminOperation,
-    reason: CaddyAdminError,
-) -> CaddyAdminError {
-    CaddyAdminError::RequestNotSent {
-        endpoint: endpoint.to_owned(),
-        operation,
-        reason: Box::new(reason),
-    }
 }
 
 fn is_success(status: u16) -> bool {

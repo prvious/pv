@@ -13,7 +13,9 @@ use nix::errno::Errno;
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 use thiserror::Error;
 
-use super::{BootSessionId, ProcessEvents, ProcessIdentity, ProcessStartIdentity};
+use super::{
+    BootSessionId, ProcessEvents, ProcessIdentity, ProcessStartIdentity, inspection_error,
+};
 use crate::{PlatformError, Result, clock};
 
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
@@ -115,12 +117,12 @@ impl ProcessExitWatch {
     /// watch's descriptor becomes readable while any are pending.
     pub fn new(pid: u32) -> Result<Self> {
         if pid == 0 || i32::try_from(pid).is_err() {
-            return Err(exit_watch_error(io::Error::new(
+            return Err(inspection_error(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid process id",
             )));
         }
-        let queue = Kqueue::new().map_err(exit_watch_error)?;
+        let queue = Kqueue::new().map_err(inspection_error)?;
         let change = process_event(
             pid,
             EvFlags::EV_ADD | EvFlags::EV_CLEAR,
@@ -128,7 +130,7 @@ impl ProcessExitWatch {
         );
         queue
             .kevent(&[change], &mut [], Some(zero_timeout()))
-            .map_err(exit_watch_error)?;
+            .map_err(inspection_error)?;
         Ok(Self { queue, pid })
     }
 
@@ -142,19 +144,19 @@ impl ProcessExitWatch {
         let count = self
             .queue
             .kevent(&[], &mut events, Some(zero_timeout()))
-            .map_err(exit_watch_error)?;
+            .map_err(inspection_error)?;
         if count == 0 {
             return Ok(ProcessEvents::default());
         }
         let event = events[0];
-        let data = i32::try_from(event.data()).map_err(exit_watch_error)?;
+        let data = i32::try_from(event.data()).map_err(inspection_error)?;
         if event.flags().contains(EvFlags::EV_ERROR) {
-            return Err(exit_watch_error(io::Error::from_raw_os_error(data)));
+            return Err(inspection_error(io::Error::from_raw_os_error(data)));
         }
         let flags = event.fflags();
         let exit = if flags.contains(FilterFlag::NOTE_EXIT) {
             if !flags.contains(FilterFlag::NOTE_EXITSTATUS) {
-                return Err(exit_watch_error(io::Error::other(
+                return Err(inspection_error(io::Error::other(
                     "exit event omitted process status",
                 )));
             }
@@ -193,36 +195,35 @@ const fn zero_timeout() -> libc::timespec {
     }
 }
 
-fn exit_watch_error(source: impl std::error::Error + Send + Sync + 'static) -> PlatformError {
-    PlatformError::ProcessIdentityInspection {
-        source: Box::new(source),
-    }
+#[derive(Debug, Error)]
+#[error("{context}: {source}")]
+struct InspectionError<E> {
+    context: String,
+    source: E,
+}
+
+fn native_pid(pid: u32) -> Result<libc::pid_t> {
+    i32::try_from(pid).map_err(|_| {
+        inspection_error(format!(
+            "process id {pid} exceeds the macOS process id range"
+        ))
+    })
 }
 
 /// Whether a process group contains a member that can still run. Inspection failures are
 /// errors, not evidence that the group has stopped. A zombie leader can still have live threads.
 pub fn process_group_has_live_members(process_group: u32) -> Result<bool> {
-    inspect_group_members(process_group).map_err(|source| {
-        PlatformError::ProcessIdentityInspection {
-            source: Box::new(source),
-        }
-    })
-}
-
-fn inspect_group_members(process_group: u32) -> InspectionResult<bool> {
-    let native_group = i32::try_from(process_group)
-        .ok()
-        .filter(|process_group| *process_group > 0)
-        .ok_or(InspectionError::InvalidPid { pid: process_group })?;
+    let native_group = native_pid(process_group)?;
+    if native_group == 0 {
+        return Err(inspection_error(
+            "process id 0 exceeds the macOS process id range",
+        ));
+    }
     let mut members = vec![0_i32; 64];
     let mut previous_zombies = None;
     for _attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
         let buffer_size =
-            i32::try_from(members.len() * mem::size_of::<libc::pid_t>()).map_err(|_source| {
-                InspectionError::ProcessInfoTooLarge {
-                    size: members.len(),
-                }
-            })?;
+            i32::try_from(mem::size_of_val(members.as_slice())).map_err(inspection_error)?;
         // libproc maps errors to zero as well as using zero for an empty group.
         // Clear errno so an empty successful snapshot does not reuse an earlier error.
         Errno::clear();
@@ -234,13 +235,12 @@ fn inspect_group_members(process_group: u32) -> InspectionResult<bool> {
         };
         let source = io::Error::last_os_error();
         if count < 0 || (count == 0 && source.raw_os_error() != Some(0)) {
-            return Err(InspectionError::GroupEnumeration {
-                process_group,
+            return Err(inspection_error(InspectionError {
+                context: format!("could not inspect process group {process_group}"),
                 source,
-            });
+            }));
         }
-        let count = usize::try_from(count)
-            .map_err(|_source| InspectionError::GroupSnapshotIncomplete { process_group })?;
+        let count = count as usize;
         if count >= members.len() {
             members.resize(members.len() * 2, 0);
             continue;
@@ -269,16 +269,18 @@ fn inspect_group_members(process_group: u32) -> InspectionResult<bool> {
         // snapshot must be empty or contain the same already-dead identities.
         previous_zombies = stable.then_some(zombies);
     }
-    Err(InspectionError::GroupSnapshotIncomplete { process_group })
+    Err(inspection_error(format!(
+        "process group {process_group} did not fit a complete bounded snapshot"
+    )))
 }
 
 /// This account's processes that have `path` open. It can miss one that is starting or exiting.
 pub fn processes_with_open_file(path: &Utf8Path) -> Result<Vec<u32>> {
-    let search_error = |source| PlatformError::ProcessIdentityInspection {
-        source: Box::new(InspectionError::OpenFileSearch {
-            path: path.to_owned(),
+    let search_error = |source| {
+        inspection_error(InspectionError {
+            context: format!("could not find the processes that have {path} open"),
             source,
-        }),
+        })
     };
     let native_path =
         CString::new(path.as_str()).map_err(|error| search_error(io::Error::other(error)))?;
@@ -312,29 +314,12 @@ pub fn processes_with_open_file(path: &Utf8Path) -> Result<Vec<u32>> {
 }
 
 pub fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
-    inspect_process_identity_inner(pid).map_err(|source| PlatformError::ProcessIdentityInspection {
-        source: Box::new(source),
-    })
-}
-
-pub fn inspect_process_start_identity(pid: u32) -> Result<Option<ProcessStartIdentity>> {
-    let native_pid =
-        i32::try_from(pid).map_err(|_source| PlatformError::ProcessIdentityInspection {
-            source: Box::new(InspectionError::InvalidPid { pid }),
-        })?;
-    process_start_identity(native_pid).map_err(|source| PlatformError::ProcessIdentityInspection {
-        source: Box::new(source),
-    })
-}
-
-fn inspect_process_identity_inner(pid: u32) -> InspectionResult<Option<ProcessIdentity>> {
-    let native_pid = i32::try_from(pid).map_err(|_source| InspectionError::InvalidPid { pid })?;
-
+    let native_pid = native_pid(pid)?;
     for _attempt in 1..=MAX_SNAPSHOT_ATTEMPTS {
         let Some(start_identity) = process_start_identity(native_pid)? else {
             return Ok(None);
         };
-        let Some((executable, argument_zero, arguments)) = process_arguments(native_pid)? else {
+        let Some((executable, arguments)) = process_arguments(native_pid)? else {
             return Ok(None);
         };
         let Some(confirmed_start_identity) = process_start_identity(native_pid)? else {
@@ -344,63 +329,52 @@ fn inspect_process_identity_inner(pid: u32) -> InspectionResult<Option<ProcessId
         if start_identity == confirmed_start_identity {
             return Ok(Some(ProcessIdentity {
                 executable,
-                argument_zero,
                 arguments,
                 start_identity,
             }));
         }
     }
 
-    Err(InspectionError::UnstableIdentity {
-        pid,
-        attempts: MAX_SNAPSHOT_ATTEMPTS,
-    })
+    Err(inspection_error(format!(
+        "process identity changed during {MAX_SNAPSHOT_ATTEMPTS} consecutive reads for pid {pid}"
+    )))
 }
 
-/// Whether the whole process exited and is waiting to be reaped, or is in Linux's dead state.
+pub fn inspect_process_start_identity(pid: u32) -> Result<Option<ProcessStartIdentity>> {
+    process_start_identity(native_pid(pid)?)
+}
+
+/// Whether the whole process exited and is waiting to be reaped.
 /// Returns `false` for a live or absent process.
 pub fn process_is_zombie(pid: u32) -> Result<bool> {
-    let native_pid =
-        i32::try_from(pid).map_err(|_source| PlatformError::ProcessIdentityInspection {
-            source: Box::new(InspectionError::InvalidPid { pid }),
-        })?;
-    // Argument 1 asks macOS to look among processes that have exited but not been reaped too.
-    let process_info = process_bsdinfo(native_pid, 1).map_err(|source| {
-        PlatformError::ProcessIdentityInspection {
-            source: Box::new(source),
-        }
-    })?;
-
+    // Argument 1 also includes processes that have exited but haven't been reaped.
+    let process_info = process_bsdinfo(native_pid(pid)?, 1)?;
     Ok(process_info.is_some_and(|process_info| process_info.pbi_status == libc::SZOMB))
 }
 
-fn process_start_identity(pid: libc::pid_t) -> InspectionResult<Option<ProcessStartIdentity>> {
+fn process_start_identity(pid: libc::pid_t) -> Result<Option<ProcessStartIdentity>> {
     let Some(process_info) = process_bsdinfo(pid, 0)? else {
         return Ok(None);
     };
-    if process_info.pbi_start_tvsec == 0 || process_info.pbi_start_tvusec >= MICROSECONDS_PER_SECOND
-    {
-        return Err(InspectionError::InvalidStartIdentity {
-            seconds: process_info.pbi_start_tvsec,
-            microseconds: process_info.pbi_start_tvusec,
-        });
+    let seconds = process_info.pbi_start_tvsec;
+    let microseconds = process_info.pbi_start_tvusec;
+    if seconds == 0 || microseconds >= MICROSECONDS_PER_SECOND {
+        return Err(inspection_error(format!(
+            "macOS returned invalid process-start identity {seconds} seconds and {microseconds} microseconds"
+        )));
     }
 
     Ok(Some(ProcessStartIdentity {
-        seconds: process_info.pbi_start_tvsec,
-        microseconds: process_info.pbi_start_tvusec,
+        seconds,
+        microseconds,
     }))
 }
 
 /// The process's BSD info, or `None` when macOS finds no such process. `argument` is
 /// `PROC_PIDTBSDINFO`'s lookup argument.
-fn process_bsdinfo(
-    pid: libc::pid_t,
-    argument: u64,
-) -> InspectionResult<Option<libc::proc_bsdinfo>> {
-    let expected = mem::size_of::<libc::proc_bsdinfo>();
-    let buffer_size = i32::try_from(expected)
-        .map_err(|_source| InspectionError::ProcessInfoTooLarge { size: expected })?;
+fn process_bsdinfo(pid: libc::pid_t, argument: u64) -> Result<Option<libc::proc_bsdinfo>> {
+    let buffer_size =
+        i32::try_from(mem::size_of::<libc::proc_bsdinfo>()).map_err(inspection_error)?;
     let mut process_info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
 
     // SAFETY: `process_info` points to uninitialized storage large enough for one
@@ -422,70 +396,72 @@ fn process_bsdinfo(
             return Ok(None);
         }
 
-        return Err(InspectionError::ProcessInfo { pid, source });
+        return Err(inspection_error(InspectionError {
+            context: format!("could not read macOS process information for pid {pid}"),
+            source,
+        }));
     }
-    let actual = usize::try_from(actual)
-        .map_err(|_source| InspectionError::InvalidProcessInfoSize { expected, actual })?;
-    if actual != expected {
-        return Err(InspectionError::IncompleteProcessInfo { expected, actual });
+    if actual != buffer_size {
+        return Err(inspection_error(format!(
+            "macOS returned {actual} process information bytes; expected {buffer_size}"
+        )));
     }
 
     // SAFETY: `proc_pidinfo` returned the exact `proc_bsdinfo` byte size above,
     // proving that macOS initialized the complete value.
     let process_info = unsafe { process_info.assume_init() };
-    let expected_pid =
-        u32::try_from(pid).map_err(|_source| InspectionError::InvalidNativePid { pid })?;
+    let expected_pid = u32::try_from(pid).map_err(|_| {
+        inspection_error(format!(
+            "native process id {pid} cannot be represented as an unsigned process id"
+        ))
+    })?;
     if process_info.pbi_pid != expected_pid {
-        return Err(InspectionError::ProcessIdMismatch {
-            expected: expected_pid,
-            actual: process_info.pbi_pid,
-        });
+        return Err(inspection_error(format!(
+            "macOS returned process id {} while inspecting pid {expected_pid}",
+            process_info.pbi_pid
+        )));
     }
 
     Ok(Some(process_info))
 }
 
-fn process_arguments(
-    pid: libc::pid_t,
-) -> InspectionResult<Option<(Utf8PathBuf, String, Vec<String>)>> {
-    for attempt in 1..=MAX_SNAPSHOT_ATTEMPTS {
-        let capacity = match query_process_arguments(pid, None) {
-            Ok(capacity) => capacity,
-            Err(source) if process_not_found(&source) => {
-                return Ok(None);
-            }
-            Err(source) if argument_query_is_retryable(&source, attempt) => {
-                clock::poll_blocking(SNAPSHOT_RETRY_DELAY);
-                continue;
-            }
-            Err(source) if argument_query_is_unavailable(&source) => return Ok(None),
-            Err(source) => return Err(InspectionError::ArgumentSize { pid, source }),
-        };
+fn process_arguments(pid: libc::pid_t) -> Result<Option<(Utf8PathBuf, Vec<String>)>> {
+    let read = || {
+        let capacity =
+            query_process_arguments(pid, None).map_err(|source| ("query argument size", source))?;
         let mut buffer = vec![0; capacity];
-
-        match query_process_arguments(pid, Some(&mut buffer)) {
-            Ok(actual) if actual <= capacity => {
-                buffer.truncate(actual);
-                return parse_process_arguments(&buffer).map(Some);
+        let actual = query_process_arguments(pid, Some(&mut buffer))
+            .map_err(|source| ("read arguments", source))?;
+        Ok((buffer, actual))
+    };
+    for attempt in 1..=MAX_SNAPSHOT_ATTEMPTS {
+        match read() {
+            Ok((buffer, actual)) => {
+                let bytes = buffer.get(..actual).ok_or_else(|| {
+                    inspection_error(format!(
+                        "macOS returned {actual} argument bytes for a {}-byte buffer",
+                        buffer.len()
+                    ))
+                })?;
+                return parse_process_arguments(bytes).map(Some);
             }
-            Ok(actual) => {
-                return Err(InspectionError::InvalidArgumentSize { capacity, actual });
-            }
-            Err(source) if process_not_found(&source) => {
-                return Ok(None);
-            }
-            Err(source) if argument_query_is_retryable(&source, attempt) => {
+            Err((_, source)) if process_not_found(&source) => return Ok(None),
+            Err((_, source)) if argument_query_is_retryable(&source, attempt) => {
                 clock::poll_blocking(SNAPSHOT_RETRY_DELAY);
             }
-            Err(source) if argument_query_is_unavailable(&source) => return Ok(None),
-            Err(source) => return Err(InspectionError::ArgumentRead { pid, source }),
+            Err((_, source)) if argument_query_is_unavailable(&source) => return Ok(None),
+            Err((operation, source)) => {
+                return Err(inspection_error(InspectionError {
+                    context: format!("could not {operation} for pid {pid}"),
+                    source,
+                }));
+            }
         }
     }
 
-    Err(InspectionError::ArgumentSnapshotUnstable {
-        pid,
-        attempts: MAX_SNAPSHOT_ATTEMPTS,
-    })
+    Err(inspection_error(format!(
+        "macOS process arguments changed during {MAX_SNAPSHOT_ATTEMPTS} consecutive reads for pid {pid}"
+    )))
 }
 
 fn query_process_arguments(pid: libc::pid_t, buffer: Option<&mut [u8]>) -> io::Result<usize> {
@@ -515,58 +491,62 @@ fn query_process_arguments(pid: libc::pid_t, buffer: Option<&mut [u8]>) -> io::R
     }
 }
 
-fn parse_process_arguments(buffer: &[u8]) -> InspectionResult<(Utf8PathBuf, String, Vec<String>)> {
-    let argument_count_size = mem::size_of::<libc::c_int>();
-    let Some(argument_count_bytes) = buffer.get(..argument_count_size) else {
-        return Err(InspectionError::ArgumentBufferTooShort {
-            minimum: argument_count_size,
-            actual: buffer.len(),
-        });
+fn parse_process_arguments(buffer: &[u8]) -> Result<(Utf8PathBuf, Vec<String>)> {
+    let Some((argument_count_bytes, encoded)) = buffer.split_first_chunk() else {
+        return Err(inspection_error(format!(
+            "process argument buffer is too short: expected at least {}, received {}",
+            mem::size_of::<libc::c_int>(),
+            buffer.len()
+        )));
     };
-    let mut encoded_argument_count = [0; mem::size_of::<libc::c_int>()];
-    encoded_argument_count.copy_from_slice(argument_count_bytes);
-    let argument_count = libc::c_int::from_ne_bytes(encoded_argument_count);
-    let argument_count = usize::try_from(argument_count)
-        .map_err(|_source| InspectionError::InvalidArgumentCount { argument_count })?;
-    if argument_count == 0 {
-        return Err(InspectionError::InvalidArgumentCount { argument_count: 0 });
+    let argument_count = libc::c_int::from_ne_bytes(*argument_count_bytes);
+    if argument_count <= 0 {
+        return Err(inspection_error(format!(
+            "process argument buffer reported invalid argument count {argument_count}"
+        )));
     }
 
-    let encoded = &buffer[argument_count_size..];
     let Some(executable_end) = encoded.iter().position(|byte| *byte == 0) else {
-        return Err(InspectionError::MissingExecutableTerminator);
+        return Err(inspection_error(
+            "process argument buffer is missing the executable path terminator",
+        ));
     };
     if executable_end == 0 {
-        return Err(InspectionError::MissingExecutable);
+        return Err(inspection_error(
+            "process argument buffer contains an empty executable path",
+        ));
     }
-    let executable =
-        str::from_utf8(&encoded[..executable_end]).map_err(InspectionError::NonUtf8Executable)?;
+    let executable = str::from_utf8(&encoded[..executable_end]).map_err(|source| {
+        inspection_error(InspectionError {
+            context: "process executable path is not valid UTF-8".to_owned(),
+            source,
+        })
+    })?;
     let mut encoded_arguments = &encoded[executable_end + 1..];
     while encoded_arguments.first() == Some(&0) {
         encoded_arguments = &encoded_arguments[1..];
     }
 
-    let mut arguments = Vec::with_capacity(argument_count);
+    let mut arguments = Vec::with_capacity(argument_count as usize - 1);
     for index in 0..argument_count {
         let Some(argument_end) = encoded_arguments.iter().position(|byte| *byte == 0) else {
-            return Err(InspectionError::MissingArgumentTerminator { index });
+            return Err(inspection_error(format!(
+                "process argument {index} is missing its terminator"
+            )));
         };
-        let argument = str::from_utf8(&encoded_arguments[..argument_end])
-            .map_err(|source| InspectionError::NonUtf8Argument { index, source })?;
-        arguments.push(argument.to_string());
+        let argument = str::from_utf8(&encoded_arguments[..argument_end]).map_err(|source| {
+            inspection_error(InspectionError {
+                context: format!("process argument {index} is not valid UTF-8"),
+                source,
+            })
+        })?;
+        if index > 0 {
+            arguments.push(argument.to_string());
+        }
         encoded_arguments = &encoded_arguments[argument_end + 1..];
     }
 
-    let mut arguments = arguments.into_iter();
-    let Some(argument_zero) = arguments.next() else {
-        return Err(InspectionError::InvalidArgumentCount { argument_count: 0 });
-    };
-
-    Ok((
-        Utf8PathBuf::from(executable),
-        argument_zero,
-        arguments.collect(),
-    ))
+    Ok((Utf8PathBuf::from(executable), arguments))
 }
 
 fn process_not_found(error: &io::Error) -> bool {
@@ -606,107 +586,4 @@ mod tests {
             &io::Error::from_raw_os_error(libc::EACCES)
         ));
     }
-}
-
-type InspectionResult<T> = std::result::Result<T, InspectionError>;
-
-#[derive(Debug, Error)]
-enum InspectionError {
-    #[error("could not inspect process group {process_group}: {source}")]
-    GroupEnumeration {
-        process_group: u32,
-        #[source]
-        source: io::Error,
-    },
-
-    #[error("could not find the processes that have {path} open: {source}")]
-    OpenFileSearch {
-        path: Utf8PathBuf,
-        #[source]
-        source: io::Error,
-    },
-
-    #[error("process group {process_group} did not fit a complete bounded snapshot")]
-    GroupSnapshotIncomplete { process_group: u32 },
-
-    #[error("process id {pid} exceeds the macOS process id range")]
-    InvalidPid { pid: u32 },
-
-    #[error("native process id {pid} cannot be represented as an unsigned process id")]
-    InvalidNativePid { pid: libc::pid_t },
-
-    #[error("macOS process information size {size} exceeds the native API limit")]
-    ProcessInfoTooLarge { size: usize },
-
-    #[error("could not read macOS process information for pid {pid}: {source}")]
-    ProcessInfo {
-        pid: libc::pid_t,
-        #[source]
-        source: io::Error,
-    },
-
-    #[error("macOS returned invalid process information size {actual}; expected {expected}")]
-    InvalidProcessInfoSize {
-        expected: usize,
-        actual: libc::c_int,
-    },
-
-    #[error("macOS returned {actual} process information bytes; expected {expected}")]
-    IncompleteProcessInfo { expected: usize, actual: usize },
-
-    #[error("macOS returned process id {actual} while inspecting pid {expected}")]
-    ProcessIdMismatch { expected: u32, actual: u32 },
-
-    #[error(
-        "macOS returned invalid process-start identity {seconds} seconds and {microseconds} microseconds"
-    )]
-    InvalidStartIdentity { seconds: u64, microseconds: u64 },
-
-    #[error("could not query argument size for pid {pid}: {source}")]
-    ArgumentSize {
-        pid: libc::pid_t,
-        #[source]
-        source: io::Error,
-    },
-
-    #[error("could not read arguments for pid {pid}: {source}")]
-    ArgumentRead {
-        pid: libc::pid_t,
-        #[source]
-        source: io::Error,
-    },
-
-    #[error("macOS returned {actual} argument bytes for a {capacity}-byte buffer")]
-    InvalidArgumentSize { capacity: usize, actual: usize },
-
-    #[error("macOS process arguments changed during {attempts} consecutive reads for pid {pid}")]
-    ArgumentSnapshotUnstable { pid: libc::pid_t, attempts: usize },
-
-    #[error("process identity changed during {attempts} consecutive reads for pid {pid}")]
-    UnstableIdentity { pid: u32, attempts: usize },
-
-    #[error("process argument buffer is too short: expected at least {minimum}, received {actual}")]
-    ArgumentBufferTooShort { minimum: usize, actual: usize },
-
-    #[error("process argument buffer reported invalid argument count {argument_count}")]
-    InvalidArgumentCount { argument_count: libc::c_int },
-
-    #[error("process argument buffer is missing the executable path terminator")]
-    MissingExecutableTerminator,
-
-    #[error("process argument buffer contains an empty executable path")]
-    MissingExecutable,
-
-    #[error("process executable path is not valid UTF-8: {0}")]
-    NonUtf8Executable(#[source] str::Utf8Error),
-
-    #[error("process argument {index} is missing its terminator")]
-    MissingArgumentTerminator { index: usize },
-
-    #[error("process argument {index} is not valid UTF-8: {source}")]
-    NonUtf8Argument {
-        index: usize,
-        #[source]
-        source: str::Utf8Error,
-    },
 }

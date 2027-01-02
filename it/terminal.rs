@@ -146,7 +146,7 @@ fn prune_confirmation_declines_with_n_or_the_default_answer() -> Result<()> {
 
         session.wait_for(CONFIRM_HINT)?;
         session.press(key)?;
-        session.expect_exit_after("nothing changed", 0)?;
+        session.expect_exit_after("Prune cancelled.", 0)?;
 
         assert_screen_snapshot("prune_declined", tempdir.path(), &session);
     }

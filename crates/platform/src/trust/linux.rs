@@ -5,13 +5,11 @@ use camino::{Utf8Path, Utf8PathBuf};
 use state::fs;
 
 use super::{KeychainCertificate, KeychainTrustResult, TrustDomainState};
-use crate::ca::{
-    certificate_der_from_pem, certificate_pem, is_pv_ca_metadata, local_root_metadata,
-};
+use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata, local_root_metadata};
 use crate::command::run_system_command_output_with_timeout;
 use crate::error::integration_error;
 use crate::helper::linux as root_files;
-use crate::helper::{owner_ca_certificate_path, validate_fingerprint};
+use crate::helper::{owner_ca_certificate, validate_fingerprint};
 use crate::{LocalCaMetadata, PlatformError, Result};
 
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -119,24 +117,15 @@ pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>> {
 pub(crate) fn apply_system_ca_privileged(owner_uid: u32, fingerprint: &str) -> Result<()> {
     validate_fingerprint(fingerprint)?;
     let store = SystemStore::detect()?;
-    let pem = fs::read_to_string(&owner_ca_certificate_path(owner_uid)?)?;
-    let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
-    let metadata = local_root_metadata(&der)?;
-    if metadata.fingerprint != fingerprint {
-        return Err(PlatformError::PrivilegedHelperRejected {
-            message: "local CA does not match the requested PV fingerprint".to_owned(),
-        });
-    }
-    let pem = certificate_pem(der);
+    let (pem, _) = owner_ca_certificate(owner_uid, fingerprint)?;
     let staged = Utf8Path::new(STAGED_CA);
     fs::remove_file_if_exists(staged)?;
     root_files::write_root_file(staged, pem.as_bytes(), 0o644)?;
     let result = (|| {
-        let staged_pem = read_anchor(staged)?;
-        checked_metadata(&staged_pem, fingerprint)?;
+        let staged_pem = read_anchor(staged, fingerprint)?;
         let anchor = store.anchor(fingerprint);
         if fs::path_entry_exists(&anchor)? {
-            checked_metadata(&read_anchor(&anchor)?, fingerprint)?;
+            read_anchor(&anchor, fingerprint)?;
         } else {
             root_files::write_root_file(&anchor, staged_pem.as_bytes(), 0o644)?;
         }
@@ -157,28 +146,25 @@ pub(crate) fn untrust_system_ca_privileged(fingerprint: &str) -> Result<()> {
     let store = SystemStore::detect()?;
     let anchor = store.anchor(fingerprint);
     if fs::path_entry_exists(&anchor)? {
-        checked_metadata(&read_anchor(&anchor)?, fingerprint)?;
+        read_anchor(&anchor, fingerprint)?;
         fs::remove_file(&anchor)?;
     }
     store.update()
 }
 
-fn read_anchor(path: &Utf8Path) -> Result<String> {
-    String::from_utf8(
+fn read_anchor(path: &Utf8Path, fingerprint: &str) -> Result<String> {
+    let pem = String::from_utf8(
         root_files::read_root_file(path, 0o644)?
             .ok_or_else(|| integration_error(format!("CA file is missing: {path}")))?,
     )
-    .map_err(integration_error)
-}
-
-fn checked_metadata(pem: &str, fingerprint: &str) -> Result<LocalCaMetadata> {
-    let metadata = LocalCaMetadata::from_certificate_pem(pem)?;
+    .map_err(integration_error)?;
+    let metadata = LocalCaMetadata::from_certificate_pem(&pem)?;
     if !is_pv_ca_metadata(&metadata) || metadata.fingerprint != fingerprint {
         return Err(PlatformError::PrivilegedHelperRejected {
             message: "certificate does not match the requested PV CA fingerprint".to_owned(),
         });
     }
-    Ok(metadata)
+    Ok(pem)
 }
 
 /// Browser certificate databases prescribed by the Linux integration.

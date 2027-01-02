@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/composer.rs
-expression: "(output, records, environment.text_request_count(),\nenvironment.byte_request_count(),)"
+expression: installed
 ---
 (
     RunOutput {
@@ -9,7 +9,7 @@ expression: "(output, records, environment.text_request_count(),\nenvironment.by
                 0,
             ),
         ),
-        stdout: "Installed PHP track 8.4 (8.4.8-pv1)\nInstalled FrankenPHP track 8.4\nInstalled Composer track 2 (2.8.1-pv1)\n",
+        stdout: "Installed PHP track 8.4 (8.4.8-pv1)\nInstalled FrankenPHP track 8.4 (8.4.8-pv1)\nInstalled Composer track 2 (2.8.1-pv1)\n",
         stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
     [

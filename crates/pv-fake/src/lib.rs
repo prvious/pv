@@ -184,7 +184,6 @@ pub struct Scenario {
     pub persona: Persona,
     /// Descriptor number of the inherited lifeline pipe read end, if the installer has one.
     pub lifeline_fd: Option<i32>,
-    #[serde(default)]
     pub settings: FakeSettings,
 }
 
@@ -271,8 +270,9 @@ pub enum Persona {
     /// `initdb -D <dir> --username <name> --pwfile <file> ...`: the data directory files PV and
     /// the `postgres` persona read.
     Initdb,
-    /// `postgres -D <dir> -h <host> -p <port>`: SCRAM-SHA-256 sign-in as the role `initdb`
-    /// created, the queries PV's SQL client sends, and PostgreSQL's shutdown signals.
+    /// `postgres -D <dir> -c data_directory=<dir> -c listen_addresses=<host> -c port=<port> ...`:
+    /// SCRAM-SHA-256 sign-in as the role `initdb` created, the queries PV's SQL client sends,
+    /// and PostgreSQL's shutdown signals.
     Postgres,
     /// `mysqld --initialize-insecure ...` and `mysqld ... --init-file <path>`: the system
     /// databases, a TCP port that accepts connections, and SIGINT ignored as MySQL does. It

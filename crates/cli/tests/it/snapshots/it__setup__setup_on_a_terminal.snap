@@ -35,8 +35,8 @@ expression: setup.stdout
 │  ✓ PV’s local HTTPS certificate is trusted
 │
 ✓  PV starts at login
-│  ✓ LaunchAgent installed: <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist
-│  ✓ PV started · starts at login
+│  ✓ LaunchAgent installed: <tempdir>/home/Library/LaunchAgents/com.prvious.pv.daemon.plist
+│  ✓ Daemon started
 │  ✓ Daemon healthy
 │
 ✓  Local HTTPS, .test domains and startup configured

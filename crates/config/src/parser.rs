@@ -63,7 +63,7 @@ fn parse_project_mapping(mapping: Mapping) -> Result<ProjectConfig> {
                     .ok()
                     .filter(|entry| entry.backing_service)
                 else {
-                    return Err(ConfigError::UnknownTopLevelKey { key });
+                    return Err(ConfigError::UnknownKey { key });
                 };
                 let resource_name = descriptor.name;
                 let resource_config = parse_resource_config(descriptor, value)?;
@@ -99,12 +99,13 @@ fn parse_hooks(value: Value) -> Result<ProjectHooks> {
     let mut hooks = ProjectHooks::default();
     for (key, value) in mapping {
         let key = string_key(key)?;
+        let field = format!("hooks.{key}");
         let commands = match key.as_str() {
             "prepare" => &mut hooks.prepare,
             "setup" => &mut hooks.setup,
-            _ => return Err(ConfigError::UnknownHookKey { key }),
+            _ => return Err(ConfigError::UnknownKey { key: field }),
         };
-        *commands = string_sequence(&format!("hooks.{key}"), value)?;
+        *commands = string_sequence(&field, value)?;
     }
     Ok(hooks)
 }
@@ -185,7 +186,7 @@ fn parse_allocations(
     Ok(allocations)
 }
 
-fn relative_path(field: &str, value: Value) -> Result<Utf8PathBuf> {
+fn relative_path(field: &'static str, value: Value) -> Result<Utf8PathBuf> {
     let path = Utf8PathBuf::from(non_empty_string(field, value)?);
     let mut depth = 0_u32;
     for component in path.components() {
@@ -194,16 +195,10 @@ fn relative_path(field: &str, value: Value) -> Result<Utf8PathBuf> {
             Utf8Component::ParentDir if depth > 0 => depth -= 1,
             Utf8Component::CurDir => {}
             Utf8Component::ParentDir => {
-                return Err(match field {
-                    "root" => ConfigError::RootEscapesProject { root: path },
-                    _ => ConfigError::EnvFileEscapesProject { env_file: path },
-                });
+                return Err(ConfigError::EscapesProject { field, path });
             }
             Utf8Component::RootDir | Utf8Component::Prefix(_) => {
-                return Err(match field {
-                    "root" => ConfigError::AbsoluteRoot { root: path },
-                    _ => ConfigError::AbsoluteEnvFile { env_file: path },
-                });
+                return Err(ConfigError::AbsolutePath { field, path });
             }
         }
     }
@@ -268,17 +263,22 @@ fn non_empty(field: &str, scalar: String) -> Result<String> {
 }
 
 fn php_config(value: Value) -> Result<PhpConfig> {
-    let Value::Mapping(mapping) = value else {
-        return php_track_field("php", value).map(PhpConfig::version);
-    };
     let mut config = PhpConfig::default();
+    let Value::Mapping(mapping) = value else {
+        config.version = Some(php_track_field("php", value)?);
+        return Ok(config);
+    };
 
     for (key, value) in mapping {
         let key = string_key(key)?;
         match key.as_str() {
             "version" => config.version = Some(php_track_field("php.version", value)?),
             "extensions" => config.extensions = string_sequence("php.extensions", value)?,
-            _ => return Err(ConfigError::UnknownPhpKey { key }),
+            _ => {
+                return Err(ConfigError::UnknownKey {
+                    key: format!("php.{key}"),
+                });
+            }
         }
     }
 

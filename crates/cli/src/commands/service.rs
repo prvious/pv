@@ -3,20 +3,19 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use config::ProjectConfigFile;
-use daemon::{DaemonError, block_on};
+use daemon::block_on;
 use resources::{
-    ManagedResourceCommandError, ManagedResourceTrack, ManagedResourceUninstallOptions,
-    ResourceAdapter, ResourceName, TrackName, TrackSelector,
+    ManagedResourceTrack, ManagedResourceUninstallOptions, ResourceAdapter, ResourceName,
+    TrackName, TrackSelector,
 };
 use serde::Serialize;
-use state::{Database, PortAssignment, RuntimeObservedStatus, RuntimeSubject};
+use state::{Database, PortAssignment, PvPaths, RuntimeObservedStatus, RuntimeSubject};
 
 use super::{
-    PhpAction, current_dir, daemon_is_unavailable, download_resource, php, pv_paths,
-    resource_commands,
+    current_dir, daemon_is_unavailable, download_resource, php, pv_paths, resource_commands,
 };
 use crate::args::{ListArgs, ServiceAction};
-use crate::error::{CliError, ExecuteError, ExecuteResult};
+use crate::error::{CliError, ExecuteResult};
 use crate::output::{CommandContext, Line, Mark, Table, display_resource};
 use crate::progress::DownloadProgressRenderer;
 use crate::prompt;
@@ -55,15 +54,23 @@ impl Service {
         match action {
             ServiceAction::Install(track) => self.install(track, context),
             ServiceAction::Update => self.update(context),
-            ServiceAction::Restart(track) => restart(
-                self.name(),
-                match self {
+            ServiceAction::Restart(track) => {
+                let paths = pv_paths(context.environment)?;
+                let track = TrackName::new(track)?;
+                let resource = self.name();
+                let name = match self {
                     Self::Php => "PHP worker",
-                    Self::Composer | Self::Backing(..) => self.display_name(),
-                },
-                track,
-                context,
-            ),
+                    _ => self.display_name(),
+                };
+                run_job(
+                    &paths,
+                    "restart",
+                    &format!("resource:{resource}:{track}"),
+                    &format!("{resource}:restart"),
+                    &format!("{name} restart"),
+                    context,
+                )
+            }
             ServiceAction::Uninstall {
                 track,
                 prune,
@@ -112,10 +119,11 @@ impl Service {
             },
         )?;
         if let Some(pair) = php_pair {
-            super::write_php_install(&pair, PhpAction::Install, context)?;
+            super::write_php_install(&pair, context)?;
         }
         if let Some(installed) = resource {
-            super::write_track_install(self.display_name(), &installed, context)?;
+            super::write_revoked_latest_warning(&installed, &mut context.err);
+            super::write_track_install(self.display_name(), &installed, &mut context.out)?;
         }
         super::request_system_reconciliation(&paths, context)?;
 
@@ -125,7 +133,7 @@ impl Service {
     pub(super) fn update(self, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
         let paths = pv_paths(context.environment)?;
         if matches!(self, Self::Php) {
-            return php::update(&paths, context);
+            return run_job(&paths, "update", "php", "php:update", "PHP update", context);
         }
 
         let updated = download_resource(
@@ -140,16 +148,7 @@ impl Service {
                 )?)
             },
         )?;
-        if matches!(self, Self::Backing(..))
-            && context.out.surface.decorated
-            && updated.installs.is_empty()
-        {
-            context
-                .out
-                .success(format!("{} is up to date.", self.display_name()))?;
-        } else {
-            super::write_track_update(self.display_name(), &updated.installs, context)?;
-        }
+        super::write_track_update(self.display_name(), &updated.installs, context)?;
         super::request_system_reconciliation(&paths, context)?;
 
         Ok(())
@@ -205,14 +204,16 @@ impl Service {
                     (refusal, message)
                 }
                 Self::Composer => (
-                    CliError::ComposerPruneRequiresTerminal,
+                    CliError::PruneRequiresTerminal {
+                        subject: "Composer data".to_owned(),
+                        command: "composer:uninstall".to_owned(),
+                    },
                     "Prune PV-owned Composer home and cache?".to_owned(),
                 ),
                 _ => (
-                    CliError::ResourcePruneRequiresTerminal {
-                        display_name: self.display_name(),
-                        resource_name: self.name(),
-                        track: track.to_string(),
+                    CliError::PruneRequiresTerminal {
+                        subject: format!("{} track {track}", self.display_name()),
+                        command: format!("{}:uninstall {track}", self.name()),
                     },
                     format!("Prune PV-owned data for {label} track {track}?"),
                 ),
@@ -224,41 +225,26 @@ impl Service {
         }
         let options = ManagedResourceUninstallOptions { prune, force };
         let output = &mut context.out;
-        let decorated = output.surface.decorated;
-        let summary = if decorated {
-            format!("Removal requested for {label} track ")
-        } else {
-            format!("Queued removal for {} track ", self.display_name())
-        };
+        let summary = format!("Queued removal for {} track ", self.display_name());
         commands.uninstall(&resource_name, &track, options)?;
-        let displayed = output.success(Line::field(&summary, &track));
-        if matches!(self, Self::Php) {
-            displayed?;
-            if !decorated {
-                output.success(Line::field("Queued removal for FrankenPHP track ", &track))?;
-            }
-            return super::request_system_reconciliation(&paths, context);
-        }
-        let displayed = displayed.and_then(|()| {
-            let prefix = if decorated { "·  " } else { "" };
-            match (self, prune) {
-                (Self::Composer, true) => {}
-                (Self::Composer, false) => {
-                    output.detail(format!("{prefix}home and cache preserved"))?
-                }
-                (_, true) => output.detail(format!("{prefix}data will be pruned"))?,
-                (_, false) => {
-                    let data_path = paths.resource_data_dir(self.name(), track.as_str());
-                    if data_path.exists() {
-                        output.detail(Line::field(
-                            &format!("{prefix}data preserved under "),
-                            data_path,
-                        ))?;
+        let displayed = output
+            .success(Line::field(&summary, &track))
+            .and_then(|()| {
+                match (self, prune) {
+                    (Self::Php, _) => output
+                        .success(Line::field("Queued removal for FrankenPHP track ", &track))?,
+                    (Self::Composer, true) => {}
+                    (Self::Composer, false) => output.detail("home and cache preserved")?,
+                    (_, true) => output.detail("data will be pruned")?,
+                    (_, false) => {
+                        let data_path = paths.resource_data_dir(self.name(), track.as_str());
+                        if data_path.exists() {
+                            output.detail(Line::field("data preserved under ", data_path))?;
+                        }
                     }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
         super::request_system_reconciliation(&paths, context)?;
         displayed?;
         Ok(())
@@ -268,11 +254,7 @@ impl Service {
         let paths = pv_paths(context.environment)?;
         let adapter =
             ResourceAdapter::for_target(self.name(), context.environment.target_platform()?)?;
-        // PHP reports the full state error chain when opening its project database.
-        let database = match self {
-            Self::Php => Database::open(&paths)?,
-            _ => Database::open(&paths).map_err(ManagedResourceCommandError::from)?,
-        };
+        let database = Database::open(&paths)?;
         let tracks = ManagedResourceTrack::load(&database, Some(adapter.resource_name()))?;
         let output = &mut context.out;
         if let Self::Php = self {
@@ -280,9 +262,7 @@ impl Service {
         }
         if !args.json && tracks.is_empty() {
             output.note(format!("No {} tracks installed", self.display_name()))?;
-            if output.surface.decorated {
-                output.hint("install one", &format!("pv {}:install", self.name()))?;
-            }
+            output.hint("install one", &format!("pv {}:install", self.name()))?;
             return Ok(());
         }
 
@@ -381,33 +361,21 @@ fn format_backing_resource_ports(ports: &BTreeMap<String, u16>) -> String {
         .join(",")
 }
 
-fn restart(
-    resource: &'static str,
-    display_name: &'static str,
-    track: String,
+fn run_job(
+    paths: &PvPaths,
+    kind: &str,
+    scope: &str,
+    command: &str,
+    action: &str,
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<()> {
-    let paths = pv_paths(context.environment)?;
-    let track = TrackName::new(track)?;
-    let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
     let job = block_on(daemon::run_job(
-        &paths,
-        "restart",
-        &format!("resource:{resource}:{track}"),
-        &mut progress,
+        paths,
+        kind,
+        scope,
+        &mut DownloadProgressRenderer::with_output(&mut context.err),
     ))
-    .map_err(|error| match error {
-        DaemonError::DaemonRejected { message } => CliError::ResourceRestartFailed {
-            display_name,
-            message,
-        }
-        .into(),
-        DaemonError::Io(source) if daemon_is_unavailable(&source) => {
-            CliError::ResourceRestartDaemonUnavailable { resource }.into()
-        }
-        error => ExecuteError::from(error),
-    })?;
-    drop(progress);
+    .map_err(|error| super::daemon_job_error(error, command, action, daemon_is_unavailable))?;
     context.out.success(job.summary)?;
     Ok(())
 }
@@ -476,9 +444,7 @@ fn open(
         output.success(Line::field(&format!("Opened {name} {page} at "), &url))?;
     } else {
         output.note(format!("{name} is not running for any linked Project"))?;
-        if output.surface.decorated {
-            output.hint("inspect", "pv status")?;
-        }
+        output.hint("inspect", "pv status")?;
     }
     Ok(())
 }

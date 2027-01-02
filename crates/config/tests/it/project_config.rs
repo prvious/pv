@@ -11,33 +11,21 @@ use insta::{assert_debug_snapshot, assert_snapshot};
 
 #[test]
 fn project_config_rejects_invalid_hooks() {
-    let mut errors = Vec::new();
-    for (source, expected_field) in [
-        ("hooks: null", "hooks"),
-        ("hooks: []", "hooks"),
-        ("hooks: install", "hooks"),
-        ("hooks: { prepare: install }", "hooks.prepare"),
-        ("hooks: { setup: null }", "hooks.setup"),
-        ("hooks: { setup: [1] }", "hooks.setup"),
-        ("hooks: { setup: [false] }", "hooks.setup"),
-        ("hooks: { setup: [{}] }", "hooks.setup"),
-        ("hooks: { prepare: [null] }", "hooks.prepare"),
-    ] {
-        let error = ProjectConfig::parse(source).unwrap_err();
-        assert!(matches!(
-            &error,
-            ConfigError::InvalidFieldType { field, .. } if field == expected_field
-        ));
-        errors.push(error.to_string());
-    }
-    for source in ["hooks: { prepare: [''] }", "hooks: { setup: ['   '] }"] {
-        let error = ProjectConfig::parse(source).unwrap_err();
-        assert!(matches!(&error, ConfigError::EmptyField { .. }));
-        errors.push(error.to_string());
-    }
-    let error = ProjectConfig::parse("hooks: { ready: [] }").unwrap_err();
-    assert!(matches!(&error, ConfigError::UnknownHookKey { key } if key == "ready"));
-    errors.push(error.to_string());
+    let errors = [
+        "hooks: null",
+        "hooks: []",
+        "hooks: install",
+        "hooks: { prepare: install }",
+        "hooks: { setup: null }",
+        "hooks: { setup: [1] }",
+        "hooks: { setup: [false] }",
+        "hooks: { setup: [{}] }",
+        "hooks: { prepare: [null] }",
+        "hooks: { prepare: [''] }",
+        "hooks: { setup: ['   '] }",
+        "hooks: { ready: [] }",
+    ]
+    .map(|source| ProjectConfig::parse(source).unwrap_err().to_string());
     assert_debug_snapshot!(errors);
 }
 
@@ -197,10 +185,11 @@ fn project_config_rejects_helper_keys_unknown_keys_and_invalid_hostnames() {
             "defaults",
         ),
         ("php: 8.4\nunexpected: true\n", "unexpected"),
+        ("php: { unexpected: true }", "php.unexpected"),
         ("hostnames:\n  - api.acme.test\n", "hostnames"),
     ] {
         assert!(matches!(ProjectConfig::parse(yaml),
-            Err(ConfigError::UnknownTopLevelKey { key }) if key == expected));
+            Err(ConfigError::UnknownKey { key }) if key == expected));
     }
     let long_label = format!("{}.test", "a".repeat(64));
     for name in ["api.example.com", &long_label, "*.acme.test"] {
@@ -281,8 +270,7 @@ fn project_config_validates_env_file_parent_and_symlink_boundaries() -> Result<(
     fs_err::write(project.join("pv.yml"), "env_file: .env.link\n")?;
     assert!(matches!(
         ProjectConfigFile::read_from_root(project),
-        Err(ConfigError::EnvFileEscapesProject { env_file })
-            if env_file == ".env.link"
+        Err(ConfigError::EscapesProject { field: "env_file", path }) if path == ".env.link"
     ));
 
     Ok(())
@@ -318,8 +306,7 @@ fn project_config_checks_roots_only_when_serving_and_reports_filesystem_errors()
 
     assert!(matches!(
         filesystem_error,
-        Err(ConfigError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotADirectory
+        Err(ConfigError::Filesystem(error)) if error.source.kind() == io::ErrorKind::NotADirectory
     ));
 
     Ok(())

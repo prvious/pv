@@ -8,7 +8,7 @@ use daemon::{HostIntegration, RunningDaemon, RuntimeCatalog};
 use futures_util::FutureExt;
 use platform::clock::{self, real};
 use pv_fake::{FakeSettings, InstalledFake, Persona, propagate_after_cleanup, write_fixture};
-use resources::testing::write_php_extensions;
+use resources::testing::{ScriptedClient, write_php_extensions};
 use serde_json::{Value, json};
 use state::{Database, JobRecord, JobStatus, PortRequest, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -105,10 +105,12 @@ pub(super) async fn start_without_adapters(
 ) -> Result<RunningDaemon> {
     pv_fake::seed_dns_port(paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    Ok(
-        RunningDaemon::start_with_catalog(paths.clone(), host, RuntimeCatalog::without_adapters()?)
-            .await?,
+    Ok(RunningDaemon::start_with_catalog(
+        paths.clone(),
+        host,
+        RuntimeCatalog::new(ScriptedClient::default())?,
     )
+    .await?)
 }
 
 pub(super) async fn with_daemon<T>(

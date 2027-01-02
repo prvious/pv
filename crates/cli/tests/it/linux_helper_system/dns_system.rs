@@ -10,6 +10,7 @@ use platform::{
     PlatformError, PrivilegedHelperClient, ResolverConfig, ResolverFileState,
     SYSTEM_RESOLVER_TEST_PATH,
 };
+use resources::testing::ScriptedClient;
 use state::{Database, PortOwner, PvPaths, fs};
 use tokio::runtime::{Builder, Runtime};
 
@@ -214,7 +215,7 @@ impl DnsFixture {
         self.daemon = Some(self.runtime.block_on(RunningDaemon::start_with_catalog(
             self.paths.clone(),
             crate::support::test_host()?,
-            daemon::RuntimeCatalog::without_adapters()?,
+            daemon::RuntimeCatalog::new(ScriptedClient::default())?,
         ))?);
         Ok(())
     }

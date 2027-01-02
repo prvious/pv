@@ -3,9 +3,11 @@ use std::io;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::LazyLock;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use console::Term;
+use resources::{ResourceHttpClient, UreqResourceHttpClient};
 
 use crate::HelperReleaseMetadata;
 use crate::prompt::{Answer, Prompt};
@@ -65,10 +67,6 @@ pub trait Environment {
         ))
     }
 
-    fn daemon_registration_path(&self) -> PathBuf {
-        platform::daemon_registration_path(&self.home_dir().unwrap_or_default())
-    }
-
     fn enable_daemon_registration(&self, path: &Utf8Path) -> platform::Result<()> {
         platform::enable_daemon_registration(path)
     }
@@ -92,8 +90,8 @@ pub trait Environment {
         platform::restart_daemon_registration()
     }
 
-    fn os_release_path(&self) -> PathBuf {
-        PathBuf::from("/etc/os-release")
+    fn os_release_path(&self) -> Utf8PathBuf {
+        Utf8PathBuf::from("/etc/os-release")
     }
 
     /// The system's `.test` resolver configuration. Only [`ProcessEnvironment`] reads the host's.
@@ -224,8 +222,10 @@ pub trait Environment {
         platform::untrust_system_ca(fingerprint)
     }
 
-    fn resource_http_client(&self) -> Option<&dyn resources::ResourceHttpClient> {
-        None
+    fn resource_http_client(&self) -> &dyn ResourceHttpClient {
+        static CLIENT: LazyLock<UreqResourceHttpClient> =
+            LazyLock::new(UreqResourceHttpClient::new);
+        &*CLIENT
     }
 
     fn target_platform(&self) -> resources::Result<resources::TargetPlatform> {
@@ -310,7 +310,7 @@ impl Environment for ProcessEnvironment {
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
-        home::home_dir()
+        std::env::home_dir()
     }
 
     #[expect(

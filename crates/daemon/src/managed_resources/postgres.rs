@@ -135,7 +135,6 @@ pub(super) async fn warn_on_unapplied_settings(
     warnings
 }
 
-// The generated file only includes the user config. PostgreSQL reads ALTER SYSTEM separately.
 async fn query_settings<Row>(
     context: &ManagedResourceRuntimeContext,
     query: &'static str,
@@ -168,10 +167,6 @@ pub(super) async fn prepare_runtime(
     initialize_data_dir_if_missing(paths, context).await?;
     let config = postgres_config(paths, context);
     write_runtime_config(&context.data_dir.join("postgresql.conf"), &config)?;
-    write_runtime_config(
-        &paths.resource_runtime_config(&context.resource_name, &context.track),
-        &config,
-    )?;
     Ok(())
 }
 
@@ -184,11 +179,7 @@ pub(super) fn build_process_spec(
 
     Ok(ProcessSpec {
         config_fingerprint: Some(format!("sha256:v1:{:x}", Sha256::digest(&config))),
-        ..context.process_spec(
-            paths,
-            paths.resource_runtime_config(&context.resource_name, &context.track),
-            arguments,
-        )?
+        ..context.process_spec(paths, arguments)?
     })
 }
 
@@ -201,8 +192,7 @@ async fn initialize_data_dir_if_missing(
     }
 
     // Dropping the future also removes the password file if the job is cancelled.
-    let mut password_file = pv_fs::temporary_file(&paths.run().join("initdb-password"))
-        .map_err(|error| error.source)?;
+    let mut password_file = pv_fs::temporary_file(&paths.run().join("initdb-password"))?;
     state::fs::secure_sensitive_file(password_file.path())?;
     password_file.write_all(sql::PASSWORD.as_bytes())?;
     run_initdb(context, password_file.path())

@@ -69,22 +69,6 @@ pub struct DatabaseInspection {
     pub tables: Vec<String>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorktreeDiscoveryStatus {
-    Partial,
-    Blocked,
-}
-
-impl WorktreeDiscoveryStatus {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Partial => "partial",
-            Self::Blocked => "blocked",
-        }
-    }
-}
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeDiscoveryIssueKind {
@@ -128,19 +112,10 @@ pub struct WorktreeDiscoveryIssue {
     pub worktree_id: Option<String>,
 }
 
-// The stored message includes the scan timestamp on each issue. Callers use the
-// observation timestamp and compare only the issues across scans.
-#[derive(Deserialize, Serialize)]
-struct WorktreeDiscoveryIssueRecord {
-    #[serde(flatten)]
-    issue: WorktreeDiscoveryIssue,
-    observed_at: String,
-}
-
 #[derive(Deserialize, Serialize)]
 struct WorktreeDiscoveryMessage {
     checkout: Utf8PathBuf,
-    issues: Vec<WorktreeDiscoveryIssueRecord>,
+    issues: Vec<WorktreeDiscoveryIssue>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -156,7 +131,7 @@ pub struct WorktreeDiscoveryObservation {
 
 // The database and JSON reports use the same status names.
 macro_rules! stored_status {
-    ($name:ident, $error:ident { $field:ident }, $($variant:ident => $value:literal),+ $(,)?) => {
+    ($name:ident, $kind:literal, $($variant:ident => $value:literal),+ $(,)?) => {
         #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
         pub enum $name {
             $(#[serde(rename = $value)] $variant),+
@@ -169,10 +144,10 @@ macro_rules! stored_status {
                 }
             }
 
-            fn from_database($field: String) -> Result<Self> {
-                match $field.as_str() {
+            fn from_database(value: String) -> Result<Self> {
+                match value.as_str() {
                     $($value => Ok(Self::$variant),)+
-                    _ => Err(StateError::$error { $field }),
+                    _ => Err(StateError::UnknownStoredValue { kind: $kind, value }),
                 }
             }
         }
@@ -180,7 +155,13 @@ macro_rules! stored_status {
 }
 
 stored_status!(
-    JobStatus, UnknownJobStatus { status },
+    WorktreeDiscoveryStatus, "worktree discovery status",
+    Partial => "partial",
+    Blocked => "blocked",
+);
+
+stored_status!(
+    JobStatus, "daemon job status",
     Running => "running",
     Succeeded => "succeeded",
     Failed => "failed",
@@ -313,7 +294,7 @@ pub struct ProjectConfigWatch {
 }
 
 stored_status!(
-    ManagedResourceDesiredState, UnknownManagedResourceDesiredState { desired_state },
+    ManagedResourceDesiredState, "managed resource desired state",
     Installed => "installed",
     Removed => "removed",
 );
@@ -466,7 +447,10 @@ impl ProjectMode {
         match serves_http {
             1 => Ok(Self::Served),
             0 => Ok(Self::ResourceOnly),
-            value => Err(StateError::UnknownProjectMode { value }),
+            value => Err(StateError::UnknownStoredValue {
+                kind: "Project serving mode value",
+                value: value.to_string(),
+            }),
         }
     }
 }
@@ -588,7 +572,7 @@ impl ResourceTrack {
 }
 
 stored_status!(
-    ResourceAllocationStatus, UnknownResourceAllocationStatus { status },
+    ResourceAllocationStatus, "resource allocation status",
     Desired => "desired",
     Ready => "ready",
     Inactive => "inactive",
@@ -641,7 +625,7 @@ pub struct ProjectEnvAllocationContext {
 }
 
 stored_status!(
-    ProjectEnvObservedStatus, UnknownProjectEnvObservedStatus { status },
+    ProjectEnvObservedStatus, "Project env observed status",
     Pending => "pending",
     Rendered => "rendered",
     Warning => "warning",
@@ -698,7 +682,7 @@ pub enum RuntimeSubject {
 }
 
 stored_status!(
-    RuntimeObservedStatus, UnknownRuntimeObservedStatus { status },
+    RuntimeObservedStatus, "runtime observed status",
     Pending => "pending",
     Running => "running",
     Degraded => "degraded",
@@ -1918,7 +1902,6 @@ impl Database {
                 params![project_id, record.resource_name],
             )?;
         }
-        recalculate_managed_resource_usage_counts_in_transaction(&transaction)?;
         transaction.commit()?;
         Ok(removed)
     }
@@ -1973,11 +1956,10 @@ impl Database {
         &mut self,
         resource_name: &str,
         track: &str,
-    ) -> Result<ManagedResourceTrackRecord> {
+    ) -> Result<()> {
         validate_resource_track(resource_name, track)?;
 
-        TrackIntent::Install.write(&self.connection, (resource_name, track), &timestamp()?)?;
-        self.managed_resource_track(resource_name, track)
+        TrackIntent::Install.write(&self.connection, (resource_name, track), &timestamp()?)
     }
 
     pub fn record_default_managed_resource_track(
@@ -2081,33 +2063,21 @@ impl Database {
         track: &str,
         installed_version: &str,
         current_artifact_path: &Utf8Path,
-    ) -> Result<ManagedResourceTrackRecord> {
-        validate_resource_track(resource_name, track)?;
-        validate_managed_resource_identity("artifact version", installed_version)?;
-
-        write_track_install(
-            &self.connection,
-            &ManagedResourceTrackInstallInput {
-                resource_name,
-                track,
-                installed_version,
-                current_artifact_path,
-            },
-            false,
-            &timestamp()?,
-        )?;
-        self.managed_resource_track(resource_name, track)
+    ) -> Result<()> {
+        self.record_managed_resource_tracks_installed(&[ManagedResourceTrackInstallInput {
+            resource_name,
+            track,
+            installed_version,
+            current_artifact_path,
+        }])
     }
 
+    /// An explicit install also makes every member of the group desired.
     pub fn record_managed_resource_tracks_desired_and_installed(
         &mut self,
         installs: &[ManagedResourceTrackInstallInput<'_>],
-    ) -> Result<Vec<ManagedResourceTrackRecord>> {
-        self.write_track_installs(installs, true)?;
-        installs
-            .iter()
-            .map(|install| self.managed_resource_track(install.resource_name, install.track))
-            .collect()
+    ) -> Result<()> {
+        self.write_track_installs(installs, true)
     }
 
     /// Record the active releases together without changing pending removal requests.
@@ -2131,7 +2101,26 @@ impl Database {
         let updated_at = timestamp()?;
         let transaction = self.begin_write()?;
         for install in installs {
-            write_track_install(&transaction, install, set_desired, &updated_at)?;
+            transaction.execute(
+                "INSERT INTO managed_resource_tracks (
+                    resource_name, track, desired_state, installed_version, current_artifact_path, updated_at
+                ) VALUES (?1, ?2, 'installed', ?3, ?4, ?5)
+                ON CONFLICT(resource_name, track) DO UPDATE SET
+                    desired_state = CASE WHEN ?6 THEN excluded.desired_state ELSE desired_state END,
+                    removal_prune = CASE WHEN ?6 THEN 0 ELSE removal_prune END,
+                    removal_force = CASE WHEN ?6 THEN 0 ELSE removal_force END,
+                    installed_version = excluded.installed_version,
+                    current_artifact_path = excluded.current_artifact_path,
+                    updated_at = excluded.updated_at",
+                params![
+                    install.resource_name,
+                    install.track,
+                    install.installed_version,
+                    install.current_artifact_path.as_str(),
+                    updated_at,
+                    set_desired,
+                ],
+            )?;
         }
         transaction.commit()?;
         Ok(())
@@ -2142,7 +2131,7 @@ impl Database {
         resource_name: &str,
         track: &str,
         env: &EnvContextValues,
-    ) -> Result<ManagedResourceTrackRecord> {
+    ) -> Result<()> {
         validate_resource_track(resource_name, track)?;
         let context = format!("managed resource {resource_name:?} track {track:?}");
         let env_json = serialize_env_context(&context, env)?;
@@ -2171,7 +2160,7 @@ impl Database {
             ],
         )?;
 
-        self.managed_resource_track(resource_name, track)
+        Ok(())
     }
 
     pub fn managed_resource_tracks(&self) -> Result<Vec<ManagedResourceTrackRecord>> {
@@ -2459,7 +2448,7 @@ impl Database {
         status: ProjectEnvObservedStatus,
         message: Option<&str>,
         warnings: &[ProjectEnvWarning],
-    ) -> Result<ProjectEnvObservedStateRecord> {
+    ) -> Result<()> {
         validate_project_env_warnings(warnings)?;
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
@@ -2472,10 +2461,7 @@ impl Database {
         )?;
         transaction.commit()?;
 
-        self.project_env_observed_state(project_id)?
-            .ok_or_else(|| StateError::ProjectNotFound {
-                target: project_id.to_string(),
-            })
+        Ok(())
     }
 
     pub fn project_env_observed_state(
@@ -2564,11 +2550,8 @@ impl Database {
             let invalid = || StateError::InvalidWorktreeDiscovery {
                 project_id: source_project_id.clone(),
             };
-            let status = match row.get::<_, String>(3)?.as_str() {
-                "partial" => WorktreeDiscoveryStatus::Partial,
-                "blocked" => WorktreeDiscoveryStatus::Blocked,
-                _ => return Err(invalid()),
-            };
+            let status =
+                WorktreeDiscoveryStatus::from_database(row.get(3)?).map_err(|_| invalid())?;
             let message: WorktreeDiscoveryMessage =
                 serde_json::from_str(&row.get::<_, String>(4)?).map_err(|_| invalid())?;
             observations.push(WorktreeDiscoveryObservation {
@@ -2577,11 +2560,7 @@ impl Database {
                 hostname: public_project_hostname(row.get(2)?),
                 checkout: message.checkout,
                 status,
-                issues: message
-                    .issues
-                    .into_iter()
-                    .map(|record| record.issue)
-                    .collect(),
+                issues: message.issues,
                 observed_at: row.get(5)?,
             });
         }
@@ -2596,16 +2575,9 @@ impl Database {
         status: WorktreeDiscoveryStatus,
         issues: Vec<WorktreeDiscoveryIssue>,
     ) -> Result<bool> {
-        let observed_at = timestamp()?;
         let message = serde_json::to_string(&WorktreeDiscoveryMessage {
             checkout: checkout.to_owned(),
-            issues: issues
-                .into_iter()
-                .map(|issue| WorktreeDiscoveryIssueRecord {
-                    issue,
-                    observed_at: observed_at.clone(),
-                })
-                .collect(),
+            issues,
         })
         .map_err(|_| StateError::InvalidWorktreeDiscovery {
             project_id: source_project_id.to_owned(),
@@ -2622,7 +2594,7 @@ impl Database {
                 source_project_id,
                 status.as_str(),
                 message,
-                observed_at,
+                timestamp()?,
             ],
         )?;
         Ok(recorded != 0)
@@ -3100,7 +3072,12 @@ impl PortOwner {
             "resource" => {
                 return invalid("resource ports must include a resource name, track, and port");
             }
-            _ => return Err(StateError::UnknownPortOwnerKind { owner_kind: kind }),
+            _ => {
+                return Err(StateError::UnknownStoredValue {
+                    kind: "port owner kind",
+                    value: kind,
+                });
+            }
         };
         owner.key()?;
         Ok(owner)
@@ -3472,30 +3449,6 @@ impl TrackIntent {
     }
 }
 
-/// Recording the active artifact (including rollback) leaves intent unchanged.
-/// Installing a requested group of artifacts also makes every member desired.
-fn write_track_install(
-    connection: &Connection,
-    install: &ManagedResourceTrackInstallInput<'_>,
-    set_desired: bool,
-    updated_at: &str,
-) -> Result<()> {
-    connection.execute(
-        "INSERT INTO managed_resource_tracks (
-            resource_name, track, desired_state, installed_version, current_artifact_path, updated_at
-        ) VALUES (?1, ?2, 'installed', ?3, ?4, ?5)
-        ON CONFLICT(resource_name, track) DO UPDATE SET
-            desired_state = CASE WHEN ?6 THEN excluded.desired_state ELSE desired_state END,
-            removal_prune = CASE WHEN ?6 THEN 0 ELSE removal_prune END,
-            removal_force = CASE WHEN ?6 THEN 0 ELSE removal_force END,
-            installed_version = excluded.installed_version,
-            current_artifact_path = excluded.current_artifact_path,
-            updated_at = excluded.updated_at",
-        params![install.resource_name,install.track,install.installed_version,install.current_artifact_path.as_str(),updated_at,set_desired],
-    )?;
-    Ok(())
-}
-
 fn project_managed_resources_in_connection(
     connection: &Connection,
     project_id: &str,
@@ -3509,23 +3462,6 @@ fn project_managed_resources_in_connection(
     statement
         .query_and_then([project_id], project_managed_resource_from_row)?
         .collect()
-}
-
-fn recalculate_managed_resource_usage_counts_in_transaction(
-    transaction: &Transaction<'_>,
-) -> Result<()> {
-    transaction.execute(
-        "UPDATE managed_resource_tracks
-        SET usage_count = (
-            SELECT COUNT(*)
-            FROM project_managed_resources
-            WHERE project_managed_resources.resource_name = managed_resource_tracks.resource_name
-            AND project_managed_resources.track = managed_resource_tracks.track
-        )",
-        [],
-    )?;
-
-    Ok(())
 }
 
 fn validate_resource_allocation_group(
@@ -3769,8 +3705,7 @@ fn delete_project(transaction: &Transaction<'_>, project_id: &str) -> Result<()>
         ],
     )?;
     let deleted = transaction.execute("DELETE FROM projects WHERE id = ?1", [project_id])?;
-    require_project_match(project_id, deleted != 0)?;
-    recalculate_managed_resource_usage_counts_in_transaction(transaction)
+    require_project_match(project_id, deleted != 0)
 }
 
 /// Lists every allocation object a Project owns, on any track, for deletion, and returns how many
@@ -4600,13 +4535,11 @@ fn parse_env_context(context: &str, env_json: &str) -> Result<EnvContextValues> 
 }
 
 fn validate_env_context(context: &str, env: &EnvContextValues) -> Result<()> {
-    for key in env.keys() {
-        if key.is_empty() {
-            return Err(StateError::InvalidEnvContext {
-                context: context.to_string(),
-                reason: "env keys must not be empty".to_string(),
-            });
-        }
+    if env.contains_key("") {
+        return Err(StateError::InvalidEnvContext {
+            context: context.to_string(),
+            reason: "env keys must not be empty".to_string(),
+        });
     }
 
     Ok(())

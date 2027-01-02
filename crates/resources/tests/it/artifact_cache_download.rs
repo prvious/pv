@@ -125,14 +125,22 @@ fn artifact_downloader_caches_verified_artifacts_by_manifest_checksum() -> Resul
     let tempdir = tempdir()?;
     let downloads_dir = tempdir.path().join("downloads");
     let downloader = ArtifactDownloader::new(&downloads_dir);
-    let artifact = redis_artifact()?;
+    let mut document = redis_manifest();
+    document["resources"][0]["tracks"][0]["artifacts"][0]["url"] =
+        "https://artifacts.example.test/redis.tar.gz?mirror=/other#download".into();
+    let manifest = ArtifactManifest::parse(&document.to_string())?;
+    let artifact = manifest.artifacts().next().unwrap();
     let client = ScriptedClient::default()
         .with_bytes(ARTIFACT_BYTES)
         .with_bytes(ARTIFACT_BYTES);
-    let downloaded = downloader.download(&artifact, &client, &NoDownloadProgress)?;
+    let downloaded = downloader.download(artifact, &client, &NoDownloadProgress)?;
     assert_eq!(client.byte_request_count(), 1);
+    assert_eq!(
+        downloaded.path(),
+        downloads_dir.join(format!("{}-redis.tar.gz", artifact.sha256().as_str()))
+    );
 
-    let cached = downloader.download(&artifact, &client, &NoDownloadProgress)?;
+    let cached = downloader.download(artifact, &client, &NoDownloadProgress)?;
     assert_eq!(client.byte_request_count(), 1);
     assert_eq!(downloaded.path(), cached.path());
     assert_eq!(
@@ -142,7 +150,7 @@ fn artifact_downloader_caches_verified_artifacts_by_manifest_checksum() -> Resul
     );
 
     fs_err::write(cached.path(), b"old corrupt cache")?;
-    let replacement = downloader.download(&artifact, &client, &NoDownloadProgress)?;
+    let replacement = downloader.download(artifact, &client, &NoDownloadProgress)?;
     assert_eq!(client.byte_request_count(), 2);
     assert_eq!(replacement.path(), cached.path());
     assert_eq!(fs_err::read(cached.path())?, ARTIFACT_BYTES);
@@ -195,6 +203,7 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
     let recent = downloads_dir.join(format!("{}-recent.tar.gz", "1".repeat(64)));
     let partial = downloads_dir.join(format!("{}-old.tar.gz.123.0.tmp", "2".repeat(64)));
     let unrelated = downloads_dir.join(format!("{}-unrelated.tar.gz", "A".repeat(64)));
+    let with_query = downloads_dir.join(format!("{}-old.tar.gz?download", "3".repeat(64)));
     let manifest = downloads_dir.join("manifest.json");
     let rollback = downloads_dir.join("pv-helper-rollback-123-0.tmp");
     let now = clock::system_time();
@@ -203,6 +212,7 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
         (&recent, 23),
         (&partial, 25),
         (&unrelated, 25),
+        (&with_query, 25),
         (&manifest, 25),
         (&rollback, 25),
     ] {
@@ -218,6 +228,7 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
     assert!(recent.exists());
     assert!(!partial.exists());
     assert!(unrelated.exists());
+    assert!(with_query.exists());
     assert!(manifest.exists());
     assert!(rollback.exists());
 

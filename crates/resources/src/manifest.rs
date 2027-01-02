@@ -243,10 +243,6 @@ impl ArtifactManifest {
     }
 
     /// Validates a manifest for publication independently of the publishing tool's version.
-    pub fn parse_strict(json: &str) -> Result<Self> {
-        Self::parse_strict_for_channel(json, ReleaseChannel::Stable)
-    }
-
     pub fn parse_strict_for_channel(json: &str, channel: ReleaseChannel) -> Result<Self> {
         let manifest = Self::parse_metadata(json, None, channel)?;
         if let Some(warning) = manifest.warnings.first() {

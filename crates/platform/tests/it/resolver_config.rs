@@ -29,7 +29,10 @@ fn resolver_config_renders_pv_owned_test_resolver_file() {
     let unexpected_active_line = format!("{rendered}search test\n");
 
     assert_debug_snapshot!(&rendered);
-    assert_eq!(ResolverConfig::parse(&rendered), Some(config));
+    let reordered = "# Managed by PV\n port 35353 \n\n# loopback\nnameserver 127.0.0.1\n";
+    for content in [rendered.as_str(), reordered] {
+        assert_eq!(ResolverConfig::parse(content).as_ref(), Some(&config));
+    }
     assert_eq!(ResolverConfig::parse(&duplicate_port), None);
     assert_eq!(ResolverConfig::parse(&duplicate_nameserver), None);
     assert_eq!(ResolverConfig::parse(&unexpected_active_line), None);

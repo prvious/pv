@@ -3,12 +3,16 @@ use serde::{Deserialize, Serialize};
 use crate::PROTOCOL_VERSION;
 use crate::update_check::ManagedResourceUpdateCheck;
 
-const RESPONSE_LINE_TYPE: &str = "response";
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum LineType {
+    #[serde(rename = "response")]
+    Response,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaemonResponse {
     #[serde(rename = "type")]
-    pub line_type: String,
+    line_type: LineType,
     pub protocol_version: u16,
     pub status: ResponseStatus,
     pub message: String,
@@ -47,7 +51,7 @@ impl DaemonResponse {
         update_check: Option<ManagedResourceUpdateCheck>,
     ) -> Self {
         Self {
-            line_type: RESPONSE_LINE_TYPE.to_string(),
+            line_type: LineType::Response,
             protocol_version: PROTOCOL_VERSION,
             status,
             message: message.into(),

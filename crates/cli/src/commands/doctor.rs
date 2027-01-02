@@ -58,7 +58,7 @@ impl DoctorReport {
     fn read(environment: &dyn Environment) -> ExecuteResult<Self> {
         let paths = pv_paths(environment)?;
         let database = Database::open_read_only(&paths)?;
-        let (registration, socket) = inspect_daemon(environment, &paths)?;
+        let (registration, socket) = inspect_daemon(&paths);
         let socket_check = daemon_socket_check(&paths, &registration, socket);
         let last_known_discovery = socket_check.status != CheckStatus::Pass;
         let database = database.as_ref();
@@ -75,7 +75,7 @@ impl DoctorReport {
             .map(Database::runtime_observed_states)
             .transpose()?;
         let ports = ports_check(environment, runtimes.as_deref().unwrap_or_default());
-        let local = super::ca::local_ca(&paths);
+        let local = platform::inspect_local_ca_files(&paths);
         let root = local.root_metadata(&paths);
         let metadata = root.as_ref();
         let trust = super::ca::trust_state(environment, metadata);

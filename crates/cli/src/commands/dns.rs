@@ -16,7 +16,7 @@ pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
         .inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
     let output = &mut context.out;
 
-    output.heading("dns:status", Some("DNS resolver status"))?;
+    output.report_heading("dns:status", Some("DNS resolver status"))?;
     match dns_port {
         Some(port) => output.status(Mark::Success, format!("DNS port: {port}"))?,
         None => {

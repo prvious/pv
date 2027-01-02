@@ -326,11 +326,7 @@ pub(crate) async fn poll_until<T>(
 }
 
 pub(crate) async fn wait_for_process_exit(pid: u32) -> Result<()> {
-    for _attempt in 0..50 {
-        if !process_is_alive(pid)? {
-            return Ok(());
-        }
-        clock::poll(Duration::from_millis(20)).await;
-    }
-    Err(anyhow!("process {pid} was still running"))
+    wait_until(Duration::from_secs(5), async || Ok(!process_is_alive(pid)?))
+        .await
+        .with_context(|| format!("process {pid} was still running"))
 }

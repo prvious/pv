@@ -4,7 +4,7 @@
 
 Use both `thiserror` and `anyhow`, with clear boundaries.
 
-Use `thiserror` for domain and library crate errors. Crates such as `state`, `config`, `resources`, `macos`, and daemon internals should expose typed errors so callers can make decisions from variants instead of parsing strings.
+Use `thiserror` for domain and library crate errors. Crates such as `state`, `config`, `resources`, `platform`, and daemon internals should expose typed errors so callers can make decisions from variants instead of parsing strings.
 
 Use `anyhow` only at application and orchestration boundaries, such as CLI command handlers, daemon job entrypoints, setup/update orchestration, release tooling, and tests. Add context there before converting errors into user-facing reports.
 
@@ -95,9 +95,9 @@ refuses to start and says how to rebuild. Explicit cleanup still applies. To sto
 `descendant_spawned`, instead of marker files. Steer a running Gateway fake
 with `pv_fake::write_gateway_control`, which rejects unknown keys.
 
-Pass `RuntimeCatalog::without_adapters()` to `RunningDaemon::start_with_catalog`
-to make manifest fetches fail immediately on a closed loopback port. Use
-`RuntimeCatalog::new` with a scripted client to supply a manifest.
+Pass `RuntimeCatalog::new(ScriptedClient::default())?` to
+`RunningDaemon::start_with_catalog` to make manifest requests fail immediately
+without network access. Use `ScriptedClient::serving` to supply a manifest and archives.
 
 Test daemons use `HostIntegration::isolated(pv_fake::ports()?)` to bind the
 Gateway to two test ports and leave system DNS and certificate trust alone.

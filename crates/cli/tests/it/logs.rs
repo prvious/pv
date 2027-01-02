@@ -1,3 +1,4 @@
+use std::os::unix::net::UnixListener;
 use std::process::ExitCode;
 
 use crate::support::resource_cli::seed_installed_tracks;
@@ -124,7 +125,7 @@ fn logs_rejects_negative_lines() -> anyhow::Result<()> {
 
     let output = run_pv(&["logs", "-n", "-1"], &environment)?;
 
-    assert_debug_snapshot!(output);
+    assert_eq!(output.exit_code, ExitCode::from(2));
 
     Ok(())
 }
@@ -141,23 +142,29 @@ fn logs_reports_missing_selected_source() -> anyhow::Result<()> {
 }
 
 #[test]
-fn logs_gateway_moves_from_combined_fallback_to_split_logs() -> anyhow::Result<()> {
+fn logs_gateway_shows_access_error_then_supervisor() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = cli_home()?;
-    write_fixture(&paths.gateway_log(), "gateway one\ngateway two\n")?;
-
-    let combined = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
-
     write_fixture(&paths.gateway_supervisor_log(), "supervisor diagnostic\n")?;
-
-    let supervisor_only = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
-
     write_fixture(&paths.gateway_access_log(), "access request\n")?;
     write_fixture(&paths.gateway_error_log(), "caddy error\n")?;
 
-    let split = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
+    let output = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
 
-    assert_debug_snapshot!((combined, supervisor_only, split));
+    assert_debug_snapshot!(output);
 
+    Ok(())
+}
+
+#[test]
+fn logs_zero_lines_does_not_open_the_active_log() -> anyhow::Result<()> {
+    let (_tempdir, paths, environment) = cli_home()?;
+    state::fs::ensure_user_dir(paths.logs())?;
+    // A socket makes an unwanted open fail immediately instead of blocking on a pipe.
+    let _listener = UnixListener::bind(paths.daemon_log())?;
+
+    let output = run_pv(&["logs", "-n", "0"], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert!(output.stdout.is_empty());
     Ok(())
 }
 
@@ -166,12 +173,14 @@ fn logs_tail_handles_split_characters_and_stops_at_the_last_needed_archive() -> 
     let (_tempdir, paths, environment) = cli_home()?;
     let logs = paths.logs();
     // Reading this older archive would fail. All requested lines are available without it.
-    state::fs::ensure_user_dir(&logs.join("daemon.log.1"))?;
+    state::fs::ensure_user_dir(&logs.join("daemon-20260826-120000-000.log"))?;
     let long = "雪".repeat(24_000);
-    write_fixture(&logs.join("daemon.log.2"), &format!("older\n{long}\r\n\n"))?;
+    write_fixture(
+        &logs.join("daemon-20260827-120000-000.log"),
+        &format!("older\n{long}\r\n\n"),
+    )?;
     write_fixture(&logs.join("daemon.log"), "active\r\nlast")?;
     for (count, expected) in [
-        ("0", String::new()),
         ("1", "daemon | last\n".to_owned()),
         (
             "3",
@@ -198,8 +207,8 @@ fn logs_gateway_tails_plain_rotated_access_and_error_logs() -> anyhow::Result<()
         "access plain old\naccess plain recent\n",
     )?;
     write_fixture(
-        &gateway_logs.join("access.log.1"),
-        "access generic rotated\n",
+        &gateway_logs.join("access-20260827-130000-size.log"),
+        "access rotated again\n",
     )?;
     write_fixture(
         &paths.gateway_access_log(),

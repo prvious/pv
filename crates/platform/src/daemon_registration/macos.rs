@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::io;
-use std::process::{Command, Output};
+use std::process::Command;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
+pub(super) use crate::managed_file::PLIST_MARKER as PV_MARKER;
+use crate::managed_file::marked_plist;
 use crate::{
     GATEWAY_HTTP_PORT, GATEWAY_HTTP_SOCKET, GATEWAY_HTTPS_PORT, GATEWAY_HTTPS_SOCKET,
     PlatformError, Result,
@@ -12,7 +13,6 @@ use crate::{
 
 pub const DAEMON_REGISTRATION_LABEL: &str = "com.prvious.pv.daemon";
 pub const DAEMON_REGISTRATION_FILE_NAME: &str = "com.prvious.pv.daemon.plist";
-pub(super) const PV_MARKER: &str = "<!-- Managed by PV -->";
 const DAEMON_COMMAND: &str = "daemon:run";
 /// Runs the daemon, and the runtimes that inherit this from it, without launchd's default CPU and
 /// I/O limits. `Adaptive` would lift them only while an XPC client waits, and PV has none.
@@ -53,7 +53,11 @@ impl DaemonRegistrationConfig {
         let content = String::from_utf8(content)
             .map_err(|error| PlatformError::LaunchAgent(error.to_string()))?;
 
-        Ok(insert_pv_marker(&content))
+        marked_plist(&content).ok_or_else(|| {
+            PlatformError::LaunchAgent(
+                "LaunchAgent plist is missing its XML declaration".to_owned(),
+            )
+        })
     }
 
     pub fn parse(content: &str) -> Option<Self> {
@@ -61,13 +65,17 @@ impl DaemonRegistrationConfig {
             return None;
         }
 
-        plist::from_bytes::<LaunchAgentPlist>(content.as_bytes())
-            .ok()
-            .and_then(DaemonRegistrationConfig::try_from_plist)
+        let plist: LaunchAgentPlist = plist::from_bytes(content.as_bytes()).ok()?;
+        let config = Self::new(
+            plist.program_arguments.first()?.as_str(),
+            plist.stdout_path.as_str(),
+            plist.stderr_path.as_str(),
+        );
+        (LaunchAgentPlist::from(&config) == plist).then_some(config)
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct LaunchAgentPlist {
     #[serde(rename = "Label")]
     label: String,
@@ -141,32 +149,6 @@ impl From<&DaemonRegistrationConfig> for LaunchAgentPlist {
     }
 }
 
-impl DaemonRegistrationConfig {
-    fn try_from_plist(plist: LaunchAgentPlist) -> Option<Self> {
-        if plist.label != DAEMON_REGISTRATION_LABEL
-            || !plist.keep_alive
-            || !plist.run_at_load
-            || plist.process_type != PROCESS_TYPE
-            || plist.sockets != gateway_sockets()
-        {
-            return None;
-        }
-
-        let [program_path, daemon_command] = plist.program_arguments.as_slice() else {
-            return None;
-        };
-        if daemon_command != DAEMON_COMMAND {
-            return None;
-        }
-
-        Some(Self::new(
-            program_path.as_str(),
-            plist.stdout_path.as_str(),
-            plist.stderr_path.as_str(),
-        ))
-    }
-}
-
 /// Whether launchd opens sockets for the LaunchAgent at `path`, even if the rest of it is stale.
 pub(super) fn declares_sockets(path: &Utf8Path) -> bool {
     state::fs::read_optional_to_string(path)
@@ -176,18 +158,9 @@ pub(super) fn declares_sockets(path: &Utf8Path) -> bool {
         .is_some_and(|plist| plist.contains_key("Sockets"))
 }
 
-fn insert_pv_marker(content: &str) -> String {
-    if let Some((declaration, body)) = content.split_once('\n') {
-        format!("{declaration}\n{PV_MARKER}\n{body}")
-    } else {
-        format!("{PV_MARKER}\n{content}")
-    }
-}
-
 pub fn enable(path: &Utf8Path) -> Result<()> {
     let target = launchctl_gui_target();
-    let plist_path = path.to_string();
-    run_launchctl(&["bootstrap", &target, &plist_path])
+    run_launchctl(&["bootstrap", &target, path.as_str()])
 }
 
 pub fn stop() -> Result<()> {
@@ -210,10 +183,13 @@ fn launchctl_service_target() -> String {
 
 fn run_launchctl(args: &[&str]) -> Result<()> {
     let command = format!("/bin/launchctl {}", args.join(" "));
-    let output = launchctl_output(args).map_err(|source| PlatformError::LaunchAgentCommand {
-        command: command.clone(),
-        source,
-    })?;
+    let output = Command::new("/bin/launchctl")
+        .args(args)
+        .output()
+        .map_err(|source| PlatformError::LaunchAgentCommand {
+            command: command.clone(),
+            source,
+        })?;
 
     if output.status.success() {
         Ok(())
@@ -230,8 +206,4 @@ fn run_launchctl(args: &[&str]) -> Result<()> {
             status = output.status,
         )))
     }
-}
-
-fn launchctl_output(args: &[&str]) -> io::Result<Output> {
-    Command::new("/bin/launchctl").args(args).output()
 }

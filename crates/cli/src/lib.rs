@@ -17,23 +17,10 @@ use args::Cli;
 use clap::Parser;
 use clap::error::ErrorKind;
 pub use environment::{Environment, ProcessEnvironment, Terminals};
-pub use error::CliError;
-use error::{ExecuteError, ExecuteResult};
+use error::{CliError, ExecuteError, ExecuteResult};
 pub use helper_release::HelperReleaseMetadata;
 use output::{CommandContext, Presentation, Surface};
 pub use prompt::{Answer, Choice, Prompt, PromptKind, Validator};
-
-pub fn run<I, Argument>(
-    args: I,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> Result<ExitCode>
-where
-    I: IntoIterator<Item = Argument>,
-    Argument: Into<OsString>,
-{
-    run_with_environment(args, &ProcessEnvironment, stdout, stderr)
-}
 
 pub fn run_with_environment<I, Argument>(
     args: I,

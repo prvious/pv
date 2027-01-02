@@ -7,8 +7,8 @@ expression: uninstall.stdout
 ┌  PV uninstall  ·  system integration
 │
 ✓  daemon removal
-│  ✓ PV stopped · automatic startup disabled
-│  ✓ LaunchAgent removed: <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist
+│  ✓ Daemon disabled
+│  ✓ LaunchAgent removed: <tempdir>/home/Library/LaunchAgents/com.prvious.pv.daemon.plist
 │
 ✓  DNS resolver removal
 │  ✓ .test domain routing removed

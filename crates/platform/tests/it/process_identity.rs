@@ -27,7 +27,6 @@ fn native_process_identity_reports_direct_executable_and_ordered_arguments() -> 
         identity.executable,
         fs::canonicalize(Utf8Path::new("/bin/sleep"))?
     );
-    assert_eq!(identity.argument_zero, "/bin/sleep");
     assert_eq!(identity.arguments, ["30"]);
     assert!(identity.start_identity.seconds > 0);
     assert!(identity.start_identity.microseconds < 1_000_000);
@@ -45,13 +44,15 @@ fn native_process_identity_reports_shebang_script_and_ordered_arguments() -> Res
     let script = tempdir.path().join("owned-runtime");
     state::fs::write_sensitive_file(&script, "#!/bin/sh\nkill -STOP $$\n")?;
     set_mode(&script, 0o700)?;
-    let mut child = ChildGuard::spawn(Command::new(&script).args(["one two", "three"]))?;
+    let mut child = ChildGuard::spawn(Command::new(&script).args(["one two", "", "three", ""]))?;
     clock::poll_blocking(Duration::from_millis(50));
     let identity = inspect_child(&mut child)?;
 
     assert!(identity.executable.is_absolute());
-    assert_eq!(identity.argument_zero, "/bin/sh");
-    assert_eq!(identity.arguments, [script.as_str(), "one two", "three"]);
+    assert_eq!(
+        identity.arguments,
+        [script.as_str(), "one two", "", "three", ""]
+    );
 
     Ok(())
 }

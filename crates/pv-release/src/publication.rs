@@ -1,6 +1,5 @@
 use crate::files::{copy_file, ensure_immutable_target_absent, json_files, matching_files, write};
 use camino::{Utf8Path, Utf8PathBuf};
-use data_encoding::HEXLOWER;
 use resources::{
     ArtifactManifest, ArtifactPlatform, PvVersion, ReleaseChannel, TargetPlatform, TrackSelector,
 };
@@ -94,7 +93,7 @@ pub(crate) fn stage_publication(
     files: &[(Utf8PathBuf, String)],
     manifest: &str,
 ) -> crate::Result<()> {
-    let digest = HEXLOWER.encode(&Sha256::digest(manifest.as_bytes()));
+    let digest = format!("{:x}", Sha256::digest(manifest.as_bytes()));
     let key = format!("candidates/{kind}/{digest}.json");
     let path = stage.join(&key);
     ensure_immutable_target_absent(&key, &path)?;

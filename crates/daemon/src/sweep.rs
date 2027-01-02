@@ -27,17 +27,17 @@ const UNNEEDED_MARKER: &str = "unneeded";
 static INTERRUPTED_WORK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)^(?:
-            # An artifact being unpacked: version, process ID and counter.
-            \.installing-.+-\d+-\d+
             # A directory that `pv_fs` was deleting.
-            | \.removing-.+
+            \.removing-.+
             # An application download. A failed rollback keeps `pv-helper-rollback-*` for repair.
             | pv-(?:app|helper)-\d.*-\d+-\d+\.tmp
             # Gateway or worker configuration being replaced.
             | .+\.(?:candidate|previous)\.\d+\.\d+\.tmp
-            # An atomic write by `pv_fs`: of a file, then of a symlink.
+            # A staged artifact or atomic file write, then an atomic symlink.
             | .+\.[0-9A-Za-z]{6}\.tmp
             | \.tmp[0-9A-Za-z]{6}\.tmp
+            # An earlier install may have left a directory named by version, PID and counter.
+            | \.installing-.+-\d+-\d+
         )$",
     )
     .expect("the pattern is constant and tested")

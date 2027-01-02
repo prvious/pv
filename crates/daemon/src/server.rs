@@ -124,8 +124,7 @@ pub(crate) async fn serve(
                 watcher_task_finished = true;
                 break match watcher_result {
                     Ok(result) => result,
-                    Err(error) if error.is_panic() => Err(error.into()),
-                    Err(_error) => Ok(()),
+                    Err(error) => Err(error.into()),
                 };
             }
             Some(result) = OptionFuture::from(startup_task.as_mut()) => {
@@ -163,10 +162,7 @@ pub(crate) async fn serve(
                     Ok(Err(error)) => {
                         structured_log::runtime_health_scan_failed(paths, &error.to_string());
                     }
-                    Err(error) if error.is_panic() => break Err(error.into()),
-                    Err(error) => {
-                        structured_log::runtime_health_scan_failed(paths, &error.to_string());
-                    }
+                    Err(error) => break Err(error.into()),
                 }
                 next_health_scan = Some(recovery_backoff.next_scan_at(now));
             }
@@ -301,26 +297,8 @@ fn handle_background_reconciliation_result(
     result: JobResult<()>,
 ) -> Result<()> {
     match result {
-        Ok(()) => Ok(()),
-        Err(JobError::Execution {
-            recording_error: None,
-            ..
-        }) => Ok(()),
-        Err(JobError::Execution {
-            job_id,
-            error,
-            recording_error: Some(recording_error),
-        }) => {
-            structured_log::job_failure_recording_failed(
-                paths,
-                &job_id,
-                "reconcile",
-                scope,
-                &error.to_string(),
-                &recording_error.to_string(),
-            );
-            Err(*recording_error)
-        }
+        Ok(()) | Err(JobError::Execution(_)) => Ok(()),
+        Err(JobError::Recording(error)) => Err(*error),
         Err(JobError::Admission(error)) => {
             let result = record_background_reconciliation_error(paths, scope, &error);
             if let Err(recording_error) = &result {
@@ -572,6 +550,7 @@ mod tests {
     use anyhow::{Context, Result, anyhow};
     use platform::clock::{self, real};
 
+    use resources::testing::ScriptedClient;
     use state::testing::{project_input, test_home};
     use state::{Database, JobDiagnosticSubject, JobStatus, JobsLock};
     use tokio::io::duplex;
@@ -608,7 +587,7 @@ mod tests {
 
         let scan = scan_runtime_health(
             paths.clone(),
-            Arc::new(RuntimeCatalog::without_adapters()?),
+            Arc::new(RuntimeCatalog::new(ScriptedClient::default())?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -733,7 +712,7 @@ mod tests {
                 assert!(result.is_ok());
                 assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
             } else {
-                assert!(matches!(result, Err(JobError::Execution { .. })));
+                assert!(matches!(result, Err(JobError::Execution(_))));
                 assert_eq!(Database::open(&paths)?.recent_jobs()?.len(), 1);
             }
         }
@@ -755,14 +734,7 @@ mod tests {
         )?;
         drop(database);
 
-        handle_startup_task_result(
-            &paths,
-            Ok(Err(JobError::Execution {
-                job_id: failed.id.clone(),
-                error: Box::new(error),
-                recording_error: None,
-            })),
-        )?;
+        handle_startup_task_result(&paths, Ok(Err(JobError::Execution(Box::new(error)))))?;
 
         let database = Database::open(&paths)?;
         let jobs = database.recent_jobs()?;
@@ -822,7 +794,6 @@ mod tests {
         }
         state::fs::remove_file(&paths.project_tls_private_key(&cert_only.id))?;
         state::fs::remove_file(&paths.project_tls_certificate(&key_only.id))?;
-        expected.sort();
         assert_eq!(scopes()?, expected);
         assert!(state::fs::path_entry_exists(
             &paths.project_tls_certificate(&valid.id)

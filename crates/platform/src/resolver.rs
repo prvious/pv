@@ -3,7 +3,6 @@ use std::net::Ipv4Addr;
 #[cfg(any(target_os = "macos", test))]
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
-use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 use crate::PlatformError;
@@ -26,19 +25,20 @@ pub const SYSTEM_RESOLVER_TEST_PATH: &str = "/etc/systemd/system/pv-dns.service"
 #[cfg(target_os = "macos")]
 pub const SYSTEM_RESOLVER_TEST_PATH: &str = "/etc/resolver/test";
 const PV_MARKER: &str = "# Managed by PV";
+const NAMESERVER: &str = "nameserver 127.0.0.1";
 /// Fixed DNS listener address; DNS A answers remain `127.0.0.1` on every platform.
 #[cfg(target_os = "linux")]
 pub const DNS_LISTEN_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 #[cfg(target_os = "macos")]
 pub const DNS_LISTEN_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolverConfig {
     pub port: u16,
 }
 
 managed_file_state! {
-    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    #[derive(Clone, Debug, Eq, PartialEq)]
     ResolverFileState(port, expected_port, actual_port): u16,
     #[cfg(any(target_os = "macos", test))]
     inspect_resolver_file(ResolverConfig, PV_MARKER, |config: ResolverConfig| config.port)
@@ -50,45 +50,19 @@ impl ResolverConfig {
     }
 
     pub fn render(&self) -> String {
-        format!(
-            "{PV_MARKER}\nnameserver {}\nport {}\n",
-            Ipv4Addr::LOCALHOST,
-            self.port
-        )
+        format!("{PV_MARKER}\n{NAMESERVER}\nport {}\n", self.port)
     }
 
     pub fn parse(content: &str) -> Option<Self> {
-        let mut port = None;
-        let mut has_nameserver = false;
-        let mut active_line_count = 0;
-        let nameserver = format!("nameserver {}", Ipv4Addr::LOCALHOST);
-
-        for line in content.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        let mut lines = content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        match (lines.next()?, lines.next()?, lines.next()) {
+            (NAMESERVER, port, None) | (port, NAMESERVER, None) => {
+                Some(Self::new(port.strip_prefix("port ")?.parse().ok()?))
             }
-
-            active_line_count += 1;
-
-            if line.starts_with("nameserver ") {
-                if line != nameserver || has_nameserver {
-                    return None;
-                }
-                has_nameserver = true;
-                continue;
-            }
-
-            let value = line.strip_prefix("port ")?;
-
-            if port.replace(value.parse::<u16>().ok()?).is_some() {
-                return None;
-            }
-        }
-
-        if active_line_count == 2 && has_nameserver {
-            port.map(Self::new)
-        } else {
-            None
+            _ => None,
         }
     }
 }

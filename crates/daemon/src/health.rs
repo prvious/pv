@@ -382,7 +382,6 @@ fn collect_runtime_health_probes(
             readiness,
         });
     }
-    probes.sort_by(|left, right| left.subject.cmp(&right.subject));
 
     let mut scan =
         collect_project_tls_health(paths, &projects).unwrap_or_else(|error| RuntimeHealthScan {
@@ -479,8 +478,6 @@ pub(crate) fn collect_project_tls_health(
             }),
         }
     }
-    scan.maintenance_scopes.sort();
-    scan.maintenance_scopes.dedup();
     Ok(scan)
 }
 
@@ -908,7 +905,7 @@ mod tests {
         supervisor::start(&paths, &healthy_spec).await?;
         record_applied_fixture_config(&paths, &killed_spec, "sha256:v1:killed").await?;
         record_applied_fixture_config(&paths, &healthy_spec, "sha256:v1:healthy").await?;
-        killed_process.stop(Duration::from_secs(1)).await?;
+        killed_process.stop().await?;
 
         let scan = scan_read_only(&paths).await?;
         runtimes.cleanup().await?;

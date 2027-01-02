@@ -5,6 +5,7 @@ use resources::php_defaults::SUPPORTED_PHP_TRACKS;
 use serde_json::Value as JsonValue;
 
 use crate::discovery::parse_for_root;
+use crate::env::split_env_assignment;
 use crate::{
     ConfigError, PhpConfig, ProjectConfig, ProjectConfigFile, Result, validate_project_env_shape,
 };
@@ -164,33 +165,17 @@ fn read_env_shape(project_root: &Utf8Path) -> Result<BTreeMap<String, String>> {
     for name in [".env.example", ".env"] {
         let path = project_root.join(name);
         if path_entry_exists(&path)? {
-            return read_env_file(&path);
+            return Ok(read_to_string(&path)?
+                .lines()
+                .filter_map(split_env_assignment)
+                .map(|(key, value)| {
+                    let value = value.trim().trim_matches('"').trim_matches('\'');
+                    (key.to_owned(), value.to_owned())
+                })
+                .collect());
         }
     }
     Ok(BTreeMap::new())
-}
-
-fn read_env_file(path: &Utf8Path) -> Result<BTreeMap<String, String>> {
-    let mut values = BTreeMap::new();
-    let contents = read_to_string(path)?;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            values.insert(
-                key.trim().to_string(),
-                trim_env_value(value.trim()).to_string(),
-            );
-        }
-    }
-
-    Ok(values)
-}
-
-fn trim_env_value(value: &str) -> &str {
-    value.trim_matches('"').trim_matches('\'')
 }
 
 fn is_laravel_project(project_root: &Utf8Path, composer: Option<&JsonValue>) -> Result<bool> {

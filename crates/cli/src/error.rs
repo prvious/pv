@@ -4,7 +4,7 @@ use camino::Utf8PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum CliError {
+pub(crate) enum CliError {
     #[error(
         "Project hooks are already queued or running in daemon job {job_id}; wait for that job or pass `--skip-hooks`"
     )]
@@ -54,18 +54,9 @@ pub enum CliError {
     ShellProfileConfirmationRequired { action: &'static str, path: String },
 
     #[error(
-        "Refusing to prune PV state without an interactive confirmation.\nRerun with `pv uninstall --prune --force` to remove ~/.pv non-interactively."
+        "Refusing to prune {subject} without an interactive confirmation.\nRerun with `pv {command} --prune --force` to prune non-interactively."
     )]
-    PruneRequiresTerminal,
-
-    #[error(
-        "Refusing to prune {display_name} track {track} without an interactive confirmation.\nRerun with `pv {resource_name}:uninstall {track} --prune --force` to prune non-interactively."
-    )]
-    ResourcePruneRequiresTerminal {
-        display_name: &'static str,
-        resource_name: &'static str,
-        track: String,
-    },
+    PruneRequiresTerminal { subject: String, command: String },
 
     #[error(
         "Refusing to prune {label} track {track} without an interactive confirmation, because linked Projects still use it: {projects}.\nRun the command in a terminal to confirm, or leave out `--prune` to keep the data."
@@ -75,11 +66,6 @@ pub enum CliError {
         track: String,
         projects: String,
     },
-
-    #[error(
-        "Refusing to prune Composer data without an interactive confirmation.\nRerun with `pv composer:uninstall --prune --force` to prune non-interactively."
-    )]
-    ComposerPruneRequiresTerminal,
 
     #[error(
         "Refusing to delete data without an interactive confirmation.\nRerun with `pv cleanup:run --force` to delete it non-interactively."
@@ -138,9 +124,6 @@ pub enum CliError {
 
     #[error("Composer track 2 is not installed.\nRun `pv composer:install` to install it.")]
     MissingComposer,
-
-    #[error("log line count must be zero or greater")]
-    InvalidLogLineCount,
 
     #[error("multiple {resource} tracks are installed; pass --track with one of: {tracks}")]
     AmbiguousLogResourceTrack { resource: String, tracks: String },
@@ -218,39 +201,16 @@ pub enum CliError {
     )]
     AppUpdateRollbackDaemonFailed { original: String, rollback: String },
 
-    #[error("pv update --check requires the PV daemon; run `pv daemon:restart` or `pv setup`")]
-    UpdateCheckDaemonUnavailable,
-
-    #[error("pv update --check failed: {message}")]
-    UpdateCheckFailed { message: String },
-
     #[error(
         "PV application update succeeded, but Managed Resource update continuation failed to start: {message}. Run `pv update` again to update Managed Resources."
     )]
     ManagedResourceUpdateContinuationFailed { message: String },
 
-    #[error(
-        "pv update requires the PV daemon for Managed Resource updates; run `pv daemon:restart` or `pv setup`"
-    )]
-    ManagedResourceUpdateDaemonUnavailable,
+    #[error("pv {command} requires the PV daemon; run `pv daemon:restart` or `pv setup`")]
+    DaemonRequired { command: String },
 
-    #[error("pv update Managed Resource phase failed: {message}")]
-    ManagedResourceUpdateFailed { message: String },
-
-    #[error("pv php:update requires the PV daemon; run `pv daemon:restart` or `pv setup`")]
-    PhpUpdateDaemonUnavailable,
-
-    #[error("PHP update failed: {message}")]
-    PhpUpdateFailed { message: String },
-
-    #[error("pv {resource}:restart requires the PV daemon; run `pv daemon:restart` or `pv setup`")]
-    ResourceRestartDaemonUnavailable { resource: &'static str },
-
-    #[error("{display_name} restart failed: {message}")]
-    ResourceRestartFailed {
-        display_name: &'static str,
-        message: String,
-    },
+    #[error("{action} failed: {message}")]
+    DaemonJobFailed { action: String, message: String },
 }
 
 #[derive(Debug, Error)]
@@ -274,7 +234,6 @@ pub(crate) enum ExecuteError {
     #[error("{phase}: {source}")]
     ProjectHook {
         phase: &'static str,
-        #[source]
         source: platform::hooks::HookError,
     },
 

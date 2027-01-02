@@ -369,9 +369,8 @@ impl ManagedResourceCommands {
         adapter: &ResourceAdapter,
         selection: ManifestSelection<'a>,
     ) -> ManagedResourceCommandResult<PlannedArtifact<'a>> {
-        let artifact = selection.artifact;
         let download_required = !ArtifactInstaller::new(self.paths.resources())
-            .has_valid_existing_release(adapter, artifact.track(), artifact)?;
+            .has_valid_existing_release(adapter, selection.artifact)?;
         Ok(PlannedArtifact {
             selection,
             download_required,
@@ -545,9 +544,8 @@ impl ManagedResourceCommands {
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         let artifact = selection.artifact;
-        let track = artifact.track();
         if adapter.resource_name().as_str() == "postgres" {
-            crate::ensure_postgres_user_config(&self.paths, track.as_str())?;
+            crate::ensure_postgres_user_config(&self.paths, artifact.track().as_str())?;
         }
         // A prefetched file still needs cleaning up if another install won the race.
         let mut download_path = match download {
@@ -557,7 +555,7 @@ impl ManagedResourceCommands {
         let installer = ArtifactInstaller::new(self.paths.resources());
         let operation = ResourceOperation::Install(artifact);
         let mut finish = operation.start(progress);
-        let result = match installer.try_install(adapter, track, artifact, None) {
+        let result = match installer.try_install(adapter, artifact, None) {
             Ok(Some(install)) => Ok(install),
             Ok(None) => {
                 let fetched;
@@ -576,16 +574,14 @@ impl ManagedResourceCommands {
                 download
                     .ok_or_else(|| missing_download(artifact))
                     .and_then(|download| {
-                        installer.install(adapter, track, artifact, download.install_path())
+                        installer.install(adapter, artifact, download.install_path())
                     })
             }
             Err(error) => Err(error),
         };
         finish(ResourceOperationOutcome::from_succeeded(result.is_ok()));
         Ok(ManagedResourceInstall {
-            revoked_latest: selection
-                .revoked_latest
-                .map(update_revocation_from_artifact),
+            revoked_latest: selection.revoked_latest.and_then(update_revocation),
             download_path,
             artifact_install: result?,
         })
@@ -721,7 +717,7 @@ impl ManagedResourceCommands {
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        let mut installed_tracks = self.list(Some(adapter.resource_name()))?;
+        let mut installed_tracks = self.list(Some(adapter))?;
         installed_tracks.retain(ManagedResourceTrack::supports_update);
         if installed_tracks.is_empty() {
             return Ok(ManagedResourceUpdate::default());
@@ -745,7 +741,7 @@ impl ManagedResourceCommands {
         // Read again, so a track that was uninstalled during the download stays uninstalled. One that
         // was installed meanwhile is new, and this manifest may not have it.
         let before_download = installed_tracks;
-        let mut installed_tracks = self.list(Some(adapter.resource_name()))?;
+        let mut installed_tracks = self.list(Some(adapter))?;
         installed_tracks.retain(|record| {
             record.supports_update()
                 && before_download
@@ -950,36 +946,30 @@ impl ManagedResourceCommands {
         }
 
         let batch = self.prefetch_installs(&plan, client, progress);
-        let mut remaining = plan.into_iter();
-        while let Some(install) = remaining.next() {
+        let mut failures = Vec::new();
+        for install in plan {
+            // Stop committing at the first error, but report every failed download.
+            if !failures.is_empty() {
+                failures.extend(
+                    install
+                        .artifacts()
+                        .iter()
+                        .filter_map(|artifact| batch.download(artifact).err()),
+                );
+                continue;
+            }
             match batch.install(install, progress) {
                 Ok(installs) => update.installs.extend(installs),
-                Err(mut failures) => {
-                    // Stop committing at the first error, but report every failed download.
-                    for pending in remaining {
-                        failures.extend(
-                            pending
-                                .artifacts()
-                                .iter()
-                                .filter_map(|artifact| batch.download(artifact).err()),
-                        );
-                    }
-                    failures.extend(planning_error);
-                    return Err(partial_update_error(
-                        combined_update_error(failures),
-                        update,
-                    ));
-                }
+                Err(errors) => failures = errors,
             }
         }
-        if let Some(error) = planning_error {
-            return Err(partial_update_error(
-                combined_update_error(vec![error]),
-                update,
-            ));
-        }
-
-        Ok(update)
+        failures.extend(planning_error);
+        let error = match failures.len() {
+            0 => return Ok(update),
+            1 => *failures.remove(0).error,
+            _ => ManagedResourceCommandError::UpdateFailures { failures },
+        };
+        Err(partial_update_error(error, update))
     }
 
     fn blocked_update_reason(
@@ -1010,7 +1000,7 @@ impl ManagedResourceCommands {
                         .ok()
                         .flatten()
                 })
-                .and_then(update_revocation_from_current_artifact)
+                .and_then(update_revocation)
         } else {
             None
         };
@@ -1151,13 +1141,12 @@ impl ManagedResourceCommands {
 
     pub fn list(
         &self,
-        resource_name: Option<&ResourceName>,
+        adapter: Option<&ResourceAdapter>,
     ) -> ManagedResourceCommandResult<Vec<ManagedResourceTrack>> {
-        if let Some(resource_name) = resource_name {
-            registry::resolve_canonical(resource_name.as_str())?;
-        }
-
-        ManagedResourceTrack::load(&Database::open(&self.paths)?, resource_name)
+        ManagedResourceTrack::load(
+            &Database::open(&self.paths)?,
+            adapter.map(ResourceAdapter::resource_name),
+        )
     }
 }
 
@@ -1393,8 +1382,7 @@ impl ManagedResourceUpdateCheckTrack {
         // member is installed. A revoked member keeps that status through blockers.
         match track.metadata(manifest, target) {
             Ok(artifact) => {
-                self.current_revocation =
-                    artifact.and_then(update_revocation_from_current_artifact);
+                self.current_revocation = artifact.and_then(update_revocation);
                 if self.current_revocation.is_some() {
                     self.status = ManagedResourceUpdateStatus::Revoked;
                 }
@@ -1435,9 +1423,7 @@ impl ManagedResourceUpdateCheckTrack {
                     };
                 }
                 self.latest_artifact_version = Some(latest.to_string());
-                self.latest_revocation = selection
-                    .revoked_latest
-                    .map(update_revocation_from_artifact);
+                self.latest_revocation = selection.revoked_latest.and_then(update_revocation);
             }
             Ok(None) if self.current_revocation.is_some() => {
                 self.reason = Some("no newer replacement is available".to_owned());
@@ -1544,26 +1530,14 @@ fn blocked_metadata_reason(
     }
 }
 
-fn update_revocation_from_current_artifact(
+fn update_revocation(
     artifact: &ManifestArtifactMetadata,
 ) -> Option<ManagedResourceUpdateRevocation> {
-    artifact
-        .revocation_state()
-        .is_revoked()
-        .then(|| update_revocation_from_artifact(artifact))
-}
-
-fn update_revocation_from_artifact(
-    artifact: &ManifestArtifactMetadata,
-) -> ManagedResourceUpdateRevocation {
-    ManagedResourceUpdateRevocation {
+    let reason = artifact.revocation_state().reason()?;
+    Some(ManagedResourceUpdateRevocation {
         artifact_version: artifact.artifact_version().to_string(),
-        reason: artifact
-            .revocation_state()
-            .reason()
-            .unwrap_or_default()
-            .to_string(),
-    }
+        reason: reason.to_owned(),
+    })
 }
 
 fn missing_download(artifact: &ManifestArtifact) -> ResourcesError {
@@ -1661,16 +1635,6 @@ impl InstallBatch<'_> {
             }
         }
     }
-}
-
-fn combined_update_error(
-    mut failures: Vec<ManagedResourceUpdateFailure>,
-) -> ManagedResourceCommandError {
-    if failures.len() == 1 {
-        return *failures.remove(0).error;
-    }
-
-    ManagedResourceCommandError::UpdateFailures { failures }
 }
 
 fn format_update_failures(failures: &[ManagedResourceUpdateFailure]) -> String {

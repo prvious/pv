@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/init.rs
-expression: "(output, environment.prompts.transcript())"
+expression: "(&output, environment.prompts.transcript())"
 ---
 (
     RunOutput {
@@ -9,7 +9,7 @@ expression: "(output, environment.prompts.transcript())"
                 0,
             ),
         ),
-        stdout: "PV init\nDetected Project signals:\n  Vite: Detected Vite in package.json\nWrote Project config: <tempdir>/acme/pv.yml\n",
+        stdout: "PV init\nDetected Project signals:\n  Vite: Detected Vite in package.json\nWrote Project config: <tempdir>/acme/pv.yml\n  Run from the Project directory: pv link\n",
         stderr: "",
     },
     [],

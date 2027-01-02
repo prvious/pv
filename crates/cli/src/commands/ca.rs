@@ -19,13 +19,13 @@ use crate::output::{CommandContext, Line, Mark, Output, Tone};
 pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let environment = context.environment;
     let paths = pv_paths(environment)?;
-    let local_state = local_ca(&paths);
+    let local_state = platform::inspect_local_ca_files(&paths);
     let root = local_state.root_metadata(&paths);
     let local_metadata = root.as_ref();
     let trust_state = trust_state(environment, local_metadata);
     let output = &mut context.out;
 
-    output.heading("ca:status", Some("CA trust status"))?;
+    output.report_heading("ca:status", Some("CA trust status"))?;
     write_local_ca_state(output, &paths, &local_state)?;
     write_trust_state(output, &format!("{SYSTEM_STORE_LABEL} trust"), &trust_state)?;
 
@@ -56,7 +56,7 @@ pub(super) fn trust(context: &mut CommandContext<'_>, reason: TrustReason) -> Ex
         && !fs::path_entry_exists(&legacy_key)?
         && !fs::path_entry_exists(&paths.pending_ca_trust())?
         && matches!(
-            local_ca(&paths),
+            platform::inspect_local_ca_files(&paths),
             CaFileState::Current(_) | CaFileState::Missing
         )
     {
@@ -67,7 +67,7 @@ pub(super) fn trust(context: &mut CommandContext<'_>, reason: TrustReason) -> Ex
     } else {
         acquire_jobs_lock(&paths)?
     };
-    let local = local_ca(&paths);
+    let local = platform::inspect_local_ca_files(&paths);
     if matches!(local, CaFileState::Unreadable { .. }) {
         return Err(PlatformError::LocalCaUnavailable { state: local }.into());
     }
@@ -246,7 +246,7 @@ pub(super) fn untrust(
     // Explicit untrust cancels a pending trust transfer, even if the old
     // root was already removed. The Gateway still needs the new chain.
     fs::remove_file_if_exists(&paths.pending_ca_trust())?;
-    let local_state = local_ca(&paths);
+    let local_state = platform::inspect_local_ca_files(&paths);
     let output = &mut context.out;
     let metadata = local_state.root_metadata(&paths);
     let certificates = environment.trusted_ca_certificates();
@@ -332,10 +332,6 @@ fn remove_openssl_ca_if_needed(
         None if openssl_ca_present => environment.remove_openssl_ca(),
         _ => Ok(()),
     }
-}
-
-pub(crate) fn local_ca(paths: &PvPaths) -> CaFileState {
-    platform::inspect_local_ca_files(paths)
 }
 
 fn ensure_local_ca(

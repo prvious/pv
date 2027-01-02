@@ -27,8 +27,8 @@ const STAMP_FORMAT: &[BorrowedFormatItem<'_>] =
 
 /// Once `log` reaches `threshold` bytes, archives exactly those bytes as
 /// `<stem>-YYYYMMDD-HHMMSS-mmm.log` in UTC, beside `path`, truncates `log`, and keeps the
-/// newest archives. A failure leaves the active log untouched. `before_copy` runs once the
-/// archive's temporary file exists.
+/// newest archives. The active log stays intact until the archive is published.
+/// `before_copy` runs once the archive's temporary file exists.
 #[expect(
     clippy::disallowed_types,
     reason = "rotation copies from the monitor's retained log descriptor"
@@ -58,10 +58,7 @@ pub(super) fn rotate_if_needed(
         let _remove_result = fs::remove_file_if_exists(&temporary);
         return Err(error);
     }
-    fs::rename(
-        &temporary,
-        &archive_path(parent, stem, OffsetDateTime::now_utc())?,
-    )?;
+    fs::rename(&temporary, &next_archive_path(parent, stem)?)?;
     log.set_len(0)?;
 
     prune(parent, stem)
@@ -104,12 +101,7 @@ pub(crate) fn remove_logs(directory: &Utf8Path, selected: impl Fn(&str) -> bool)
     Ok(())
 }
 
-fn archive_path(parent: &Utf8Path, stem: &str, stamp: OffsetDateTime) -> Result<Utf8PathBuf> {
-    let stamp = stamp.format(STAMP_FORMAT)?;
-    Ok(parent.join(format!("{stem}-{stamp}.log")))
-}
-
-/// Chooses the next daemon archive name in log order, even if wall-clock time moves back.
+/// Chooses the next archive name in log order, even if wall-clock time moves back.
 pub(crate) fn next_archive_path(parent: &Utf8Path, stem: &str) -> Result<Utf8PathBuf> {
     let prefix = format!("{stem}-");
     let newest = archives(parent, stem)?.iter().rev().find_map(|path| {
@@ -125,7 +117,8 @@ pub(crate) fn next_archive_path(parent: &Utf8Path, stem: &str) -> Result<Utf8Pat
             })?;
         stamp = stamp.max(next);
     }
-    archive_path(parent, stem, stamp)
+    let stamp = stamp.format(STAMP_FORMAT)?;
+    Ok(parent.join(format!("{stem}-{stamp}.log")))
 }
 
 pub(crate) fn prune(parent: &Utf8Path, stem: &str) -> Result<()> {
@@ -140,13 +133,14 @@ pub(crate) fn prune(parent: &Utf8Path, stem: &str) -> Result<()> {
 
 fn archives(parent: &Utf8Path, stem: &str) -> Result<Vec<Utf8PathBuf>> {
     let prefix = format!("{stem}-");
-    let mut archives = fs::read_dir_paths(parent)?
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| is_archive(name, &prefix))
-        })
-        .collect::<Vec<Utf8PathBuf>>();
+    let mut archives = Vec::new();
+    for entry in pv_fs::read_dir(parent)? {
+        if let Some(name) = entry?.file_name().to_str()
+            && is_archive(name, &prefix)
+        {
+            archives.push(parent.join(name));
+        }
+    }
     // Stamps sort in time order.
     archives.sort();
     Ok(archives)
@@ -183,8 +177,6 @@ pub(crate) fn log_stem(path: &Utf8Path) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use camino_tempfile::tempdir;
     use platform::clock;
 
@@ -198,11 +190,14 @@ mod tests {
         let unrelated = tempdir.path().join("php-8.4-20260101-000000-000.log");
         fs::write_sensitive_file(&unrelated, "another runtime\n")?;
 
+        let future = tempdir.path().join("php-8.3-20990101-000000-000.log");
+        fs::write_sensitive_file(&future, "before clock reset\n")?;
+
+        // Every rotation sees the same timestamp.
+        let _clock = clock::install_fake_for_test();
         for round in 0..7 {
             writeln!(&log, "round {round}")?;
             rotate_if_needed(&log, &path, 1, || {})?;
-            // Archive names have millisecond stamps.
-            clock::poll_blocking(Duration::from_millis(2));
         }
         writeln!(&log, "after rotation")?;
         rotate_if_needed(&log, &path, 1024, || {})?;

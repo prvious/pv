@@ -2,17 +2,20 @@ use std::io;
 use std::io::Write;
 use std::process::ExitCode;
 
+use cli::{ProcessEnvironment, run_with_environment};
+
 fn main() -> ExitCode {
-    let mut stdout = io::stdout();
     let mut stderr = io::stderr();
 
-    match cli::run(std::env::args_os(), &mut stdout, &mut stderr) {
+    match run_with_environment(
+        std::env::args_os(),
+        &ProcessEnvironment,
+        &mut io::stdout(),
+        &mut stderr,
+    ) {
         Ok(exit_code) => exit_code,
         Err(error) => {
-            if writeln!(stderr, "error: {error:#}").is_err() {
-                return ExitCode::FAILURE;
-            }
-
+            let _ = writeln!(stderr, "error: {error:#}");
             ExitCode::FAILURE
         }
     }

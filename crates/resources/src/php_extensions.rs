@@ -173,13 +173,8 @@ pub fn resolve_persisted_php_extension_modules(
         return Ok(Vec::new());
     }
 
-    let catalog = read_php_extension_metadata(artifact_root, "php")?;
-    let mut loaded_unique = BTreeSet::new();
-
+    let mut catalog = read_php_extension_metadata(artifact_root, "php")?;
     for name in loaded_extensions {
-        if !loaded_unique.insert(name.clone()) {
-            continue;
-        }
         if !catalog.iter().any(|module| module.name == *name) {
             return Err(ResourcesError::InvalidArtifactLayout {
                 resource: "php".to_string(),
@@ -189,12 +184,8 @@ pub fn resolve_persisted_php_extension_modules(
             });
         }
     }
-    let loaded = catalog
-        .into_iter()
-        .filter(|module| loaded_unique.contains(&module.name))
-        .collect();
-
-    Ok(loaded)
+    catalog.retain(|module| loaded_extensions.contains(&module.name));
+    Ok(catalog)
 }
 
 pub fn ensure_php_runtime_overlay(

@@ -9,13 +9,13 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::iter;
 use std::mem::ManuallyDrop;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::os::fd::FromRawFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use camino::{Utf8Path, Utf8PathBuf};
 use http_body_util::{BodyExt, Full};
@@ -42,7 +42,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::events::{EventKind, EventLog};
 use crate::fake::{Started, hold};
-use crate::{FakeSettings, GatewayListeners, response, write_fixture};
+use crate::{ACCEPT_RETRY_DELAY, FakeSettings, GatewayListeners, accept, response, write_fixture};
 
 mod control;
 
@@ -50,7 +50,6 @@ pub use control::{GatewayRequest, gateway_requests, write_gateway_control};
 use control::{Records, record_validation};
 
 const GATE_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// Caddy's adapter warning for every config PV renders, which indents with spaces.
 const UNFORMATTED_WARNING: &str = r#"[{"file":"Caddyfile","line":2,"message":"Caddyfile input is not formatted; run 'caddy fmt --overwrite' to fix inconsistencies"}]"#;
 
@@ -154,35 +153,24 @@ fn adopt_listener(fd: i32) -> Result<std::net::TcpListener> {
     // nothing else in this process uses. `ManuallyDrop` keeps a descriptor that fails the checks
     // below open, as it was inherited.
     let listener = ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
-    let checked = socket2::SockRef::from(&*listener)
-        .r#type()
-        .and_then(|kind| {
-            if kind == socket2::Type::STREAM {
-                listener.local_addr()
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "not a TCP socket",
-                ))
-            }
-        })
-        .and_then(|address| match address {
-            SocketAddr::V4(address)
-                if *address.ip() == Ipv4Addr::LOCALHOST && address.port() != 0 =>
-            {
-                Ok(())
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("bound to {address}, not a 127.0.0.1 port"),
-            )),
-        });
-    if let Err(error) = checked {
-        bail!(
-            "loading initial config: loading new config: http app module: start: listening on \
-             fd/{fd}: {error}"
+    let check = || -> Result<()> {
+        ensure!(
+            socket2::SockRef::from(&*listener).r#type()? == socket2::Type::STREAM,
+            "not a TCP socket"
         );
-    }
+        let address = listener.local_addr()?;
+        ensure!(
+            address.ip() == Ipv4Addr::LOCALHOST && address.port() != 0,
+            "bound to {address}, not a 127.0.0.1 port"
+        );
+        Ok(())
+    };
+    check().with_context(|| {
+        format!(
+            "loading initial config: loading new config: http app module: start: listening on \
+             fd/{fd}"
+        )
+    })?;
     let listener = ManuallyDrop::into_inner(listener);
     fcntl_setfd(&listener, FdFlags::CLOEXEC)?;
     listener.set_nonblocking(true)?;
@@ -225,10 +213,10 @@ async fn serve(
         return Ok(Started::Serving);
     }
     let source = state::fs::read_to_string(config_path)?;
-    let config = GatewayConfig::parse(&source)?;
-    let plan = config.listener_plan()?;
+    let mut config = GatewayConfig::parse(&source)?;
     let admin_socket = config
         .admin
+        .take()
         .ok_or_else(|| anyhow!("{config_path} has no `admin \"unix/<path>|0600\"` setting"))?;
     let runtime = Arc::new(Runtime {
         stop: Notify::new(),
@@ -245,7 +233,7 @@ async fn serve(
     });
 
     runtime
-        .apply(plan, config.health_body, config.served_dir)
+        .apply(config)
         .await
         .map_err(|error| anyhow!("loading initial config: {error}"))?;
     let admin = UnixListener::bind(admin_socket.as_std_path())
@@ -261,6 +249,7 @@ async fn serve(
 #[derive(Debug, Default)]
 struct GatewayConfig {
     admin: Option<Utf8PathBuf>,
+    /// The configured default, or the port in a worker's root health site.
     http_port: Option<u16>,
     https_port: Option<u16>,
     /// The descriptors in `bind fd/N` lines of the `http://` and `https://` sites.
@@ -271,9 +260,6 @@ struct GatewayConfig {
     health_body: Option<String>,
     /// Where a worker looks for the markers of the folders it may serve.
     served_dir: Option<Utf8PathBuf>,
-    /// The port of the first `http://host:port` site in the root config, like a worker's health
-    /// site.
-    site_port: Option<u16>,
     import_glob: Option<Utf8PathBuf>,
 }
 
@@ -317,11 +303,8 @@ impl GatewayConfig {
                 config.served_dir = Some(Utf8PathBuf::from(directory));
             } else if let Some(glob) = quoted_after(line, "import \"") {
                 config.import_glob = Some(Utf8PathBuf::from(glob));
-            } else if line.starts_with("http://")
-                && config.site_port.is_none()
-                && let Some(port) = first_http_site_port(line)
-            {
-                config.site_port = Some(port);
+            } else if line.starts_with("http://") && config.http_port.is_none() {
+                config.http_port = first_http_site_port(line);
             }
         }
 
@@ -332,15 +315,11 @@ impl GatewayConfig {
         self.http_fd.into_iter().chain(self.https_fd)
     }
 
-    /// The listeners this config asks for. Imported fragments are read now, as Caddy's adapter
-    /// reads them on every load, so a worker whose root config is unchanged still moves to a
-    /// fragment's new port.
-    fn listener_plan(&self) -> Result<ListenerPlan> {
-        let http = match (self.http_fd, self.http_port.or(self.site_port)) {
-            (Some(fd), _) => Some(Address::Fd(fd)),
-            (None, Some(port)) => Some(Address::Port(port)),
-            (None, None) => self.first_imported_site_port()?.map(Address::Port),
-        };
+    fn listener_plan(&self) -> ListenerPlan {
+        let http = self
+            .http_fd
+            .map(Address::Fd)
+            .or(self.http_port.map(Address::Port));
         let https_address = self
             .https_fd
             .map(Address::Fd)
@@ -354,16 +333,7 @@ impl GatewayConfig {
             _ => None,
         };
 
-        Ok([http.map(Site::Http), https])
-    }
-
-    /// The port of the first `http://host:port` site among the imported fragments, like a
-    /// FrankenPHP worker whose root config only imports project sites.
-    fn first_imported_site_port(&self) -> Result<Option<u16>> {
-        Ok(self
-            .imported_fragments()?
-            .iter()
-            .find_map(|fragment| first_http_site_port(fragment)))
+        [http.map(Site::Http), https]
     }
 
     /// The first site address that the root config `source` and its imported fragments define
@@ -422,8 +392,8 @@ fn quoted_after<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     rest.split_once('"').map(|(value, _rest)| value)
 }
 
-fn first_http_site_port(fragment: &str) -> Option<u16> {
-    fragment.split("http://").skip(1).find_map(|site| {
+fn first_http_site_port(line: &str) -> Option<u16> {
+    line.split("http://").skip(1).find_map(|site| {
         let address = site
             .split(|character: char| character.is_whitespace() || character == ',')
             .next()?;
@@ -486,16 +456,11 @@ impl Runtime {
     /// settings didn't change, and leaves everything as it was if a new port can't be bound.
     /// Inherited listeners are never closed, only the handles serving them. Returns Caddy's error
     /// message on failure.
-    async fn apply(
-        self: &Arc<Self>,
-        plan: ListenerPlan,
-        health_body: Option<String>,
-        served_dir: Option<Utf8PathBuf>,
-    ) -> Result<(), String> {
+    async fn apply(self: &Arc<Self>, config: GatewayConfig) -> Result<(), String> {
         let mut listeners = self.listeners.lock().await;
         let mut changes = Vec::new();
         if self.serves_tcp {
-            for (current, site) in listeners.iter_mut().zip(plan) {
+            for (current, site) in listeners.iter_mut().zip(config.listener_plan()) {
                 if current.as_ref().map(|serving| &serving.site) == site.as_ref() {
                     continue;
                 }
@@ -523,11 +488,11 @@ impl Runtime {
         *self
             .health_body
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = health_body;
+            .unwrap_or_else(PoisonError::into_inner) = config.health_body;
         *self
             .served_dir
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = served_dir;
+            .unwrap_or_else(PoisonError::into_inner) = config.served_dir;
         for (current, next) in changes {
             if let Some(serving) = current.take() {
                 serving.task.abort();
@@ -550,10 +515,7 @@ impl Runtime {
 
     async fn accept_site(self: Arc<Self>, listener: TcpListener, tls: Option<TlsAcceptor>) {
         loop {
-            let Ok((stream, _address)) = listener.accept().await else {
-                clock::poll(ACCEPT_RETRY_DELAY).await;
-                continue;
-            };
+            let stream = accept(&listener).await;
             let runtime = self.clone();
             if let Some(acceptor) = tls.clone() {
                 tokio::spawn(async move {
@@ -743,13 +705,10 @@ impl Runtime {
                 "pv-fake: fake-admin-control.json rejected this load with status {}",
                 status.as_u16()
             )),
-            Ok((config, plan)) => {
+            Ok(config) => {
                 let mut body = UNFORMATTED_WARNING.to_owned();
                 // Caddy has already sent its adapter warnings with a 200 when applying fails.
-                let load = async move {
-                    self.apply(plan, config.health_body, config.served_dir)
-                        .await
-                };
+                let load = async move { self.apply(config).await };
                 if apply && let Err(error) = tokio::spawn(load).await? {
                     body.push_str(&error_body(&error));
                 }
@@ -775,7 +734,7 @@ impl Runtime {
     }
 }
 
-fn adapt(source: &str) -> Result<(GatewayConfig, ListenerPlan), String> {
+fn adapt(source: &str) -> Result<GatewayConfig, String> {
     let config = GatewayConfig::parse(source).map_err(|error| format!("{error:#}"))?;
     if let Some(address) = config
         .ambiguous_site(source)
@@ -783,11 +742,7 @@ fn adapt(source: &str) -> Result<(GatewayConfig, ListenerPlan), String> {
     {
         return Err(format!("ambiguous site definition: {address}"));
     }
-    let plan = config
-        .listener_plan()
-        .map_err(|error| format!("{error:#}"))?;
-
-    Ok((config, plan))
+    Ok(config)
 }
 
 /// Binds a TCP port without awaiting, so a failed bind leaves nothing half switched. Errors read

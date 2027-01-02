@@ -50,10 +50,10 @@ pub use helper::run_privileged_helper_lifecycle;
 
 pub use command_group::CommandGroup;
 pub use helper::{
-    HELPER_EXECUTABLE_PATH, HELPER_LAUNCH_DAEMON_PATH, HELPER_METADATA_PATH,
-    HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH, PRIVILEGED_HELPER_VERSION, PrivilegedHelperClient,
-    PrivilegedHelperInstallOutcome, PrivilegedHelperStatus, install_privileged_helper,
-    remove_privileged_helper, serve_privileged_helper,
+    HELPER_EXECUTABLE_PATH, HELPER_METADATA_PATH, HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH,
+    PRIVILEGED_HELPER_VERSION, PrivilegedHelperClient, PrivilegedHelperInstallOutcome,
+    PrivilegedHelperStatus, install_privileged_helper, remove_privileged_helper,
+    serve_privileged_helper,
 };
 #[cfg(target_os = "linux")]
 pub use linux_host::{check_linux_resolved_stub, check_linux_setup_host};
@@ -61,7 +61,7 @@ pub use low_port::{LowPortInspection, LowPortState, PortOwner};
 pub use port::loopback_tcp_port_available;
 pub use process::{
     BootSessionId, ProcessEvents, ProcessExitWatch, ProcessIdentity, ProcessStartIdentity,
-    current_boot_session_id, current_boot_time_secs, exec_replace, exec_replace_with_env,
+    current_boot_session_id, current_boot_time_secs, exec_replace_with_env,
     inspect_process_identity, inspect_process_start_identity, process_group_has_live_members,
     process_is_zombie, processes_with_open_file,
 };

@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::host::{
-    IDLE_SHELL_LOOP, RuntimeGuard, process_spec, runtime_metadata, wait_for_process_exit,
+    IDLE_SHELL_LOOP, RuntimeGuard, poll_until, process_spec, runtime_metadata,
+    wait_for_process_exit,
 };
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
@@ -30,7 +31,6 @@ const READINESS: Limit = Limit::new("test readiness", Duration::from_secs(5));
 async fn tcp_readiness_succeeds_for_listening_ports_and_times_out() -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let check = ReadinessCheck::Tcp {
-        host: "127.0.0.1".into(),
         port: listener.local_addr()?.port(),
     };
     check.wait(&READINESS).await?;
@@ -43,7 +43,6 @@ async fn tcp_readiness_succeeds_for_listening_ports_and_times_out() -> Result<()
 async fn http_listener() -> Result<(TcpListener, ReadinessCheck)> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let check = ReadinessCheck::Http {
-        host: "127.0.0.1".into(),
         port: listener.local_addr()?.port(),
         path: "/health".into(),
     };
@@ -163,9 +162,7 @@ async fn gateway_readiness_needs_the_identity_response_over_tls() -> Result<()> 
         Ok::<_, std::io::Error>(())
     });
     ReadinessCheck::GatewayIdentity {
-        http_host: "127.0.0.1".to_owned(),
         http_port,
-        https_host: "127.0.0.1".to_owned(),
         https_port,
         server_name: "acme.test".to_owned(),
         path: "/__pv/health".to_owned(),
@@ -200,7 +197,7 @@ async fn supervised_environment_inner() -> Result<()> {
     let pid = process.pid();
     let log = wait_for_line(&spec.log_path).await;
     let metadata = runtime_metadata(&spec.metadata_path);
-    process.stop(Duration::from_secs(1)).await?;
+    process.stop().await?;
 
     runtimes.cleanup().await?;
     let log = log?;
@@ -289,9 +286,9 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
     assert_eq!(cleared_metadata["desired_config_fingerprint"], pending);
     assert!(!owned()?.replacement_required());
 
-    process.stop(Duration::from_secs(1)).await?;
+    process.stop().await?;
     // The owner already released the monitor. An adopted handle can finish too.
-    replacement.stop(Duration::from_secs(1)).await?;
+    replacement.stop().await?;
     assert!(supervisor::verify_ownership(&paths, &spec)?.is_none());
     runtimes.cleanup().await
 }
@@ -305,7 +302,7 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
     );
     let spec = process_spec(
         &paths,
-        "descendant-runtime",
+        "workers/php-8.4",
         "/bin/sh",
         vec!["-c".to_string(), script],
     );
@@ -315,7 +312,7 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
         .trim()
         .parse::<u32>()?;
 
-    process.stop(Duration::from_millis(50)).await?;
+    process.stop().await?;
 
     wait_for_process_exit(child_pid).await?;
     runtimes.cleanup().await
@@ -365,13 +362,13 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
 }
 
 async fn wait_for_line(path: &Utf8Path) -> Result<String> {
-    for _attempt in 0..50 {
-        if let Some(content) = state::fs::read_optional_to_string(path)?
-            && content.contains('\n')
-        {
-            return Ok(content);
-        }
-        clock::poll(Duration::from_millis(20)).await;
-    }
-    Err(anyhow!("no complete line in {path}"))
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        async || {
+            Ok(state::fs::read_optional_to_string(path)?.filter(|content| content.contains('\n')))
+        },
+    )
+    .await
+    .with_context(|| format!("no complete line in {path}"))
 }

@@ -5,10 +5,9 @@ use std::time::Duration;
 use crate::daemon_fixture::{shutdown_after, start_without_adapters};
 use crate::host::{
     RuntimeGuard, install_latest, link_project, reconcile_installed_gateway,
-    reconciliation_phase_events,
+    reconciliation_phase_events, runtime_log,
 };
 use anyhow::{Context, Result, bail, ensure};
-use camino::Utf8Path;
 use platform::clock::{self, real};
 use resources::testing::real_artifact_home;
 use state::{Database, PortAssignment, PortOwner, PvPaths};
@@ -380,7 +379,6 @@ fn real_artifact_diagnostics(paths: &PvPaths, worker_runtime_keys: &[String]) ->
     });
     for path in [
         paths.gateway_root_config(),
-        paths.gateway_log(),
         paths.gateway_access_log(),
         paths.gateway_error_log(),
         paths.gateway_supervisor_log(),
@@ -389,17 +387,11 @@ fn real_artifact_diagnostics(paths: &PvPaths, worker_runtime_keys: &[String]) ->
     .into_iter()
     .chain(worker_paths)
     {
-        append_optional_file(&mut diagnostics, &path);
+        diagnostics.push_str(&runtime_log(&path));
+        diagnostics.push('\n');
     }
 
     diagnostics
-}
-
-fn append_optional_file(diagnostics: &mut String, path: &Utf8Path) {
-    match state::fs::read_to_string(path) {
-        Ok(content) => diagnostics.push_str(&format!("--- {path} ---\n{content}\n")),
-        Err(error) => diagnostics.push_str(&format!("--- {path} unavailable: {error} ---\n")),
-    }
 }
 
 fn request_gateway_https_with_curl(

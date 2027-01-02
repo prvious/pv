@@ -1,5 +1,4 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 use std::io;
 
@@ -33,7 +32,7 @@ pub(crate) fn digest_and_size(path: &Utf8Path) -> crate::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let size = io::copy(&mut open_file(path)?, &mut hasher)
         .map_err(|error| filesystem_error(path, error))?;
-    Ok((HEXLOWER.encode(&hasher.finalize()), size))
+    Ok((format!("{:x}", hasher.finalize()), size))
 }
 
 pub(crate) fn matching_files(

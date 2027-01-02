@@ -17,10 +17,7 @@ use serde::Serialize;
 use state::fs::remove_file_if_exists;
 use state::{PvPaths, ReleaseChannel, app_release};
 
-use super::{
-    acquire_jobs_lock, coordination_lock_error, env, pv_paths, run_system_job,
-    with_resource_http_client,
-};
+use super::{acquire_jobs_lock, coordination_lock_error, env, pv_paths, run_system_job};
 use crate::args::UpdateArgs;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
@@ -43,14 +40,22 @@ pub(crate) fn run(args: UpdateArgs, context: &mut CommandContext<'_>) -> Execute
         };
     }
 
-    block_on(daemon::health(&paths)).map_err(update_check_daemon_error)?;
+    let check_error = |error| {
+        super::daemon_job_error(
+            error,
+            "update --check",
+            "pv update --check",
+            update_daemon_unavailable,
+        )
+    };
+    block_on(daemon::health(&paths)).map_err(check_error)?;
     let app = app_update_status(
         context.environment,
         ReleaseChannel::load(&paths)?,
         &mut context.err,
     )?;
     let managed_resources = block_on(daemon::managed_resource_update_check(&paths))
-        .map_err(update_check_daemon_error)?
+        .map_err(check_error)?
         .managed_resources;
     let check = UpdateCheckOutput {
         app,
@@ -81,7 +86,7 @@ pub(crate) fn run_managed_resource_continuation(
     }
     // The previous version normalized the registration against its own template. This version's
     // LaunchAgent declares the Gateway's sockets, which launchd opens only when it loads it.
-    let (registration_path, rewritten) = normalize_daemon_registration(environment, &paths)?;
+    let (registration_path, rewritten) = normalize_daemon_registration(&paths)?;
     if rewritten {
         super::daemon::restart_daemon_without_reconciliation(
             environment,
@@ -99,8 +104,14 @@ fn run_managed_resource_update_phase(
     context: &mut CommandContext<'_>,
 ) -> ExecuteResult<ExitCode> {
     super::ca::trust(context, super::ca::TrustReason::Update)?;
-    let job = run_system_job(paths, "update", &mut context.err)
-        .map_err(managed_resource_update_daemon_error)?;
+    let job = run_system_job(paths, "update", &mut context.err).map_err(|error| {
+        super::daemon_job_error(
+            error,
+            "update",
+            "pv update Managed Resource phase",
+            update_daemon_unavailable,
+        )
+    })?;
     write_managed_resource_update_summary(&mut context.out, &job.summary)?;
 
     Ok(ExitCode::SUCCESS)
@@ -168,12 +179,9 @@ fn validate_active_release(paths: &PvPaths) -> ExecuteResult<PvVersion> {
 
 /// Rewrites a stale daemon registration from this version's template. Returns its path and
 /// whether it was rewritten.
-fn normalize_daemon_registration(
-    environment: &dyn Environment,
-    paths: &PvPaths,
-) -> ExecuteResult<(Utf8PathBuf, bool)> {
+fn normalize_daemon_registration(paths: &PvPaths) -> ExecuteResult<(Utf8PathBuf, bool)> {
     let expected = DaemonRegistrationConfig::for_paths(paths);
-    let path = super::daemon::daemon_registration_path(environment)?;
+    let path = platform::daemon_registration_path(paths.home());
     let error = match platform::inspect_daemon_registration_file(&path, Some(&expected)) {
         Registration::Current { path, .. } => return Ok((path, false)),
         Registration::Stale { .. } => {
@@ -201,7 +209,7 @@ fn fetch_app_update_manifest(
     stderr: &mut Output<'_>,
 ) -> ExecuteResult<AppUpdateManifest> {
     let url = resources::endpoint::app_manifest_url(channel);
-    let json = with_resource_http_client(environment, |client| client.get_text(url))?;
+    let json = environment.resource_http_client().get_text(url)?;
 
     let manifest = AppUpdateManifest::parse_for_channel(&json, channel)?;
     for warning in manifest.warnings() {
@@ -224,9 +232,12 @@ fn download_verified_asset(
     let mut file = state::fs::create_new_file(&path)?;
     let report = |size| progress.update_app_progress(progress_label, size, asset.size);
     report(0);
-    let result = with_resource_http_client(environment, |client| {
-        download_and_hash(client, &asset.url, &mut file, report)
-    });
+    let result = download_and_hash(
+        environment.resource_http_client(),
+        &asset.url,
+        &mut file,
+        report,
+    );
     drop(file);
     let error = match result {
         Err(error) => error.into(),
@@ -302,7 +313,7 @@ fn run_app_update_phase(
 
     let current_version = validate_active_release(paths)?;
     let previous_version = current_version.as_str();
-    let (daemon_registration_path, _) = normalize_daemon_registration(environment, paths)?;
+    let (daemon_registration_path, _) = normalize_daemon_registration(paths)?;
 
     let channel = requested_channel.map_or_else(|| ReleaseChannel::load(paths), Ok)?;
     let manifest = fetch_app_update_manifest(environment, channel, stderr)?;
@@ -1215,28 +1226,4 @@ fn update_daemon_unavailable(error: &io::Error) -> bool {
             error.kind(),
             io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut
         )
-}
-
-fn update_check_daemon_error(error: daemon::DaemonError) -> ExecuteError {
-    match error {
-        daemon::DaemonError::Io(source) if update_daemon_unavailable(&source) => {
-            CliError::UpdateCheckDaemonUnavailable.into()
-        }
-        daemon::DaemonError::DaemonRejected { message } => {
-            CliError::UpdateCheckFailed { message }.into()
-        }
-        error => error.into(),
-    }
-}
-
-fn managed_resource_update_daemon_error(error: daemon::DaemonError) -> ExecuteError {
-    match error {
-        daemon::DaemonError::Io(source) if update_daemon_unavailable(&source) => {
-            CliError::ManagedResourceUpdateDaemonUnavailable.into()
-        }
-        daemon::DaemonError::DaemonRejected { message } => {
-            CliError::ManagedResourceUpdateFailed { message }.into()
-        }
-        error => error.into(),
-    }
 }

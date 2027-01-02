@@ -7,7 +7,6 @@ use crate::shell::Shell;
     name = "pv",
     version,
     about = "Laravel-first local desired-state control plane",
-    arg_required_else_help = true,
     disable_help_subcommand = true
 )]
 pub(crate) struct Cli {
@@ -64,9 +63,7 @@ pub(crate) enum Command {
         name = "shim:php",
         about = "Run the internal PV PHP shim",
         hide = true,
-        disable_help_flag = true,
-        disable_version_flag = true,
-        trailing_var_arg = true
+        disable_help_flag = true
     )]
     ShimPhp(ShimArgs),
 
@@ -74,9 +71,7 @@ pub(crate) enum Command {
         name = "shim:composer",
         about = "Run the internal PV Composer shim",
         hide = true,
-        disable_help_flag = true,
-        disable_version_flag = true,
-        trailing_var_arg = true
+        disable_help_flag = true
     )]
     ShimComposer(ShimArgs),
 
@@ -180,28 +175,26 @@ pub(crate) enum Command {
 
     #[command(flatten)]
     Mailpit(Mailpit),
-    #[command(name = "mailpit:open", about = "Open the running Mailpit dashboard")]
+    #[command(
+        name = "mailpit:open",
+        visible_alias = "mail:open",
+        about = "Open the running Mailpit dashboard"
+    )]
     MailpitOpen,
-    #[command(flatten)]
-    Mail(Mail),
-    #[command(name = "mail:open", about = "Open the running Mailpit dashboard")]
-    MailOpen,
     #[command(flatten)]
     Redis(Redis),
     #[command(flatten)]
     Rustfs(Rustfs),
-    #[command(name = "rustfs:open", about = "Open the running RustFS console")]
+    #[command(
+        name = "rustfs:open",
+        visible_alias = "s3:open",
+        about = "Open the running RustFS console"
+    )]
     RustfsOpen,
-    #[command(flatten)]
-    S3(S3),
-    #[command(name = "s3:open", about = "Open the running RustFS console (S3 alias)")]
-    S3Open,
     #[command(flatten)]
     Mysql(Mysql),
     #[command(flatten)]
     Postgres(Postgres),
-    #[command(flatten)]
-    Pg(Pg),
 }
 
 #[derive(Debug, clap::Args)]
@@ -302,21 +295,20 @@ pub(crate) enum ServiceAction {
     List(ListArgs),
 }
 
-// Keep aliases as first-class commands in help, validation errors and completions.
 macro_rules! service_commands {
-    ($name:ident, $prefix:literal, $label:literal, $restart:literal $(, $suffix:literal)?) => {
+    ($name:ident, $prefix:literal, $label:literal, $restart:literal $(, $alias:literal)?) => {
         #[derive(Debug, Subcommand)]
         pub(crate) enum $name {
-            #[command(name = concat!($prefix, ":install"), about = concat!("Install a ", $label, " track" $(, $suffix)?))]
+            #[command(name = concat!($prefix, ":install"), $(visible_alias = concat!($alias, ":install"),)? about = concat!("Install a ", $label, " track"))]
             Install {
                 #[arg(value_name = "track", help = concat!($label, " track to install"))]
                 track: Option<String>,
             },
-            #[command(name = concat!($prefix, ":update"), about = concat!("Update installed ", $label, " tracks" $(, $suffix)?))]
+            #[command(name = concat!($prefix, ":update"), $(visible_alias = concat!($alias, ":update"),)? about = concat!("Update installed ", $label, " tracks"))]
             Update,
-            #[command(name = concat!($prefix, ":restart"), about = concat!($restart $(, $suffix)?))]
+            #[command(name = concat!($prefix, ":restart"), $(visible_alias = concat!($alias, ":restart"),)? about = $restart)]
             Restart(RestartTrackArgs),
-            #[command(name = concat!($prefix, ":uninstall"), about = concat!("Uninstall a ", $label, " track" $(, $suffix)?))]
+            #[command(name = concat!($prefix, ":uninstall"), $(visible_alias = concat!($alias, ":uninstall"),)? about = concat!("Uninstall a ", $label, " track"))]
             Uninstall {
                 #[arg(value_name = "track", help = concat!($label, " track to uninstall"))]
                 track: String,
@@ -325,7 +317,7 @@ macro_rules! service_commands {
                 #[arg(long, help = "Remove the track even if Projects use it")]
                 force: bool,
             },
-            #[command(name = concat!($prefix, ":list"), about = concat!("List installed ", $label, " tracks" $(, $suffix)?))]
+            #[command(name = concat!($prefix, ":list"), $(visible_alias = concat!($alias, ":list"),)? about = concat!("List installed ", $label, " tracks"))]
             List(ListArgs),
         }
 
@@ -359,30 +351,24 @@ service_commands!(
     Mailpit,
     "mailpit",
     "Mailpit",
-    "Restart a running Mailpit track"
+    "Restart a running Mailpit track",
+    "mail"
 );
-service_commands!(Mail, "mail", "Mailpit", "Restart a running Mailpit track");
 service_commands!(Redis, "redis", "Redis", "Restart a running Redis track");
-service_commands!(Rustfs, "rustfs", "RustFS", "Restart a running RustFS track");
 service_commands!(
-    S3,
-    "s3",
+    Rustfs,
+    "rustfs",
     "RustFS",
     "Restart a running RustFS track",
-    " (S3 alias)"
+    "s3"
 );
 service_commands!(Mysql, "mysql", "MySQL", "Restart a running MySQL track");
 service_commands!(
     Postgres,
     "postgres",
     "Postgres",
-    "Restart a Postgres track and apply its settings"
-);
-service_commands!(
-    Pg,
-    "pg",
-    "Postgres",
-    "Restart a Postgres track and apply its settings"
+    "Restart a Postgres track and apply its settings",
+    "pg"
 );
 
 #[derive(Debug, clap::Args)]
@@ -464,10 +450,10 @@ pub(crate) struct LogsArgs {
         short = 'n',
         long = "lines",
         default_value_t = 100,
-        allow_hyphen_values = true,
+        allow_negative_numbers = true,
         help = "Number of recent lines to show"
     )]
-    pub(crate) lines: i64,
+    pub(crate) lines: usize,
 
     #[arg(
         short = 'f',

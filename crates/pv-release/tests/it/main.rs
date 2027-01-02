@@ -18,7 +18,6 @@ mod storage;
 
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
-use data_encoding::HEXLOWER;
 use insta::Settings;
 use resources::testing::{TarEntry, archive_bytes};
 use sha2::{Digest, Sha256};
@@ -74,7 +73,7 @@ fn snapshot_settings(root: &Utf8Path) -> Settings {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    HEXLOWER.encode(&Sha256::digest(bytes))
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn digest_and_size(bytes: &[u8]) -> (String, u64) {

@@ -160,17 +160,11 @@ fn apply_resource_env(
             .map(move |(name, allocation)| (resource, Some(name.as_str()), &allocation.env))
     });
 
-    let mut resource_keys = BTreeMap::new();
-    let mut allocation_keys = BTreeMap::new();
+    let mut keys = BTreeMap::new();
     for (resource, allocation, env) in resources.chain(allocations) {
         if env.is_empty() {
             continue;
         }
-        let keys = if allocation.is_some() {
-            &mut allocation_keys
-        } else {
-            &mut resource_keys
-        };
         let lookup = context
             .map(|project| project.resource_placeholders(resource, allocation))
             .transpose()?;
@@ -189,7 +183,8 @@ fn apply_resource_env(
             }
             // Missing values within this mapping take precedence over sibling collisions.
             if duplicate.is_none()
-                && let Some((first, name)) = keys.insert(key, (resource, allocation))
+                && let Some((first, name)) =
+                    keys.insert((allocation.is_some(), key), (resource, allocation))
             {
                 duplicate = Some(ConfigError::DuplicateRenderedEnvKey {
                     key: key.clone(),
@@ -448,17 +443,17 @@ fn comment_overridden_assignments(lines: &[&str], rendered: &RenderedProjectEnv)
             }
             (tagged, toggle, content)
         } else {
-            let (tagged, toggle, content) = if let Some(key) = assignment_key(line) {
-                (false, rendered.contains_key(key), line)
-            } else if let Some(original) = line.strip_prefix(OVERRIDDEN_ENV_PREFIX)
-                && let Some(key) = assignment_key(original)
-            {
-                (true, !rendered.contains_key(key), original)
-            } else {
+            let original = line.strip_prefix(OVERRIDDEN_ENV_PREFIX);
+            let tagged = original.is_some();
+            let content = original.unwrap_or(line);
+            let Some((key, value)) = assignment(content) else {
                 transformed.push(line.to_owned());
                 continue;
             };
-            if opens_multiline_value(content) {
+            let toggle = rendered.contains_key(key) != tagged;
+            if let Some(body) = value.strip_prefix('"')
+                && !has_closing_quote(body)
+            {
                 multiline_value = Some((tagged, toggle));
             }
             (tagged, toggle, content)
@@ -472,15 +467,6 @@ fn comment_overridden_assignments(lines: &[&str], rendered: &RenderedProjectEnv)
     }
 
     transformed
-}
-
-/// Whether an assignment's value opens a double quote that it does not close, which dotenv
-/// parsers continue onto the following lines.
-fn opens_multiline_value(assignment: &str) -> bool {
-    assignment
-        .split_once('=')
-        .and_then(|(_, value)| value.strip_prefix('"'))
-        .is_some_and(|value| !has_closing_quote(value))
 }
 
 fn has_closing_quote(text: &str) -> bool {
@@ -497,30 +483,28 @@ fn has_closing_quote(text: &str) -> bool {
     false
 }
 
-fn assignment_key(line: &str) -> Option<&str> {
+pub(crate) fn split_env_assignment(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_start();
-    if line.is_empty() || line.starts_with('#') {
+    if line.starts_with('#') {
         return None;
     }
+    let (key, value) = line.split_once('=')?;
+    Some((key.trim_end(), value))
+}
 
-    let assignment = line
+fn assignment(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = split_env_assignment(line)?;
+    let key = key
         .strip_prefix("export")
         .filter(|rest| rest.starts_with(char::is_whitespace))
-        .map_or(line, str::trim_start);
-    let (key, _) = assignment.split_once('=')?;
-    let key = key.trim();
-    is_env_key(key).then_some(key)
+        .map_or(key, str::trim_start);
+    is_env_key(key).then_some((key, value))
 }
 
 pub(crate) fn is_env_key(key: &str) -> bool {
     let mut bytes = key.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-
-    let first_valid = first.is_ascii_uppercase() || first == b'_';
-    let rest_valid =
-        bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
-
-    first_valid && rest_valid
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }

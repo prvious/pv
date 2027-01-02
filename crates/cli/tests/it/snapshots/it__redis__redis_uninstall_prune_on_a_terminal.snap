@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/redis.rs
-expression: snapshot
+expression: terminal
 ---
 RunOutput {
     exit_code: ExitCode(
@@ -8,6 +8,6 @@ RunOutput {
             0,
         ),
     ),
-    stdout: "✓  Removal requested for Redis track 7\n   ·  data will be pruned\n",
+    stdout: "✓  Queued removal for Redis track 7\n   data will be pruned\n",
     stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
 }

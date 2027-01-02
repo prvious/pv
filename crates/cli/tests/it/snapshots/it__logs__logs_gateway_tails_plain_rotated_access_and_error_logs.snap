@@ -8,6 +8,6 @@ RunOutput {
             0,
         ),
     ),
-    stdout: "gateway:access | access plain recent\ngateway:access | access generic rotated\ngateway:access | access active old\ngateway:access | access active latest\ngateway:error | error plain middle\ngateway:error | error plain recent\ngateway:error | error active old\ngateway:error | error active latest\n",
+    stdout: "gateway:access | access plain recent\ngateway:access | access rotated again\ngateway:access | access active old\ngateway:access | access active latest\ngateway:error | error plain middle\ngateway:error | error plain recent\ngateway:error | error active old\ngateway:error | error active latest\n",
     stderr: "",
 }

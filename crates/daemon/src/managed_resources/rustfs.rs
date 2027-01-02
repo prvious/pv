@@ -52,12 +52,8 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         let api_port = context.required_port("api")?;
         let console_port = context.required_port("console")?;
         ensure_user_dir(&context.data_dir)?;
-        let mut spec = context.json_process_spec(
+        let mut spec = context.process_spec(
             paths,
-            [
-                ("api_port", api_port.into()),
-                ("console_port", console_port.into()),
-            ],
             vec![
                 "--address".to_string(),
                 format!("{RESOURCE_HOST}:{api_port}"),
@@ -72,7 +68,6 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
 
     fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
         Ok(ReadinessCheck::Http {
-            host: RESOURCE_HOST.to_string(),
             port: context.required_port("api")?,
             path: "/health".to_string(),
         })

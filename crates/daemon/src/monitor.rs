@@ -141,18 +141,6 @@ pub enum MonitorErrorKind {
     StartupFailed,
 }
 
-impl fmt::Display for MonitorErrorKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::UnsupportedVersion => "unsupported_version",
-            Self::InstanceMismatch => "instance_mismatch",
-            Self::NotReleasable => "not_releasable",
-            Self::InvalidRequest => "invalid_request",
-            Self::StartupFailed => "startup_failed",
-        })
-    }
-}
-
 /// Test-only behavior for the `pv-monitor` example. Production `pv` uses the defaults.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -184,16 +172,4 @@ pub enum MonitorPause {
     GateAfterPermission,
     /// During a log rotation, before the copy.
     RotationCopy,
-}
-
-impl MonitorPause {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::BeforePublication => "before_publication",
-            Self::BeforePermission => "before_permission",
-            Self::AfterPermission => "after_permission",
-            Self::GateAfterPermission => "gate_after_permission",
-            Self::RotationCopy => "rotation_copy",
-        }
-    }
 }

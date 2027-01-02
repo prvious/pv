@@ -7,7 +7,6 @@ use rcgen::{
     ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose,
     NameConstraints, PKCS_ECDSA_P256_SHA256, PublicKeyData,
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use state::{PvPaths, fs, identity};
 use time::{Duration, OffsetDateTime};
@@ -41,7 +40,7 @@ pub struct ProjectCertificate {
     pub private_key_pem: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalCaMetadata {
     pub common_name: String,
     pub organization: Option<String>,
@@ -238,31 +237,28 @@ impl LocalCa {
     ) -> Result<ProjectCertificate> {
         identity::validate_hostname(primary_hostname)
             .map_err(|_| PlatformError::InvalidProjectHostname)?;
-        let ca_key_pair = KeyPair::from_pem(&self.intermediate_key_pem)
-            .map_err(PlatformError::ProjectCertificateGeneration)?;
-        let issuer = Issuer::from_ca_cert_pem(&self.intermediate_pem, ca_key_pair)
-            .map_err(PlatformError::ProjectCertificateGeneration)?;
-        let mut params = CertificateParams::new(vec![primary_hostname.to_string()])
-            .map_err(PlatformError::ProjectCertificateGeneration)?;
-        params.not_before = not_before;
-        params.not_after = not_after;
-        params
-            .distinguished_name
-            .push(DnType::CommonName, primary_hostname);
-        params.use_authority_key_identifier_extension = true;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let sign = || {
+            let ca_key_pair = KeyPair::from_pem(&self.intermediate_key_pem)?;
+            let issuer = Issuer::from_ca_cert_pem(&self.intermediate_pem, ca_key_pair)?;
+            let mut params = CertificateParams::new(vec![primary_hostname.to_string()])?;
+            params.not_before = not_before;
+            params.not_after = not_after;
+            params
+                .distinguished_name
+                .push(DnType::CommonName, primary_hostname);
+            params.use_authority_key_identifier_extension = true;
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-            .map_err(PlatformError::ProjectCertificateGeneration)?;
-        let certificate = params
-            .signed_by(&key_pair, &issuer)
-            .map_err(PlatformError::ProjectCertificateGeneration)?;
+            let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+            let certificate = params.signed_by(&key_pair, &issuer)?;
 
-        Ok(ProjectCertificate {
-            certificate_pem: format!("{}{}", certificate.pem(), self.intermediate_pem),
-            private_key_pem: key_pair.serialize_pem(),
-        })
+            Ok(ProjectCertificate {
+                certificate_pem: format!("{}{}", certificate.pem(), self.intermediate_pem),
+                private_key_pem: key_pair.serialize_pem(),
+            })
+        };
+        sign().map_err(PlatformError::ProjectCertificateGeneration)
     }
 }
 

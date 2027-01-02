@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use crate::monitor::{
 };
 use crate::{DaemonError, Result, structured_log};
 
+const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const ADMIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const FIRST_READINESS_RETRY: Duration = Duration::from_millis(5);
@@ -167,13 +169,10 @@ pub enum ReadinessCheck {
     /// A resource admin operation can use the whole startup budget.
     Admin(AdminProbe),
     Tcp {
-        host: String,
         port: u16,
     },
     GatewayIdentity {
-        http_host: String,
         http_port: u16,
-        https_host: String,
         https_port: u16,
         server_name: String,
         path: String,
@@ -182,18 +181,15 @@ pub enum ReadinessCheck {
     },
     /// A plain HTTP request with its own `Host`, answered by an exact body.
     WorkerIdentity {
-        host: String,
         port: u16,
         server_name: String,
         path: String,
         expected_body: String,
     },
     RedisPing {
-        host: String,
         port: u16,
     },
     Http {
-        host: String,
         port: u16,
         path: String,
     },
@@ -205,21 +201,17 @@ struct RuntimeMetadata {
     name: String,
     /// The runtime's pid when it started, for diagnostics; ownership comes from the monitor.
     pid: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    monitor_instance: Option<String>,
+    monitor_instance: String,
     command: String,
     arguments: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private_environment_fingerprint: Option<String>,
-    #[serde(default)]
     config_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config_fingerprint: Option<String>,
-    #[serde(default)]
     resource_name: String,
-    #[serde(default)]
     track: String,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     replacement_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied_config_fingerprint: Option<String>,
@@ -299,14 +291,7 @@ async fn start_with_listeners(
         instance,
     };
     if let Err(error) = write_runtime_metadata(spec, process.pid, &process.instance) {
-        let _stop_result = stop_monitored_runtime(
-            paths,
-            &process.subject,
-            &process.instance,
-            None,
-            structured_log::runtime_exited,
-        )
-        .await;
+        let _stop_result = stop_monitored_runtime(paths, &process.subject, &process.instance).await;
         return Err(error);
     }
 
@@ -325,15 +310,7 @@ pub(crate) async fn stop_monitored_for_shutdown(paths: &PvPaths, subject: &str) 
     let Some(instance) = monitor::recorded_monitor_instance(paths, subject)? else {
         return Ok(false);
     };
-    stop_monitored_runtime(
-        paths,
-        subject,
-        &instance,
-        None,
-        structured_log::shutdown_runtime_exited,
-    )
-    .await?;
-    Ok(true)
+    stop_monitored_runtime(paths, subject, &instance).await
 }
 
 /// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
@@ -360,15 +337,9 @@ pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<b
             .map_err(|error| blocked(error.into()))?;
         return Ok(false);
     };
-    stop_monitored_runtime(
-        paths,
-        &subject,
-        &instance,
-        None,
-        structured_log::runtime_exited,
-    )
-    .await
-    .map_err(blocked)?;
+    stop_monitored_runtime(paths, &subject, &instance)
+        .await
+        .map_err(blocked)?;
     if let Some(PostgresLock::Live(path)) = postgres_lock(paths, &subject)? {
         return Err(DaemonError::UnprovenPostgresLock { path });
     }
@@ -446,7 +417,7 @@ pub(crate) fn recorded_config_fingerprint(
     };
     // A new CA invalidates the Gateway process, but its last applied routes
     // can still be verified against the saved config after the process exits.
-    if metadata.matches_launch(spec) && metadata.monitor_instance.is_some() {
+    if metadata.matches_launch(spec) {
         return Ok(metadata.recorded_config_fingerprint());
     }
 
@@ -542,12 +513,11 @@ fn owned_monitor(
     metadata_path: &Utf8Path,
     metadata: &RuntimeMetadata,
 ) -> Result<Option<(String, LiveRuntime)>> {
-    let Some(instance) = &metadata.monitor_instance else {
-        return Ok(None);
-    };
     let subject = monitor_subject(paths, metadata_path)?;
     Ok(monitor::live_runtime(paths, &subject)?
-        .filter(|live| &live.instance == instance && live.runtime_pid == metadata.pid)
+        .filter(|live| {
+            live.instance == metadata.monitor_instance && live.runtime_pid == metadata.pid
+        })
         .map(|live| (subject, live)))
 }
 
@@ -566,15 +536,13 @@ impl ManagedProcess {
         Ok(platform::inspect_process_start_identity(self.pid)? != Some(start_identity))
     }
 
-    pub async fn stop(self, grace_period: Duration) -> Result<()> {
-        stop_monitored_runtime(
-            &self.paths,
-            &self.subject,
-            &self.instance,
-            Some(grace_period),
-            structured_log::runtime_exited,
-        )
-        .await
+    pub async fn stop(self) -> Result<()> {
+        if !stop_monitored_runtime(&self.paths, &self.subject, &self.instance).await?
+            && !process_group_has_exited(self.pid)?
+        {
+            return Err(DaemonError::UnverifiedProcessGroup { pid: self.pid });
+        }
+        Ok(())
     }
 }
 
@@ -635,15 +603,10 @@ impl OwnedRuntime {
         self.desired_config_fingerprint != self.applied_config_fingerprint
     }
 
-    pub async fn stop(self, grace_period: Duration) -> Result<()> {
-        stop_monitored_runtime(
-            &self.paths,
-            &self.subject,
-            &self.live.instance,
-            Some(grace_period),
-            structured_log::runtime_exited,
-        )
-        .await
+    pub async fn stop(self) -> Result<()> {
+        stop_monitored_runtime(&self.paths, &self.subject, &self.live.instance)
+            .await
+            .map(drop)
     }
 }
 
@@ -698,7 +661,7 @@ impl ReadinessCheck {
     }
 
     pub async fn wait(&self, budget: &Limit) -> Result<()> {
-        self.wait_while(budget, || Ok(()), Self::name, || self.probe_once())
+        self.wait_while(budget, || Ok(()), || self.probe_once())
             .await
     }
 
@@ -706,7 +669,6 @@ impl ReadinessCheck {
         &self,
         budget: &Limit,
         before_probe: impl FnMut() -> Result<()>,
-        describe: impl FnOnce(&Self) -> String,
         probe: impl Fn() -> F,
     ) -> Result<T> {
         let (probe_limit, interval) = match self {
@@ -720,7 +682,7 @@ impl ReadinessCheck {
             before_probe,
             || async { probe().await.map_err(|error| error.to_string()) },
             |last_error| DaemonError::ReadinessTimedOut {
-                check: describe(self),
+                check: self.name(),
                 timeout_ms: budget.duration().as_millis(),
                 last_error,
             },
@@ -731,29 +693,26 @@ impl ReadinessCheck {
     fn name(&self) -> String {
         match self {
             Self::Admin(probe) => format!("async:{}", probe.name),
-            Self::Tcp { host, port } => format!("tcp:{host}:{port}"),
+            Self::Tcp { port } => format!("tcp:{LOOPBACK}:{port}"),
             Self::GatewayIdentity {
-                http_host,
                 http_port,
-                https_host,
                 https_port,
                 server_name,
                 path,
                 ..
             } => {
                 format!(
-                    "gateway-identity:https:{server_name}:{https_host}:{https_port}{path};http:{http_host}:{http_port}{path}"
+                    "gateway-identity:https:{server_name}:{LOOPBACK}:{https_port}{path};http:{LOOPBACK}:{http_port}{path}"
                 )
             }
             Self::WorkerIdentity {
-                host,
                 port,
                 server_name,
                 path,
                 ..
-            } => format!("worker-identity:http:{server_name}:{host}:{port}{path}"),
-            Self::RedisPing { host, port } => format!("redis-ping:{host}:{port}"),
-            Self::Http { host, port, path } => format!("http:{host}:{port}{path}"),
+            } => format!("worker-identity:http:{server_name}:{LOOPBACK}:{port}{path}"),
+            Self::RedisPing { port } => format!("redis-ping:{LOOPBACK}:{port}"),
+            Self::Http { port, path } => format!("http:{LOOPBACK}:{port}{path}"),
         }
     }
 
@@ -764,20 +723,21 @@ impl ReadinessCheck {
     pub(crate) async fn probe_once(&self) -> Result<()> {
         match self {
             Self::Admin(probe) => (probe.check)().await,
-            Self::Tcp { host, port } => check_tcp_once(host, *port).await,
+            Self::Tcp { port } => {
+                TcpStream::connect((LOOPBACK, *port)).await?;
+                Ok(())
+            }
             Self::GatewayIdentity {
-                http_host,
                 http_port,
-                https_host,
                 https_port,
                 server_name,
                 path,
                 expected_body,
                 ca_certificate_path,
             } => {
-                let http_stream = TcpStream::connect((http_host.as_str(), *http_port)).await?;
+                let http_stream = TcpStream::connect((LOOPBACK, *http_port)).await?;
                 check_identity_response(http_stream, server_name, path, expected_body).await?;
-                let tcp_stream = TcpStream::connect((https_host.as_str(), *https_port)).await?;
+                let tcp_stream = TcpStream::connect((LOOPBACK, *https_port)).await?;
                 let connector = TlsConnector::from(tls_client_config(ca_certificate_path)?);
                 let server_name_text = server_name.to_owned();
                 let tls_server_name =
@@ -792,17 +752,16 @@ impl ReadinessCheck {
                 check_identity_response(tls_stream, server_name, path, expected_body).await
             }
             Self::WorkerIdentity {
-                host,
                 port,
                 server_name,
                 path,
                 expected_body,
             } => {
-                let stream = TcpStream::connect((host.as_str(), *port)).await?;
+                let stream = TcpStream::connect((LOOPBACK, *port)).await?;
                 check_identity_response(stream, server_name, path, expected_body).await
             }
-            Self::RedisPing { host, port } => {
-                let url = format!("redis://{host}:{port}/");
+            Self::RedisPing { port } => {
+                let url = format!("redis://{LOOPBACK}:{port}/");
                 let client = redis::Client::open(url)?;
                 let mut connection = client.get_multiplexed_async_connection().await?;
                 let pong: String = redis::cmd("PING").query_async(&mut connection).await?;
@@ -814,10 +773,10 @@ impl ReadinessCheck {
                     message: format!("Redis PING returned {pong}"),
                 })
             }
-            Self::Http { host, port, path } => {
-                let mut stream = TcpStream::connect((host.as_str(), *port)).await?;
+            Self::Http { port, path } => {
+                let mut stream = TcpStream::connect((LOOPBACK, *port)).await?;
                 let request =
-                    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                    format!("GET {path} HTTP/1.1\r\nHost: {LOOPBACK}\r\nConnection: close\r\n\r\n");
                 stream.write_all(request.as_bytes()).await?;
 
                 let mut response = [0_u8; 12];
@@ -861,12 +820,6 @@ fn http_response_has_success_body(response: &[u8], expected_body: &[u8]) -> bool
     let body = &response[headers_end + 4..];
 
     http_status_is_success(response, response.len()) && body == expected_body
-}
-
-async fn check_tcp_once(host: &str, port: u16) -> Result<()> {
-    let _stream = TcpStream::connect((host, port)).await?;
-
-    Ok(())
 }
 
 pub(crate) fn http_status_is_success(response: &[u8], bytes: usize) -> bool {
@@ -1037,27 +990,22 @@ fn stop_policy(subject: &str) -> MonitorStop {
 }
 
 /// Stops the runtime of `subject`'s monitor `instance`, logs how it exited, and releases the
-/// monitor. A monitor whose record names another instance, or none, is not this runtime's and is
-/// left alone; a monitor that died is recovered from its record.
-async fn stop_monitored_runtime(
-    paths: &PvPaths,
-    subject: &str,
-    instance: &str,
-    grace_period: Option<Duration>,
-    log_exit: fn(&PvPaths, &str, &str),
-) -> Result<()> {
-    match stop_monitor_instance(paths, subject, instance, grace_period).await? {
+/// monitor. Returns false when the record is missing or names another instance. In that
+/// case no stop was attempted and the caller cannot assume the process group is gone.
+async fn stop_monitored_runtime(paths: &PvPaths, subject: &str, instance: &str) -> Result<bool> {
+    match stop_monitor_instance(paths, subject, instance).await? {
         MonitorStopped::Stopped(state) => {
             stop_postgres_leftovers(paths, subject).await?;
-            log_exit(paths, subject, &exit_description(state.exit));
-            monitor::release_monitor(paths, subject).await
+            structured_log::runtime_exited(paths, subject, &exit_description(state.exit));
+            monitor::release_monitor(paths, subject).await?;
         }
         MonitorStopped::Unavailable => {
             monitor::recover_monitor(paths, subject).await?;
-            stop_postgres_leftovers(paths, subject).await
+            stop_postgres_leftovers(paths, subject).await?;
         }
-        MonitorStopped::Gone => Ok(()),
+        MonitorStopped::Gone => return Ok(false),
     }
+    Ok(true)
 }
 
 /// Stops the processes that a Postgres which has ended left running. Each is in a session of its
@@ -1115,19 +1063,15 @@ async fn stop_monitor_instance(
     paths: &PvPaths,
     subject: &str,
     instance: &str,
-    grace_period: Option<Duration>,
 ) -> Result<MonitorStopped> {
     if monitor::recorded_monitor_instance(paths, subject)?.as_deref() != Some(instance) {
         return Ok(MonitorStopped::Gone);
     }
-    let mut stop = stop_policy(subject);
+    let stop = stop_policy(subject);
     let escalation_grace = if subject_resource_name(subject) == "postgres" {
         // Postgres always gets the full fast shutdown grace, even on a surviving monitor.
         POSTGRES_IMMEDIATE_SHUTDOWN_GRACE.duration()
     } else {
-        if let Some(grace) = grace_period {
-            stop.grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
-        }
         Duration::ZERO
     };
     let monitor_stop = Limit::new(
@@ -1178,7 +1122,7 @@ fn write_runtime_metadata(spec: &ProcessSpec, pid: u32, monitor_instance: &str) 
     let metadata = RuntimeMetadata {
         name: spec.name.clone(),
         pid,
-        monitor_instance: Some(monitor_instance.to_owned()),
+        monitor_instance: monitor_instance.to_owned(),
         command: spec.command.to_string(),
         arguments: spec.arguments.clone(),
         private_environment_fingerprint: private_environment_fingerprint(&spec.private_environment),
@@ -1285,10 +1229,6 @@ impl RuntimeMetadata {
     }
 }
 
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
 /// Validators and monitored runtimes start without the launching shell's PHP settings.
 /// A worker's private environment can then select its own track and extensions.
 pub(crate) fn clear_inherited_php_ini(command: &mut Command) {
@@ -1316,7 +1256,6 @@ fn private_environment_fingerprint(environment: &BTreeMap<String, String>) -> Op
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use anyhow::Result;
 
@@ -1341,7 +1280,7 @@ mod tests {
         assert_ne!(process.pid(), orphan.pid());
 
         // The first handle must not stop its replacement.
-        orphan.stop(Duration::from_secs(5)).await?;
+        orphan.stop().await?;
         let owned = supervisor::verify_ownership(&paths, &spec)?;
         assert_eq!(owned.map(|owned| owned.pid()), Some(process.pid()));
         assert!(Applied("sha256:v1:applied").record(&paths, &spec)?);
@@ -1360,7 +1299,7 @@ mod tests {
 
         // Once the recorded process is dead, prior proof is refused even though the
         // record is intact.
-        process.stop(Duration::from_secs(5)).await?;
+        process.stop().await?;
         assert!(spec.metadata_path.exists());
         assert!(supervisor::recorded_config_fingerprint(&paths, &changed_spec)?.is_none());
 

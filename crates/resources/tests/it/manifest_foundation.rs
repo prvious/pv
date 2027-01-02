@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use insta::assert_debug_snapshot;
 use resources::testing::{FixtureArtifact, manifest_document, single_track};
 use resources::{
-    ArtifactManifest, ArtifactPlatform, ArtifactVersion, ResourceName, ResourcesError,
-    Sha256Digest, TargetPlatform, TrackName, TrackSelector,
+    ArtifactManifest, ArtifactPlatform, ArtifactVersion, ReleaseChannel, ResourceName,
+    ResourcesError, Sha256Digest, TargetPlatform, TrackName, TrackSelector,
 };
 use serde_json::{Value, json};
 
@@ -148,7 +148,10 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
     ]);
     artifact.entry["php_extensions"] = extensions.clone();
     let php_document = manifest_document(&[single_track("php", "8.4", &[&artifact])]);
-    let php_manifest = ArtifactManifest::parse_strict(&php_document.to_string())?;
+    let php_manifest = ArtifactManifest::parse_strict_for_channel(
+        &php_document.to_string(),
+        ReleaseChannel::Stable,
+    )?;
     let php = php_manifest.select_latest(
         &ResourceName::new("php")?,
         &TrackName::new("8.4")?,
@@ -264,7 +267,7 @@ fn manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
             TargetPlatform::DarwinArm64,
         )?;
         assert!(matches!(
-            ArtifactManifest::parse_strict(&json),
+            ArtifactManifest::parse_strict_for_channel(&json, ReleaseChannel::Stable),
             Err(ResourcesError::InvalidManifest { .. })
         ));
         warnings.extend_from_slice(manifest.warnings());

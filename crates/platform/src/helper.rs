@@ -22,27 +22,36 @@ pub(crate) use macos::{validate_root_owned_file_if_present, write_root_work_file
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::ca::{certificate_der_from_pem, certificate_pem, local_root_metadata};
 #[cfg(target_os = "macos")]
 use crate::trust::openssl;
-use crate::{LowPortInspection, PlatformError, ResolverConfig, Result};
+use crate::{LocalCaMetadata, LowPortInspection, PlatformError, ResolverConfig, Result};
 #[cfg(target_os = "macos")]
 use crate::{NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY};
 
 pub const HELPER_PROTOCOL_VERSION: u32 = 5;
 pub const PRIVILEGED_HELPER_VERSION: &str = "5.0.1";
 
-pub const HELPER_LAUNCH_DAEMON_PATH: &str = "/Library/LaunchDaemons/com.prvious.pv.helper.plist";
-
 const HELPER_LIFECYCLE_PROBE: &[u8] = b"PV-HELPER-LIFECYCLE-PROBE\n";
 const HELPER_LIFECYCLE_READY_PREFIX: &str = "PV-HELPER-LIFECYCLE-READY";
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+// Read one extra byte to distinguish an oversized frame from a full one.
+const FRAME_READ_LIMIT: u64 = MAX_MESSAGE_BYTES as u64 + 1;
 const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const HELPER_SOCKET_POLL: Duration = Duration::from_millis(25);
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the helper owns validated root file handles, including the lifecycle lock"
+)]
+type RootFile = std::fs::File;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PrivilegedHelperStatus {
@@ -192,12 +201,14 @@ impl PrivilegedHelperClient {
         expect_empty(self.call(HelperOperation::CaRemoveOpenSsl)?)
     }
 
-    /// Linux: lets PV open ports 80 and 443, now and after every boot.
+    /// Lets PV open ports 80 and 443, now and after every boot.
+    #[cfg(target_os = "linux")]
     pub fn apply_unprivileged_ports(&self) -> Result<()> {
         expect_empty(self.call(HelperOperation::UnprivilegedPortsApply)?)
     }
 
-    /// Linux: removes PV's port setting, leaving any other tool's alone.
+    /// Removes PV's port setting, leaving any other tool's alone.
+    #[cfg(target_os = "linux")]
     pub fn remove_unprivileged_ports(&self) -> Result<()> {
         expect_empty(self.call(HelperOperation::UnprivilegedPortsRemove)?)
     }
@@ -216,6 +227,11 @@ fn record_failure(errors: &mut Vec<String>, result: Result<()>) {
 
 fn installation_error(message: impl Into<String>) -> PlatformError {
     PlatformError::PrivilegedHelperInstallation(message.into())
+}
+
+fn exists(path: &str) -> Result<bool> {
+    pv_fs::path_entry_exists(Utf8Path::new(path))
+        .map_err(|error| installation_error(error.to_string()))
 }
 
 fn stage_helper_file(source: &Utf8Path, destination: &str, mode: &str) -> Result<()> {
@@ -239,13 +255,7 @@ fn stage_helper_file(source: &Utf8Path, destination: &str, mode: &str) -> Result
 
 fn validate_staged_executable(path: &Utf8Path, expected_sha256: &str) -> Result<()> {
     validate_root_owned_regular_file(path, 0o755)?;
-    let actual_sha256 = sha256_file(path)?;
-    if actual_sha256 != expected_sha256 {
-        return Err(installation_error(format!(
-            "root-staged helper checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
-        )));
-    }
-    Ok(())
+    verify_helper_checksum(path, expected_sha256, "root-staged helper")
 }
 
 fn require_identity(
@@ -258,13 +268,8 @@ fn require_identity(
         || status.version != version
         || status.protocol_version != protocol
     {
-        let mismatch = if cfg!(target_os = "macos") {
-            "installed helper identity did not match requested version"
-        } else {
-            "helper lifecycle identity did not match expected"
-        };
         return Err(installation_error(format!(
-            "{mismatch} {version}, protocol {protocol}, owner UID {owner_uid}: {status:?}"
+            "installed helper identity did not match requested version {version}, protocol {protocol}, owner UID {owner_uid}: {status:?}"
         )));
     }
     Ok(())
@@ -323,7 +328,7 @@ fn validate_regular_file_owned_by(path: &Utf8Path, expected_uid: u32) -> Result<
     Ok(())
 }
 
-fn sha256_file(path: &Utf8Path) -> Result<String> {
+fn verify_helper_checksum(path: &Utf8Path, expected_sha256: &str, description: &str) -> Result<()> {
     let mut file = pv_fs::open_file(path).map_err(|error| {
         installation_error(format!(
             "could not open helper candidate {path}: {}",
@@ -334,7 +339,13 @@ fn sha256_file(path: &Utf8Path) -> Result<String> {
     io::copy(&mut file, &mut hasher).map_err(|error| {
         installation_error(format!("could not hash helper candidate {path}: {error}"))
     })?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let actual_sha256 = format!("{:x}", hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        return Err(installation_error(format!(
+            "{description} checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
+        )));
+    }
+    Ok(())
 }
 
 fn expect_empty(payload: HelperPayload) -> Result<()> {
@@ -351,20 +362,19 @@ fn unexpected_payload(operation: &str, payload: &HelperPayload) -> PlatformError
 }
 
 fn call_helper(socket_path: &Utf8Path, operation: HelperOperation) -> Result<HelperPayload> {
-    let mut stream = connect_helper(socket_path)?;
+    #[cfg(target_os = "macos")]
+    let read_timeout = HELPER_IO_TIMEOUT;
     #[cfg(target_os = "linux")]
-    stream
-        .set_read_timeout(Some(match &operation {
-            HelperOperation::DnsApply { .. } | HelperOperation::DnsRemove => {
-                crate::resolver::DNS_MUTATION_TIMEOUT + HELPER_IO_TIMEOUT
-            }
-            HelperOperation::CaApply { .. } | HelperOperation::CaRemove { .. } => {
-                crate::trust::linux::COMMAND_TIMEOUT + HELPER_IO_TIMEOUT
-            }
-            _ => HELPER_IO_TIMEOUT,
-        }))
-        .map_err(PlatformError::PrivilegedHelperIo)?;
-
+    let read_timeout = match &operation {
+        HelperOperation::DnsApply { .. } | HelperOperation::DnsRemove => {
+            crate::resolver::DNS_MUTATION_TIMEOUT + HELPER_IO_TIMEOUT
+        }
+        HelperOperation::CaApply { .. } | HelperOperation::CaRemove { .. } => {
+            crate::trust::linux::COMMAND_TIMEOUT + HELPER_IO_TIMEOUT
+        }
+        _ => HELPER_IO_TIMEOUT,
+    };
+    let mut stream = connect_helper(socket_path, read_timeout)?;
     let request = HelperRequest {
         protocol_version: HELPER_PROTOCOL_VERSION,
         operation,
@@ -399,14 +409,18 @@ fn call_helper(socket_path: &Utf8Path, operation: HelperOperation) -> Result<Hel
     }
 }
 
-fn connect_helper(socket_path: &Utf8Path) -> Result<std::os::unix::net::UnixStream> {
-    let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|source| {
-        if matches!(
-            source.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-        ) {
+fn helper_socket_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+fn connect_helper(socket_path: &Utf8Path, read_timeout: Duration) -> Result<UnixStream> {
+    let stream = UnixStream::connect(socket_path).map_err(|source| {
+        if helper_socket_unavailable(&source) {
             PlatformError::PrivilegedHelperUnavailable
-        } else if source.kind() == std::io::ErrorKind::PermissionDenied {
+        } else if source.kind() == io::ErrorKind::PermissionDenied {
             PlatformError::PrivilegedHelperAuthentication(
                 "caller cannot access the installing account's helper socket".to_string(),
             )
@@ -414,14 +428,15 @@ fn connect_helper(socket_path: &Utf8Path) -> Result<std::os::unix::net::UnixStre
             PlatformError::PrivilegedHelperIo(source)
         }
     })?;
-    stream
-        .set_read_timeout(Some(HELPER_IO_TIMEOUT))
-        .map_err(PlatformError::PrivilegedHelperIo)?;
-    stream
-        .set_write_timeout(Some(HELPER_IO_TIMEOUT))
-        .map_err(PlatformError::PrivilegedHelperIo)?;
-
+    set_helper_timeouts(&stream, read_timeout)?;
     Ok(stream)
+}
+
+fn set_helper_timeouts(stream: &UnixStream, read_timeout: Duration) -> Result<()> {
+    stream
+        .set_read_timeout(Some(read_timeout))
+        .and_then(|()| stream.set_write_timeout(Some(HELPER_IO_TIMEOUT)))
+        .map_err(PlatformError::PrivilegedHelperIo)
 }
 
 fn parse_helper_lifecycle_response(response: &[u8]) -> Result<PrivilegedHelperStatus> {
@@ -432,10 +447,7 @@ fn parse_helper_lifecycle_response(response: &[u8]) -> Result<PrivilegedHelperSt
         .strip_suffix('\n')
         .ok_or_else(|| installation_error("helper lifecycle response was not newline-delimited"))?;
     let mut fields = response.split('\t');
-    let prefix = fields.next();
-    let version = fields.next();
-    let protocol_version = fields.next();
-    let owner_uid = fields.next();
+    let [prefix, version, protocol_version, owner_uid] = std::array::from_fn(|_| fields.next());
     if prefix != Some(HELPER_LIFECYCLE_READY_PREFIX) || fields.next().is_some() {
         return Err(installation_error(
             "helper lifecycle response had an invalid shape",
@@ -485,7 +497,7 @@ fn read_message<T: for<'de> Deserialize<'de>>(reader: impl BufRead) -> Result<T>
 fn read_frame(reader: impl BufRead) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_MESSAGE_BYTES as u64 + 1)
+        .take(FRAME_READ_LIMIT)
         .read_until(b'\n', &mut bytes)
         .map_err(PlatformError::PrivilegedHelperIo)?;
     if bytes.len() > MAX_MESSAGE_BYTES {
@@ -517,14 +529,14 @@ pub(crate) fn validate_fingerprint(fingerprint: &str) -> Result<()> {
 }
 
 fn serve_next_helper_connection(
-    listener: &std::os::unix::net::UnixListener,
+    listener: &UnixListener,
     metadata: &PrivilegedHelperMetadata,
 ) -> Result<()> {
     let (mut stream, _address) = listener
         .accept()
         .map_err(PlatformError::PrivilegedHelperIo)?;
     if let Err(error) = serve_helper_connection(&mut stream, metadata) {
-        let mut standard_error = std::io::stderr().lock();
+        let mut standard_error = io::stderr().lock();
         writeln!(standard_error, "pv-helper: {error}")
             .map_err(PlatformError::PrivilegedHelperIo)?;
     }
@@ -533,15 +545,10 @@ fn serve_next_helper_connection(
 }
 
 fn serve_helper_connection(
-    stream: &mut std::os::unix::net::UnixStream,
+    stream: &mut UnixStream,
     metadata: &PrivilegedHelperMetadata,
 ) -> Result<()> {
-    stream
-        .set_read_timeout(Some(HELPER_IO_TIMEOUT))
-        .map_err(PlatformError::PrivilegedHelperIo)?;
-    stream
-        .set_write_timeout(Some(HELPER_IO_TIMEOUT))
-        .map_err(PlatformError::PrivilegedHelperIo)?;
+    set_helper_timeouts(stream, HELPER_IO_TIMEOUT)?;
     let response = handle_connection(stream, metadata);
     match response {
         HelperConnectionResponse::Operational(response) => write_message(stream, &response)?,
@@ -573,7 +580,7 @@ enum HelperConnectionResponse {
 }
 
 fn handle_connection(
-    stream: &mut std::os::unix::net::UnixStream,
+    stream: &mut UnixStream,
     metadata: &PrivilegedHelperMetadata,
 ) -> HelperConnectionResponse {
     let frame = match authenticate_peer(stream, metadata.owner_uid)
@@ -600,7 +607,7 @@ fn handle_connection(
     })
 }
 
-fn authenticate_peer(stream: &std::os::unix::net::UnixStream, owner_uid: u32) -> Result<()> {
+fn authenticate_peer(stream: &UnixStream, owner_uid: u32) -> Result<()> {
     #[cfg(target_os = "macos")]
     let (peer_uid, _peer_gid) = nix::unistd::getpeereid(stream).map_err(|error| {
         PlatformError::PrivilegedHelperAuthentication(format!(
@@ -703,7 +710,23 @@ fn dispatch_request(
     Ok(HelperPayload::Empty)
 }
 
-pub(crate) fn owner_ca_certificate_path(owner_uid: u32) -> Result<Utf8PathBuf> {
+/// Return only the public root for staging and the metadata to verify after staging.
+pub(crate) fn owner_ca_certificate(
+    owner_uid: u32,
+    fingerprint: &str,
+) -> Result<(String, LocalCaMetadata)> {
+    let pem = state::fs::read_to_string(&owner_ca_certificate_path(owner_uid)?)?;
+    let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
+    let metadata = local_root_metadata(&der)?;
+    if metadata.fingerprint != fingerprint {
+        return Err(PlatformError::PrivilegedHelperRejected {
+            message: "local CA does not match the requested PV fingerprint".to_owned(),
+        });
+    }
+    Ok((certificate_pem(der), metadata))
+}
+
+fn owner_ca_certificate_path(owner_uid: u32) -> Result<Utf8PathBuf> {
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(owner_uid))
         .map_err(|error| {
             PlatformError::PrivilegedHelperAuthentication(format!(
@@ -871,6 +894,7 @@ mod tests {
         assert_eq!(status.protocol_version, 9);
         assert_eq!(status.owner_uid, 501);
         for invalid in [
+            "3.0.0\t9",
             "3.0.0\t9\t501\textra",
             "01.0.0\t1\t501",
             "1.0\t1\t501",

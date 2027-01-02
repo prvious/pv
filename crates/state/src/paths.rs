@@ -63,7 +63,6 @@ pv_layout! {
     }
     logs => "logs" {
         daemon_log => "daemon.log",
-        gateway_log => "gateway/gateway.log",
         gateway_supervisor_log => "gateway/supervisor.log",
         gateway_access_log => "gateway/access.log",
         gateway_error_log => "gateway/error.log",
@@ -88,7 +87,7 @@ pv_layout! {
 
 impl PvPaths {
     pub fn default_home() -> Result<Self> {
-        let home = home::home_dir().ok_or(StateError::MissingHome)?;
+        let home = std::env::home_dir().ok_or(StateError::MissingHome)?;
         let home =
             Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
 
